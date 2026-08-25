@@ -260,3 +260,5 @@ runs ──────┴── run_tasks (run_id) [CASCADE DELETE]
 ## Schedules (v1.6.0)
 Tables: schedules (id, name, template_run_id, time_of_day, days_of_week, is_active) and scheduled_runs (id, schedule_id, planned_start_at, status, actual_run_id, attempt_count, last_error, etc.)
 
+
+Detailed Schedules section: See API.en.md for full spec. Schedules store template_run_id, time_of_day HH:MM, days_of_week JSON, is_active. Scheduled_runs state machine: scheduled->processing (atomic claim), processing->executed (run created), processing->scheduled (retry 1/5/15), processing->failed, processing->missed (restart), scheduled->missed (startup overdue), missed->processing/dismissed manual. Parallel_limit stored in template run. Global queue via system_config global_parallel_limit 1..20.

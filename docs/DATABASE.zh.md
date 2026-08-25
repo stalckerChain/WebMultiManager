@@ -250,3 +250,32 @@ runs ──────┴── run_tasks (run_id) [CASCADE DELETE]
 ## WAL 模式
 
 数据库使用 Write-Ahead Logging 模式，提升并发读写性能。
+
+## Schedules and Scheduled Runs (v1.6.0)
+### schedules
+| Field | Type | Description |
+| id | TEXT PK | UUID |
+| name | TEXT | Schedule name |
+| template_run_id | TEXT FK runs(id) ON DELETE CASCADE UNIQUE | Template run |
+| time_of_day | TEXT | HH:MM local |
+| days_of_week | TEXT | JSON array 0..6 |
+| is_active | INTEGER | 0/1 |
+| created_at/updated_at | DATETIME | Auto |
+
+Indexes: idx_schedules_is_active, idx_schedules_template_run_id. Trigger: update_schedules_timestamp.
+
+### scheduled_runs
+| Field | Type | Description |
+| id | TEXT PK | UUID |
+| schedule_id | TEXT FK schedules(id) ON DELETE CASCADE | |
+| planned_start_at | TEXT | UTC ISO |
+| status | TEXT | scheduled/processing/executed/missed/dismissed/failed |
+| actual_run_id | TEXT FK runs(id) ON DELETE SET NULL | |
+| attempt_count | INTEGER | 0..3 |
+| last_error | TEXT | |
+| last_error_at | DATETIME | |
+| next_retry_at | DATETIME | |
+| claimed_at | DATETIME | |
+| created_at | DATETIME | |
+
+Indexes: idx_scheduled_runs_* , UNIQUE(schedule_id, planned_start_at). Statuses and retry: processing->scheduled retry 1/5/15 min, processing->failed after 3, processing->missed on restart, scheduled->missed on startup overdue, missed->processing/dismissed manual.

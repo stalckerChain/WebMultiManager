@@ -1802,3 +1802,29 @@ stAuto0 回调端点。更新一个矩阵单元格的状态。仅限 localhost�
 | 500 | 服务器内部错误 |
 | 502 | 代理/轮换错误 / CDP 端口未找到 |
 | 503 | 授权令牌未初始化 |
+
+## Schedules (Scheduler) v1.6.0
+All endpoints require Authorization: Bearer <token>.
+
+### GET /api/schedules
+Returns { items: [...] } where each item: id, name, template_run_id, time_of_day (HH:MM), days_of_week (0..6), is_active, parallel_limit, next_scheduled_run {id, planned_start_at, status}.
+
+### POST /api/schedules
+Body: { name, time_of_day, days_of_week, is_active?, parallel_limit?, pairs? | template_run_id? } exactly one of pairs/template_run_id. pairs: [{project_name, profile_id}] unique, projects active, profiles exist. Returns created schedule with next_scheduled_run. Validation 400, auth 401.
+
+### PUT /api/schedules/:id
+Body: { name?, time_of_day?, days_of_week?, is_active?, parallel_limit? }. Updates template run's parallel_limit. If time/days changed for active schedule, old future scheduled_run deleted and new computed in one transaction.
+
+### DELETE /api/schedules/:id
+Deletes future scheduled, missed->dismissed, template run and tasks, keeps executed/dismissed/failed and ordinary runs. 409 if processing.
+
+### GET /api/schedules/missed
+Returns { items: [...] } with id, schedule_id, planned_start_at, status, actual_run_id, attempt_count, last_error, last_error_at, next_retry_at.
+
+### POST /api/schedules/:schedule_id/runs/:scheduled_run_id/execute
+Missed->processing->executed via template copy, then launch via RunExecutor. Only missed allowed, else 409. On template has no valid tasks returns 409 with scheduled_run. Returns { scheduled_run, run_id }.
+
+### POST /api/schedules/:schedule_id/runs/:scheduled_run_id/dismiss
+Missed->dismissed, returns { scheduled_run }.
+
+Error format: { error, code?, scheduled_run? } with 400/404/409 handling. WebSocket events: scheduled_run_update and schedule_update.

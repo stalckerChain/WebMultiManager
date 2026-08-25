@@ -2002,3 +2002,5 @@ Callback endpoint для stAuto0. Обновляет статус одной к�
 ## Schedules (v1.6.0)
 Schedules endpoints: GET /api/schedules, POST /api/schedules, PUT /api/schedules/:id, DELETE /api/schedules/:id, GET /api/schedules/missed, POST /api/schedules/:schedule_id/runs/:scheduled_run_id/execute, POST /api/schedules/:schedule_id/runs/:scheduled_run_id/dismiss
 
+
+Detailed Schedules section: See API.en.md for full spec. Schedules store template_run_id, time_of_day HH:MM, days_of_week JSON, is_active. Scheduled_runs state machine: scheduled->processing (atomic claim), processing->executed (run created), processing->scheduled (retry 1/5/15), processing->failed, processing->missed (restart), scheduled->missed (startup overdue), missed->processing/dismissed manual. Parallel_limit stored in template run. Global queue via system_config global_parallel_limit 1..20.

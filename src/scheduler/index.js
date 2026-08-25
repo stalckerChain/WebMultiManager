@@ -2,7 +2,6 @@ const { logger } = require('../logger');
 const { getDatabase } = require('../db');
 const { createScheduleQueries, createScheduledRunQueries } = require('../db/queries');
 const { broadcast } = require('../core/websocket');
-const { v4: uuidv4 } = require('uuid');
 
 let intervalId = null;
 let polling = false;
