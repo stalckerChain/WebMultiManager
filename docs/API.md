@@ -1999,8 +1999,94 @@ Callback endpoint для stAuto0. Обновляет статус одной к�
 | 502 | Ошибка прокси/ротации / CDP порт не найден |
 | 503 | Токен авторизации не инициализирован |
 
-## Schedules (v1.6.0)
-Schedules endpoints: GET /api/schedules, POST /api/schedules, PUT /api/schedules/:id, DELETE /api/schedules/:id, GET /api/schedules/missed, POST /api/schedules/:schedule_id/runs/:scheduled_run_id/execute, POST /api/schedules/:schedule_id/runs/:scheduled_run_id/dismiss
+## Расписания (Scheduler) v1.6.0
 
+Все endpoints требуют `Authorization: Bearer <token>` и валидируют `time_of_day` (`HH:MM`, `00:00` ок, `24:00` запрещено) и `days_of_week` (уникальные `0..6`, пустой запрещён). `parallel_limit` хранится в `template run`, не дублируется в `schedules`; `global_parallel_limit` — в `system_config` (1..20, default 2).
 
-Detailed Schedules section: See API.en.md for full spec. Schedules store template_run_id, time_of_day HH:MM, days_of_week JSON, is_active. Scheduled_runs state machine: scheduled->processing (atomic claim), processing->executed (run created), processing->scheduled (retry 1/5/15), processing->failed, processing->missed (restart), scheduled->missed (startup overdue), missed->processing/dismissed manual. Parallel_limit stored in template run. Global queue via system_config global_parallel_limit 1..20.
+### GET /api/schedules
+
+Список расписаний с ближайшим запуском.
+
+**Ответ (200):**
+```json
+{
+  "items": [
+    {
+      "id": "uuid",
+      "name": "Daily 09:00",
+      "template_run_id": "uuid",
+      "time_of_day": "09:00",
+      "days_of_week": [1,2,3,4,5],
+      "is_active": true,
+      "parallel_limit": 2,
+      "next_scheduled_run": { "id": "uuid", "planned_start_at": "2026-08-26T06:00:00.000Z", "status": "scheduled" },
+      "created_at": "2026-08-25 12:00:00",
+      "updated_at": "2026-08-25 12:00:00"
+    }
+  ]
+}
+```
+
+### POST /api/schedules
+
+Создать расписание и `template` run снимком матрицы. Ровно один из `pairs` / `template_run_id`, иначе `400`.
+
+**Тело запроса (pairs):**
+```json
+{
+  "name": "Daily",
+  "time_of_day": "09:00",
+  "days_of_week": [1,2,3,4,5],
+  "is_active": true,
+  "parallel_limit": 2,
+  "pairs": [{ "project_name": "concrete", "profile_id": "uuid" }]
+}
+```
+**Тело запроса (template):**
+```json
+{ "name": "From template", "time_of_day": "10:00", "days_of_week": [1], "template_run_id": "uuid" }
+```
+Пары уникальны, проекты `is_active=1`, профили существуют, иначе `400`. `parallel_limit` 1..20. Создаёт `runs` (`template`) + `run_tasks` одной транзакцией и ближайший `scheduled_runs` (`scheduled`).
+
+**Ответ (201):** расписание как в `GET` (включая `next_scheduled_run`).
+
+**Ошибки:** `400` валидация, `404` проект/профиль/template не найден.
+
+### PUT /api/schedules/:id
+
+Частичное обновление `{name?, time_of_day?, days_of_week?, is_active?, parallel_limit?}`. При изменении `time_of_day`/`days_of_week` у активного расписания старый будущий `scheduled` удаляется и новый вычисляется в одной транзакции; история не меняется. `parallel_limit` обновляет `runs.parallel_limit` шаблона. При `is_active: false` будущие `scheduled` удаляются; при `true` создаётся следующий слот.
+
+**Ответ (200):** обновлённое расписание.
+
+### DELETE /api/schedules/:id
+
+Удаляет будущие `scheduled`, переводит исторические `missed→dismissed`, удаляет `template run` и его `run_tasks`, сохраняет `executed/dismissed/failed` и уже созданные обычные runs. Если есть `processing` — `409 Conflict` (`{error, code:'PROCESSING'}`). Нельзя отменять claim.
+
+**Ответ (200):** `{status:'deleted'}`
+
+### GET /api/schedules/missed
+
+Список `missed` runs для модалки.
+
+**Ответ (200):**
+```json
+{ "items": [{ "id":"uuid","schedule_id":"uuid","planned_start_at":"2026-08-25T06:00:00.000Z","status":"missed","actual_run_id":null,"attempt_count":0,"last_error":null,"last_error_at":null,"next_retry_at":null }] }
+```
+
+### POST /api/schedules/:schedule_id/runs/:scheduled_run_id/execute
+
+Ручной «Запустить сейчас» для `missed`. Атомарно `missed→processing`, затем транзакция `processing→executed` + создание `pending` run копией валидных задач шаблона (без `template has no valid tasks` → `failed`). Передача `run` в `RunExecutor` после коммита. `attempt_count` не меняется (только для авто-retry). При ошибке до создания run запись остаётся `missed` с `last_error`/`last_error_at` и возвращается в `409` с `scheduled_run`.
+
+**Ответ (200):** `{scheduled_run, run_id}`  
+**Ответ (409):** `{error, code:'INVALID_STATUS'|'INVALID_TEMPLATE', scheduled_run}`
+
+### POST /api/schedules/:schedule_id/runs/:scheduled_run_id/dismiss
+
+`missed→dismissed`.
+
+**Ответ (200):** `{scheduled_run}`  
+**Ответ (409):** если не `missed`.
+
+**Общие ошибки:** `400` валидация, `401` нет токена, `404` нет ресурса/несоответствие `schedule_id`, `409` недопустимый переход или `processing` при удалении. Тело ошибки `{error, code?, scheduled_run?}`. Все endpoint’ы за `authMiddleware`.
+
+**WebSocket `/ws?token=`:** события `scheduled_run_update` и `schedule_update` при каждом переходе state machine, создании/удалении слота, CRUD. GUI после connect/reconnect делает `GET /api/schedules` + `GET /api/schedules/missed` как full sync; отдельного polling нет. Форматы: `scheduled_run_update: {type, scheduled_run:{id,schedule_id,planned_start_at,status,actual_run_id,attempt_count,last_error,last_error_at,next_retry_at}}`, `schedule_update: {type, schedule:{id,name,template_run_id,time_of_day,days_of_week,is_active,parallel_limit,next_scheduled_run}}`.

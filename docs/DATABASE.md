@@ -200,8 +200,8 @@ SQLite база данных с WAL-журналированием и ACID-тр�
 |------|-----|----------|
 | `id` | TEXT PK | UUIDv4 |
 | `name` | TEXT | Имя запуска |
-| `status` | TEXT | pending / running / completed / partial / cancelled |
-| `parallel_limit` | INTEGER | Максимум одновременных аккаунтов |
+| `status` | TEXT | `pending` / `running` / `completed` / `partial` / `cancelled` / `template` (template — неизменяемый снимок для scheduler) |
+| `parallel_limit` | INTEGER | Максимум одновременных profile-group (для template хранит лимит расписания) |
 | `total_tasks` | INTEGER | Всего клеток |
 | `completed_tasks` | INTEGER | Выполнено |
 | `success_tasks` | INTEGER | Успешно |
@@ -211,7 +211,7 @@ SQLite база данных с WAL-журналированием и ACID-тр�
 | `created_at` | DATETIME | Дата создания |
 
 **Индексы:**
-- `idx_runs_status` — поиск по статусу
+- `idx_runs_status` — поиск по статусу (включая `template`)
 - `idx_runs_created_at` — сортировка по времени
 
 ---
@@ -226,18 +226,20 @@ SQLite база данных с WAL-журналированием и ACID-тр�
 | `run_id` | TEXT | FK → runs(id) |
 | `project_name` | TEXT | FK → projects(name) |
 | `profile_id` | TEXT | FK → profiles(id) |
-| `status` | TEXT | pending / running / success / failed |
+| `status` | TEXT | `pending` / `running` / `success` / `failed` / `queued` (`queued` — ожидает профиль) |
 | `exit_code` | INTEGER | Код выхода Python |
 | `log_file_path` | TEXT | Путь к логу |
 | `attempts` | INTEGER | Количество попыток |
+| `error_message` | TEXT | Текст ошибки |
 | `started_at` | DATETIME | Время начала |
 | `completed_at` | DATETIME | Время завершения |
 
 **Индексы:**
 - `idx_run_tasks_run_id` — поиск по run
 - `idx_run_tasks_profile_id` — поиск по профилю
+- `idx_run_tasks_status` — фильтр по статусу
 
-**Каскадное удаление:** При удалении run все его задачи удаляются.
+**Каскадное удаление:** При удалении run, проекта или профиля — каскад.
 
 ---
 
@@ -249,16 +251,60 @@ profiles ──┬── proxies (proxy_id)
            ├── profile_logs (profile_id) [CASCADE DELETE]
            └── project_profile_config (profile_id) [CASCADE DELETE]
 projects ──┬── project_profile_config (project_name) [CASCADE DELETE]
-           └── run_tasks (project_name)
-runs ──────┴── run_tasks (run_id) [CASCADE DELETE]
+           └── run_tasks (project_name) [CASCADE DELETE]
+runs ──────┬── run_tasks (run_id) [CASCADE DELETE]
+           └── schedules (template_run_id) [CASCADE DELETE]
+schedules ─└── scheduled_runs (schedule_id) [CASCADE DELETE]
+scheduled_runs ─── runs (actual_run_id) [SET NULL]
 ```
 
 ## Режим WAL
 
 База данных работает в режиме Write-Ahead Logging для повышения производительности параллельных чтений и записи.
 
-## Schedules (v1.6.0)
-Tables: schedules (id, name, template_run_id, time_of_day, days_of_week, is_active) and scheduled_runs (id, schedule_id, planned_start_at, status, actual_run_id, attempt_count, last_error, etc.)
+### schedules
 
+Расписания (шаблоны) v1.6.0.
 
-Detailed Schedules section: See API.en.md for full spec. Schedules store template_run_id, time_of_day HH:MM, days_of_week JSON, is_active. Scheduled_runs state machine: scheduled->processing (atomic claim), processing->executed (run created), processing->scheduled (retry 1/5/15), processing->failed, processing->missed (restart), scheduled->missed (startup overdue), missed->processing/dismissed manual. Parallel_limit stored in template run. Global queue via system_config global_parallel_limit 1..20.
+| Поле | Тип | Описание |
+|------|-----|----------|
+| `id` | TEXT PK | UUID |
+| `name` | TEXT NOT NULL | Имя расписания |
+| `template_run_id` | TEXT FK runs(id) ON DELETE CASCADE UNIQUE | Связанный template run |
+| `time_of_day` | TEXT NOT NULL | `HH:MM` локальное, `00:00` ок, `24:00` запрещено |
+| `days_of_week` | TEXT NOT NULL | JSON массив уникальных `0..6` (0=вс), пустой запрещён |
+| `is_active` | INTEGER | `1`/`0` |
+| `created_at` | DATETIME | |
+| `updated_at` | DATETIME | |
+
+**Индексы:** `idx_schedules_is_active`, `idx_schedules_template_run_id`. **Триггер:** `update_schedules_timestamp`.
+
+---
+
+### scheduled_runs
+
+Экземпляры запусков по расписанию v1.6.0.
+
+| Поле | Тип | Описание |
+|------|-----|----------|
+| `id` | TEXT PK | UUID |
+| `schedule_id` | TEXT FK schedules(id) ON DELETE CASCADE | |
+| `planned_start_at` | TEXT NOT NULL | UTC ISO `2026-08-25T07:00:00.000Z` |
+| `status` | TEXT NOT NULL | `scheduled` / `processing` / `executed` / `missed` / `dismissed` / `failed` |
+| `actual_run_id` | TEXT FK runs(id) ON DELETE SET NULL | Созданный обычный run |
+| `attempt_count` | INTEGER DEFAULT 0 | Попытки (0..3) |
+| `last_error` | TEXT | |
+| `last_error_at` | DATETIME | |
+| `next_retry_at` | DATETIME | |
+| `claimed_at` | DATETIME | |
+| `created_at` | DATETIME | |
+
+**Индексы:** `idx_scheduled_runs_schedule_id`, `idx_scheduled_runs_status`, `idx_scheduled_runs_planned_start_at`, `idx_scheduled_runs_next_retry_at`, `UNIQUE(schedule_id, planned_start_at)`.
+
+**State machine:** `scheduled→processing` (atomic claim), `processing→executed` (run создан), `processing→scheduled` (retry 1/5/15), `processing→failed` (исчерпан лимит или `template has no valid tasks`), `processing→missed` (restart), `scheduled→missed` (startup overdue), `missed→processing` (ручной «Запустить сейчас»), `missed→dismissed` (ручной «Отметить как прочитанное»), `executed/dismissed/failed` — конечные.
+
+---
+
+## Миграция v1.5.1 → v1.6.0 (destructive)
+
+Старые `runs`/`run_tasks` не критичны: перед удалением создаётся backup `backups/app_YYYYMMDD_HHMMSS_<ms>.db` (проверка `PRAGMA integrity_check` на backup и на рабочей БД после), `PRAGMA foreign_keys=OFF`, удаление `run_tasks`→`runs`, создание новых таблиц с `template`/`queued`, создание `schedules`/`scheduled_runs`, удаление `logs/runs` (не `profile_logs`), проверка `UNIQUE` и индексов. При ошибке backup — abort, при ошибке рабочей БД — rollback, backup сохраняется.
