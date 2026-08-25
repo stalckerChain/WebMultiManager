@@ -20,6 +20,7 @@ const { createProjectsRouter } = require('../api/projects');
 const { createMatrixRouter } = require('../api/matrix');
 const { createRunsRouter } = require('../api/runs');
 const { createInternalRunsRouter } = require('../api/internal-runs');
+const { createSchedulesRouter } = require('../api/schedules');
 const { setupWebSocket } = require('./websocket');
 
 const app = express();
@@ -60,6 +61,7 @@ app.use('/api/projects', createProjectsRouter());
 app.use('/api/matrix', createMatrixRouter());
 app.use('/api/runs', createRunsRouter());
 app.use('/api/internal/runs', createInternalRunsRouter());
+app.use('/api/schedules', createSchedulesRouter());
 
 app.use((err, req, res, next) => {
   if (err instanceof ApiError) {

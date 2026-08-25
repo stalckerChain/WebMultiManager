@@ -46,7 +46,12 @@ router.get('/automation', (req, res) => {
 
   const stAuto0Path = resolvePath(rawPath) || resolvePath(defaultStAuto0);
   const pythonPath = resolvePath(rawPython) || resolvePath(defaultPython);
-  const parallelLimit = parseInt(configQueries.get('parallel_limit'), 10) || 2;
+  // global_parallel_limit is primary, fallback to legacy parallel_limit
+  let parallelLimit = parseInt(configQueries.get('global_parallel_limit'), 10);
+  if (!Number.isInteger(parallelLimit) || parallelLimit < 1 || parallelLimit > 20) {
+    parallelLimit = parseInt(configQueries.get('parallel_limit'), 10) || 2;
+  }
+  const globalParallelLimit = parallelLimit;
 
   let availableProjects = [];
   if (stAuto0Path) {
@@ -62,11 +67,13 @@ router.get('/automation', (req, res) => {
     }
   }
 
-  res.json({ stAuto0Path, pythonPath, parallelLimit, availableProjects });
+  res.json({ stAuto0Path, pythonPath, parallelLimit, globalParallelLimit, availableProjects });
 });
 
 router.put('/automation', (req, res) => {
-  let { stAuto0Path, pythonPath, parallelLimit } = req.body;
+  let { stAuto0Path, pythonPath, parallelLimit, global_parallel_limit } = req.body;
+  // support both naming conventions
+  if (global_parallel_limit === undefined && parallelLimit !== undefined) global_parallel_limit = parallelLimit;
 
   const db = getDatabase();
   const configQueries = createSystemConfigQueries(db);
@@ -76,9 +83,34 @@ router.put('/automation', (req, res) => {
 
   configQueries.set('stAuto0_path', stAuto0Path);
   configQueries.set('python_path', pythonPath);
-  if (parallelLimit !== undefined) configQueries.set('parallel_limit', String(parallelLimit));
+  let newLimit = null;
+  if (global_parallel_limit !== undefined) {
+    const n = parseInt(global_parallel_limit, 10);
+    if (!Number.isInteger(n) || n < 1 || n > 20) {
+      return res.status(400).json({ error: 'global_parallel_limit must be integer 1..20' });
+    }
+    configQueries.set('global_parallel_limit', String(n));
+    configQueries.set('parallel_limit', String(n));
+    newLimit = n;
+  } else if (parallelLimit !== undefined) {
+    const n = parseInt(parallelLimit, 10);
+    if (!Number.isInteger(n) || n < 1 || n > 20) {
+      return res.status(400).json({ error: 'parallel_limit must be integer 1..20' });
+    }
+    configQueries.set('global_parallel_limit', String(n));
+    configQueries.set('parallel_limit', String(n));
+    newLimit = n;
+  }
 
-  logger.info({ stAuto0Path, pythonPath, parallelLimit }, 'Настройки автоматизации сохранены');
+  if (newLimit !== null) {
+    try {
+      const { notifyQueueConfigChanged, processQueue } = require('../executor');
+      const fn = notifyQueueConfigChanged || processQueue;
+      if (typeof fn === 'function') fn();
+    } catch (_e) { /* ignore */ }
+  }
+
+  logger.info({ stAuto0Path, pythonPath, parallelLimit: newLimit }, 'Настройки автоматизации сохранены');
   res.json({ status: 'success', syncResult: { added: 0, removed: 0, total: 0 } });
 });
 

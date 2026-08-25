@@ -281,6 +281,7 @@ function getTaskError(runId, projectName, profileKey) {
 function cellColorClass(status) {
   const map = {
     pending: 'bg-slate-600',
+    queued: 'bg-slate-600',
     running: 'bg-blue-500',
     success: 'bg-green-500',
     failed: 'bg-red-500',
@@ -369,7 +370,6 @@ function startAutoRefresh() {
     const hasRunning = store.runs.some(r => r.status === 'running');
     if (hasRunning) {
       await store.fetchRuns(1, 50);
-      // Also refresh expanded run details
       if (expandedId.value) {
         try {
           const data = await store.fetchRun(expandedId.value);
@@ -379,12 +379,10 @@ function startAutoRefresh() {
             projSet.add(task.project_name);
           }
           runProjects.value[expandedId.value] = Array.from(projSet);
-        } catch {
-          // ignore
-        }
+        } catch (_e) { /* ignore */ }
       }
     }
-  }, 3000);
+  }, 1000);
 }
 
 function stopAutoRefresh() {
@@ -394,12 +392,26 @@ function stopAutoRefresh() {
   }
 }
 
+function handleRunTaskUpdate(e) {
+  const msg = e.detail;
+  if (msg && msg.run_id === expandedId.value) {
+    store.fetchRun(expandedId.value).then(data => {
+      runTasks.value[expandedId.value] = data.tasks || [];
+      const projSet = new Set();
+      for (const t of runTasks.value[expandedId.value]) projSet.add(t.project_name);
+      runProjects.value[expandedId.value] = Array.from(projSet);
+    }).catch(() => {});
+  }
+}
+
 onMounted(() => {
   store.fetchRuns(1, 50);
   startAutoRefresh();
+  window.addEventListener('run-task-update', handleRunTaskUpdate);
 });
 
 onUnmounted(() => {
   stopAutoRefresh();
+  window.removeEventListener('run-task-update', handleRunTaskUpdate);
 });
 </script>

@@ -8,6 +8,8 @@ export const useAutomationStore = defineStore('automation', () => {
   const profiles = ref([]);
   const runs = ref([]);
   const currentRun = ref(null);
+  const schedules = ref([]);
+  const missedRuns = ref([]);
   const loading = ref(false);
   const error = ref(null);
 
@@ -110,9 +112,52 @@ export const useAutomationStore = defineStore('automation', () => {
     return result;
   }
 
+  async function fetchSchedules() {
+    const { data } = await client.get('/api/schedules');
+    schedules.value = data.items || [];
+    return schedules.value;
+  }
+
+  async function createSchedule(payload) {
+    const { data } = await client.post('/api/schedules', payload);
+    await fetchSchedules();
+    return data;
+  }
+
+  async function updateSchedule(id, payload) {
+    const { data } = await client.put(`/api/schedules/${encodeURIComponent(id)}`, payload);
+    await fetchSchedules();
+    return data;
+  }
+
+  async function deleteSchedule(id) {
+    await client.delete(`/api/schedules/${encodeURIComponent(id)}`);
+    await fetchSchedules();
+  }
+
+  async function fetchMissed() {
+    const { data } = await client.get('/api/schedules/missed');
+    missedRuns.value = data.items || [];
+    return missedRuns.value;
+  }
+
+  async function executeMissed(scheduleId, scheduledRunId) {
+    const { data } = await client.post(`/api/schedules/${encodeURIComponent(scheduleId)}/runs/${encodeURIComponent(scheduledRunId)}/execute`);
+    await fetchMissed();
+    await fetchSchedules();
+    return data;
+  }
+
+  async function dismissMissed(scheduleId, scheduledRunId) {
+    const { data } = await client.post(`/api/schedules/${encodeURIComponent(scheduleId)}/runs/${encodeURIComponent(scheduledRunId)}/dismiss`);
+    await fetchMissed();
+    return data;
+  }
+
   return {
-    matrix, projects, profiles, runs, currentRun, loading, error,
+    matrix, projects, profiles, runs, currentRun, schedules, missedRuns, loading, error,
     fetchMatrix, updateMatrix, createRun, fetchRuns, fetchRun,
     startRun, cancelRun, retryRun, duplicateRun, fetchProjects, syncProjects, deleteProject, updateProject,
+    fetchSchedules, createSchedule, updateSchedule, deleteSchedule, fetchMissed, executeMissed, dismissMissed,
   };
 });

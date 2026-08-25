@@ -1,6 +1,7 @@
 import { ref, watch, onUnmounted } from 'vue';
 import { useAppStore } from '../stores/app.js';
 import { useProfilesStore } from '../stores/profiles.js';
+import { useAutomationStore } from '../stores/automation.js';
 
 export function useWebSocket() {
   const appStore = useAppStore();
@@ -24,6 +25,11 @@ export function useWebSocket() {
       connected.value = true;
       reconnectDelay = 1000;
       profilesStore.fetchAll();
+      try {
+        const automationStore = useAutomationStore();
+        automationStore.fetchSchedules().catch(() => {});
+        automationStore.fetchMissed().catch(() => {});
+      } catch {}
       console.log('[WS] Connected');
     };
 
@@ -47,6 +53,45 @@ export function useWebSocket() {
           case 'profiles_update':
             profilesStore.fetchAll();
             break;
+
+          case 'scheduled_run_update': {
+            try {
+              const automationStore = useAutomationStore();
+              const sr = msg.scheduled_run;
+              const idx = automationStore.missedRuns.findIndex(r => r.id === sr.id);
+              if (sr.status === 'missed') {
+                if (idx === -1) automationStore.missedRuns.unshift(sr);
+                else automationStore.missedRuns[idx] = sr;
+              } else {
+                if (idx !== -1) automationStore.missedRuns.splice(idx, 1);
+              }
+              // also update schedules next run if needed
+              automationStore.fetchSchedules().catch(() => {});
+            } catch {}
+            break;
+          }
+          case 'schedule_update': {
+            try {
+              const automationStore = useAutomationStore();
+              // if deleted, remove; else update
+              if (msg.schedule && msg.schedule._deleted) {
+                automationStore.schedules = automationStore.schedules.filter(s => s.id !== msg.schedule.id);
+              } else if (msg.schedule) {
+                const idx = automationStore.schedules.findIndex(s => s.id === msg.schedule.id);
+                if (idx === -1) automationStore.schedules.push(msg.schedule);
+                else automationStore.schedules[idx] = msg.schedule;
+              }
+            } catch {}
+            break;
+          }
+          case 'run_task_update': {
+            try {
+              const automationStore = useAutomationStore();
+              automationStore.fetchRuns(1, 50).catch(() => {});
+              window.dispatchEvent(new CustomEvent('run-task-update', { detail: msg }));
+            } catch {}
+            break;
+          }
 
           default:
             console.log('[WS] Unknown message type:', msg.type);

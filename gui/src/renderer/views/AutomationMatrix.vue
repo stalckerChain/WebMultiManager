@@ -17,6 +17,9 @@
             {{ t('automation.createRun') }}
           </a-button>
         </a-badge>
+        <a-button :disabled="selectedCount === 0" @click="openScheduleModal">
+          {{ t('automation.saveAsSchedule') }}
+        </a-button>
       </div>
     </div>
 
@@ -83,6 +86,30 @@
         </a-form-item>
       </a-form>
     </a-modal>
+
+    <a-modal
+      v-model:open="showScheduleModal"
+      :title="t('automation.createSchedule')"
+      @ok="handleCreateSchedule"
+      :confirm-loading="creatingSchedule"
+      :ok-text="t('automation.create')"
+      :cancel-text="t('automation.cancel')"
+    >
+      <a-form layout="vertical">
+        <a-form-item :label="t('automation.scheduleName')">
+          <a-input v-model:value="scheduleName" :placeholder="t('automation.scheduleNamePlaceholder')" />
+        </a-form-item>
+        <a-form-item :label="t('automation.timeOfDay')">
+          <a-input v-model:value="scheduleTime" placeholder="HH:MM" />
+        </a-form-item>
+        <a-form-item :label="t('automation.daysOfWeek')">
+          <a-checkbox-group v-model:value="scheduleDays" :options="daysOptions" />
+        </a-form-item>
+        <a-form-item :label="t('automation.parallelLimit')">
+          <a-input-number v-model:value="scheduleParallelLimit" :min="1" :max="20" class="w-full" />
+        </a-form-item>
+      </a-form>
+    </a-modal>
   </div>
 </template>
 
@@ -93,6 +120,7 @@ import { useTranslation } from 'i18next-vue';
 import { message } from 'ant-design-vue';
 import { ReloadOutlined } from '@ant-design/icons-vue';
 import { useAutomationStore } from '../stores/automation.js';
+import client from '../api/client.js';
 
 const { t } = useTranslation();
 const router = useRouter();
@@ -104,6 +132,13 @@ const creating = ref(false);
 const newRunName = ref('');
 const newRunParallelLimit = ref(2);
 const syncing = ref(false);
+const showScheduleModal = ref(false);
+const creatingSchedule = ref(false);
+const scheduleName = ref('');
+const scheduleTime = ref('09:00');
+const scheduleDays = ref([1, 2, 3, 4, 5]);
+const scheduleParallelLimit = ref(2);
+const daysOptions = computed(() => [0, 1, 2, 3, 4, 5, 6].map(d => ({ label: t(`automation.days.${d}`), value: d })));
 
 const columns = computed(() => {
   const cols = [
@@ -283,11 +318,16 @@ function getEnabledEntries() {
   return entries;
 }
 
-function openCreateModal() {
+async function openCreateModal() {
   const now = new Date();
   const pad = (n) => String(n).padStart(2, '0');
   newRunName.value = `Run ${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
   newRunParallelLimit.value = 2;
+  try {
+    const { data } = await client.get('/api/settings/automation');
+    const v = data.globalParallelLimit ?? data.parallelLimit;
+    if (Number.isInteger(v) && v >= 1 && v <= 20) newRunParallelLimit.value = v;
+  } catch (_e) { /* ignore */ }
   showCreateModal.value = true;
 }
 
@@ -312,6 +352,58 @@ async function handleCreateRun() {
     message.error(err.message);
   } finally {
     creating.value = false;
+  }
+}
+
+function getSelectedPairs() {
+  const entries = getEnabledEntries().filter(e => e.is_enabled === 1);
+  return entries.map(e => ({ project_name: e.project_name, profile_id: e.profile_id }));
+}
+
+async function openScheduleModal() {
+  if (selectedCount.value === 0) {
+    message.warning(t('automation.noCellsSelected'));
+    return;
+  }
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  scheduleName.value = `Schedule ${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  scheduleTime.value = '09:00';
+  scheduleDays.value = [1, 2, 3, 4, 5];
+  scheduleParallelLimit.value = 2;
+  try {
+    const { data } = await client.get('/api/settings/automation');
+    const v = data.globalParallelLimit ?? data.parallelLimit;
+    if (Number.isInteger(v) && v >= 1 && v <= 20) scheduleParallelLimit.value = v;
+  } catch (_e) { /* ignore */ }
+  showScheduleModal.value = true;
+}
+
+async function handleCreateSchedule() {
+  const pairs = getSelectedPairs();
+  if (pairs.length === 0) {
+    message.warning(t('automation.noCellsSelected'));
+    return;
+  }
+  if (!scheduleName.value || !scheduleTime.value || scheduleDays.value.length === 0) {
+    message.warning(t('common.error'));
+    return;
+  }
+  creatingSchedule.value = true;
+  try {
+    await store.createSchedule({
+      name: scheduleName.value,
+      time_of_day: scheduleTime.value,
+      days_of_week: scheduleDays.value,
+      parallel_limit: scheduleParallelLimit.value,
+      pairs,
+    });
+    message.success(t('automation.scheduleCreated'));
+    showScheduleModal.value = false;
+  } catch (err) {
+    message.error(err.response?.data?.error || err.message);
+  } finally {
+    creatingSchedule.value = false;
   }
 }
 

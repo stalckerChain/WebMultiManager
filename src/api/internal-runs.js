@@ -58,7 +58,18 @@ function createInternalRunsRouter(opts = {}) {
     const exitCode = status === 'success' ? 0 : 1;
     getRunTasks().updateStatus(task.id, status, exitCode, null, attempts, error_message || null);
 
-    getRuns().incrementCompleted(req.params.id, status === 'success');
+    if (status === 'success' || status === 'failed') {
+      getRuns().incrementCompleted(req.params.id, status === 'success');
+    }
+
+    // Auto-mark next queued task of same profile as running for sequential blue display
+    if (status === 'success' || status === 'failed') {
+      const afterTasks = getRunTasks().getByRunId(req.params.id);
+      const nextQueued = afterTasks.find(t => t.profile_id === profile.id && t.status === 'queued');
+      if (nextQueued) {
+        getRunTasks().updateStatus(nextQueued.id, 'running', null, null, null, null);
+      }
+    }
 
     const updatedTasks = getRunTasks().getByRunId(req.params.id);
     const allDone = updatedTasks.every(t => t.status === 'success' || t.status === 'failed');
@@ -66,6 +77,11 @@ function createInternalRunsRouter(opts = {}) {
       const hasFailures = updatedTasks.some(t => t.status === 'failed');
       getRuns().updateStatus(req.params.id, hasFailures ? 'partial' : 'completed', null, new Date().toISOString());
     }
+
+    try {
+      const { broadcast } = require('../core/websocket');
+      broadcast({ type: 'run_task_update', run_id: req.params.id, task: { id: task.id, status, project_name, profile_id: profile.id } });
+    } catch (_e) { /* ignore */ }
 
     res.json({ ok: true });
   });

@@ -1998,3 +1998,7 @@ Callback endpoint для stAuto0. Обновляет статус одной к�
 | 500 | Внутренняя ошибка сервера |
 | 502 | Ошибка прокси/ротации / CDP порт не найден |
 | 503 | Токен авторизации не инициализирован |
+
+## Schedules (v1.6.0)
+Schedules endpoints: GET /api/schedules, POST /api/schedules, PUT /api/schedules/:id, DELETE /api/schedules/:id, GET /api/schedules/missed, POST /api/schedules/:schedule_id/runs/:scheduled_run_id/execute, POST /api/schedules/:schedule_id/runs/:scheduled_run_id/dismiss
+

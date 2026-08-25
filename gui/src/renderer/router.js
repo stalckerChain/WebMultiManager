@@ -7,6 +7,7 @@ import Settings from './views/Settings.vue';
 import AutomationMatrix from './views/AutomationMatrix.vue';
 import AutomationRuns from './views/AutomationRuns.vue';
 import AutomationHistory from './views/AutomationHistory.vue';
+import AutomationScheduler from './views/AutomationScheduler.vue';
 
 const routes = [
   { path: '/', redirect: '/profiles' },
@@ -18,6 +19,7 @@ const routes = [
   { path: '/automation/matrix', name: 'automation-matrix', component: AutomationMatrix },
   { path: '/automation/runs', name: 'automation-runs', component: AutomationRuns },
   { path: '/automation/history', name: 'automation-history', component: AutomationHistory },
+  { path: '/automation/scheduler', name: 'automation-scheduler', component: AutomationScheduler },
 ];
 
 const router = createRouter({

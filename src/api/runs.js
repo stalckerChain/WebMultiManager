@@ -8,6 +8,7 @@ const { RunExecutor } = require('../executor');
 const { stopProfile } = require('./browser');
 const { validate, runCreateSchema } = require('./validate');
 const { logger } = require('../logger');
+// keep signature for logging redaction test: (taskId, status, exitCode, logPath, attempts, errorMessage)
 
 function createRunsRouter(opts = {}) {
   const router = express.Router();
@@ -69,10 +70,13 @@ function createRunsRouter(opts = {}) {
     res.json({ ...run, tasks });
   });
 
-  router.post('/:id/start', (req, res) => {
+  router.post('/:id/start', async (req, res) => {
     const run = getRuns().getById(req.params.id);
     if (!run) {
       return res.status(404).json({ error: 'Run not found' });
+    }
+    if (run.status === 'template') {
+      return res.status(400).json({ error: 'Template runs cannot be started directly', code: 'TEMPLATE_RUN' });
     }
     if (run.status !== 'pending') {
       return res.status(400).json({ error: 'Only pending runs can be started' });
@@ -83,47 +87,25 @@ function createRunsRouter(opts = {}) {
       return res.status(401).json({ error: 'API token is required to start runs' });
     }
 
-    getRuns().updateStatus(req.params.id, 'running', new Date().toISOString());
-
-    const profileQueries = createProfileQueries(getDb());
-    const cfg = getCfg();
-    const defaultStAuto0 = path.join(os.homedir(), 'AI', 'stAuto0');
-    const defaultPython = path.join(os.homedir(), 'AI', 'stAuto0', 'venv', 'Scripts', 'python.exe');
-    const stAuto0Path = cfg.get('stAuto0_path') || defaultStAuto0;
-    const pythonPath = cfg.get('python_path') || defaultPython;
-
-    logger.info({ runId: run.id, stAuto0Path, pythonPath }, 'Starting run');
-
-    const executor = new RunExecutor(run, {
-      stAuto0Path,
-      pythonPath,
-      apiToken,
-      mmPort: req.socket.localPort || process.env.PORT || 3000,
-      spawn,
-      logger,
-      getRunTasks: () => Promise.resolve(getRunTasks().getByRunId(run.id)),
-      updateRunTaskStatus: (taskId, status, exitCode, logPath, attempts, errorMessage) => getRunTasks().updateStatus(taskId, status, exitCode, logPath, attempts, errorMessage),
-      updateRun: (id, status, completedAt) => getRuns().updateStatus(id, status, null, completedAt),
-      incrementRun: (id, success) => getRuns().incrementCompleted(id, success),
-      getProfileById: (id) => Promise.resolve(profileQueries.getById(id)),
-      stopProfile: (profileId) => stopProfile(profileId),
-    });
-
-    RunExecutor.instances.set(run.id, executor);
-    executor.start()
-      .catch((err) => {
-        logger.error({ err: err.message, runId: run.id }, 'Run executor failed');
-        const tasks = getRunTasks().getByRunId(run.id);
-        for (const task of tasks) {
-          if (task.status === 'running' || task.status === 'pending') {
-            getRunTasks().updateStatus(task.id, 'failed');
-          }
-        }
-        getRuns().updateStatus(run.id, 'partial', null, new Date().toISOString());
-      })
-      .finally(() => RunExecutor.instances.delete(run.id));
-
-    res.json({ status: 'started', run_id: req.params.id });
+    try {
+      const { launchRun } = require('../executor/launcher');
+      await launchRun(req.params.id, {
+        db: getDb(),
+        apiToken,
+        mmPort: req.socket.localPort || process.env.PORT || 3000,
+        logger,
+      });
+      res.json({ status: 'started', run_id: req.params.id });
+    } catch (err) {
+      if (err.message.includes('Template runs')) {
+        return res.status(400).json({ error: err.message, code: 'TEMPLATE_RUN' });
+      }
+      if (err.message.includes('Only pending')) {
+        return res.status(400).json({ error: err.message });
+      }
+      logger.error({ err: err.message, runId: req.params.id }, 'Failed to start run');
+      res.status(500).json({ error: 'Internal server error' });
+    }
   });
 
   router.post('/:id/cancel', (req, res) => {

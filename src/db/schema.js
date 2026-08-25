@@ -41,7 +41,7 @@ const AUTOMATION_TABLES_SQL = `
     CREATE TABLE IF NOT EXISTS runs (
       id TEXT PRIMARY KEY,
       name TEXT DEFAULT '',
-      status TEXT DEFAULT 'pending' CHECK(status IN ('pending','running','completed','partial','cancelled')),
+      status TEXT DEFAULT 'pending' CHECK(status IN ('pending','running','completed','partial','cancelled','template')),
       parallel_limit INTEGER DEFAULT 2,
       total_tasks INTEGER DEFAULT 0,
       completed_tasks INTEGER DEFAULT 0,
@@ -57,7 +57,7 @@ const AUTOMATION_TABLES_SQL = `
       run_id TEXT NOT NULL,
       project_name TEXT NOT NULL,
       profile_id TEXT NOT NULL,
-      status TEXT DEFAULT 'pending' CHECK(status IN ('pending','running','success','failed')),
+      status TEXT DEFAULT 'pending' CHECK(status IN ('pending','running','success','failed','queued')),
       exit_code INTEGER,
       log_file_path TEXT,
       attempts INTEGER,
@@ -69,17 +69,59 @@ const AUTOMATION_TABLES_SQL = `
       FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS schedules (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      template_run_id TEXT NOT NULL UNIQUE,
+      time_of_day TEXT NOT NULL,
+      days_of_week TEXT NOT NULL,
+      is_active INTEGER DEFAULT 1 CHECK(is_active IN (0,1)),
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (template_run_id) REFERENCES runs(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS scheduled_runs (
+      id TEXT PRIMARY KEY,
+      schedule_id TEXT NOT NULL,
+      planned_start_at TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('scheduled','processing','executed','missed','dismissed','failed')),
+      actual_run_id TEXT,
+      attempt_count INTEGER DEFAULT 0,
+      last_error TEXT,
+      last_error_at DATETIME,
+      next_retry_at DATETIME,
+      claimed_at DATETIME,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (schedule_id) REFERENCES schedules(id) ON DELETE CASCADE,
+      FOREIGN KEY (actual_run_id) REFERENCES runs(id) ON DELETE SET NULL,
+      UNIQUE(schedule_id, planned_start_at)
+    );
+
     CREATE INDEX IF NOT EXISTS idx_project_profile_config_project ON project_profile_config(project_name);
     CREATE INDEX IF NOT EXISTS idx_project_profile_config_profile ON project_profile_config(profile_id);
     CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
     CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at);
     CREATE INDEX IF NOT EXISTS idx_run_tasks_run_id ON run_tasks(run_id);
     CREATE INDEX IF NOT EXISTS idx_run_tasks_profile_id ON run_tasks(profile_id);
+    CREATE INDEX IF NOT EXISTS idx_run_tasks_status ON run_tasks(status);
+    CREATE INDEX IF NOT EXISTS idx_schedules_is_active ON schedules(is_active);
+    CREATE INDEX IF NOT EXISTS idx_schedules_template_run_id ON schedules(template_run_id);
+    CREATE INDEX IF NOT EXISTS idx_scheduled_runs_schedule_id ON scheduled_runs(schedule_id);
+    CREATE INDEX IF NOT EXISTS idx_scheduled_runs_status ON scheduled_runs(status);
+    CREATE INDEX IF NOT EXISTS idx_scheduled_runs_planned_start_at ON scheduled_runs(planned_start_at);
+    CREATE INDEX IF NOT EXISTS idx_scheduled_runs_next_retry_at ON scheduled_runs(next_retry_at);
 
     CREATE TRIGGER IF NOT EXISTS update_projects_timestamp
     AFTER UPDATE ON projects
     BEGIN
       UPDATE projects SET updated_at = CURRENT_TIMESTAMP WHERE name = NEW.name;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS update_schedules_timestamp
+    AFTER UPDATE ON schedules
+    BEGIN
+      UPDATE schedules SET updated_at = CURRENT_TIMESTAMP WHERE id = NEW.id;
     END;
 `;
 
@@ -276,6 +318,235 @@ function migrateTables(db) {
       mig();
     }
   }
+
+  // --- Destructive migration for scheduler (1.6.0): runs -> template, run_tasks -> queued, schedules/scheduled_runs ---
+  ensureSchedulerSchema(db);
 }
 
-module.exports = { createTables, migrateTables };
+function hasStatusInCheck(sql, status) {
+  if (!sql) return false;
+  const m = sql.match(/CHECK\s*\(\s*status\s+IN\s*\(([^)]+)\)/i);
+  if (m) {
+    const list = m[1];
+    return list.includes(`'${status}'`) || list.includes(`"${status}"`);
+  }
+  return sql.includes(`'${status}'`) || sql.includes(`"${status}"`);
+}
+
+function needsSchedulerMigration(db) {
+  try {
+    const runsSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='runs'").pluck().get();
+    if (!runsSql) return true;
+    const hasTemplate = hasStatusInCheck(runsSql, 'template');
+    const hasQueuedTask = (() => {
+      try {
+        const rtSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='run_tasks'").pluck().get();
+        return hasStatusInCheck(rtSql, 'queued');
+      } catch { return false; }
+    })();
+    const schedulesExists = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='schedules'").get();
+    const scheduledRunsExists = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='scheduled_runs'").get();
+    if (!schedulesExists || !scheduledRunsExists) return true;
+    if (!hasTemplate || !hasQueuedTask) return true;
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function ensureSchedulerSchema(db) {
+  if (!needsSchedulerMigration(db)) {
+    ensureSchedulerIndexes(db);
+    ensureGlobalParallelLimitDefault(db);
+    return;
+  }
+
+  // Before destructive ops: create backup if file-based DB
+  let backupPath = null;
+  let isMemoryDb = false;
+  try {
+    // Detect memory DB: sqlite_master for db path not applicable; try to get db name via pragma database_list
+    const list = db.pragma('database_list');
+    const main = list.find(r => r.name === 'main');
+    if (main && (main.file === '' || main.file === ':memory:' || !main.file)) {
+      isMemoryDb = true;
+    }
+  } catch { isMemoryDb = true; }
+
+  if (!isMemoryDb) {
+    backupPath = createSchedulerBackupSync(db);
+    // Verify backup integrity read-only
+    const integrity = checkBackupIntegrity(backupPath);
+    if (integrity !== 'ok') {
+      throw new Error(`Backup integrity check failed: ${integrity}`);
+    }
+  }
+
+  // Destructive migration: delete old runs/run_tasks and recreate with new schema
+  const migration = db.transaction(() => {
+    db.pragma('foreign_keys = OFF');
+    // Delete in correct order: run_tasks then runs (with FK ON would require order; we OFF anyway)
+    db.exec('DROP TABLE IF EXISTS run_tasks');
+    db.exec('DROP TABLE IF EXISTS runs');
+    // Drop possibly partially created scheduler tables to recreate cleanly
+    db.exec('DROP TABLE IF EXISTS scheduled_runs');
+    db.exec('DROP TABLE IF EXISTS schedules');
+    // Recreate all automation tables with new schema
+    db.exec(AUTOMATION_TABLES_SQL);
+    db.pragma('foreign_keys = ON');
+  });
+
+  try {
+    migration();
+  } catch (err) {
+    // If migration fails, backup remains, do not delete
+    throw new Error(`Destructive scheduler migration failed: ${err.message}`);
+  }
+
+  // Delete old file run logs from getAppDir()/logs/runs (not project root)
+  try {
+    cleanupSchedulerRunLogs();
+  } catch (err) {
+    // non-critical, log but continue
+    try { require('../logger').logger.warn({ err: err.message }, 'Failed to cleanup run logs during scheduler migration'); } catch (_e) { /* ignore */ }
+  }
+
+  // Verify working DB integrity after migration
+  const integrityCheck = db.prepare('PRAGMA integrity_check').pluck().get();
+  if (integrityCheck !== 'ok') {
+    throw new Error(`Working DB integrity check failed after scheduler migration: ${integrityCheck}`);
+  }
+  const fkCheck = db.prepare('PRAGMA foreign_key_check').all();
+  if (fkCheck.length > 0) {
+    throw new Error(`Working DB foreign_key_check failed after scheduler migration: ${JSON.stringify(fkCheck)}`);
+  }
+
+  // Verify expected tables/indexes exist
+  const expectedTables = ['projects', 'project_profile_config', 'runs', 'run_tasks', 'schedules', 'scheduled_runs'];
+  for (const t of expectedTables) {
+    const exists = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(t);
+    if (!exists) throw new Error(`Missing expected table after migration: ${t}`);
+  }
+  const uniq = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='scheduled_runs'").pluck().get();
+  if (!uniq || !uniq.includes('UNIQUE(schedule_id, planned_start_at)')) {
+    throw new Error('scheduled_runs unique constraint missing after migration');
+  }
+
+  ensureGlobalParallelLimitDefault(db);
+
+  try { require('../logger').logger.info({ backupPath: backupPath || 'memory' }, 'Scheduler destructive migration completed'); } catch (_e) { /* ignore */ }
+}
+
+function createSchedulerBackupSync(db) {
+  const path = require('path');
+  const fs = require('fs');
+  let getAppDir;
+  try { getAppDir = require('../logger').getAppDir; } catch { getAppDir = require('../core/data-dir').getDataDir; }
+  const appDir = getAppDir();
+  const backupDir = path.join(appDir, 'backups');
+  if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const stamp = `${now.getFullYear()}${pad(now.getMonth()+1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}_${Date.now()}`;
+  const backupPath = path.join(backupDir, `app_${stamp}.db`);
+  // Use better-sqlite3 backup API if available (sync wrapper)
+  // better-sqlite3 backup is async promise in some versions, but we have sync transaction fallback
+  // For file DB, we copy via backup() if available, otherwise fallback to copy file if exists
+  try {
+    if (typeof db.backup === 'function') {
+      // db.backup returns promise in newer better-sqlite3; try sync if possible
+      // Use fs copy if original file path exists (more reliable sync)
+      let dbPath = null;
+      try { dbPath = require('../core/data-dir').getDataDir ? path.join(require('../core/data-dir').getDataDir(), 'app.db') : null; } catch (_e) { /* ignore */ }
+      // Try to get actual file from pragma
+      try {
+        const list = db.pragma('database_list');
+        const main = list.find(r => r.name === 'main');
+        if (main && main.file) dbPath = main.file;
+      } catch (_e) { /* ignore */ }
+      if (dbPath && fs.existsSync(dbPath)) {
+        fs.copyFileSync(dbPath, backupPath);
+      } else {
+        // fallback: use async backup then wait (not ideal sync) - throw to force async path
+        throw new Error('No db file for copy');
+      }
+    } else {
+      const list = db.pragma('database_list');
+      const main = list.find(r => r.name === 'main');
+      if (main && main.file && fs.existsSync(main.file)) {
+        fs.copyFileSync(main.file, backupPath);
+      }
+    }
+  } catch (err) {
+    // fallback: try sqlite backup via new connection copy
+    throw new Error(`Failed to create backup: ${err.message}`);
+  }
+  if (!fs.existsSync(backupPath)) throw new Error('Backup file not created');
+  const stat = fs.statSync(backupPath);
+  if (stat.size === 0) throw new Error('Backup file is empty');
+  return backupPath;
+}
+
+function checkBackupIntegrity(backupPath) {
+  const Database = require('better-sqlite3');
+  const fs = require('fs');
+  if (!fs.existsSync(backupPath)) return 'backup file missing';
+  let bdb = null;
+  try {
+    bdb = new Database(backupPath, { readonly: true });
+    const result = bdb.prepare('PRAGMA integrity_check').pluck().get();
+    return result;
+  } catch (err) {
+    return err.message;
+  } finally {
+    if (bdb) try { bdb.close(); } catch (_e) { /* ignore */ }
+  }
+}
+
+function cleanupSchedulerRunLogs() {
+  const path = require('path');
+  const fs = require('fs');
+  let getAppDir;
+  try { getAppDir = require('../logger').getAppDir; } catch { getAppDir = require('../core/data-dir').getDataDir; }
+  const runsDir = path.join(getAppDir(), 'logs', 'runs');
+  if (!fs.existsSync(runsDir)) return;
+  for (const entry of fs.readdirSync(runsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const full = path.join(runsDir, entry.name);
+    try { fs.rmSync(full, { recursive: true, force: true }); } catch (_e) { /* ignore */ }
+  }
+}
+
+function ensureSchedulerIndexes(db) {
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_run_tasks_status ON run_tasks(status);
+    CREATE INDEX IF NOT EXISTS idx_schedules_is_active ON schedules(is_active);
+    CREATE INDEX IF NOT EXISTS idx_schedules_template_run_id ON schedules(template_run_id);
+    CREATE INDEX IF NOT EXISTS idx_scheduled_runs_schedule_id ON scheduled_runs(schedule_id);
+    CREATE INDEX IF NOT EXISTS idx_scheduled_runs_status ON scheduled_runs(status);
+    CREATE INDEX IF NOT EXISTS idx_scheduled_runs_planned_start_at ON scheduled_runs(planned_start_at);
+    CREATE INDEX IF NOT EXISTS idx_scheduled_runs_next_retry_at ON scheduled_runs(next_retry_at);
+  `);
+  // Ensure trigger exists
+  const trig = db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name='update_schedules_timestamp'").get();
+  if (!trig) {
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS update_schedules_timestamp
+      AFTER UPDATE ON schedules
+      BEGIN
+        UPDATE schedules SET updated_at = CURRENT_TIMESTAMP WHERE id = NEW.id;
+      END;
+    `);
+  }
+}
+
+function ensureGlobalParallelLimitDefault(db) {
+  try {
+    const row = db.prepare("SELECT value FROM system_config WHERE key='global_parallel_limit'").get();
+    if (!row) {
+      db.prepare("INSERT OR IGNORE INTO system_config (key, value) VALUES ('global_parallel_limit','2')").run();
+    }
+  } catch (_e) { /* ignore */ }
+}
+
+module.exports = { createTables, migrateTables, ensureSchedulerSchema, createSchedulerBackupSync, checkBackupIntegrity };

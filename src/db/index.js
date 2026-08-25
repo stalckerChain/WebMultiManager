@@ -3,7 +3,19 @@ const path = require('path');
 const fs = require('fs');
 const { logger } = require('../logger');
 const { createTables, migrateTables } = require('./schema');
-const { createProfileQueries, createProxyQueries, createCookieQueries, createLogQueries, createTaskQueries, createSystemConfigQueries } = require('./queries');
+const {
+  createProfileQueries,
+  createProxyQueries,
+  createCookieQueries,
+  createLogQueries,
+  createSystemConfigQueries,
+  createProjectQueries,
+  createMatrixQueries,
+  createRunQueries,
+  createRunTaskQueries,
+  createScheduleQueries,
+  createScheduledRunQueries,
+} = require('./queries');
 const { getDataDir } = require('../core/data-dir');
 
 let db = null;
@@ -59,6 +71,11 @@ module.exports = {
   createProxyQueries,
   createCookieQueries,
   createLogQueries,
-  createTaskQueries,
   createSystemConfigQueries,
+  createProjectQueries,
+  createMatrixQueries,
+  createRunQueries,
+  createRunTaskQueries,
+  createScheduleQueries,
+  createScheduledRunQueries,
 };

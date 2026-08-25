@@ -256,3 +256,7 @@ runs ──────┴── run_tasks (run_id) [CASCADE DELETE]
 ## Режим WAL
 
 База данных работает в режиме Write-Ahead Logging для повышения производительности параллельных чтений и записи.
+
+## Schedules (v1.6.0)
+Tables: schedules (id, name, template_run_id, time_of_day, days_of_week, is_active) and scheduled_runs (id, schedule_id, planned_start_at, status, actual_run_id, attempt_count, last_error, etc.)
+

@@ -13,6 +13,7 @@
             <a-menu-item key="automation/matrix">{{ t('automation.matrix') }}</a-menu-item>
             <a-menu-item key="automation/runs">{{ t('automation.runs') }}</a-menu-item>
             <a-menu-item key="automation/history">{{ t('automation.history') }}</a-menu-item>
+            <a-menu-item key="automation/scheduler">{{ t('automation.scheduler') }}</a-menu-item>
           </a-sub-menu>
         </a-menu>
       </div>

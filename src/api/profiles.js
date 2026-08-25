@@ -202,6 +202,10 @@ router.delete('/:id', (req, res) => {
 
   try {
     queries.delete(req.params.id);
+    try {
+      const { removeQueuedGroupsForProfile } = require('../executor');
+      removeQueuedGroupsForProfile(req.params.id);
+    } catch (_e) { /* ignore */ }
   } catch (err) {
     logger.error({ profileId: req.params.id, err: err.message }, 'Ошибка удаления профиля');
     throw conflict('Не удалось удалить профиль. Убедитесь, что он не используется в задачах');

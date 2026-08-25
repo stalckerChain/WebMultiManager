@@ -518,6 +518,7 @@ function createRunQueries(db) {
     INSERT INTO run_tasks (run_id, project_name, profile_id, status, exit_code, log_file_path, attempts, started_at, completed_at)
     VALUES (?, ?, ?, 'pending', NULL, NULL, NULL, NULL, NULL)
   `);
+  const updateParallelLimitStmt = db.prepare('UPDATE runs SET parallel_limit = ? WHERE id = ?');
 
   return {
     create(data) {
@@ -555,6 +556,11 @@ function createRunQueries(db) {
 
     incrementCompleted(id, success) {
       incrementCompletedStmt.run(success ? 1 : 0, success ? 1 : 0, id);
+    },
+
+    updateParallelLimit(id, limit) {
+      updateParallelLimitStmt.run(limit, id);
+      return getByIdStmt.get(id);
     },
 
     createWithTasks(data, pairs) {
@@ -650,6 +656,397 @@ function createRunTaskQueries(db) {
   };
 }
 
+function createScheduleQueries(db) {
+  const insertSchedule = db.prepare(`
+    INSERT INTO schedules (id, name, template_run_id, time_of_day, days_of_week, is_active)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `);
+  const getByIdStmt = db.prepare('SELECT * FROM schedules WHERE id = ?');
+  const getAllStmt = db.prepare('SELECT * FROM schedules ORDER BY created_at DESC');
+  const getActiveStmt = db.prepare('SELECT * FROM schedules WHERE is_active = 1');
+  const updateStmt = db.prepare(`
+    UPDATE schedules SET
+      name = COALESCE(?, name),
+      time_of_day = COALESCE(?, time_of_day),
+      days_of_week = COALESCE(?, days_of_week),
+      is_active = COALESCE(?, is_active),
+      updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `);
+  const deleteById = db.prepare('DELETE FROM schedules WHERE id = ?');
+  const getNextRunStmt = db.prepare(`
+    SELECT * FROM scheduled_runs WHERE schedule_id = ? AND status = 'scheduled' ORDER BY planned_start_at ASC LIMIT 1
+  `);
+
+  function enrich(schedule) {
+    if (!schedule) return null;
+    const run = db.prepare('SELECT * FROM runs WHERE id = ?').get(schedule.template_run_id);
+    const parallel_limit = run ? run.parallel_limit : null;
+    const next = getNextRunStmt.get(schedule.id);
+    let daysParsed = [];
+    try { daysParsed = JSON.parse(schedule.days_of_week); } catch (_e) { /* ignore */ }
+    return {
+      id: schedule.id,
+      name: schedule.name,
+      template_run_id: schedule.template_run_id,
+      time_of_day: schedule.time_of_day,
+      days_of_week: daysParsed,
+      is_active: !!schedule.is_active,
+      parallel_limit,
+      next_scheduled_run: next ? {
+        id: next.id,
+        planned_start_at: next.planned_start_at,
+        status: next.status,
+      } : null,
+      created_at: schedule.created_at,
+      updated_at: schedule.updated_at,
+    };
+  }
+
+  return {
+    create(data) {
+      const id = data.id || uuidv4();
+      insertSchedule.run(id, data.name, data.template_run_id, data.time_of_day, JSON.stringify(data.days_of_week), data.is_active ? 1 : 0);
+      return getByIdStmt.get(id);
+    },
+
+    createWithTemplate(data, pairs) {
+      const tx = db.transaction((schedData, taskPairs) => {
+        const templateId = uuidv4();
+        // create template run
+        db.prepare(`
+          INSERT INTO runs (id, name, status, parallel_limit, total_tasks, completed_tasks, success_tasks, failed_tasks, started_at, completed_at)
+          VALUES (?, ?, 'template', ?, ?, 0, 0, 0, NULL, NULL)
+        `).run(templateId, schedData.name || 'Template', schedData.parallel_limit || 2, taskPairs.length);
+        for (const pair of taskPairs) {
+          db.prepare(`INSERT INTO run_tasks (run_id, project_name, profile_id, status) VALUES (?, ?, ?, 'pending')`).run(templateId, pair.project_name, pair.profile_id);
+        }
+        const schedId = schedData.id || uuidv4();
+        insertSchedule.run(schedId, schedData.name, templateId, schedData.time_of_day, JSON.stringify(schedData.days_of_week), schedData.is_active ? 1 : 0);
+        return { schedule: getByIdStmt.get(schedId), templateRunId: templateId };
+      });
+      return tx(data, pairs);
+    },
+
+    getById(id) {
+      const row = getByIdStmt.get(id);
+      return row ? enrich(row) : null;
+    },
+
+    getByIdRaw(id) {
+      return getByIdStmt.get(id);
+    },
+
+    getAll() {
+      return getAllStmt.all().map(enrich);
+    },
+
+    getActive() {
+      return getActiveStmt.all().map(enrich);
+    },
+
+    update(id, data) {
+      const existing = getByIdStmt.get(id);
+      if (!existing) return null;
+      let daysStr = null;
+      if (data.days_of_week !== undefined) daysStr = JSON.stringify(data.days_of_week);
+      updateStmt.run(
+        data.name !== undefined ? data.name : null,
+        data.time_of_day !== undefined ? data.time_of_day : null,
+        daysStr,
+        data.is_active !== undefined ? (data.is_active ? 1 : 0) : null,
+        id
+      );
+      if (data.parallel_limit !== undefined) {
+        db.prepare('UPDATE runs SET parallel_limit = ? WHERE id = ?').run(data.parallel_limit, existing.template_run_id);
+      }
+      // if time/days changed and active, caller handles future slot regeneration
+      return this.getById(id);
+    },
+
+    delete(id) {
+      const schedule = getByIdStmt.get(id);
+      if (!schedule) return null;
+      const tx = db.transaction(() => {
+        // Check processing exists -> should be prevented by API layer, but double-check
+        const processing = db.prepare("SELECT id FROM scheduled_runs WHERE schedule_id = ? AND status = 'processing' LIMIT 1").get(id);
+        if (processing) throw new Error('processing exists');
+        // Future scheduled -> delete
+        db.prepare("DELETE FROM scheduled_runs WHERE schedule_id = ? AND status = 'scheduled'").run(id);
+        // Historical missed -> dismissed
+        db.prepare("UPDATE scheduled_runs SET status = 'dismissed' WHERE schedule_id = ? AND status = 'missed'").run(id);
+        // Delete template run (cascades run_tasks)
+        db.prepare('DELETE FROM runs WHERE id = ?').run(schedule.template_run_id);
+        // Delete schedule (cascades remaining scheduled_runs except those with FK to runs? but scheduled_runs cascade)
+        deleteById.run(id);
+      });
+      tx();
+      return schedule;
+    },
+
+    getAllRaw() {
+      return getAllStmt.all();
+    },
+  };
+}
+
+function createScheduledRunQueries(db) {
+  const insert = db.prepare(`
+    INSERT INTO scheduled_runs (id, schedule_id, planned_start_at, status, actual_run_id, attempt_count, last_error, last_error_at, next_retry_at, claimed_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const getByIdStmt = db.prepare('SELECT * FROM scheduled_runs WHERE id = ?');
+  const getByScheduleStmt = db.prepare('SELECT * FROM scheduled_runs WHERE schedule_id = ? ORDER BY planned_start_at ASC');
+  const getMissedStmt = db.prepare("SELECT * FROM scheduled_runs WHERE status = 'missed' ORDER BY planned_start_at DESC");
+  const getByStatusStmt = db.prepare('SELECT * FROM scheduled_runs WHERE status = ? ORDER BY planned_start_at ASC');
+  const countByScheduleAndPlanned = db.prepare('SELECT id FROM scheduled_runs WHERE schedule_id = ? AND planned_start_at = ?');
+  const getProcessingStmt = db.prepare("SELECT * FROM scheduled_runs WHERE status = 'processing'");
+  const getRunExistsStmt = db.prepare('SELECT id FROM runs WHERE id = ?');
+  const updateExecutedStmt = db.prepare("UPDATE scheduled_runs SET status = 'executed' WHERE id = ?");
+  const updateMissedInterruptedStmt = db.prepare("UPDATE scheduled_runs SET status = 'missed', last_error = 'interrupted by restart', last_error_at = ? WHERE id = ?");
+  const getOverdueStmt = db.prepare("SELECT * FROM scheduled_runs WHERE status = 'scheduled' AND planned_start_at < ?");
+  const updateMissedByIdStmt = db.prepare("UPDATE scheduled_runs SET status = 'missed' WHERE id = ?");
+  const hasFutureSlotStmt = db.prepare("SELECT id FROM scheduled_runs WHERE schedule_id = ? AND status = 'scheduled' LIMIT 1");
+  const hasProcessingStmt = db.prepare("SELECT id FROM scheduled_runs WHERE schedule_id = ? AND status = 'processing' LIMIT 1");
+  const revertToMissedStmt = db.prepare("UPDATE scheduled_runs SET status='missed', last_error=?, last_error_at=? WHERE id=?");
+  const getTemplateTasksStmt = db.prepare('SELECT project_name, profile_id FROM run_tasks WHERE run_id = ?');
+  const getProjectActiveStmt = db.prepare('SELECT is_active FROM projects WHERE name = ?');
+  const getProfileExistsForTemplateStmt = db.prepare('SELECT id FROM profiles WHERE id = ?');
+  const updateFailedNoTasksStmt = db.prepare("UPDATE scheduled_runs SET status = 'failed', last_error = 'template has no valid tasks', last_error_at = ? WHERE id = ?");
+  const getTemplateRunStmt = db.prepare('SELECT * FROM runs WHERE id = ?');
+  const insertRunWithLimitStmt = db.prepare(`
+    INSERT INTO runs (id, name, status, parallel_limit, total_tasks, completed_tasks, success_tasks, failed_tasks)
+    VALUES (?, ?, 'pending', ?, ?, 0, 0, 0)
+  `);
+  const insertRunTaskPendingStmt = db.prepare(`INSERT INTO run_tasks (run_id, project_name, profile_id, status) VALUES (?, ?, ?, 'pending')`);
+  const updateExecutedWithRunIdStmt = db.prepare("UPDATE scheduled_runs SET actual_run_id = ?, status = 'executed' WHERE id = ?");
+
+  return {
+    create(data) {
+      const id = data.id || uuidv4();
+      insert.run(
+        id,
+        data.schedule_id,
+        data.planned_start_at,
+        data.status || 'scheduled',
+        data.actual_run_id || null,
+        data.attempt_count || 0,
+        data.last_error || null,
+        data.last_error_at || null,
+        data.next_retry_at || null,
+        data.claimed_at || null
+      );
+      return getByIdStmt.get(id);
+    },
+
+    getById(id) {
+      return getByIdStmt.get(id);
+    },
+
+    getByScheduleId(scheduleId) {
+      return getByScheduleStmt.all(scheduleId);
+    },
+
+    getMissed() {
+      return getMissedStmt.all();
+    },
+
+    getByStatus(status) {
+      return getByStatusStmt.all(status);
+    },
+
+    getAll() {
+      return db.prepare('SELECT * FROM scheduled_runs ORDER BY planned_start_at DESC').all();
+    },
+
+    exists(scheduleId, plannedStartAt) {
+      return !!countByScheduleAndPlanned.get(scheduleId, plannedStartAt);
+    },
+
+    claim(id) {
+      const now = new Date().toISOString();
+      const res = db.prepare(`
+        UPDATE scheduled_runs SET status = 'processing', claimed_at = ?, attempt_count = attempt_count
+        WHERE id = ? AND status = 'scheduled'
+      `).run(now, id);
+      if (res.changes === 0) return null;
+      return getByIdStmt.get(id);
+    },
+
+    claimDue(plannedBefore) {
+      // Find due scheduled runs with next_retry handling
+      const due = db.prepare(`
+        SELECT * FROM scheduled_runs
+        WHERE status = 'scheduled' AND planned_start_at <= ?
+          AND (next_retry_at IS NULL OR next_retry_at <= ?)
+        ORDER BY planned_start_at ASC
+      `).all(plannedBefore, plannedBefore);
+      const claimed = [];
+      for (const row of due) {
+        const c = this.claim(row.id);
+        if (c) claimed.push(c);
+      }
+      // Also handle retry for processing with next_retry_at? Actually retry is processing->scheduled with next_retry_at, so same query covers scheduled retry
+      return claimed;
+    },
+
+    markExecuted(id, actualRunId) {
+      db.prepare(`
+        UPDATE scheduled_runs SET status = 'executed', actual_run_id = ?, claimed_at = COALESCE(claimed_at, CURRENT_TIMESTAMP)
+        WHERE id = ? AND status = 'processing'
+      `).run(actualRunId, id);
+      return getByIdStmt.get(id);
+    },
+
+    markFailed(id, error) {
+      const now = new Date().toISOString();
+      db.prepare(`
+        UPDATE scheduled_runs SET status = 'failed', last_error = ?, last_error_at = ?
+        WHERE id = ? AND status = 'processing'
+      `).run(String(error).slice(0, 1000), now, id);
+      return getByIdStmt.get(id);
+    },
+
+    markRetryOrFailed(id, error) {
+      const row = getByIdStmt.get(id);
+      if (!row) return null;
+      const now = new Date().toISOString();
+      const nextAttempt = (row.attempt_count || 0) + 1;
+      if (nextAttempt >= 3) {
+        return this.markFailed(id, error);
+      }
+      const delays = [1, 5, 15]; // minutes for attempts 1,2,3
+      const delayMin = delays[nextAttempt - 1] || 15;
+      const nextRetry = new Date(Date.now() + delayMin * 60 * 1000).toISOString();
+      db.prepare(`
+        UPDATE scheduled_runs SET status = 'scheduled', attempt_count = ?, last_error = ?, last_error_at = ?, next_retry_at = ?
+        WHERE id = ?
+      `).run(nextAttempt, String(error).slice(0, 1000), now, nextRetry, id);
+      return getByIdStmt.get(id);
+    },
+
+    markMissed(id, error) {
+      const now = new Date().toISOString();
+      db.prepare(`
+        UPDATE scheduled_runs SET status = 'missed', last_error = COALESCE(?, last_error), last_error_at = ?
+        WHERE id = ?
+      `).run(error ? String(error).slice(0, 1000) : null, now, id);
+      return getByIdStmt.get(id);
+    },
+
+    dismiss(id) {
+      const res = db.prepare(`
+        UPDATE scheduled_runs SET status = 'dismissed' WHERE id = ? AND status = 'missed'
+      `).run(id);
+      if (res.changes === 0) return null;
+      return getByIdStmt.get(id);
+    },
+
+    executeMissedToProcessing(id) {
+      const res = db.prepare(`
+        UPDATE scheduled_runs SET status = 'processing', claimed_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND status = 'missed'
+      `).run(id);
+      if (res.changes === 0) return null;
+      return getByIdStmt.get(id);
+    },
+
+    updatePlannedAsMissed(scheduleId, plannedStartAt) {
+      // used at startup to create missed slots that didn't exist
+      const id = uuidv4();
+      try {
+        insert.run(id, scheduleId, plannedStartAt, 'missed', null, 0, null, null, null, null);
+        return getByIdStmt.get(id);
+      } catch (e) {
+        if (String(e.message).includes('UNIQUE')) return null;
+        throw e;
+      }
+    },
+
+    createFutureSlot(scheduleId, plannedStartAt) {
+      if (this.exists(scheduleId, plannedStartAt)) return null;
+      return this.create({ schedule_id: scheduleId, planned_start_at: plannedStartAt, status: 'scheduled' });
+    },
+
+    deleteFutureSlots(scheduleId) {
+      return db.prepare("DELETE FROM scheduled_runs WHERE schedule_id = ? AND status = 'scheduled'").run(scheduleId);
+    },
+
+    markScheduledAsMissedIfOverdue(nowIso) {
+      const overdue = getOverdueStmt.all(nowIso);
+      for (const row of overdue) {
+        updateMissedByIdStmt.run(row.id);
+      }
+      return overdue.length;
+    },
+
+    hasFutureSlot(scheduleId) {
+      return !!hasFutureSlotStmt.get(scheduleId);
+    },
+
+    hasProcessing(scheduleId) {
+      return !!hasProcessingStmt.get(scheduleId);
+    },
+
+    revertToMissed(id, error) {
+      const now = new Date().toISOString();
+      revertToMissedStmt.run(String(error).slice(0, 1000), now, id);
+      return getByIdStmt.get(id);
+    },
+
+    recoverProcessing() {
+      const processing = getProcessingStmt.all();
+      const results = [];
+      for (const row of processing) {
+        if (row.actual_run_id) {
+          const runExists = getRunExistsStmt.get(row.actual_run_id);
+          if (runExists) {
+            updateExecutedStmt.run(row.id);
+            results.push({ id: row.id, to: 'executed' });
+            continue;
+          }
+        }
+        const now = new Date().toISOString();
+        updateMissedInterruptedStmt.run(now, row.id);
+        results.push({ id: row.id, to: 'missed' });
+      }
+      return results;
+    },
+
+    createRunFromTemplateAtomically(scheduledRunId, templateRunId) {
+      const tx = db.transaction(() => {
+        const scheduled = getByIdStmt.get(scheduledRunId);
+        if (!scheduled || scheduled.status !== 'processing') throw new Error('scheduled_run not in processing');
+        const templateTasks = getTemplateTasksStmt.all(templateRunId);
+        const validPairs = [];
+        for (const t of templateTasks) {
+          const proj = getProjectActiveStmt.get(t.project_name);
+          const prof = getProfileExistsForTemplateStmt.get(t.profile_id);
+          if (proj && prof) {
+            validPairs.push(t);
+          }
+        }
+        if (validPairs.length === 0) {
+          const now = new Date().toISOString();
+          updateFailedNoTasksStmt.run(now, scheduledRunId);
+          throw new Error('template has no valid tasks');
+        }
+        const newRunId = uuidv4();
+        const templateRun = getTemplateRunStmt.get(templateRunId);
+        const runName = templateRun ? `${templateRun.name} #${new Date().toISOString().slice(0,10)}` : `Run ${new Date().toISOString()}`;
+        insertRunWithLimitStmt.run(newRunId, runName, templateRun ? templateRun.parallel_limit : 2, validPairs.length);
+        for (const pair of validPairs) {
+          insertRunTaskPendingStmt.run(newRunId, pair.project_name, pair.profile_id);
+        }
+        updateExecutedWithRunIdStmt.run(newRunId, scheduledRunId);
+        return { runId: newRunId, scheduledRun: getByIdStmt.get(scheduledRunId) };
+      });
+      return tx();
+    },
+
+  };
+}
+
 module.exports = {
   createProfileQueries,
   createProxyQueries,
@@ -660,4 +1057,6 @@ module.exports = {
   createMatrixQueries,
   createRunQueries,
   createRunTaskQueries,
+  createScheduleQueries,
+  createScheduledRunQueries,
 };
