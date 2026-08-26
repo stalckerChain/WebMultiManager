@@ -83,16 +83,16 @@
               <span class="flex items-center gap-1"><span class="w-3 h-3 rounded bg-red-500 inline-block"></span> {{ t('automation.status.failed') }}</span>
               <span class="flex items-center gap-1"><span class="w-3 h-3 rounded bg-yellow-500 inline-block"></span> {{ t('automation.status.cancelled') }}</span>
             </div>
-            <div class="overflow-auto">
+            <div class="max-h-[calc(100vh-300px)] overflow-auto">
               <table class="w-full text-xs border-collapse">
                 <thead>
                   <tr>
-                    <th class="text-left p-2 border border-slate-600 bg-slate-700 whitespace-nowrap">{{ t('automation.columns.profile') }}</th>
-                    <th class="text-left p-2 border border-slate-600 bg-slate-700 whitespace-nowrap">{{ t('automation.columns.profileId') }}</th>
+                    <th class="text-left p-2 border border-slate-600 bg-slate-700 whitespace-nowrap sticky top-0 z-10">{{ t('automation.columns.profile') }}</th>
+                    <th class="text-left p-2 border border-slate-600 bg-slate-700 whitespace-nowrap sticky top-0 z-10">{{ t('automation.columns.profileId') }}</th>
                     <th
                       v-for="proj in runProjects[run.id]"
                       :key="proj"
-                      class="text-center p-2 border border-slate-600 bg-slate-700 whitespace-nowrap"
+                      class="text-center p-2 border border-slate-600 bg-slate-700 whitespace-nowrap sticky top-0 z-10"
                     >
                       {{ proj }}
                     </th>

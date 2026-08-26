@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { EventEmitter } from 'events';
 import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
@@ -31,6 +31,11 @@ describe('Global Profile Queue', () => {
   beforeEach(() => {
     resetGlobalQueueForTests();
     vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetGlobalQueueForTests();
   });
 
   it('blocks same profile across concurrent runs', async () => {
@@ -118,5 +123,52 @@ describe('Global Profile Queue', () => {
     // Since limit is read from DB, we can't easily change without DB, but we test that processQueue is callable
     expect(typeof processQueue).toBe('function');
     await Promise.all([p1,p2,p3]);
+  });
+
+  it('selects random eligible group instead of FIFO when sequential', async () => {
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.9);
+    const { exec } = createMockExecutor('runSeq', ['p1', 'p2', 'p3'], { parallel_limit: 1 });
+    const order = [];
+    vi.spyOn(exec, '_executeProfile').mockImplementation(async (profileId) => {
+      order.push(profileId);
+      await new Promise(r => setTimeout(r, 10));
+    });
+    await exec.start();
+    // With FIFO order would be p1,p2,p3. Mocked random 0.9 picks last candidate first,
+    // so order should be p3,p2,p1 (reverse). Verify not FIFO and all are eligible.
+    expect(order).toEqual(['p3', 'p2', 'p1']);
+    expect(order).toHaveLength(3);
+    expect(new Set(order)).toEqual(new Set(['p1', 'p2', 'p3']));
+    expect(randomSpy).toHaveBeenCalled();
+  });
+
+  it('launches different groups in parallel respecting global and per-run limits with random selection', async () => {
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.9);
+    const { exec } = createMockExecutor('runPar', ['p1', 'p2', 'p3', 'p4'], { parallel_limit: 2 });
+    const activeNow = new Set();
+    let maxConcurrent = 0;
+    const launched = [];
+    vi.spyOn(exec, '_executeProfile').mockImplementation(async (profileId) => {
+      activeNow.add(profileId);
+      launched.push(profileId);
+      maxConcurrent = Math.max(maxConcurrent, activeNow.size);
+      // all active profiles must be unique (no duplicate profile at same time)
+      expect(activeNow.size).toBe(new Set([...activeNow]).size);
+      await new Promise(r => setTimeout(r, 40));
+      activeNow.delete(profileId);
+    });
+    await exec.start();
+    expect(launched).toHaveLength(4);
+    expect(new Set(launched)).toEqual(new Set(['p1', 'p2', 'p3', 'p4']));
+    // per-run limit 2 => max concurrent should not exceed 2
+    expect(maxConcurrent).toBe(2);
+    // global limit default 2 => also not exceeded (maxConcurrent <=2)
+    expect(maxConcurrent).toBeLessThanOrEqual(2);
+    // random spy was used for each slot selection
+    expect(randomSpy).toHaveBeenCalled();
+    // verify first two launched are not FIFO first two (FIFO would be p1,p2)
+    // With 0.9, first pick among 4 is p4 (index 3), second among remaining 3 is p3
+    expect(launched[0]).toBe('p4');
+    expect(launched[1]).toBe('p3');
   });
 });

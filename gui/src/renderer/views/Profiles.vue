@@ -422,3 +422,17 @@ watch(runningProfiles, (profiles) => {
   }
 }, { immediate: true });
 </script>
+
+<style scoped>
+:deep(.ant-table-thead > tr > th) {
+  position: sticky !important;
+  top: 0;
+  z-index: 2;
+  background: #1e293b;
+}
+:deep(.ant-table-header) {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+</style>

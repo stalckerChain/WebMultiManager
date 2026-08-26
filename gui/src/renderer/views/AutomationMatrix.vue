@@ -36,12 +36,12 @@
       <p class="mb-4">{{ t('automation.noProjects') }}</p>
     </div>
 
-    <div v-else class="overflow-auto">
+    <div v-else>
       <a-table
         :columns="columns"
         :data-source="filteredProfiles"
         :pagination="false"
-        :scroll="{ x: 'max-content' }"
+        :scroll="{ x: 'max-content', y: 'calc(100vh - 300px)' }"
         size="small"
         row-key="id"
         :loading="store.loading"

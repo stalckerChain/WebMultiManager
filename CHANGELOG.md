@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.1 — Фиксированные шапки таблиц и случайный запуск профилей
+
+- **[Feature] Фиксированные шапки таблиц** — `AutomationMatrix.vue` теперь использует `scroll: { x: 'max-content', y: 'calc(100vh - 300px)' }` (Ant Table sticky header, без `overflow-auto`), `Profiles.vue` — `position: sticky` для `thead th` в `calc(100vh - 260px)` контейнере, `AutomationRuns.vue` — `max-h-[calc(100vh-300px)] overflow-auto` + `thead th { sticky top-0 z-10 bg-slate-700 }`. Горизонтальная прокрутка и `fixed` колонки сохранены.
+- **[Feature] Случайный запуск profile-групп** — `src/executor/index.js:processQueue()` формирует `candidates` с учётом `global_parallel_limit`, `per-run` лимита и `activeProfiles`, затем `Math.random()` выбор и `splice`. Работает для sequential/parallel/multi-run, включая заполнение нескольких слотов и повторный выбор после success/error/spawn-failure/cancel.
+- **[Test] `executor-queue.test.js`** — sequential random-not-FIFO (`vi.spyOn(Math,'random')` 0.9 → `p3,p2,p1`) и parallel `parallel_limit=2` с `maxConcurrent=2`, distinct группы и `global` лимит; `afterEach` восстановление mock.
+- **UX**: шапки Matrix/Profiles/Runs видимы при вертикальной прокрутке, прокручивается только область строк Runs. Версия **1.6.1**.
+  ✅ `gui/src/renderer/views/AutomationMatrix.vue`, `gui/src/renderer/views/Profiles.vue`, `gui/src/renderer/views/AutomationRuns.vue`, `src/executor/index.js`, `tests/unit/executor-queue.test.js`, `docs/AGENTS_DEVELOPER.md`
+
 ## v1.6.0 — Scheduler, Run Templates & Global Profile Queue
 
 - **[Feature] Scheduler, templates и глобальная очередь профилей** — добавлены независимые шаблоны run (`runs.status = 'template'`) и планировщик с локальным временем `HH:MM` + `days_of_week 0..6`, статусами `scheduled/processing/executed/missed/dismissed/failed`, retry 1/5/15 мин (3 попытки), атомарным claim и восстановлением `processing` после рестарта. `POST /api/schedules` создаёт template run снимком пар, `PUT /:id` обновляет расписание, `DELETE` удаляет future `scheduled` и переводит `missed→dismissed`, `GET /missed` и `POST /:schedule_id/runs/:id/execute|dismiss`. Destructive миграция 1.5.1→1.6.0: backup SQLite + `integrity_check`, удаление `runs`/`run_tasks` и `logs/runs`, создание `schedules`/`scheduled_runs` с `parallel_limit` в template run, индексы и `UNIQUE(schedule_id, planned_start_at)`. Scheduler polling 15с, DST обработка (пропуск несуществующего времени, один запуск повторяющегося), лимит 100 missed на расписание, будущий `scheduled` слот один на расписание. WebSocket `scheduled_run_update`/`schedule_update`, GUI `AutomationScheduler.vue`, `AutomationMatrix` «Сохранить как расписание», missed modal с пагинацией, локализация `ru/en/zh`. Версия **1.6.0**.

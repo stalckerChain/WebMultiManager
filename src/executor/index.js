@@ -38,7 +38,7 @@ function processQueue() {
   while (true) {
     const globalLimit = getGlobalParallelLimit();
     if (activeProfiles.size >= globalLimit) break;
-    let idx = -1;
+    const candidates = [];
     for (let i = 0; i < globalQueue.length; i++) {
       const item = globalQueue[i];
       if (item.cancelled) continue;
@@ -46,11 +46,11 @@ function processQueue() {
       const runLimit = item.executor.run.parallel_limit || 2;
       if (activeProfiles.has(item.profileId)) continue;
       if (runActive >= runLimit) continue;
-      idx = i;
-      break;
+      candidates.push(i);
     }
-    if (idx === -1) break;
-    const item = globalQueue.splice(idx, 1)[0];
+    if (candidates.length === 0) break;
+    const chosenIdx = candidates[Math.floor(Math.random() * candidates.length)];
+    const item = globalQueue.splice(chosenIdx, 1)[0];
     if (item.cancelled) continue;
     activeProfiles.add(item.profileId);
     activeProfileToRun.set(item.profileId, item.runId);
