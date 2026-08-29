@@ -25,6 +25,10 @@
             <div class="font-medium truncate">{{ run.name || run.id }}</div>
             <div class="text-xs text-slate-400 mt-0.5">
               {{ formatDate(run.created_at) }}
+              <template v-if="durationText(run)">
+                <span class="ml-2 text-slate-500">·</span>
+                <span>{{ t('automation.duration') }}: {{ durationText(run) }}</span>
+              </template>
             </div>
           </div>
           <div class="flex items-center gap-3">
@@ -99,7 +103,11 @@
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="(group, profileKey) in groupedTasks(run.id)" :key="profileKey">
+                  <tr
+                      v-for="(group, profileKey, index) in groupedTasks(run.id)"
+                      :key="profileKey"
+                      :class="index % 5 === 0 ? 'striped-row' : ''"
+                    >
                     <td class="p-2 border border-slate-600 font-medium whitespace-nowrap">{{ group.profileName }}</td>
                     <td class="p-2 border border-slate-600 text-xs text-slate-400 whitespace-nowrap">{{ group.profileId }}</td>
                     <td
@@ -213,6 +221,40 @@ function formatDate(dateStr) {
   if (!dateStr) return '';
   const d = new Date(dateStr);
   return d.toLocaleString();
+}
+
+const nowMs = ref(Date.now());
+
+function parseTimestamp(value) {
+  if (!value) return null;
+  const t = new Date(value).getTime();
+  return Number.isFinite(t) ? t : null;
+}
+
+function runDurationMs(run) {
+  const start = parseTimestamp(run.started_at);
+  if (start == null) return null;
+  if (run.status === 'running') {
+    return Math.max(0, nowMs.value - start);
+  }
+  if (run.status === 'completed' || run.status === 'partial' || run.status === 'cancelled') {
+    const end = parseTimestamp(run.completed_at);
+    if (end == null) return null;
+    const d = end - start;
+    return d >= 0 ? d : null;
+  }
+  return null;
+}
+
+function durationText(run) {
+  const ms = runDurationMs(run);
+  if (ms == null) return '';
+  const totalSec = Math.floor(ms / 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  return `${pad(h)}:${pad(m)}:${pad(s)}`;
 }
 
 async function toggleExpand(runId) {
@@ -363,6 +405,7 @@ async function refresh() {
 }
 
 let refreshTimer = null;
+let durationTimer = null;
 
 function startAutoRefresh() {
   stopAutoRefresh();
@@ -382,7 +425,7 @@ function startAutoRefresh() {
         } catch (_e) { /* ignore */ }
       }
     }
-  }, 1000);
+  }, 5000);
 }
 
 function stopAutoRefresh() {
@@ -407,11 +450,18 @@ function handleRunTaskUpdate(e) {
 onMounted(() => {
   store.fetchRuns(1, 50);
   startAutoRefresh();
+  durationTimer = setInterval(() => {
+    nowMs.value = Date.now();
+  }, 1000);
   window.addEventListener('run-task-update', handleRunTaskUpdate);
 });
 
 onUnmounted(() => {
   stopAutoRefresh();
+  if (durationTimer) {
+    clearInterval(durationTimer);
+    durationTimer = null;
+  }
   window.removeEventListener('run-task-update', handleRunTaskUpdate);
 });
 </script>

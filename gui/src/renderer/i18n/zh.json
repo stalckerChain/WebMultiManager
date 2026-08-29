@@ -44,11 +44,22 @@
     "columns": {
       "number": "编号",
       "name": "名称",
+      "data": "数据",
       "proxy": "代理",
       "fingerprint": "指纹",
       "status": "状态",
       "actions": "操作"
     },
+    "data": {
+      "evm": "EVM",
+      "email": "邮箱",
+      "copy": "复制"
+    },
+    "clipboardSuccess": "已复制：{{value}}",
+    "clipboardError": "复制失败",
+    "edit": "编辑",
+    "editProfile": "编辑配置文件",
+    "editProfileTitle": "编辑配置文件：{{name}}",
     "status": {
       "stopped": "已停止",
       "starting": "启动中...",
@@ -95,6 +106,7 @@
     "add": "添加代理",
     "edit": "编辑代理",
     "checkSelected": "检查选中",
+    "deleteSelected": "删除选中",
     "deleteUnused": "删除未使用",
     "bulkImport": "批量导入",
     "distributeUsed": "分配已使用的代理",
@@ -177,6 +189,8 @@
     "matrix": "矩阵",
     "runs": "任务",
     "history": "历史",
+    "selectAll": "全选",
+    "duration": "时长",
     "createRun": "创建任务",
     "runName": "任务名称",
     "runNamePlaceholder": "输入任务名称",

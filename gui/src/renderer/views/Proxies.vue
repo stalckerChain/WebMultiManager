@@ -11,10 +11,10 @@
       </div>
     </div>
 
-    <div v-if="selectedRowKeys.length" class="mb-3 flex items-center gap-2">
+    <div class="mb-3 flex items-center gap-2">
       <a-space>
-        <a-button size="small" :loading="bulkCheckLoading" @click="bulkCheckSelected">Check Selected</a-button>
-        <a-button size="small" danger @click="openBulkDelete">Delete Selected</a-button>
+        <a-button size="small" :loading="bulkCheckLoading" :disabled="selectedRowKeys.length === 0" @click="bulkCheckSelected">{{ t('proxies.checkSelected') }}</a-button>
+        <a-button size="small" danger :disabled="selectedRowKeys.length === 0" @click="openBulkDelete">{{ t('proxies.deleteSelected') }}</a-button>
       </a-space>
       <span class="text-xs text-slate-400">Selected: {{ selectedRowKeys.length }}</span>
     </div>
@@ -22,6 +22,7 @@
     <a-table :columns="columns" :data-source="proxiesStore.proxies" :loading="proxiesStore.loading"
       row-key="id" size="small" :scroll="{ y: 'calc(100vh - 200px)' }"
       :pagination="pagination" @change="handleTableChange"
+      :row-class-name="rowClassName"
       :row-selection="rowSelection">
       <template #bodyCell="{ column, record, index }">
         <template v-if="column.key === 'number'">
@@ -219,6 +220,10 @@ const columns = [
 
 function typeColor(type) {
   return { socks5: 'green', http: 'blue', https: 'purple' }[type] || 'default';
+}
+
+function rowClassName(_record, index) {
+  return index % 5 === 0 ? 'striped-row' : '';
 }
 
 function showAddModal() {

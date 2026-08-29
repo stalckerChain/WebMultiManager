@@ -44,11 +44,22 @@
     "columns": {
       "number": "№",
       "name": "Название",
+      "data": "Данные",
       "proxy": "Прокси",
       "fingerprint": "Отпечаток",
       "status": "Статус",
       "actions": "Действия"
     },
+    "data": {
+      "evm": "EVM",
+      "email": "Email",
+      "copy": "Скопировать"
+    },
+    "clipboardSuccess": "Скопировано: {{value}}",
+    "clipboardError": "Не удалось скопировать",
+    "edit": "Редактировать",
+    "editProfile": "Редактировать профиль",
+    "editProfileTitle": "Редактировать профиль: {{name}}",
     "status": {
       "stopped": "Остановлен",
       "starting": "Запуск...",
@@ -95,6 +106,7 @@
     "add": "Добавить прокси",
     "edit": "Редактировать прокси",
     "checkSelected": "Проверить выбранные",
+    "deleteSelected": "Удалить выбранные",
     "deleteUnused": "Удалить неиспользуемые",
     "bulkImport": "Массовый импорт",
     "distributeUsed": "Распределить используемые прокси",
@@ -177,6 +189,8 @@
     "matrix": "Матрица",
     "runs": "Задачи",
     "history": "История",
+    "selectAll": "Выбрать все",
+    "duration": "Длительность",
     "createRun": "Создать задачу",
     "runName": "Имя задачи",
     "runNamePlaceholder": "Введите имя задачи",

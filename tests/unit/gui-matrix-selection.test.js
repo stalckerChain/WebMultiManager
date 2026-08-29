@@ -10,9 +10,10 @@ import { describe, it, expect } from 'vitest';
  *    в первых столбцах не увеличивали счётчик (реактивность ref({})).
  *    Фикс: замена ref(0) + watch на computed.
  * 3. allowed_profile_ids === [] (пустой массив) —truthy в JS,
- *    поэтому `|| fallback` не срабатывал. Кнопка не активировалась
- *    для проектов без привязки к аккаунтам.
- *    Фикс: замена `||` на `?.length ? ... : fallback`.
+ *    поэтому `|| fallback` не срабатывал.
+ *    Сейчас семантика: `[]` означает «ограничения заданы, но ни один
+ *    профиль не подошёл» → никто не разрешён; `undefined/null` → все
+ *    разрешены. Fallback применяется только к null/undefined.
  */
 
 function getCellKey(profileId, projectName) {
@@ -38,7 +39,7 @@ function getSelectedCount(projects, profiles, selectedCells, matrix) {
     const [profileId, projectName] = key.split('::');
     if (!activeProjectNames.has(projectName)) continue;
     const proj = activeProjects.find(p => p.name === projectName);
-    const allowedIds = proj?.allowed_profile_ids?.length ? proj.allowed_profile_ids : profiles.map(p => p.id);
+    const allowedIds = proj?.allowed_profile_ids == null ? profiles.map(p => p.id) : proj.allowed_profile_ids;
     if (!allowedIds.includes(profileId)) continue;
     count++;
   }
@@ -49,7 +50,7 @@ function getSelectedCount(projects, profiles, selectedCells, matrix) {
     const key = getCellKey(entry.profile_id, entry.project_name);
     if (key in selectedCells) continue;
     const proj = activeProjects.find(p => p.name === entry.project_name);
-    const allowedIds = proj?.allowed_profile_ids?.length ? proj.allowed_profile_ids : profiles.map(p => p.id);
+    const allowedIds = proj?.allowed_profile_ids == null ? profiles.map(p => p.id) : proj.allowed_profile_ids;
     if (!allowedIds.includes(entry.profile_id)) continue;
     count++;
   }
@@ -61,7 +62,7 @@ function getEnabledEntries(projects, profiles, selectedCells, matrix) {
   const entries = [];
   const activeProjects = projects.filter(p => p.is_active);
   for (const proj of activeProjects) {
-    const allowedIds = proj.allowed_profile_ids?.length ? proj.allowed_profile_ids : profiles.map(p => p.id);
+    const allowedIds = proj.allowed_profile_ids == null ? profiles.map(p => p.id) : proj.allowed_profile_ids;
     for (const prof of profiles) {
       if (!allowedIds.includes(prof.id)) continue;
       const key = getCellKey(prof.id, proj.name);
@@ -74,14 +75,70 @@ function getEnabledEntries(projects, profiles, selectedCells, matrix) {
   return entries;
 }
 
+// Чистая логика массового выбора, извлечённая из AutomationMatrix.vue для unit-тестов
+function getProjectAllowedIdsPure(proj, profiles) {
+  if (proj.allowed_profile_ids == null) return profiles.map(p => p.id);
+  return proj.allowed_profile_ids;
+}
+
+function getVisibleAllowedCellKeysPure(projects, profiles, filteredProfiles) {
+  const keys = [];
+  for (const proj of projects.filter(p => p.is_active)) {
+    const allowedIds = getProjectAllowedIdsPure(proj, profiles);
+    for (const prof of filteredProfiles) {
+      if (!allowedIds.includes(prof.id)) continue;
+      keys.push(getCellKey(prof.id, proj.name));
+    }
+  }
+  return keys;
+}
+
+function getProjectAllowedKeysPure(projects, profiles, filteredProfiles, projectName) {
+  const proj = projects.find(p => p.is_active && p.name === projectName);
+  if (!proj) return [];
+  const allowedIds = getProjectAllowedIdsPure(proj, profiles);
+  return filteredProfiles.filter(p => allowedIds.includes(p.id)).map(p => getCellKey(p.id, proj.name));
+}
+
+function isCheckedByKeyPure(key, selectedCells, matrix) {
+  const [profileId, projectName] = key.split('::');
+  return isChecked(profileId, projectName, selectedCells, matrix);
+}
+
+function selectAllPure(projects, profiles, filteredProfiles, selectedCells, checked) {
+  const next = { ...selectedCells };
+  for (const k of getVisibleAllowedCellKeysPure(projects, profiles, filteredProfiles)) {
+    next[k] = checked;
+  }
+  return next;
+}
+
+function selectProjectPure(projects, profiles, filteredProfiles, selectedCells, projectName, checked) {
+  const next = { ...selectedCells };
+  for (const k of getProjectAllowedKeysPure(projects, profiles, filteredProfiles, projectName)) {
+    next[k] = checked;
+  }
+  return next;
+}
+
+function projectSelectionStatePure(projects, profiles, filteredProfiles, selectedCells, matrix, projectName) {
+  const keys = getProjectAllowedKeysPure(projects, profiles, filteredProfiles, projectName);
+  const count = keys.filter(k => isCheckedByKeyPure(k, selectedCells, matrix)).length;
+  return {
+    count,
+    all: keys.length > 0 && count === keys.length,
+    indeterminate: count > 0 && count < keys.length,
+  };
+}
+
 // Чистая логика Shift-диапазона, извлечённая из AutomationMatrix.vue для unit-тестов
 function handleCellClickPure(state, event, profileId, projectName) {
   const activeProjects = state.projects.filter(p => p.is_active);
   const activeProjectNames = activeProjects.map(p => p.name);
   const targetProj = activeProjects.find(p => p.name === projectName);
-  const targetAllowedIds = targetProj?.allowed_profile_ids?.length
-    ? targetProj.allowed_profile_ids
-    : state.profiles.map(p => p.id);
+  const targetAllowedIds = targetProj?.allowed_profile_ids == null
+    ? state.profiles.map(p => p.id)
+    : targetProj.allowed_profile_ids;
   if (!targetAllowedIds.includes(profileId)) return;
 
   const key = getCellKey(profileId, projectName);
@@ -122,9 +179,9 @@ function handleCellClickPure(state, event, profileId, projectName) {
     for (let c = colStart; c <= colEnd; c++) {
       const pname = activeProjectNames[c];
       const proj = activeProjects.find(p => p.name === pname);
-      const allowedIds = proj?.allowed_profile_ids?.length
-        ? proj.allowed_profile_ids
-        : state.profiles.map(p => p.id);
+      const allowedIds = proj?.allowed_profile_ids == null
+        ? state.profiles.map(p => p.id)
+        : proj.allowed_profile_ids;
       if (!allowedIds.includes(pid)) continue;
       const cellKey = getCellKey(pid, pname);
       state.selectedCells[cellKey] = anchorEnabled;
@@ -280,9 +337,7 @@ describe('matrix selection logic', () => {
       expect(getSelectedCount(allProjects, singleProfile, cells, [])).toBe(1);
     });
 
-    it('РЕГРЕССИЯ: пустой allowed_profile_ids [] не блокирует подсчёт', () => {
-      // Баг: `[] || fallback` === `[]` (пустой массив truthy), fallback не срабатывал.
-      // Фикс: `?.length ? ... : fallback`.
+    it('пустой allowed_profile_ids [] означает, что никто не разрешён', () => {
       const projWithEmptyAllowed = [
         { name: 'proj_a', display_name: 'A', is_active: true, allowed_profile_ids: [] },
         { name: 'proj_b', display_name: 'B', is_active: true, allowed_profile_ids: [] },
@@ -294,7 +349,7 @@ describe('matrix selection logic', () => {
         [getCellKey('p1', 'proj_b')]: true,
       };
       const count = getSelectedCount(projWithEmptyAllowed, singleProfile, cells, []);
-      expect(count).toBe(2);
+      expect(count).toBe(0);
     });
 
     it('РЕГРЕССИЯ: undefined allowed_profile_ids не блокирует подсчёт', () => {
@@ -312,7 +367,7 @@ describe('matrix selection logic', () => {
       expect(count).toBe(2);
     });
 
-    it('РЕГРЕССИЯ: пустой allowed_profile_ids [] не блокирует серверные ячейки', () => {
+    it('пустой allowed_profile_ids [] не даёт серверные ячейки (никто не разрешён)', () => {
       const projWithEmptyAllowed = [
         { name: 'proj_a', display_name: 'A', is_active: true, allowed_profile_ids: [] },
       ];
@@ -320,7 +375,7 @@ describe('matrix selection logic', () => {
         { project_name: 'proj_a', profile_id: 'p1', is_enabled: 1 },
       ];
       const count = getSelectedCount(projWithEmptyAllowed, profiles, {}, matrix);
-      expect(count).toBe(1);
+      expect(count).toBe(0);
     });
   });
 
@@ -400,7 +455,7 @@ describe('matrix selection logic', () => {
       expect(count).toBe(entries.filter(e => e.is_enabled).length);
     });
 
-    it('РЕГРЕССИЯ: пустой allowed_profile_ids [] не блокирует создание entries', () => {
+    it('пустой allowed_profile_ids [] не создаёт entries (никто не разрешён)', () => {
       const projWithEmptyAllowed = [
         { name: 'proj_a', display_name: 'A', is_active: true, allowed_profile_ids: [] },
         { name: 'proj_b', display_name: 'B', is_active: true, allowed_profile_ids: [] },
@@ -412,18 +467,16 @@ describe('matrix selection logic', () => {
         [getCellKey('p1', 'proj_b')]: true,
       };
       const entries = getEnabledEntries(projWithEmptyAllowed, singleProfile, cells, []);
-      expect(entries.filter(e => e.is_enabled).length).toBe(2);
+      expect(entries.filter(e => e.is_enabled).length).toBe(0);
     });
 
-    it('включает все ячейки когда allowed_profile_ids пуст', () => {
+    it('пустой allowed_profile_ids [] не даёт entries вовсе', () => {
       const projWithEmptyAllowed = [
         { name: 'proj_a', display_name: 'A', is_active: true, allowed_profile_ids: [] },
       ];
       const entries = getEnabledEntries(projWithEmptyAllowed, profiles, {}, []);
-      // Должны получить entries для ВСЕХ профилей (p1 и p2), все is_enabled: 0
-      expect(entries.length).toBe(2);
-      expect(entries[0]).toEqual({ project_name: 'proj_a', profile_id: 'p1', is_enabled: 0 });
-      expect(entries[1]).toEqual({ project_name: 'proj_a', profile_id: 'p2', is_enabled: 0 });
+      // [] означает «никто не разрешён»: записей нет
+      expect(entries.length).toBe(0);
     });
   });
 
@@ -649,6 +702,119 @@ describe('matrix selection logic', () => {
       const emptyState = createRangeState({ projects: [], profiles: [], filteredProfiles: [] });
       expect(() => handleCellClickPure(emptyState, { shiftKey: true }, 'p1', 'proj_a')).not.toThrow();
       expect(() => handleCellClickPure(emptyState, { shiftKey: false }, 'p1', 'proj_a')).not.toThrow();
+    });
+  });
+
+  describe('bulk selection', () => {
+    const bulkProjects = [
+      { name: 'concrete', display_name: 'Concrete', is_active: true },
+      { name: 'allscale', display_name: 'Allscale', is_active: true },
+      { name: 'disabled_proj', display_name: 'Disabled', is_active: false },
+    ];
+    const bulkProfiles = [
+      { id: 'p1', number: 1, name: 'auto_001' },
+      { id: 'p2', number: 2, name: 'auto_002' },
+      { id: 'p3', number: 3, name: 'auto_003' },
+    ];
+
+    it('выбирает все разрешённые ячейки активных проектов', () => {
+      const cells = selectAllPure(bulkProjects, bulkProfiles, bulkProfiles, {}, true);
+      // 2 активных проекта * 3 профиля = 6 ячеек
+      expect(Object.keys(cells).length).toBe(6);
+      expect(Object.values(cells).every(v => v === true)).toBe(true);
+      expect(cells[getCellKey('p1', 'concrete')]).toBe(true);
+      expect(cells[getCellKey('p3', 'allscale')]).toBe(true);
+      // неактивный проект не затронут
+      expect(cells[getCellKey('p1', 'disabled_proj')]).toBeUndefined();
+    });
+
+    it('снимает выбор со всех разрешённых ячеек при повторном выборе', () => {
+      const selected = selectAllPure(bulkProjects, bulkProfiles, bulkProfiles, {}, true);
+      const cells = selectAllPure(bulkProjects, bulkProfiles, bulkProfiles, selected, false);
+      const keys = getVisibleAllowedCellKeysPure(bulkProjects, bulkProfiles, bulkProfiles);
+      for (const k of keys) {
+        expect(cells[k]).toBe(false);
+      }
+      expect(getSelectedCount(bulkProjects, bulkProfiles, cells, [])).toBe(0);
+    });
+
+    it('выбирает только ячейки конкретного проекта', () => {
+      const cells = selectProjectPure(bulkProjects, bulkProfiles, bulkProfiles, {}, 'concrete', true);
+      expect(cells[getCellKey('p1', 'concrete')]).toBe(true);
+      expect(cells[getCellKey('p3', 'concrete')]).toBe(true);
+      expect(cells[getCellKey('p1', 'allscale')]).toBeUndefined();
+    });
+
+    it('игнорирует disabled-ячейки (вне allowed_profile_ids)', () => {
+      const restrictedProjects = [
+        { name: 'concrete', display_name: 'Concrete', is_active: true, allowed_profile_ids: ['p1', 'p2'] },
+        { name: 'allscale', display_name: 'Allscale', is_active: true, allowed_profile_ids: [] },
+      ];
+      const cells = selectAllPure(restrictedProjects, bulkProfiles, bulkProfiles, {}, true);
+      // concrete разрешён только p1,p2; allscale ([]) — никто не разрешён
+      expect(cells[getCellKey('p1', 'concrete')]).toBe(true);
+      expect(cells[getCellKey('p2', 'concrete')]).toBe(true);
+      expect(cells[getCellKey('p3', 'concrete')]).toBeUndefined();
+      expect(cells[getCellKey('p1', 'allscale')]).toBeUndefined();
+      expect(cells[getCellKey('p3', 'allscale')]).toBeUndefined();
+      const count = getSelectedCount(restrictedProjects, bulkProfiles, cells, []);
+      expect(count).toBe(2);
+    });
+
+    it('работает по отфильтрованному списку и не трогает скрытые строки', () => {
+      const filtered = bulkProfiles.filter(p => p.id === 'p1' || p.id === 'p2');
+      const cells = selectAllPure(bulkProjects, bulkProfiles, filtered, {}, true);
+      // только 2 видимых профиля * 2 активных проекта = 4 ячейки
+      expect(Object.keys(cells).length).toBe(4);
+      expect(cells[getCellKey('p1', 'concrete')]).toBe(true);
+      expect(cells[getCellKey('p2', 'allscale')]).toBe(true);
+      expect(cells[getCellKey('p3', 'concrete')]).toBeUndefined();
+    });
+
+    it('состояние частично выбранного проекта: indeterminate', () => {
+      const selectedCells = {
+        [getCellKey('p1', 'concrete')]: true,
+        [getCellKey('p2', 'concrete')]: false,
+      };
+      const state = projectSelectionStatePure(bulkProjects, bulkProfiles, bulkProfiles, selectedCells, [], 'concrete');
+      expect(state.count).toBe(1);
+      expect(state.all).toBe(false);
+      expect(state.indeterminate).toBe(true);
+    });
+
+    it('состояние полностью выбранного проекта: all', () => {
+      const selectedCells = selectProjectPure(bulkProjects, bulkProfiles, bulkProfiles, {}, 'allscale', true);
+      const state = projectSelectionStatePure(bulkProjects, bulkProfiles, bulkProfiles, selectedCells, [], 'allscale');
+      expect(state.count).toBe(3);
+      expect(state.all).toBe(true);
+      expect(state.indeterminate).toBe(false);
+    });
+
+    it('состояние проекта учитывает серверную матрицу и локальные overrides', () => {
+      const matrix = [
+        { project_name: 'concrete', profile_id: 'p1', is_enabled: 1 },
+        { project_name: 'concrete', profile_id: 'p2', is_enabled: 1 },
+        { project_name: 'concrete', profile_id: 'p3', is_enabled: 1 },
+      ];
+      // локально сняли p2 — проект частично выбран
+      const selectedCells = { [getCellKey('p2', 'concrete')]: false };
+      const state = projectSelectionStatePure(bulkProjects, bulkProfiles, bulkProfiles, selectedCells, matrix, 'concrete');
+      expect(state.count).toBe(2);
+      expect(state.all).toBe(false);
+      expect(state.indeterminate).toBe(true);
+    });
+
+    it('все разрешённые ключи учитывают локальные overrides при подсчёте', () => {
+      const matrix = [
+        { project_name: 'concrete', profile_id: 'p1', is_enabled: 1 },
+        { project_name: 'concrete', profile_id: 'p2', is_enabled: 1 },
+      ];
+      const selectedCells = { [getCellKey('p2', 'concrete')]: false };
+      const keys = getVisibleAllowedCellKeysPure(bulkProjects, bulkProfiles, bulkProfiles);
+      const enabledCount = keys.filter(k => isCheckedByKeyPure(k, selectedCells, matrix)).length;
+      // 6 ячеек; включена только p1/concrete: p2/concrete локально снят,
+      // остальные ячейки (p3/concrete и allscale) отсутствуют в матрице и без overrides
+      expect(enabledCount).toBe(1);
     });
   });
 });

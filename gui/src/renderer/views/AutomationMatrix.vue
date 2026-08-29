@@ -3,6 +3,9 @@
     <div class="flex items-center justify-between mb-4">
       <h1 class="text-xl font-bold">{{ t('automation.matrix') }}</h1>
       <div class="flex items-center gap-3">
+        <a-button :disabled="allAllowedKeys.length === 0" @click="toggleSelectAll">
+          {{ t('automation.selectAll') }}
+        </a-button>
         <a-button :loading="syncing" @click="handleSyncProjects">
           <ReloadOutlined /> {{ t('settings.syncProjects') }}
         </a-button>
@@ -45,10 +48,21 @@
         size="small"
         row-key="id"
         :loading="store.loading"
+        :row-class-name="rowClassName"
         bordered
       >
         <template #headerCell="{ column }">
           <span v-if="column.dataIndex === 'name'" class="font-semibold whitespace-nowrap">{{ column.title }}</span>
+          <template v-else-if="column.projectName">
+            <div class="flex flex-col items-center gap-1">
+              <a-checkbox
+                :checked="getProjectSelectedState(column.projectName).all"
+                :indeterminate="getProjectSelectedState(column.projectName).indeterminate"
+                @change="toggleSelectProject(column.projectName)"
+              />
+              <span class="text-xs font-semibold whitespace-nowrap">{{ column.title }}</span>
+            </div>
+          </template>
           <span v-else class="text-xs font-semibold whitespace-nowrap">{{ column.title }}</span>
         </template>
         <template #bodyCell="{ column, record }">
@@ -60,7 +74,7 @@
               <span @click="handleCellClick($event, record.id, column.projectName)">
                 <a-checkbox
                   :checked="isChecked(record.id, column.projectName)"
-                  :disabled="!isProfileAllowed(record.id, column.allowedProfileIds)"
+                  :disabled="!isCellSelectable(record.id, column.projectName)"
                 />
               </span>
             </div>
@@ -158,7 +172,6 @@ const columns = computed(() => {
       dataIndex: `proj_${proj.name}`,
       key: `proj_${proj.name}`,
       projectName: proj.name,
-      allowedProfileIds: proj.allowed_profile_ids || [],
       width: 100,
       align: 'center',
     });
@@ -202,7 +215,7 @@ const selectedCount = computed(() => {
     const [profileId, projectName] = key.split('::');
     if (!activeProjectNames.has(projectName)) continue;
     const proj = activeProjects.find(p => p.name === projectName);
-    const allowedIds = proj?.allowed_profile_ids?.length ? proj.allowed_profile_ids : store.profiles.map(p => p.id);
+    const allowedIds = getResolvedAllowedIds(proj);
     if (!allowedIds.includes(profileId)) continue;
     count++;
   }
@@ -213,7 +226,7 @@ const selectedCount = computed(() => {
     const key = getCellKey(entry.profile_id, entry.project_name);
     if (key in cells) continue;
     const proj = activeProjects.find(p => p.name === entry.project_name);
-    const allowedIds = proj?.allowed_profile_ids?.length ? proj.allowed_profile_ids : store.profiles.map(p => p.id);
+    const allowedIds = getResolvedAllowedIds(proj);
     if (!allowedIds.includes(entry.profile_id)) continue;
     count++;
   }
@@ -227,17 +240,93 @@ function toggleCell(profileId, projectName) {
 }
 
 function isProfileAllowed(profileId, allowedProfileIds) {
-  if (!allowedProfileIds || allowedProfileIds.length === 0) return true;
+  if (allowedProfileIds == null) return true;
   return allowedProfileIds.includes(profileId);
+}
+
+function getResolvedAllowedIds(proj) {
+  if (proj?.allowed_profile_ids == null) return store.profiles.map(p => p.id);
+  return proj.allowed_profile_ids;
+}
+
+function getActiveProjects() {
+  return store.projects.filter(p => p.is_active);
+}
+
+function isCellSelectable(profileId, projectName) {
+  const proj = getActiveProjects().find(p => p.name === projectName);
+  if (!proj) return false;
+  return isProfileAllowed(profileId, proj.allowed_profile_ids);
+}
+
+function isCheckedByKey(key) {
+  const [profileId, projectName] = key.split('::');
+  return isChecked(profileId, projectName);
+}
+
+const allAllowedKeys = computed(() => {
+  const keys = [];
+  for (const proj of getActiveProjects()) {
+    for (const prof of filteredProfiles.value) {
+      if (!isCellSelectable(prof.id, proj.name)) continue;
+      keys.push(getCellKey(prof.id, proj.name));
+    }
+  }
+  return keys;
+});
+
+const allSelectedCount = computed(() =>
+  allAllowedKeys.value.filter(k => isCheckedByKey(k)).length
+);
+
+const allSelected = computed(() =>
+  allAllowedKeys.value.length > 0 && allSelectedCount.value === allAllowedKeys.value.length
+);
+
+const allIndeterminate = computed(() =>
+  allSelectedCount.value > 0 && allSelectedCount.value < allAllowedKeys.value.length
+);
+
+function getProjectAllowedKeys(projectName) {
+  return filteredProfiles.value
+    .filter(p => isCellSelectable(p.id, projectName))
+    .map(p => getCellKey(p.id, projectName));
+}
+
+function getProjectSelectedState(projectName) {
+  const keys = getProjectAllowedKeys(projectName);
+  const count = keys.filter(k => isCheckedByKey(k)).length;
+  return {
+    keys,
+    all: keys.length > 0 && count === keys.length,
+    indeterminate: count > 0 && count < keys.length,
+  };
+}
+
+function toggleSelectAll() {
+  const target = !allSelected.value;
+  for (const k of allAllowedKeys.value) {
+    selectedCells.value[k] = target;
+  }
+}
+
+function toggleSelectProject(projectName) {
+  const { keys, all } = getProjectSelectedState(projectName);
+  const target = !all;
+  for (const k of keys) {
+    selectedCells.value[k] = target;
+  }
+}
+
+function rowClassName(_record, index) {
+  return index % 5 === 0 ? 'striped-row' : '';
 }
 
 function handleCellClick(event, profileId, projectName) {
   const activeProjects = store.projects.filter(p => p.is_active);
   const activeProjectNames = activeProjects.map(p => p.name);
   const targetProj = activeProjects.find(p => p.name === projectName);
-  const targetAllowedIds = targetProj?.allowed_profile_ids?.length
-    ? targetProj.allowed_profile_ids
-    : store.profiles.map(p => p.id);
+  const targetAllowedIds = getResolvedAllowedIds(targetProj);
   if (!targetAllowedIds.includes(profileId)) return;
 
   const key = getCellKey(profileId, projectName);
@@ -278,9 +367,7 @@ function handleCellClick(event, profileId, projectName) {
     for (let c = colStart; c <= colEnd; c++) {
       const pname = activeProjectNames[c];
       const proj = activeProjects.find(p => p.name === pname);
-      const allowedIds = proj?.allowed_profile_ids?.length
-        ? proj.allowed_profile_ids
-        : store.profiles.map(p => p.id);
+      const allowedIds = getResolvedAllowedIds(proj);
       if (!allowedIds.includes(pid)) continue;
       const cellKey = getCellKey(pid, pname);
       selectedCells.value[cellKey] = anchorEnabled;
@@ -305,7 +392,7 @@ function getEnabledEntries() {
   // Only include active projects
   const activeProjects = store.projects.filter(p => p.is_active);
   for (const proj of activeProjects) {
-    const allowedIds = proj.allowed_profile_ids?.length ? proj.allowed_profile_ids : store.profiles.map(p => p.id);
+    const allowedIds = getResolvedAllowedIds(proj);
     for (const prof of store.profiles) {
       if (!allowedIds.includes(prof.id)) continue;
       const key = getCellKey(prof.id, proj.name);
@@ -339,7 +426,6 @@ async function handleCreateRun() {
   }
   creating.value = true;
   try {
-    const entries = getEnabledEntries();
     await store.updateMatrix(entries);
     const result = await store.createRun({
       name: newRunName.value || undefined,

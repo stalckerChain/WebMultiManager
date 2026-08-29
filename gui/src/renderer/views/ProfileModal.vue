@@ -1,5 +1,5 @@
 <template>
-  <a-modal :open="open" :title="profile ? 'Edit Profile' : t('profiles.create')" width="600px"
+  <a-modal :open="open" :title="modalTitle" width="600px"
     @cancel="handleCancel" @ok="handleOk">
     <a-tabs v-model:activeKey="activeTab">
       <a-tab-pane key="basic" :tab="t('profiles.modal.basic')">
@@ -117,7 +117,7 @@
 </template>
 
 <script setup>
-import { ref, watch, reactive } from 'vue';
+import { ref, watch, reactive, computed } from 'vue';
 import { useTranslation } from 'i18next-vue';
 import { message } from 'ant-design-vue';
 import { useProxiesStore } from '../stores/proxies.js';
@@ -141,6 +141,12 @@ const activeTab = ref('basic');
 const allExtensions = ref([]);
 const extensionsLoading = ref(false);
 const timezoneLoading = ref(false);
+
+const modalTitle = computed(() => {
+  if (!props.profile) return t('profiles.create');
+  const name = (form.name || '').trim();
+  return name ? t('profiles.editProfileTitle', { name }) : t('profiles.editProfile');
+});
 
 const timezones = [
   'UTC',

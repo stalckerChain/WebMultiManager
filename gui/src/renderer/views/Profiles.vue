@@ -13,18 +13,19 @@
       </div>
     </div>
 
-    <div v-if="selectedRowKeys.length" class="mb-3 flex items-center gap-2">
+    <div class="mb-3 flex items-center gap-2">
       <a-space>
-        <a-button size="small" @click="bulkStart">{{ t('profiles.bulkStart') }}</a-button>
-        <a-button size="small" @click="bulkStop">{{ t('profiles.bulkStop') }}</a-button>
-        <a-button size="small" danger @click="openBulkDelete">{{ t('profiles.bulkDelete') }}</a-button>
-        <a-button size="small" @click="bulkClean">{{ t('profiles.bulkClean') }}</a-button>
+        <a-button size="small" :disabled="selectedRowKeys.length === 0" @click="bulkStart">{{ t('profiles.bulkStart') }}</a-button>
+        <a-button size="small" :disabled="selectedRowKeys.length === 0" @click="bulkStop">{{ t('profiles.bulkStop') }}</a-button>
+        <a-button size="small" danger :disabled="selectedRowKeys.length === 0" @click="openBulkDelete">{{ t('profiles.bulkDelete') }}</a-button>
+        <a-button size="small" :disabled="selectedRowKeys.length === 0" @click="bulkClean">{{ t('profiles.bulkClean') }}</a-button>
       </a-space>
       <span class="text-xs text-slate-400">Selected: {{ selectedRowKeys.length }}</span>
     </div>
 
     <a-table :columns="columns" :data-source="filteredProfiles" :loading="profilesStore.loading"
       row-key="id" :pagination="pagination" @change="handleTableChange" :row-selection="rowSelection"
+      :row-class-name="rowClassName"
       size="small" :scroll="{ y: 'calc(100vh - 260px)' }">
       <template #bodyCell="{ column, record }">
         <template v-if="column.key === 'name'">
@@ -32,6 +33,35 @@
             <span class="font-medium">{{ record.name }}</span>
             <div class="flex gap-1 mt-1">
               <a-tag v-for="tag in parseTags(record.tags)" :key="tag" size="small" color="blue">{{ tag }}</a-tag>
+            </div>
+          </div>
+        </template>
+
+        <template v-if="column.key === 'data'">
+          <div class="text-xs space-y-1">
+            <div class="flex items-center gap-1 min-w-0">
+              <span class="text-slate-500 whitespace-nowrap">{{ t('profiles.data.evm') }}:</span>
+              <button
+                v-if="record.wallet_evm_address"
+                class="cursor-pointer text-blue-400 hover:text-blue-300 font-mono truncate"
+                :title="t('profiles.data.copy')"
+                @click.stop="copyToClipboard(record.wallet_evm_address)"
+              >
+                {{ record.wallet_evm_address }}
+              </button>
+              <span v-else class="text-slate-500">—</span>
+            </div>
+            <div class="flex items-center gap-1 min-w-0">
+              <span class="text-slate-500 whitespace-nowrap">{{ t('profiles.data.email') }}:</span>
+              <button
+                v-if="record.email"
+                class="cursor-pointer text-blue-400 hover:text-blue-300 truncate"
+                :title="t('profiles.data.copy')"
+                @click.stop="copyToClipboard(record.email)"
+              >
+                {{ record.email }}
+              </button>
+              <span v-else class="text-slate-500">—</span>
             </div>
           </div>
         </template>
@@ -74,11 +104,13 @@
             <a-button v-else size="small" danger @click="stopProfile(record.id)">
               {{ t('common.stop') }}
             </a-button>
+            <a-button size="small" @click="showEditModal(record)">
+              {{ t('profiles.edit') }}
+            </a-button>
             <a-dropdown>
               <a-button size="small">...</a-button>
               <template #overlay>
                 <a-menu @click="handleContext($event, record)">
-                  <a-menu-item key="edit">Edit</a-menu-item>
                   <a-menu-item key="regenerate">Regenerate</a-menu-item>
                   <a-menu-item key="clean">Clean Cache</a-menu-item>
                   <a-menu-item key="importCookies">Import Cookies</a-menu-item>
@@ -180,7 +212,8 @@ function handleTableChange(p) {
 const columns = [
   { title: '#', dataIndex: 'number', key: 'number', width: 60 },
   { title: t('profiles.columns.name'), key: 'name', width: 200 },
-  { title: t('profiles.columns.actions'), key: 'actions', width: 200, fixed: 'right' },
+  { title: t('profiles.columns.data'), key: 'data', width: 200 },
+  { title: t('profiles.columns.actions'), key: 'actions', width: 250 },
   { title: t('profiles.columns.proxy'), key: 'proxy', width: 150 },
   { title: 'Proxy Status', key: 'proxy_status', width: 130 },
   { title: t('profiles.columns.fingerprint'), key: 'fingerprint', width: 200 },
@@ -241,6 +274,20 @@ function statusBadge(status) {
   return { stopped: 'default', starting: 'processing', running: 'success' }[status] || 'default';
 }
 
+function rowClassName(_record, index) {
+  return index % 5 === 0 ? 'striped-row' : '';
+}
+
+async function copyToClipboard(value) {
+  if (!value) return;
+  try {
+    await navigator.clipboard.writeText(value);
+    message.success(t('profiles.clipboardSuccess', { value }));
+  } catch (_e) {
+    message.error(t('profiles.clipboardError'));
+  }
+}
+
 function showCreateModal() {
   editingProfile.value = null;
   modalOpen.value = true;
@@ -297,7 +344,6 @@ async function stopProfile(id) {
 
 function handleContext({ key }, record) {
   switch (key) {
-    case 'edit': showEditModal(record); break;
     case 'regenerate': profilesStore.regenerate(record.id); break;
     case 'clean': browserStore.clean(record.id); break;
     case 'importCookies':
@@ -427,12 +473,20 @@ watch(runningProfiles, (profiles) => {
 :deep(.ant-table-thead > tr > th) {
   position: sticky !important;
   top: 0;
-  z-index: 2;
+  z-index: 3;
   background: #1e293b;
 }
 :deep(.ant-table-header) {
   position: sticky;
   top: 0;
-  z-index: 2;
+  z-index: 3;
+}
+:deep(.ant-table-ping-left .ant-table-container::before),
+:deep(.ant-table-ping-right .ant-table-container::after),
+:deep(.ant-table-cell-fix-left-first::after),
+:deep(.ant-table-cell-fix-left-last::after),
+:deep(.ant-table-cell-fix-right-first::after),
+:deep(.ant-table-cell-fix-right-last::after) {
+  box-shadow: none !important;
 }
 </style>

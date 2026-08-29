@@ -42,11 +42,22 @@
     "columns": {
       "number": "#",
       "name": "Name",
+      "data": "Data",
       "proxy": "Proxy",
       "fingerprint": "Fingerprint",
       "status": "Status",
       "actions": "Actions"
     },
+    "data": {
+      "evm": "EVM",
+      "email": "Email",
+      "copy": "Copy"
+    },
+    "clipboardSuccess": "Copied: {{value}}",
+    "clipboardError": "Failed to copy",
+    "edit": "Edit",
+    "editProfile": "Edit Profile",
+    "editProfileTitle": "Edit Profile: {{name}}",
     "status": {
       "stopped": "Stopped",
       "starting": "Starting...",
@@ -95,6 +106,7 @@
     "add": "Add Proxy",
     "edit": "Edit Proxy",
     "checkSelected": "Check Selected",
+    "deleteSelected": "Delete Selected",
     "deleteUnused": "Delete Unused",
     "bulkImport": "Bulk Import",
     "distributeUsed": "Distribute Used Proxies",
@@ -177,6 +189,8 @@
     "matrix": "Matrix",
     "runs": "Runs",
     "history": "History",
+    "selectAll": "Select All",
+    "duration": "Duration",
     "createRun": "Create Run",
     "runName": "Run Name",
     "runNamePlaceholder": "Enter run name",

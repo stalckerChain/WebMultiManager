@@ -48,3 +48,15 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: var(--border-color);
 }
+
+.striped-row > td,
+.striped-row > td.ant-table-cell-fix-left,
+.striped-row > td.ant-table-cell-fix-right {
+  background-color: rgba(148, 163, 184, 0.08);
+}
+
+.light .striped-row > td,
+.light .striped-row > td.ant-table-cell-fix-left,
+.light .striped-row > td.ant-table-cell-fix-right {
+  background-color: rgba(15, 23, 42, 0.05);
+}
