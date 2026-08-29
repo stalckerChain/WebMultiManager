@@ -9,22 +9,23 @@ CDP SYNC_EVENT_SCRIPT (инжектится в master page)
   ↓ Runtime.addBinding('__MM_SYNC_BIND__')
   ↓ DOM events + window scroll + visibilitychange → window.__MM_SYNC_BIND__(JSON)
   ↓ cdpManager.onEvent(profileId, event, sessionId)
-  ├── event.type === 'tabActivated' → targetId = targetBySid.get(sessionId)
+  ├── event.type === 'tabActivated' → _handleMasterActivation(targetId)
+  │                                   → отменяет post-close fallback-таймеры
   │                                   → controller.setActiveMasterTab(targetId)
   │                                   → _syncActiveTabToSlaves → activateAndFocusTarget
   ├── event.type === 'scroll' → controller.scrollTo()
   │                            → _runScrollLoop → _applyDocumentScroll
   │                            → CDP Runtime.callFunctionOn(window.scrollTo) → slave windows
   ├── event.type === 'wheel' → диагностика (НЕ authoritative scroll, runner не запускается)
-  ├── other events → controller.setActiveMasterTab(targetId)
+  ├── other master-input events → _handleMasterActivation(targetId)
   │                 → inputCapture.injectFromCdp()
   ↓ MultiController → broadcast → _getSlaveSession(slaveId)
   ↓ CDP Input.dispatch* → slave windows
 
-CDP Target.targetInfoChanged (master browser)
-  ↓ cdpManager.onTabActivated(profileId, targetId)
-  ↓ controller.setActiveMasterTab(targetId)
-  ↓ _syncActiveTabToSlaves → activateAndFocusTarget
+Активация вкладки происходит ТОЛЬКО по реальному focus-событию master
+(binding 'tabActivated' через visibilitychange) или по вводу в конкретный
+master-target. `Target.targetInfoChanged` (изменение URL/title) НЕ является
+активацией и игнорируется в cdp-manager.
 ```
 
 ## Режимы работы
@@ -45,23 +46,27 @@ CDP Target.targetInfoChanged (master browser)
 - **Double dispatch устранён**: клавиша уходит в slave ровно один раз
 - **Источник фильтруется по PID foreground-окна (v0.18.0):** каждое событие (`keyDown`/`keyUp`/`charInput`) несёт `sourcePid` — PID foreground-окна на момент события. `/os-keyboard` сравнивает его с PID master-профиля (`pq.getById(masterId)?.pid`) и рассылает в slave только ввод из master; ввод из slave/других окон считается локальным и не рассылается
 
-## Tab Mapping (1:N)
+## Tab Mapping (1:N) — реестр master и slave mappings разделены
 
 ### Структуры данных
 
 ```
-tabMapping = Map<masterTargetId, Map<slaveId, slaveTargetId>>
-tabIndex   = Array<masterTargetId>  // упорядоченная матрица (порядок создания)
+tabMapping = Map<masterTargetId, Map<slaveId, slaveTargetId>>  // slave mappings
+tabIndex   = Array<masterTargetId>                              // РЕЕСТР известных master-табов
+newMasterTabs = Set<masterTargetId>                             // новые/discovered табы без mapping
 ```
 
-- `tabMapping` — связь master-таба с slave-табами (1:N)
-- `tabIndex` — массив masterTargetId в порядке их создания. Используется для маппинга slave-табов по индексу: если master создал N-й таб, то новый slave-таб с индексом N-1 маппится на master-таб с тем же индексом
-- `mapTab(masterTargetId, slaveId, slaveTargetId)` — добавить маппинг + запись в tabIndex
-- `unmapTab(masterTargetId, slaveId?)` — удалить маппинг + очистка tabIndex
-- `getSlaveTabForMaster(masterTargetId, slaveId)` — получить slave-вкладку
-- `getTabIndex(masterTargetId)` / `getActiveTabIndex()` — получить индекс таба в tabIndex
-- `_getSlaveSession(slaveId)` — найти CDP-сессию slave через activeMasterTab → tabMapping
-- `_maybeSwitchToPrevTab(destroyedMasterTargetId)` — при закрытии активного таба переключает фокус на предыдущий в tabIndex
+- `tabMapping` — связь master-таба с slave-табами (1:N). Потеря последней slave-связи НЕ удаляет master из реестра.
+- `tabIndex` — реестр известных master-target IDs (порядок регистрации). Используется только как реестр и для сохранения соседей при закрытии; **никогда** не участвует в доказательстве identity slave-target.
+- `registerMasterTab(masterTargetId)` — идемпотентно добавляет ID в `tabIndex`.
+- `mapTab(masterTargetId, slaveId, slaveTargetId)` — вызывает `registerMasterTab` + создаёт/обновляет slave-связь.
+- `unmapSlaveTab(masterTargetId, slaveId)` — удаляет ровно одну slave-связь; `tabIndex`, `activeMasterTab` и `newMasterTabs` не трогает.
+- `removeMasterTab(masterTargetId)` — атомарно удаляет все mappings, запись из `tabIndex` и признак нового таба; новый активный таб НЕ выбирает (это делает слой api: post-close fallback либо реальное activation событие).
+- `getSlaveTabForMaster(masterTargetId, slaveId)` — получить slave-вкладку.
+- `getTabIndex(masterTargetId)` / `getActiveTabIndex()` — индекс таба в реестре.
+- `_getSlaveSession(slaveId)` — найти CDP-сессию slave через `activeMasterTab` → `tabMapping`. Fallback на первую session допустим ТОЛЬКО когда `activeMasterTab === null`; любой известный target без mapping возвращает `null` (ввод не уходит в info/default session).
+
+**Инвариант:** закрытие slave-target не меняет master lifecycle (реестр, активный tab); master-target удаляется из реестра только при подтверждённом закрытии самого master либо при `stop()`.
 
 ## Ключевые эндпоинты
 
@@ -147,14 +152,15 @@ tabIndex   = Array<masterTargetId>  // упорядоченная матрица
 
 ## Создание новых вкладок (Tab Creation)
 
-### Ctrl+T (работает, v0.9.5+)
+### Ctrl+T (актуально)
 1. Native hook перехватывает Ctrl+T через WH_KEYBOARD_LL
 2. HTTP POST → `/api/multi-control/os-keyboard`
 3. **Браузер мастера открывает вкладку нативно** — бэкенд НЕ вызывает `Target.createTarget` через CDP (антидетект-браузер игнорирует `e.preventDefault()`, поэтому CDP-создание приводило к дублированию табов)
-4. HTTP `/json` polling (`discoverActiveTab()`) обнаруживает новую вкладку в течение ≤300 мс
-5. `syncNewMasterTab()`:
-   - Attach'ит таб мастера (ручной `Target.attachToTarget`, т.к. антидетект не шлёт `attachedToTarget`)
-   - Для каждого слейва: проверяет наличие нативного таба через HTTP `/json` → если найден — attach+map, иначе `createTab`+attach+map
+4. HTTP `/json` polling (`discoverActiveTab()`) и auto-attach (`onNewTab`) регистрируют новый master-target (`registerMasterTab`) и запускают pair-sync
+5. Pair-sync (`masterTabStates` + `pendingTabSyncs`, один Promise на пару `masterTargetId:slaveId`):
+   - для служебного URL (`about:blank`, `chrome://newtab/`) в slave создаётся/находится один `about:blank` target и маппится;
+   - при переходе `new-tab → реальный URL` (например, Zerion onboarding) уже созданный blank-target навигируется на актуальный URL (второй target НЕ создаётся);
+   - identity-based reconciliation: существующий незамапленный target принимается только если найден ровно один кандидат с ожидаемым типом и нормализованным URL; ноль/два+ кандидата → создание одного target;
    - **Не активирует таб в слейвах** — активация произойдёт только когда Master реально переключится на новый таб (событие `tabActivated` через `visibilitychange`)
 
 ### `_blank` ссылки и `window.open` (РАБОТАЕТ через HTTP /json polling + tabIndex, v0.10.0)
@@ -205,34 +211,25 @@ tabIndex   = Array<masterTargetId>  // упорядоченная матрица
    - Очистка `pendingPopupReconciliations` и `createdPopupFallbackTargets` вместе с `pendingSync`/`attachedMasterTabs` в `/stop` и `/slave/remove` (по `slaveId`). Операции идемпотентны при повторном `onNewTab`/`onTabAttached`/polling. Порядок `targetSessions` vs `tabMapping` учитывается.
    - `tabIndex` для обычных табов сохраняется, extension-target'ы исключены из index-based mapping (gaps не исправляются в рамках задачи).
 
-### onNewTab для master/slave (v0.11.1)
+### onNewTab для master/slave (актуально)
 
-**Master:** `onNewTab` больше не вызывает `setActiveMasterTab`. Новый таб только регистрируется в `attachedMasterTabs`. Активация в Slaves произойдёт только когда Master реально переключится на таб (`tabActivated` через `visibilitychange`). Это исключает ложную активацию при фоновом открытии вкладок (middle-click, контекстное меню "открыть в новом табе").
+**Master:** `onNewTab` регистрирует master-target (`registerMasterTab`), помечает его новым (`markNewMasterTab`) и запускает pair-sync по актуальному URL. Активация в Slaves произойдёт только когда Master реально переключится на таб (`tabActivated` через `visibilitychange`). Это исключает ложную активацию при фоновом открытии вкладок.
 
-**Slave (v0.10.0+):** Раньше при `Target.targetCreated`/`attachedToTarget` для slave-таба, `onNewTab` маппил его на `controller.activeMasterTab`. Это было **некорректно**: активным мог быть старый таб, а новый таб маппился на него вместо правильного нового master-таба.
+**Slave:** позиционный маппинг через `targetSessions.size - 1` и `tabIndex[slaveIdx]` **удалён** — порядок CDP-сессий не совпадает с визуальным порядком вкладок и ломается после закрытий. Callback неизвестного slave-target только сохраняет уже созданную CDP-сессию в `targetSessions`; `tabMapping`/`tabIndex`/active tab он не изменяет. Сопоставление slave-target выполняется только в операциях с известным `masterTargetId`:
 
-**Исправление (v0.10.0):** маппинг по порядку создания через `tabIndex`:
+- pair-sync (`masterTabStates` + `pendingTabSyncs`);
+- popup reconciliation с ключом `masterTargetId:slaveId`;
+- recovery конкретного master-target.
 
-```javascript
-const bc = cdpManager.browserConnections.get(profileId);
-if (bc) {
-  const slaveIdx = bc.targetSessions.size - 1;  // N-й таб слейва
-  const masterTargetId = controller.tabIndex[slaveIdx];  // N-й таб мастера
-  if (masterTargetId) {
-    controller.mapTab(masterTargetId, profileId, targetInfo.targetId);
-  }
-}
-```
-
-Надёжность достигается тем, что `targetSessions.set()` вызывается до `onNewTab`, поэтому `bc.targetSessions.size` всегда отражает актуальное количество табов.
+Если slave-extension target совпадает с pending popup reconciliation — запускается `tryReconcileOnePending`; иначе target остаётся unmapped до identity-based reconciliation.
 
 ## Навигация (Navigation Sync)
 
-### Когда маппинг есть (Ctrl+T)
-`onNavigate` → `getSlaveTabForMaster(masterTargetId, slaveId)` → находит slaveTargetId → `navigateToSession()` → навигирует правильный таб в slave.
+Навигация master — это изменение URL вкладки, а не активация. `onNavigate` обновляет `masterTabStates` (URL/тип + revision) и запускает pair-sync: для каждого slave навигируется ровно один соответствующий target через `navigateToSession`.
 
-### Когда маппинга нет (`_blank`)
-`onNavigate` → `getSlaveTabForMaster(masterTargetId, slaveId)` → null → **фолбэк**: `cdpManager.navigateTo(slaveId, url)` → `this.sessions.get(profileId)` → **первый/дефолтный таб** (Tab A'), а не Tab B'.
+- Для Zerion extension tab URL переводится под runtime ID конкретного slave (hostname заменяется, pathname/query/hash сохраняются).
+- Если mapping отсутствует — выполняется ограниченное identity-based восстановление (HTTP `/json` либо создание target), и только затем навигация.
+- **Первая/default-сессия (info-tab) НЕ используется как fallback** для неизвестного/unmapped master-target: при невозможности восстановления навигация безопасно пропускается и логируется.
 
 ## Dispatch клавиш (Key Dispatch)
 
@@ -245,12 +242,17 @@ _getSlaveSession(slaveId) {
       const slaveTargetId = bySlave.get(slaveId);
       if (slaveTargetId) { return mapped; }  // маппинг есть → правильный таб
     }
+    // Любой известный/новый/закрытый target без готового mapping:
+    // НЕ откатываемся на первую session (это разрушило бы info-tab вводом).
+    return null;
   }
-  // ФОЛБЭК: первая доступная сессия
+  // activeMasterTab === null (активация ещё не происходила) → legacy fallback
   const first = bc.targetSessions.values().next().value;
   return first;
 }
 ```
+
+`_shouldUseLegacyFallbackSession()` возвращает `true` только при `activeMasterTab === null`. Для mouse/scroll/keyboard/charInput это означает: ввод в известный master-target без mapping безопасно пропускается (возвращается отсутствие сессии) до завершения восстановления mapping.
 
 **Сценарий "Enter в адресной строке Tab B (master)":**
 
@@ -285,33 +287,28 @@ _getSlaveSession(slaveId) {
 - Старая логика (v0.9.2): сравнивала `/json` с `targetSessions` слейва — проигрывала race condition с CDP auto-attach (нативный таб уже был в `targetSessions`, но не в `tabMapping`)
 - Новая логика (v0.10.0): сравнивает `/json` с `tabMapping` для конкретного slave — находит таб, даже если auto-attach уже добавил его в `targetSessions`
 
-## Закрытие вкладок и возврат фокуса (v0.10.0)
+## Закрытие вкладок и возврат фокуса (актуально)
 
-### Ctrl+W
-Native hook → `/os-keyboard` → закрытие slave-табов через CDP `Target.closeTarget` → удаление маппинга (`unmapTab`). Браузер мастера закрывает таб нативно.
+### Ctrl+W — двухфазное идемпотентное закрытие
+
+`prepareMasterTabClosure(masterTargetId)` (фаза 1, вызывается из `/os-keyboard`):
+1. До любого закрытия фиксирует индекс master-таба в `tabIndex` и сохраняет `prevTabId = tabIndex[idx-1] || null`, `nextTabId = tabIndex[idx+1] || null` и копию mapped slave targets.
+2. Помещает запись в `pendingMasterTabClosures` (fallback-кандидат всегда `nextTabId || prevTabId || null`), чтобы destroy инициированных slave-targets не менял master lifecycle.
+3. Закрывает только slave-targets из сохранённой копии. Mapping/index/focus НЕ трогает — браузер master сам закроет таб.
+
+`finalizeMasterTabClosure(masterTargetId)` (фаза 2, при master `Target.targetDestroyed`):
+1. Удаляет master-target (`removeMasterTab`) и очищает sync/recovery state (`masterTabStates`, `pendingTabSyncs`, `createdSyncTargets`, `pairAppliedRevision`, popup reconciliation, `attachedMasterTabs`).
+2. Если `activeMasterTab` уже изменён реальным activation — удаляет pending без таймера.
+3. Иначе запускает один таймер `CLOSE_ACTIVATION_FALLBACK_MS = 500`: по таймеру активный tab устанавливается в сохранённый `nextTabId` (если жив в реестре), иначе `prevTabId`, иначе `null`.
+
+Реальное master activation любого живого target (`_handleMasterActivation`) немедленно отменяет все post-close таймеры и вызывает `setActiveMasterTab(actualTargetId)`. Запоздалая реальная activation авторитетнее fallback и корректирует focus.
+
+Повторные и переставленные destroy-callbacks безопасны (флаг `finalized`). При отсутствии mapping default/info target не закрывается.
 
 ### Target.targetDestroyed
 `onTabDestroyed`:
-1. Для master-таба: закрывает соответствующие slave-табы, удаляет маппинг
-2. Вызывает `_maybeSwitchToPrevTab(targetId)`:
-   - Если закрытый таб был активным — переключает `activeMasterTab` на предыдущий в `tabIndex`
-   - Если закрытый таб не был активным — ничего не делает
-3. Для slave-таба: `_unmapBySlaveTargetId` — находит master-таб по slaveTargetId и удаляет маппинг + вызывает `_maybeSwitchToPrevTab`
-
-### Алгоритм `_maybeSwitchToPrevTab`
-```javascript
-_maybeSwitchToPrevTab(destroyedMasterTargetId) {
-  if (this.activeMasterTab !== destroyedMasterTargetId) return;
-  const destroyedIdx = this.tabIndex.indexOf(destroyedMasterTargetId);
-  if (destroyedIdx <= 0) {
-    if (this.tabIndex.length > 0) {
-      this.setActiveMasterTab(this.tabIndex[0]);  // первый доступный
-    }
-    return;
-  }
-  this.setActiveMasterTab(this.tabIndex[destroyedIdx - 1]);  // предыдущий
-}
-```
+1. **Master-таб** → `handleMasterTabDestroyed`: если pending-записи нет (закрытие мышью) — сначала `prepareMasterTabClosure` (пока ID ещё в `tabIndex`), затем `finalizeMasterTabClosure`.
+2. **Slave-таб** → `handleSlaveTabDestroyed`: если target относится к pending closure — удаляется только соответствующая slave-связь (`unmapSlaveTab`); иначе — `_unmapBySlaveTargetId` (удаляет только slave-связь). Потеря slave-target НЕ меняет master registry и НЕ переключает активный master-tab.
 
 ### attachToExistingTarget (ключевой метод)
 

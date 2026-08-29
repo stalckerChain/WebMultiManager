@@ -1,4 +1,4 @@
-﻿import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import express from 'express';
 import supertest from 'supertest';
 import fs from 'fs';
@@ -7,10 +7,10 @@ import os from 'os';
 import { createProfileQueries } from '../../src/db/queries.js';
 
 // ============================================================
-// Копии зависимостей — минимум моков, чтобы тестировать изолированно
+// ����� ������������ � ������� �����, ����� ����������� ������������
 // ============================================================
 
-/** Микромок для CdpManager — ровно то, что использует multi-control */
+/** �������� ��� CdpManager � ����� ��, ��� ���������� multi-control */
 class MockCdpManager {
   constructor() {
     this.tabs = [];
@@ -83,17 +83,23 @@ class MockCdpManager {
     await this.activateAndFocusTarget(slaveId, slaveTargetId);
   }
 
-  // onEvent не мокаем — тесты напрямую вызывают callback
+  // onEvent �� ������ � ����� �������� �������� callback
+}
+
+/** Production-helper: ���������������� ��������� master � ��������� pair-sync. */
+async function syncMasterState(mc, masterTargetId, url) {
+  await mc._registerMasterState(masterTargetId, url);
+  await Promise.all(Array.from(mc.pendingTabSyncs.values()));
 }
 
 // ============================================================
-// ТЕСТЫ: syncNewMasterTab (точная копия функции из api/multi-control)
+// �����: syncNewMasterTab (������ ����� ������� �� api/multi-control)
 // ============================================================
 describe('syncNewMasterTab (matches api/multi-control)', () => {
   let ctrl;
   let mockCdp;
 
-  // syncNewMasterTab — копия из src/api/multi-control.js (с форсированной реактивацией activeMasterTab)
+  // syncNewMasterTab � ����� �� src/api/multi-control.js (� ������������� ������������ activeMasterTab)
   async function syncNewMasterTab(targetId, url) {
     const profiles = ctrl.getProfiles();
     const slaves = profiles.filter(p => p !== ctrl.masterId);
@@ -154,7 +160,7 @@ describe('syncNewMasterTab (matches api/multi-control)', () => {
     const bc2 = ctrl.browserConnections.get('slave-2');
     if (bc2) bc2.targetSessions.set('slave-current-tab-2', { sessionId: 's2' });
     await syncNewMasterTab('background-tab', 'http://bg.com');
-    // Должен реактивировать current-tab в обоих слейвах
+    // ������ �������������� current-tab � ����� �������
     expect(mockCdp.activateCalls).toHaveLength(2);
     expect(mockCdp.activateCalls[0]).toEqual({ profileId: 'slave-1', tabId: 'slave-current-tab' });
     expect(mockCdp.activateCalls[1]).toEqual({ profileId: 'slave-2', tabId: 'slave-current-tab-2' });
@@ -164,8 +170,8 @@ describe('syncNewMasterTab (matches api/multi-control)', () => {
     ctrl.setSlaveTabForMaster('current-tab', 'slave-1', 'slave-tab');
     ctrl.activeMasterTab = 'current-tab';
     await syncNewMasterTab('current-tab', 'http://current.com');
-    // activateCalls[0] мог быть вызван, но только если требуется реактивация
-    // Для current-tab: targetId === activeMasterTab → force-reactivation не срабатывает
+    // activateCalls[0] ��� ���� ������, �� ������ ���� ��������� �����������
+    // ��� current-tab: targetId === activeMasterTab > force-reactivation �� �����������
     expect(mockCdp.activateCalls).toHaveLength(0);
   });
 
@@ -198,14 +204,14 @@ describe('syncNewMasterTab (matches api/multi-control)', () => {
 });
 
 // ============================================================
-// ТЕСТЫ: discoverActiveTab (точная копия из api/multi-control)
+// �����: discoverActiveTab (������ ����� �� api/multi-control)
 // ============================================================
 describe('discoverActiveTab logic (matches api/multi-control)', () => {
   let ctrl;
   let mockCdp;
   let discovering;
 
-  // discoverActiveTab — точная копия из src/api/multi-control.js строки 55-95
+  // discoverActiveTab � ������ ����� �� src/api/multi-control.js ������ 55-95
   async function discoverActiveTab() {
     if (!ctrl.active || !ctrl.masterId || discovering) return;
     discovering = true;
@@ -224,7 +230,7 @@ describe('discoverActiveTab logic (matches api/multi-control)', () => {
           }
         }
       }
-      // Ищем вкладку, которая ещё не маппится
+      // ���� �������, ������� ��� �� ��������
       const knownCount = knownTargets.size;
       let newTab = null;
       for (const tab of tabs) {
@@ -234,7 +240,7 @@ describe('discoverActiveTab logic (matches api/multi-control)', () => {
         }
       }
       if (!newTab) return null;
-      // Создаём слейв-вкладки
+      // ������ �����-�������
       const profiles2 = ctrl.getProfiles();
       for (const slaveId of profiles2) {
         if (slaveId === ctrl.masterId) continue;
@@ -251,7 +257,7 @@ describe('discoverActiveTab logic (matches api/multi-control)', () => {
     }
   }
 
-  // Вспомогательная функция для теста full flow (без активации)
+  // ��������������� ������� ��� ����� full flow (��� ���������)
   async function runSyncNewMasterTabForDiscover(targetId, url) {
     const profiles = ctrl.getProfiles();
     for (const slaveId of profiles) {
@@ -371,16 +377,16 @@ describe('discoverActiveTab logic (matches api/multi-control)', () => {
     expect(ctrl.activeMasterTab).toBe('current-tab');
   });
 
-  // Дополнительные тесты на граничные случаи
+  // �������������� ����� �� ��������� ������
   it('skips already mapped tabs in new discovery call', async () => {
-    // Первый вызов — обнаруживаем новую вкладку
+    // ������ ����� � ������������ ����� �������
     mockCdp.getHttpTabs.result = [
       { targetId: 'tab-a', url: 'http://a.com', type: 'page' },
     ];
     await discoverActiveTab();
     expect(mockCdp.createCallsLog).toHaveLength(2);
 
-    // Второй вызов — tab-a уже известна
+    // ������ ����� � tab-a ��� ��������
     mockCdp.getHttpTabs.result = [
       { targetId: 'tab-a', url: 'http://a.com', type: 'page' },
       { targetId: 'tab-b', url: 'http://b.com', type: 'page' },
@@ -402,13 +408,13 @@ describe('discoverActiveTab logic (matches api/multi-control)', () => {
 });
 
 // ============================================================
-// ТЕСТЫ: onEvent (точная копия callback из api/multi-control)
+// �����: onEvent (������ ����� callback �� api/multi-control)
 // ============================================================
 describe('onEvent callback (matches api/multi-control)', () => {
   let ctrl;
   let mockTargetBySid;
 
-  // onEvent callback из api/multi-control.js строки 180-192
+  // onEvent callback �� api/multi-control.js ������ 180-192
   function onEvent(profileId, event, sessionId, targetBySid) {
     if (profileId === ctrl.masterId && ctrl.active) {
       if (event.type === 'tabActivated') {
@@ -490,13 +496,13 @@ describe('onEvent callback (matches api/multi-control)', () => {
 });
 
 // ============================================================
-// ТЕСТЫ: onNavigate (точная копия callback из api/multi-control)
+// �����: onNavigate (������ ����� callback �� api/multi-control)
 // ============================================================
 describe('onNavigate callback (matches api/multi-control)', () => {
   let ctrl;
   let mockCdp;
 
-  // onNavigate callback из api/multi-control.js строки 198-210
+  // onNavigate callback �� api/multi-control.js ������ 198-210
   function onNavigate(profileId, tabId, url) {
     if (profileId === ctrl.masterId && ctrl.active) {
       const profiles = ctrl.getProfiles();
@@ -554,7 +560,7 @@ describe('onNavigate callback (matches api/multi-control)', () => {
 });
 
 // ============================================================
-// ТЕСТЫ: onNewTab (точная копия callback из api/multi-control)
+// �����: onNewTab (������ ����� callback �� api/multi-control)
 // ============================================================
 describe('onNewTab callback (matches api/multi-control)', () => {
   let ctrl;
@@ -562,7 +568,7 @@ describe('onNewTab callback (matches api/multi-control)', () => {
   let tabIndex;
   let browserConnections;
 
-  // onNewTab callback — версия без force-reactivation (перенесена в onTabAttached)
+  // onNewTab callback � ������ ��� force-reactivation (���������� � onTabAttached)
   function onNewTab(profileId, targetInfo) {
     if (!ctrl.active) return;
     if (profileId === ctrl.masterId) {
@@ -637,7 +643,7 @@ describe('onNewTab callback (matches api/multi-control)', () => {
 });
 
 // ============================================================
-// ТЕСТЫ: onTabAttached (focus enforcement только из attachedToTarget)
+// �����: onTabAttached (focus enforcement ������ �� attachedToTarget)
 // ============================================================
 describe('onTabAttached callback (matches api/multi-control)', () => {
   let ctrl;
@@ -686,7 +692,7 @@ describe('onTabAttached callback (matches api/multi-control)', () => {
     onTabAttached('slave-1', { targetId: 'new-slave-tab', url: 'http://example.com' });
     await new Promise(r => setTimeout(r, 0));
 
-    // slaveIdx = 1, tabIndex[1] = 'master-tab-2', activeMasterTab = 'master-tab-1' → enforce
+    // slaveIdx = 1, tabIndex[1] = 'master-tab-2', activeMasterTab = 'master-tab-1' > enforce
     expect(mockCdp.activateCalls.length).toBeGreaterThan(0);
     expect(mockCdp.activateCalls[0]).toEqual({ profileId: 'slave-1', tabId: 'initial-tab' });
   });
@@ -702,7 +708,7 @@ describe('onTabAttached callback (matches api/multi-control)', () => {
     onTabAttached('slave-1', { targetId: 'new-slave-tab', url: 'http://example.com' });
     await new Promise(r => setTimeout(r, 0));
 
-    // slaveIdx = 1, tabIndex[1] = 'master-tab-2' = activeMasterTab → no enforce
+    // slaveIdx = 1, tabIndex[1] = 'master-tab-2' = activeMasterTab > no enforce
     expect(mockCdp.activateCalls).toHaveLength(0);
   });
 
@@ -725,13 +731,13 @@ describe('onTabAttached callback (matches api/multi-control)', () => {
 });
 
 // ============================================================
-// ТЕСТЫ: onTabDestroyed (точная копия callback из api/multi-control)
+// �����: onTabDestroyed (������ ����� callback �� api/multi-control)
 // ============================================================
 describe('onTabDestroyed callback (matches api/multi-control)', () => {
   let ctrl;
   let mockCdp;
 
-  // onTabDestroyed callback из api/multi-control.js
+  // onTabDestroyed callback �� api/multi-control.js
   function onTabDestroyed(profileId, tabId) {
     if (!ctrl.active) return;
     if (profileId === ctrl.masterId) {
@@ -797,10 +803,10 @@ describe('onTabDestroyed callback (matches api/multi-control)', () => {
 });
 
 // ============================================================
-// ТЕСТЫ: focus-windows (POST /focus-windows)
+// �����: focus-windows (POST /focus-windows)
 // ============================================================
 describe('focus-windows route (POST /focus-windows)', () => {
-  it('router содержит POST /focus-windows', () => {
+  it('router �������� POST /focus-windows', () => {
     const mod = require('../../src/api/multi-control.js');
     const route = mod.stack.find(r => r.route?.path === '/focus-windows');
     expect(route).toBeDefined();
@@ -809,7 +815,7 @@ describe('focus-windows route (POST /focus-windows)', () => {
 });
 
 // ============================================================
-// ТЕСТЫ: lifecycle inputCapture на реальном singleton (wire/unwire)
+// �����: lifecycle inputCapture �� �������� singleton (wire/unwire)
 // ============================================================
 describe('inputCapture lifecycle (wireInputToController)', () => {
   let mc;
@@ -830,7 +836,7 @@ describe('inputCapture lifecycle (wireInputToController)', () => {
     inputCapture.removeAllListeners();
   });
 
-  it('повторный вызов wire не добавляет listeners повторно (один wheel → один scrollTo)', () => {
+  it('��������� ����� wire �� ��������� listeners �������� (���� wheel > ���� scrollTo)', () => {
     const spy = vi.spyOn(controller, 'scrollTo').mockResolvedValue(undefined);
     controller.active = true;
 
@@ -842,7 +848,7 @@ describe('inputCapture lifecycle (wireInputToController)', () => {
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
-  it('после unwire listeners сняты и CDP event не вызывает controller', () => {
+  it('����� unwire listeners ����� � CDP event �� �������� controller', () => {
     const spy = vi.spyOn(controller, 'scrollTo').mockResolvedValue(undefined);
     controller.active = true;
 
@@ -854,7 +860,7 @@ describe('inputCapture lifecycle (wireInputToController)', () => {
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it('сценарий start → stop → start создаёт ровно один комплект listeners', () => {
+  it('�������� start > stop > start ������ ����� ���� �������� listeners', () => {
     const spy = vi.spyOn(controller, 'scrollTo').mockResolvedValue(undefined);
     controller.active = true;
 
@@ -867,7 +873,7 @@ describe('inputCapture lifecycle (wireInputToController)', () => {
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
-  it('не регистрирует keyDown/keyUp/charInput на inputCapture (они идут через /os-keyboard)', () => {
+  it('�� ������������ keyDown/keyUp/charInput �� inputCapture (��� ���� ����� /os-keyboard)', () => {
     const keyDownSpy = vi.spyOn(controller, 'onKeyDown').mockResolvedValue(undefined);
     const keyUpSpy = vi.spyOn(controller, 'onKeyUp').mockResolvedValue(undefined);
     const charSpy = vi.spyOn(controller, 'onCharInput').mockResolvedValue(undefined);
@@ -884,7 +890,7 @@ describe('inputCapture lifecycle (wireInputToController)', () => {
     expect(charSpy).not.toHaveBeenCalled();
   });
 
-  it('mouseMove listener регистрируется один раз', () => {
+  it('mouseMove listener �������������� ���� ���', () => {
     const spy = vi.spyOn(controller, 'onMouseMoved').mockResolvedValue(undefined);
     controller.active = true;
 
@@ -898,9 +904,9 @@ describe('inputCapture lifecycle (wireInputToController)', () => {
 });
 
 // ============================================================
-// ТЕСТЫ: production-цепочка CDP event → InputCapture → controller.scrollTo
+// �����: production-������� CDP event > InputCapture > controller.scrollTo
 // ============================================================
-describe('production-цепочка CDP event → InputCapture → controller.scrollTo', () => {
+describe('production-������� CDP event > InputCapture > controller.scrollTo', () => {
   let mc;
   let inputCapture;
   let controller;
@@ -923,7 +929,7 @@ describe('production-цепочка CDP event → InputCapture → controller.sc
     controller.stop();
   });
 
-  it('scroll с scrollX/scrollY доходит до authoritative scroll-вызова (scrollToSession) и не зависит от clientX/clientY', async () => {
+  it('scroll � scrollX/scrollY ������� �� authoritative scroll-������ (scrollToSession) � �� ������� �� clientX/clientY', async () => {
     controller.cdp = cdpManager;
     const spy = vi.spyOn(cdpManager, 'scrollToSession').mockResolvedValue({ applied: true });
     const wheelSpy = vi.spyOn(cdpManager, 'dispatchMouseEvent').mockReturnValue(undefined);
@@ -937,7 +943,7 @@ describe('production-цепочка CDP event → InputCapture → controller.sc
       mc.wireInputToController();
       inputCapture.start();
 
-      // clientX/clientY отсутствуют — document scroll всё равно применяется.
+      // clientX/clientY ����������� � document scroll �� ����� �����������.
       inputCapture.injectFromCdp({
         type: 'scroll',
         x: 300, y: 400,
@@ -948,7 +954,7 @@ describe('production-цепочка CDP event → InputCapture → controller.sc
       await new Promise(r => setTimeout(r, 60));
 
       expect(spy).toHaveBeenCalledWith('slave-1', 's1', 50, 140);
-      // Регрессия: document scroll НЕ dispatch-ит mouseWheel.
+      // ���������: document scroll �� dispatch-�� mouseWheel.
       const wheelCalls = wheelSpy.mock.calls.filter(c => c[1] === 'mouseWheel');
       expect(wheelCalls).toHaveLength(0);
     } finally {
@@ -957,7 +963,7 @@ describe('production-цепочка CDP event → InputCapture → controller.sc
     }
   });
 
-  it('scroll без scrollX/scrollY после адаптера не вызывает authoritative scroll (нет прокрутки к 0,0)', async () => {
+  it('scroll ��� scrollX/scrollY ����� �������� �� �������� authoritative scroll (��� ��������� � 0,0)', async () => {
     controller.cdp = cdpManager;
     const spy = vi.spyOn(cdpManager, 'scrollToSession').mockResolvedValue({ applied: true });
     const wheelSpy = vi.spyOn(cdpManager, 'dispatchMouseEvent').mockReturnValue(undefined);
@@ -981,7 +987,7 @@ describe('production-цепочка CDP event → InputCapture → controller.sc
     }
   });
 
-  it('wheel без последующего scroll НЕ вызывает controller.scrollTo (wheel — только диагностика)', async () => {
+  it('wheel ��� ������������ scroll �� �������� controller.scrollTo (wheel � ������ �����������)', async () => {
     controller.cdp = cdpManager;
     const scrollToSpy = vi.spyOn(controller, 'scrollTo');
     try {
@@ -991,8 +997,8 @@ describe('production-цепочка CDP event → InputCapture → controller.sc
       mc.wireInputToController();
       inputCapture.start();
 
-      // Wheel-событие происходит ДО browser default action — оно не является
-      // authoritative scroll и не должно запускать scroll runner.
+      // Wheel-������� ���������� �� browser default action � ��� �� ��������
+      // authoritative scroll � �� ������ ��������� scroll runner.
       inputCapture.injectFromCdp({ type: 'wheel', deltaX: 0, deltaY: 100, scrollX: 0, scrollY: 0 });
       inputCapture.injectFromCdp({ type: 'wheel', deltaX: 0, deltaY: 60 });
 
@@ -1004,7 +1010,7 @@ describe('production-цепочка CDP event → InputCapture → controller.sc
     }
   });
 
-  it('фактический scroll после wheel вызывает controller.scrollTo один раз с новым scrollY', async () => {
+  it('����������� scroll ����� wheel �������� controller.scrollTo ���� ��� � ����� scrollY', async () => {
     controller.cdp = cdpManager;
     const scrollToSpy = vi.spyOn(controller, 'scrollTo').mockResolvedValue(undefined);
     try {
@@ -1014,14 +1020,14 @@ describe('production-цепочка CDP event → InputCapture → controller.sc
       mc.wireInputToController();
       inputCapture.start();
 
-      // Сначала wheel (диагностика) — не запускает scroll runner.
+      // ������� wheel (�����������) � �� ��������� scroll runner.
       inputCapture.injectFromCdp({ type: 'wheel', deltaX: 0, deltaY: 60 });
-      // Затем фактический window.scroll event с абсолютным scrollY.
+      // ����� ����������� window.scroll event � ���������� scrollY.
       inputCapture.injectFromCdp({ type: 'scroll', scrollX: 0, scrollY: 100 });
 
       await new Promise(r => setTimeout(r, 40));
 
-      // Только scroll-событие вызывает controller.scrollTo — ровно один раз.
+      // ������ scroll-������� �������� controller.scrollTo � ����� ���� ���.
       expect(scrollToSpy).toHaveBeenCalledTimes(1);
       expect(scrollToSpy).toHaveBeenCalledWith(expect.objectContaining({ scrollX: 0, scrollY: 100 }));
     } finally {
@@ -1031,9 +1037,9 @@ describe('production-цепочка CDP event → InputCapture → controller.sc
 });
 
 // ============================================================
-// ТЕСТЫ: маршрутизация /os-keyboard (keyDown/keyUp/charInput)
+// �����: ������������� /os-keyboard (keyDown/keyUp/charInput)
 // ============================================================
-describe('POST /os-keyboard маршрутизация', () => {
+describe('POST /os-keyboard �������������', () => {
   let app;
   let controller;
   let tmpDir;
@@ -1087,7 +1093,7 @@ describe('POST /os-keyboard маршрутизация', () => {
     }
   });
 
-  it('маршрутизирует charInput из master в controller.onCharInput({ text })', async () => {
+  it('�������������� charInput �� master � controller.onCharInput({ text })', async () => {
     const spy = vi.spyOn(controller, 'onCharInput').mockResolvedValue(undefined);
     await supertest(app)
       .post('/api/multi-control/os-keyboard')
@@ -1096,7 +1102,7 @@ describe('POST /os-keyboard маршрутизация', () => {
     expect(spy).toHaveBeenCalledWith({ text: 'hello' });
   });
 
-  it('маршрутизирует keyDown из master в controller.onKeyDown', async () => {
+  it('�������������� keyDown �� master � controller.onKeyDown', async () => {
     const spy = vi.spyOn(controller, 'onKeyDown').mockResolvedValue(undefined);
     await supertest(app)
       .post('/api/multi-control/os-keyboard')
@@ -1105,7 +1111,7 @@ describe('POST /os-keyboard маршрутизация', () => {
     expect(spy).toHaveBeenCalled();
   });
 
-  it('маршрутизирует keyUp из master в controller.onKeyUp', async () => {
+  it('�������������� keyUp �� master � controller.onKeyUp', async () => {
     const spy = vi.spyOn(controller, 'onKeyUp').mockResolvedValue(undefined);
     await supertest(app)
       .post('/api/multi-control/os-keyboard')
@@ -1114,7 +1120,7 @@ describe('POST /os-keyboard маршрутизация', () => {
     expect(spy).toHaveBeenCalled();
   });
 
-  it('игнорирует keyDown с PID slave (локальный ввод не рассылается)', async () => {
+  it('���������� keyDown � PID slave (��������� ���� �� �����������)', async () => {
     const spy = vi.spyOn(controller, 'onKeyDown').mockResolvedValue(undefined);
     await supertest(app)
       .post('/api/multi-control/os-keyboard')
@@ -1123,7 +1129,7 @@ describe('POST /os-keyboard маршрутизация', () => {
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it('игнорирует keyUp с PID slave', async () => {
+  it('���������� keyUp � PID slave', async () => {
     const spy = vi.spyOn(controller, 'onKeyUp').mockResolvedValue(undefined);
     await supertest(app)
       .post('/api/multi-control/os-keyboard')
@@ -1132,7 +1138,7 @@ describe('POST /os-keyboard маршрутизация', () => {
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it('игнорирует charInput с PID slave', async () => {
+  it('���������� charInput � PID slave', async () => {
     const spy = vi.spyOn(controller, 'onCharInput').mockResolvedValue(undefined);
     await supertest(app)
       .post('/api/multi-control/os-keyboard')
@@ -1141,7 +1147,7 @@ describe('POST /os-keyboard маршрутизация', () => {
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it('единообразно игнорирует keyDown/keyUp/charInput без sourcePid', async () => {
+  it('������������ ���������� keyDown/keyUp/charInput ��� sourcePid', async () => {
     const keyDownSpy = vi.spyOn(controller, 'onKeyDown').mockResolvedValue(undefined);
     const keyUpSpy = vi.spyOn(controller, 'onKeyUp').mockResolvedValue(undefined);
     const charSpy = vi.spyOn(controller, 'onCharInput').mockResolvedValue(undefined);
@@ -1153,7 +1159,7 @@ describe('POST /os-keyboard маршрутизация', () => {
     expect(charSpy).not.toHaveBeenCalled();
   });
 
-  it('игнорирует события с неизвестным PID', async () => {
+  it('���������� ������� � ����������� PID', async () => {
     const spy = vi.spyOn(controller, 'onKeyDown').mockResolvedValue(undefined);
     await supertest(app)
       .post('/api/multi-control/os-keyboard')
@@ -1163,7 +1169,7 @@ describe('POST /os-keyboard маршрутизация', () => {
   });
 });
 
-describe('POST /os-keyboard при отсутствующем PID master', () => {
+describe('POST /os-keyboard ��� ������������� PID master', () => {
   let app;
   let controller;
   let tmpDir;
@@ -1209,7 +1215,7 @@ describe('POST /os-keyboard при отсутствующем PID master', () =>
     }
   });
 
-  it('не считает событие вводом master, если у профиля нет PID', async () => {
+  it('�� ������� ������� ������ master, ���� � ������� ��� PID', async () => {
     const keyDownSpy = vi.spyOn(controller, 'onKeyDown').mockResolvedValue(undefined);
     const keyUpSpy = vi.spyOn(controller, 'onKeyUp').mockResolvedValue(undefined);
     const charSpy = vi.spyOn(controller, 'onCharInput').mockResolvedValue(undefined);
@@ -1225,7 +1231,7 @@ describe('onTabActivated callback (matches api/multi-control)', () => {
   let ctrl;
   let mockCdp;
 
-  // onTabActivated callback из api/multi-control.js строки 255-265
+  // onTabActivated callback �� api/multi-control.js ������ 255-265
   function onTabActivated(profileId, tabId) {
     if (profileId === ctrl.masterId && ctrl.active) {
       const profiles = ctrl.getProfiles();
@@ -1283,7 +1289,7 @@ describe('onTabActivated callback (matches api/multi-control)', () => {
 });
 
 // ============================================================
-// ТЕСТЫ: Zerion popup — helper и _findNativeSlaveTab / syncNewMasterTab
+// �����: Zerion popup � helper � _findNativeSlaveTab / syncNewMasterTab
 // ============================================================
 describe('Zerion popup helpers (getChromeExtensionInfo, classify)', () => {
   let mc;
@@ -1378,8 +1384,12 @@ describe('Zerion popup sync scenarios', () => {
     controller.stop();
     mc.pendingPopupReconciliations.clear();
     mc.createdPopupFallbackTargets.clear();
-    mc.pendingSync.clear();
+    mc.masterTabStates.clear();
+    mc.pendingTabSyncs.clear();
+    mc.createdSyncTargets.clear();
+    mc.pairAppliedRevision.clear();
     mc.attachedMasterTabs.clear();
+    mc.pendingMasterTabClosures.clear();
     controller.setMaster(masterId);
     controller.addSlave(slaveId1);
     controller.addSlave(slaveId2);
@@ -1399,6 +1409,7 @@ describe('Zerion popup sync scenarios', () => {
     controller.stop();
     mc.pendingPopupReconciliations.clear();
     mc.createdPopupFallbackTargets.clear();
+    mc.pendingMasterTabClosures.clear();
     const { closeDatabase } = require('../../src/db/index.js');
     closeDatabase();
     process.env.APPDATA = originalAppData;
@@ -1406,7 +1417,7 @@ describe('Zerion popup sync scenarios', () => {
     vi.restoreAllMocks();
   });
 
-  it('1. Master Zerion-popup, slave delayed >300ms: createTab не вызывается, native находится', async () => {
+  it('1. Master Zerion-popup, slave delayed >300ms: createTab �� ����������, native ���������', async () => {
     const masterUrl = `chrome-extension://${fakeRuntimeMaster}/popup.html`;
     const slaveUrl1 = `chrome-extension://${fakeRuntimeSlave1}/popup.html`;
     const slaveUrl2 = `chrome-extension://${fakeRuntimeSlave2}/popup.html`;
@@ -1425,13 +1436,13 @@ describe('Zerion popup sync scenarios', () => {
       }
       return [];
     });
-    await mc.syncNewMasterTab('master-target-1', masterUrl);
+    await syncMasterState(mc, 'master-target-1', masterUrl);
     expect(cdpManager.createTab).not.toHaveBeenCalled();
     expect(controller.getSlaveTabForMaster('master-target-1', slaveId1)).toBe('slave1-native');
     expect(controller.getSlaveTabForMaster('master-target-1', slaveId2)).toBe('slave2-native');
   });
 
-  it('3. Случайный http tab не принимается за Zerion-popup', async () => {
+  it('3. ��������� http tab �� ����������� �� Zerion-popup', async () => {
     const masterUrl = `chrome-extension://${fakeRuntimeMaster}/popup.html`;
     const randomHttp = { targetId: 'random-http', url: 'https://example.com', type: 'page' };
     const correct1 = { targetId: 'correct1', url: `chrome-extension://${fakeRuntimeSlave1}/popup.html`, type: 'page' };
@@ -1447,43 +1458,43 @@ describe('Zerion popup sync scenarios', () => {
     // Use single slave for deterministic
     controller.slaves.clear();
     controller.slaves.set(slaveId1, { position: null });
-    await mc.syncNewMasterTab('master-target-2', masterUrl);
+    await syncMasterState(mc, 'master-target-2', masterUrl);
     // Should not map random-http, should map correct1 after second poll
     expect(controller.getSlaveTabForMaster('master-target-2', slaveId1)).toBe('correct1');
     expect(cdpManager.createTab).not.toHaveBeenCalled();
   });
 
-  it('4. Zerion-popup timeout: искусственная вкладка не создаётся', async () => {
+  it('4. Zerion-popup timeout: ������������� ������� �� ��������', async () => {
     const masterUrl = `chrome-extension://${fakeRuntimeMaster}/popup.html`;
     cdpManager.getHttpTabs.mockResolvedValue([]);
-    await mc.syncNewMasterTab('master-target-3', masterUrl);
+    await syncMasterState(mc, 'master-target-3', masterUrl);
     expect(cdpManager.createTab).not.toHaveBeenCalled();
     expect(mc.pendingPopupReconciliations.size).toBeGreaterThan(0);
   });
 
-  it('5. Нераспознанный chrome-extension URL после ошибки resolveRuntimeId не приводит к createTab', async () => {
+  it('5. �������������� chrome-extension URL ����� ������ resolveRuntimeId �� �������� � createTab', async () => {
     const extensionsMod = require('../../src/api/extensions.js');
     extensionsMod.resolveRuntimeId.mockRejectedValue(new Error('fs error'));
     const unknownUrl = 'chrome-extension://dddddddddddddddddddddddddddddddd/popup.html';
     cdpManager.getHttpTabs.mockResolvedValue([]);
-    await mc.syncNewMasterTab('master-target-4', unknownUrl);
+    await syncMasterState(mc, 'master-target-4', unknownUrl);
     expect(cdpManager.createTab).not.toHaveBeenCalled();
   });
 
-  it('6. Обычный _blank без native: createTab вызывается и маппится', async () => {
+  it('6. ������� _blank ��� native: createTab ���������� � ��������', async () => {
     const httpUrl = 'https://example.com/new';
     cdpManager.getHttpTabs.mockResolvedValue([]);
     cdpManager.createTab.mockResolvedValueOnce('slave1-created').mockResolvedValueOnce('slave2-created');
-    await mc.syncNewMasterTab('master-target-5', httpUrl);
+    await syncMasterState(mc, 'master-target-5', httpUrl);
     expect(cdpManager.createTab).toHaveBeenCalledTimes(2);
     expect(controller.getSlaveTabForMaster('master-target-5', slaveId1)).toBe('slave1-created');
   });
 
-  it('7. Поздний native popup обнаруживается reconciliation-поллером после timeout', async () => {
+  it('7. ������� native popup �������������� reconciliation-�������� ����� timeout', async () => {
     const masterUrl = `chrome-extension://${fakeRuntimeMaster}/popup.html?x=1#hash`;
     const slaveUrl1 = `chrome-extension://${fakeRuntimeSlave1}/popup.html?y=2`;
     cdpManager.getHttpTabs.mockResolvedValue([]);
-    await mc.syncNewMasterTab('master-target-7', masterUrl);
+    await syncMasterState(mc, 'master-target-7', masterUrl);
     expect(mc.pendingPopupReconciliations.size).toBe(2);
     // now late popup appears
     cdpManager.getHttpTabs.mockImplementation(async (pid) => {
@@ -1494,7 +1505,7 @@ describe('Zerion popup sync scenarios', () => {
     expect(controller.getSlaveTabForMaster('master-target-7', slaveId1)).toBe('late-native-1');
   });
 
-  it('8. Поздний native после ошибочного fallback: ошибочный закрывается, mapping на native', async () => {
+  it('8. ������� native ����� ���������� fallback: ��������� �����������, mapping �� native', async () => {
     const masterUrl = `chrome-extension://${fakeRuntimeMaster}/popup.html`;
     const slaveUrl = `chrome-extension://${fakeRuntimeSlave1}/popup.html`;
     // simulate existing erroneous fallback mapping
@@ -1523,7 +1534,7 @@ describe('Zerion popup sync scenarios', () => {
     expect(controller.getSlaveTabForMaster('master-target-8', slaveId1)).toBe('native-late');
   });
 
-  it('9. Повторная обработка того же native не создаёт дубликат', async () => {
+  it('9. ��������� ��������� ���� �� native �� ������ ��������', async () => {
     const masterUrl = `chrome-extension://${fakeRuntimeMaster}/popup.html`;
     const slaveUrl = `chrome-extension://${fakeRuntimeSlave1}/popup.html`;
     controller.mapTab('master-target-9', slaveId1, 'native-1');
@@ -1545,7 +1556,7 @@ describe('Zerion popup sync scenarios', () => {
     // pending should remain or be removed? Since candidate already mapped, tryReconcile returns false and pending stays
   });
 
-  it('10. Extension target с другим ID или pathname не маппится', async () => {
+  it('10. Extension target � ������ ID ��� pathname �� ��������', async () => {
     const masterUrl = `chrome-extension://${fakeRuntimeMaster}/popup.html`;
     const wrongIdUrl = `chrome-extension://eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/popup.html`;
     const wrongPathUrl = `chrome-extension://${fakeRuntimeSlave1}/other.html`;
@@ -1553,12 +1564,12 @@ describe('Zerion popup sync scenarios', () => {
       if (pid === slaveId1) return [{ targetId: 'wrong-id', url: wrongIdUrl, type: 'page' }, { targetId: 'wrong-path', url: wrongPathUrl, type: 'page' }];
       return [];
     });
-    await mc.syncNewMasterTab('master-target-10', masterUrl);
+    await syncMasterState(mc, 'master-target-10', masterUrl);
     // no mapping for wrong targets
     expect(controller.getSlaveTabForMaster('master-target-10', slaveId1)).toBeNull();
   });
 
-  it('11. Remap in-place не меняет порядок tabIndex', async () => {
+  it('11. Remap in-place �� ������ ������� tabIndex', async () => {
     const masterUrl = `chrome-extension://${fakeRuntimeMaster}/popup.html`;
     // setup tabIndex with two masters
     controller.tabMapping.clear();
@@ -1585,7 +1596,7 @@ describe('Zerion popup sync scenarios', () => {
     expect(controller.tabIndex.indexOf('master-target-11')).toBe(before.length);
   });
 
-  it('2. discoverActiveTab с Zerion не блокирует Enter (быстро завершается)', async () => {
+  it('2. discoverActiveTab � Zerion �� ��������� Enter (������ �����������)', async () => {
     const masterUrl = `chrome-extension://${fakeRuntimeMaster}/popup.html`;
     const slaveUrl = `chrome-extension://${fakeRuntimeSlave1}/popup.html`;
     // master has new tab
@@ -1603,7 +1614,7 @@ describe('Zerion popup sync scenarios', () => {
     expect(dur).toBeLessThan(1000);
   });
 
-  it('parallel: ожидание slave-popup параллельно, один медленный не блокирует другой', async () => {
+  it('parallel: �������� slave-popup �����������, ���� ��������� �� ��������� ������', async () => {
     const masterUrl = `chrome-extension://${fakeRuntimeMaster}/popup.html`;
     const slaveUrl1 = `chrome-extension://${fakeRuntimeSlave1}/popup.html`;
     const slaveUrl2 = `chrome-extension://${fakeRuntimeSlave2}/popup.html`;
@@ -1622,7 +1633,7 @@ describe('Zerion popup sync scenarios', () => {
       return [];
     });
     const start = Date.now();
-    await mc.syncNewMasterTab('master-par', masterUrl);
+    await syncMasterState(mc, 'master-par', masterUrl);
     const dur = Date.now() - start;
     // parallel => duration approx max delay, not sum. Slowest ~ 4*200=800ms, sum would be ~1200ms. Check less than 1500
     expect(dur).toBeLessThan(1500);
@@ -1630,7 +1641,7 @@ describe('Zerion popup sync scenarios', () => {
     expect(controller.getSlaveTabForMaster('master-par', slaveId2)).toBe('native2');
   });
 
-  it('9b. pending удаляется при обнаружении корректного mapping (идемпотентность)', async () => {
+  it('9b. pending ��������� ��� ����������� ����������� mapping (���������������)', async () => {
     const masterUrl = `chrome-extension://${fakeRuntimeMaster}/popup.html`;
     const slaveUrl = `chrome-extension://${fakeRuntimeSlave1}/popup.html`;
     // already correctly mapped
@@ -1651,7 +1662,7 @@ describe('Zerion popup sync scenarios', () => {
   });
 });
 
-describe('os-keyboard Enter не блокируется длительным popup-wait (полная цепочка)', () => {
+describe('os-keyboard Enter �� ����������� ���������� popup-wait (������ �������)', () => {
   let app;
   let controllerCb;
   let tmpDir2;
@@ -1659,7 +1670,7 @@ describe('os-keyboard Enter не блокируется длительным pop
   let mId;
   let sId;
   let fakeRuntime = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
-  it('POST /os-keyboard Enter возвращается быстро даже при pending Zerion popup', async () => {
+  it('POST /os-keyboard Enter ������������ ������ ���� ��� pending Zerion popup', async () => {
     origAppData = process.env.APPDATA;
     tmpDir2 = path.join(os.tmpdir(), 'mc-keyboard-enter-' + Date.now());
     process.env.APPDATA = tmpDir2;
@@ -1712,5 +1723,465 @@ describe('os-keyboard Enter не блокируется длительным pop
     closeDatabase();
     process.env.APPDATA = origAppData;
     if (tmpDir2) try { fs.rmSync(tmpDir2, { recursive: true, force: true }); } catch {}
+  });
+});
+
+// ============================================================
+// ТЕСТЫ: lifecycle вкладок — Ctrl+W, onboarding, activation, reconciliation
+// (реальные экспортированные helpers/routes из src/api/multi-control.js)
+// ============================================================
+describe('multi-control lifecycle: Ctrl+W, onboarding, activation, reconciliation', () => {
+  let controller;
+  let cdpManager;
+  let mc;
+  let tmpDir;
+  let originalAppData;
+  let masterId;
+  let slaveId1;
+  let slaveId2;
+  const extFolder = 'test-ext-folder';
+  const fakeRuntimeMaster = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const fakeRuntimeSlave1 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const fakeRuntimeSlave2 = 'cccccccccccccccccccccccccccccccc';
+  const ONBOARDING_URL = `chrome-extension://${fakeRuntimeMaster}/popup.8e8f209b.html?windowType=tab&appMode=onboarding#/onboarding/welcome`;
+
+  function createProfileWithExt(name) {
+    const { initDatabase } = require('../../src/db/index.js');
+    const db = require('../../src/db').getDatabase();
+    const pq = createProfileQueries(db);
+    const profile = pq.create({
+      name,
+      platform: 'windows',
+      fingerprint_seed: 'seed-' + name,
+      user_agent: 'Mozilla/5.0',
+      screen_resolution: '1920x1080',
+      hardware_cores: 4,
+      hardware_memory: 8,
+      extensions: [extFolder],
+    });
+    return profile;
+  }
+
+  function setupBrowserConnections() {
+    cdpManager.browserConnections.set(masterId, { targetSessions: new Map(), cdpPort: 9222, ws: { send: vi.fn() } });
+    cdpManager.browserConnections.set(slaveId1, { targetSessions: new Map(), cdpPort: 9223, ws: { send: vi.fn() } });
+    cdpManager.browserConnections.set(slaveId2, { targetSessions: new Map(), cdpPort: 9224, ws: { send: vi.fn() } });
+  }
+
+  function mockCdp() {
+    vi.spyOn(cdpManager, 'getHttpTabs').mockResolvedValue([]);
+    vi.spyOn(cdpManager, 'attachToExistingTarget').mockImplementation(async (pid, targetId) => {
+      const bc = cdpManager.browserConnections.get(pid);
+      const session = { ws: bc?.ws || {}, sessionId: 'sess:' + pid + ':' + targetId, targetId, profileId: pid };
+      if (bc) bc.targetSessions.set(targetId, session);
+      return session;
+    });
+    vi.spyOn(cdpManager, 'createTab').mockImplementation(async (pid, url) => {
+      mc.createCalls = mc.createCalls || [];
+      const id = 'tab:' + pid + ':' + mc.createCalls.length;
+      mc.createCalls.push({ pid, url, id });
+      return id;
+    });
+    vi.spyOn(cdpManager, 'closeTarget').mockImplementation(() => {});
+    vi.spyOn(cdpManager, 'navigateTo').mockImplementation(() => {});
+    vi.spyOn(cdpManager, 'navigateToSession').mockImplementation(() => {});
+    vi.spyOn(cdpManager, 'activateAndFocusTarget').mockResolvedValue(undefined);
+    vi.spyOn(controller, '_enforceSlaveFocusOnActiveTab').mockResolvedValue(undefined);
+  }
+
+  beforeEach(() => {
+    vi.resetModules();
+    originalAppData = process.env.APPDATA;
+    tmpDir = path.join(os.tmpdir(), 'mc-lifecycle-test-' + Date.now() + '-' + Math.random().toString(36).slice(2));
+    process.env.APPDATA = tmpDir;
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const { initDatabase } = require('../../src/db/index.js');
+    initDatabase();
+    const m = createProfileWithExt('master');
+    const s1 = createProfileWithExt('slave1');
+    const s2 = createProfileWithExt('slave2');
+    masterId = m.id;
+    slaveId1 = s1.id;
+    slaveId2 = s2.id;
+
+    const extensionsMod = require('../../src/api/extensions.js');
+    vi.spyOn(extensionsMod, 'resolveRuntimeId').mockImplementation(async (extPath, profileDir) => {
+      if (profileDir && profileDir.includes(masterId)) return fakeRuntimeMaster;
+      if (profileDir && profileDir.includes(slaveId1)) return fakeRuntimeSlave1;
+      if (profileDir && profileDir.includes(slaveId2)) return fakeRuntimeSlave2;
+      return fakeRuntimeMaster;
+    });
+    vi.spyOn(extensionsMod, 'getExtensionsDir').mockReturnValue(path.join(tmpDir, 'extensions'));
+
+    controller = require('../../src/multi-control').controller;
+    cdpManager = require('../../src/multi-control/cdp-manager.js').cdpManager;
+    mc = require('../../src/api/multi-control.js');
+    controller.stop();
+    mc.pendingPopupReconciliations.clear();
+    mc.createdPopupFallbackTargets.clear();
+    mc.masterTabStates.clear();
+    mc.pendingTabSyncs.clear();
+    mc.createdSyncTargets.clear();
+    mc.pairAppliedRevision.clear();
+    mc.attachedMasterTabs.clear();
+    mc.pendingMasterTabClosures.clear();
+    mc.createCalls = [];
+    controller.setMaster(masterId);
+    controller.addSlave(slaveId1);
+    controller.addSlave(slaveId2);
+    setupBrowserConnections();
+    mockCdp();
+  });
+
+  afterEach(() => {
+    for (const [, entry] of mc.pendingMasterTabClosures) {
+      if (entry.fallbackTimer) clearTimeout(entry.fallbackTimer);
+    }
+    controller.stop();
+    mc.pendingPopupReconciliations.clear();
+    mc.createdPopupFallbackTargets.clear();
+    mc.pendingMasterTabClosures.clear();
+    const { closeDatabase } = require('../../src/db/index.js');
+    closeDatabase();
+    process.env.APPDATA = originalAppData;
+    if (tmpDir) try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  describe('семантическая классификация extension targets', () => {
+    it('onboarding URL с windowType=tab классифицируется как zerion-tab, а не popup', async () => {
+      expect(await mc.classifyMasterUrl(ONBOARDING_URL)).toBe('zerion-tab');
+      expect(mc.pendingPopupReconciliations.size).toBe(0);
+    });
+
+    it('windowType=tab всегда переопределяет имя popup.*.html', async () => {
+      const url = `chrome-extension://${fakeRuntimeMaster}/popup.8e8f209b.html?windowType=tab#/x`;
+      expect(await mc.classifyMasterUrl(url)).toBe('zerion-tab');
+    });
+
+    it('popup.html без windowType классифицируется как zerion-popup', async () => {
+      expect(await mc.classifyMasterUrl(`chrome-extension://${fakeRuntimeMaster}/popup.html`)).toBe('zerion-popup');
+      expect(await mc.classifyMasterUrl(`chrome-extension://${fakeRuntimeMaster}/popup.8e8f209b.html`)).toBe('zerion-popup');
+    });
+
+    it('windowType=popup/dialog классифицируются как zerion-popup', async () => {
+      expect(await mc.classifyMasterUrl(`chrome-extension://${fakeRuntimeMaster}/index.html?windowType=popup`)).toBe('zerion-popup');
+      expect(await mc.classifyMasterUrl(`chrome-extension://${fakeRuntimeMaster}/index.html?windowType=dialog`)).toBe('zerion-popup');
+    });
+
+    it('не-Zerion chrome-extension классифицируется как other-extension', async () => {
+      expect(await mc.classifyMasterUrl('chrome-extension://dddddddddddddddddddddddddddddddd/popup.html')).toBe('other-extension');
+    });
+
+    it('about:blank и chrome://newtab классифицируются как new-tab', async () => {
+      expect(await mc.classifyMasterUrl('about:blank')).toBe('new-tab');
+      expect(await mc.classifyMasterUrl('chrome://newtab/')).toBe('new-tab');
+    });
+  });
+
+  describe('Ctrl+W: двухфазное идемпотентное закрытие', () => {
+    it('средняя вкладка: fallback выбирает сохранённый nextTabId после 500ms без activation', async () => {
+      controller.mapTab('tab-1', slaveId1, 's1-t1');
+      controller.mapTab('tab-2', slaveId1, 's1-t2');
+      controller.mapTab('tab-3', slaveId1, 's1-t3');
+      controller.setActiveMasterTab('tab-2');
+      vi.useFakeTimers();
+
+      await mc.prepareMasterTabClosure('tab-2');
+      mc.handleSlaveTabDestroyed(slaveId1, 's1-t2');
+      expect(controller.getSlaveTabForMaster('tab-2', slaveId1)).toBeNull();
+      expect(controller.tabIndex).toEqual(['tab-1', 'tab-2', 'tab-3']);
+
+      mc.handleMasterTabDestroyed('tab-2');
+      expect(controller.tabIndex).toEqual(['tab-1', 'tab-3']);
+      expect(controller.activeMasterTab).toBe('tab-2');
+
+      vi.advanceTimersByTime(500);
+      expect(controller.activeMasterTab).toBe('tab-3');
+    });
+
+    it('закрытие последней вкладки: fallback выбирает сохранённый prevTabId', async () => {
+      controller.mapTab('tab-1', slaveId1, 's1-t1');
+      controller.mapTab('tab-2', slaveId1, 's1-t2');
+      controller.setActiveMasterTab('tab-2');
+      vi.useFakeTimers();
+
+      await mc.prepareMasterTabClosure('tab-2');
+      mc.handleSlaveTabDestroyed(slaveId1, 's1-t2');
+      mc.handleMasterTabDestroyed('tab-2');
+      vi.advanceTimersByTime(500);
+      expect(controller.activeMasterTab).toBe('tab-1');
+    });
+
+    it('закрытие первой вкладки: fallback выбирает nextTabId', async () => {
+      controller.mapTab('tab-1', slaveId1, 's1-t1');
+      controller.mapTab('tab-2', slaveId1, 's1-t2');
+      controller.setActiveMasterTab('tab-1');
+      vi.useFakeTimers();
+
+      await mc.prepareMasterTabClosure('tab-1');
+      mc.handleMasterTabDestroyed('tab-1');
+      vi.advanceTimersByTime(500);
+      expect(controller.activeMasterTab).toBe('tab-2');
+    });
+
+    it('master destroyed раньше slave destroyed безопасен', async () => {
+      controller.mapTab('tab-1', slaveId1, 's1-t1');
+      controller.mapTab('tab-2', slaveId1, 's1-t2');
+      controller.setActiveMasterTab('tab-2');
+      vi.useFakeTimers();
+
+      await mc.prepareMasterTabClosure('tab-2');
+      mc.handleMasterTabDestroyed('tab-2');
+      mc.handleSlaveTabDestroyed(slaveId1, 's1-t2');
+      expect(controller.tabMapping.has('tab-2')).toBe(false);
+      vi.advanceTimersByTime(500);
+      expect(controller.activeMasterTab).toBe('tab-1');
+    });
+
+    it('несколько slave присылают события в разном порядке — mappings остальных сохраняются', async () => {
+      controller.mapTab('tab-1', slaveId1, 's1-t1');
+      controller.mapTab('tab-1', slaveId2, 's2-t1');
+      controller.mapTab('tab-2', slaveId1, 's1-t2');
+      controller.mapTab('tab-2', slaveId2, 's2-t2');
+      controller.setActiveMasterTab('tab-2');
+      vi.useFakeTimers();
+
+      await mc.prepareMasterTabClosure('tab-2');
+      mc.handleSlaveTabDestroyed(slaveId2, 's2-t2');
+      mc.handleSlaveTabDestroyed(slaveId1, 's1-t2');
+      mc.handleMasterTabDestroyed('tab-2');
+
+      expect(controller.getSlaveTabForMaster('tab-1', slaveId1)).toBe('s1-t1');
+      expect(controller.getSlaveTabForMaster('tab-1', slaveId2)).toBe('s2-t1');
+      expect(controller.tabIndex).toEqual(['tab-1']);
+      vi.advanceTimersByTime(500);
+      expect(controller.activeMasterTab).toBe('tab-1');
+    });
+
+    it('повторные callbacks не повреждают mapping (идемпотентность)', async () => {
+      controller.mapTab('tab-1', slaveId1, 's1-t1');
+      controller.mapTab('tab-1', slaveId2, 's2-t1');
+      vi.useFakeTimers();
+
+      await mc.prepareMasterTabClosure('tab-1');
+      mc.handleSlaveTabDestroyed(slaveId1, 's1-t1');
+      mc.handleSlaveTabDestroyed(slaveId1, 's1-t1');
+      mc.handleMasterTabDestroyed('tab-1');
+      mc.handleMasterTabDestroyed('tab-1');
+      vi.advanceTimersByTime(500);
+      expect(controller.tabIndex).toEqual([]);
+      expect(controller.activeMasterTab).toBeNull();
+    });
+
+    it('master tab без mapping не закрывает default/info target', async () => {
+      const bc = cdpManager.browserConnections.get(slaveId1);
+      bc.targetSessions.set('info-target', { sessionId: 'info-sess', targetId: 'info-target', profileId: slaveId1 });
+      controller.mapTab('tab-1', slaveId2, 's2-t1');
+
+      await mc.prepareMasterTabClosure('tab-1');
+      const closeCalls = cdpManager.closeTarget.mock.calls.filter(c => c[0] === slaveId1);
+      expect(closeCalls).toHaveLength(0);
+      expect(cdpManager.closeTarget).toHaveBeenCalledWith(slaveId2, 's2-t1');
+    });
+
+    it('ручное закрытие одного slave-target не меняет activeMasterTab и registry', async () => {
+      controller.mapTab('tab-1', slaveId1, 's1-t1');
+      controller.mapTab('tab-1', slaveId2, 's2-t1');
+      controller.setActiveMasterTab('tab-1');
+
+      mc.handleSlaveTabDestroyed(slaveId1, 's1-t1');
+      expect(controller.activeMasterTab).toBe('tab-1');
+      expect(controller.tabIndex).toEqual(['tab-1']);
+      expect(controller.getSlaveTabForMaster('tab-1', slaveId2)).toBe('s2-t1');
+    });
+
+    it('новый tab после серии закрытий получает mapping без позиционного алгоритма', async () => {
+      controller.mapTab('tab-1', slaveId1, 's1-t1');
+      controller.mapTab('tab-1', slaveId2, 's2-t1');
+      controller.setActiveMasterTab('tab-1');
+      vi.useFakeTimers();
+      await mc.prepareMasterTabClosure('tab-1');
+      mc.handleMasterTabDestroyed('tab-1');
+      vi.advanceTimersByTime(500);
+      vi.useRealTimers();
+
+      await syncMasterState(mc, 'new-tab', 'http://example.com');
+      expect(controller.getSlaveTabForMaster('new-tab', slaveId1)).toBeTruthy();
+      expect(controller.getSlaveTabForMaster('new-tab', slaveId2)).toBeTruthy();
+      expect(controller.tabIndex).toEqual(['new-tab']);
+    });
+  });
+
+  describe('onboarding: Zerion tab с заменой runtime ID', () => {
+    it('создаёт ровно один target на slave с переведённым URL и без popup reconciliation', async () => {
+      const s1Url = mc.translateExtensionUrl(ONBOARDING_URL, fakeRuntimeSlave1);
+      const s2Url = mc.translateExtensionUrl(ONBOARDING_URL, fakeRuntimeSlave2);
+      await syncMasterState(mc, 'master-t1', ONBOARDING_URL);
+
+      expect(mc.createCalls).toHaveLength(2);
+      expect(mc.createCalls[0].url).toBe(s1Url);
+      expect(mc.createCalls[1].url).toBe(s2Url);
+      expect(controller.getSlaveTabForMaster('master-t1', slaveId1)).toBeTruthy();
+      expect(controller.getSlaveTabForMaster('master-t1', slaveId2)).toBeTruthy();
+      expect(mc.pendingPopupReconciliations.size).toBe(0);
+    });
+
+    it('повторный discovery/attach не создаёт дубли', async () => {
+      await syncMasterState(mc, 'master-t1', ONBOARDING_URL);
+      await syncMasterState(mc, 'master-t1', ONBOARDING_URL);
+      expect(mc.createCalls).toHaveLength(2);
+    });
+
+    it('навигация master zerion-tab навигирует mapped session переведённым URL', async () => {
+      await syncMasterState(mc, 'master-t1', ONBOARDING_URL);
+      const url2 = `chrome-extension://${fakeRuntimeMaster}/popup.8e8f209b.html?windowType=tab&appMode=wallet#/wallet`;
+      const s1Url2 = mc.translateExtensionUrl(url2, fakeRuntimeSlave1);
+      const s2Url2 = mc.translateExtensionUrl(url2, fakeRuntimeSlave2);
+      await syncMasterState(mc, 'master-t1', url2);
+
+      const s1Nav = cdpManager.navigateToSession.mock.calls.filter(c => c[0] === slaveId1 && c[2] === s1Url2);
+      const s2Nav = cdpManager.navigateToSession.mock.calls.filter(c => c[0] === slaveId2 && c[2] === s2Url2);
+      expect(s1Nav.length).toBeGreaterThan(0);
+      expect(s2Nav.length).toBeGreaterThan(0);
+      expect(cdpManager.navigateTo).not.toHaveBeenCalled();
+    });
+
+    it('два незамапленных target с одинаковым ожидаемым URL неоднозначны — создаётся новый target', async () => {
+      const s1Url = mc.translateExtensionUrl(ONBOARDING_URL, fakeRuntimeSlave1);
+      cdpManager.getHttpTabs.mockImplementation(async (pid) => {
+        if (pid === slaveId1) return [{ targetId: 'dup-1', url: s1Url, type: 'page' }, { targetId: 'dup-2', url: s1Url, type: 'page' }];
+        return [];
+      });
+      const before = mc.createCalls.length;
+      await syncMasterState(mc, 'master-t1', ONBOARDING_URL);
+      // slave-1 создал новый target, а не выбрал неоднозначный существующий
+      const s1Creates = mc.createCalls.slice(before).filter(c => c.pid === slaveId1);
+      expect(s1Creates).toHaveLength(1);
+      expect(controller.getSlaveTabForMaster('master-t1', slaveId1)).not.toBe('dup-1');
+      expect(controller.getSlaveTabForMaster('master-t1', slaveId1)).not.toBe('dup-2');
+      // неоднозначные существующие targets не закрыты
+      expect(cdpManager.closeTarget).not.toHaveBeenCalledWith(slaveId1, 'dup-1');
+      expect(cdpManager.closeTarget).not.toHaveBeenCalledWith(slaveId1, 'dup-2');
+    });
+
+    it('initial sessions с несовпадающими ожидаемыми URL не маппятся', async () => {
+      const masterUrl = `http://127.0.0.1:1/profile-info/${masterId}`;
+      const bc = cdpManager.browserConnections.get(slaveId1);
+      bc.targetSessions.set('slave-default', { sessionId: 'ds', targetId: 'slave-default', profileId: slaveId1 });
+      cdpManager.getHttpTabs.mockImplementation(async (pid) => {
+        if (pid === masterId) return [{ targetId: 'master-info', url: masterUrl, type: 'page' }];
+        if (pid === slaveId1) return [{ targetId: 'slave-default', url: 'http://other.com', type: 'page' }];
+        return [];
+      });
+      await syncMasterState(mc, 'master-info', masterUrl);
+      expect(controller.getSlaveTabForMaster('master-info', slaveId1)).not.toBe('slave-default');
+      expect(controller.getSlaveTabForMaster('master-info', slaveId1)).toBeTruthy();
+    });
+
+    it('/profile-info/<masterId> → /profile-info/<encodeURIComponent(slaveId)> и может быть initial mapping', async () => {
+      const masterUrl = `http://127.0.0.1:1/profile-info/${masterId}`;
+      const expectedSlave = `http://127.0.0.1:1/profile-info/${encodeURIComponent(slaveId1)}`;
+      const bc = cdpManager.browserConnections.get(slaveId1);
+      bc.targetSessions.set('slave-info', { sessionId: 'ds', targetId: 'slave-info', profileId: slaveId1 });
+      cdpManager.getHttpTabs.mockImplementation(async (pid) => {
+        if (pid === masterId) return [{ targetId: 'master-info', url: masterUrl, type: 'page' }];
+        if (pid === slaveId1) return [{ targetId: 'slave-info', url: expectedSlave, type: 'page' }];
+        return [];
+      });
+      await syncMasterState(mc, 'master-info', masterUrl);
+      expect(controller.getSlaveTabForMaster('master-info', slaveId1)).toBe('slave-info');
+    });
+  });
+
+  describe('activation: только реальный focus', () => {
+    it('реальное activation меняет активный tab и slave focus', async () => {
+      controller.mapTab('tab-1', slaveId1, 's1-t1');
+      controller.mapTab('tab-2', slaveId1, 's1-t2');
+      mc._handleMasterActivation('tab-2');
+      expect(controller.activeMasterTab).toBe('tab-2');
+      expect(cdpManager.activateAndFocusTarget).toHaveBeenCalledWith(slaveId1, 's1-t2');
+    });
+
+    it('activation до 500ms отменяет fallback-таймер', async () => {
+      controller.mapTab('tab-1', slaveId1, 's1-t1');
+      controller.mapTab('tab-2', slaveId1, 's1-t2');
+      controller.setActiveMasterTab('tab-2');
+      vi.useFakeTimers();
+
+      await mc.prepareMasterTabClosure('tab-2');
+      mc.handleMasterTabDestroyed('tab-2');
+      mc._handleMasterActivation('tab-1');
+      vi.advanceTimersByTime(1000);
+      expect(controller.activeMasterTab).toBe('tab-1');
+      expect(mc.pendingMasterTabClosures.size).toBe(0);
+    });
+
+    it('запоздалая реальная activation корректирует focus после fallback', async () => {
+      controller.mapTab('tab-1', slaveId1, 's1-t1');
+      controller.mapTab('tab-2', slaveId1, 's1-t2');
+      controller.mapTab('tab-3', slaveId1, 's1-t3');
+      controller.setActiveMasterTab('tab-2');
+      vi.useFakeTimers();
+
+      await mc.prepareMasterTabClosure('tab-2');
+      mc.handleMasterTabDestroyed('tab-2');
+      vi.advanceTimersByTime(500);
+      expect(controller.activeMasterTab).toBe('tab-3');
+      mc._handleMasterActivation('tab-1');
+      expect(controller.activeMasterTab).toBe('tab-1');
+    });
+
+    it('закрытие последнего живого target без соседей → активный tab null', async () => {
+      controller.mapTab('tab-1', slaveId1, 's1-t1');
+      controller.setActiveMasterTab('tab-1');
+      vi.useFakeTimers();
+
+      await mc.prepareMasterTabClosure('tab-1');
+      mc.handleMasterTabDestroyed('tab-1');
+      vi.advanceTimersByTime(500);
+      expect(controller.activeMasterTab).toBeNull();
+    });
+  });
+
+  describe('startup race: new-tab → onboarding', () => {
+    it('ревизия увеличивается, второй Promise пары не создаётся, ровно один target на slave', async () => {
+      let releaseHttp;
+      const gate = new Promise(resolve => { releaseHttp = resolve; });
+      const origGetTabs = cdpManager.getHttpTabs.getMockImplementation();
+      cdpManager.getHttpTabs.mockImplementation(async (pid) => {
+        if (pid === slaveId1) await gate;
+        return origGetTabs(pid);
+      });
+
+      const p1 = mc._registerMasterState('master-t1', 'chrome://newtab/');
+      await new Promise(r => setTimeout(r, 10));
+      // slave-2 уже создал blank, slave-1 ещё в discovery
+      await mc._registerMasterState('master-t1', ONBOARDING_URL);
+      const state = mc.masterTabStates.get('master-t1');
+      expect(state.revision).toBe(2);
+
+      releaseHttp();
+      await p1;
+      await Promise.all(Array.from(mc.pendingTabSyncs.values()));
+
+      // каждый slave имеет ровно один mapping/target
+      const s1Mapping = controller.getSlaveTabForMaster('master-t1', slaveId1);
+      const s2Mapping = controller.getSlaveTabForMaster('master-t1', slaveId2);
+      expect(s1Mapping).toBeTruthy();
+      expect(s2Mapping).toBeTruthy();
+      expect(mc.createdSyncTargets.size).toBe(2);
+      // createTab — ровно по одному на slave
+      const s1Create = mc.createCalls.filter(c => c.pid === slaveId1);
+      const s2Create = mc.createCalls.filter(c => c.pid === slaveId2);
+      expect(s1Create).toHaveLength(1);
+      expect(s2Create).toHaveLength(1);
+      // навигация обоих на переведённый onboarding URL
+      const s1Url = mc.translateExtensionUrl(ONBOARDING_URL, fakeRuntimeSlave1);
+      const s2Url = mc.translateExtensionUrl(ONBOARDING_URL, fakeRuntimeSlave2);
+      expect(cdpManager.navigateToSession.mock.calls.some(c => c[0] === slaveId1 && c[2] === s1Url)).toBe(true);
+      expect(cdpManager.navigateToSession.mock.calls.some(c => c[0] === slaveId2 && c[2] === s2Url)).toBe(true);
+    });
   });
 });

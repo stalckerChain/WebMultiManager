@@ -1110,11 +1110,25 @@ describe('MultiController', () => {
       expect(['slave-tab-A', 'slave-tab-B']).toContain(first);
     });
 
-    it('unmapTab removes all mappings for master tab', () => {
+    it('removeMasterTab removes all mappings for master tab and registry entry', () => {
       controller.mapTab('master-tab-1', 'slave-A', 'slave-tab-A');
       controller.mapTab('master-tab-1', 'slave-B', 'slave-tab-B');
-      controller.unmapTab('master-tab-1');
+      controller.removeMasterTab('master-tab-1');
       expect(controller.getSlaveTabForMaster('master-tab-1')).toBeNull();
+      expect(controller.tabIndex).not.toContain('master-tab-1');
+    });
+
+    it('unmapSlaveTab удаляет только одну slave-связь и не трогает tabIndex', () => {
+      controller.mapTab('master-tab-1', 'slave-A', 'slave-tab-A');
+      controller.mapTab('master-tab-1', 'slave-B', 'slave-tab-B');
+      controller.unmapSlaveTab('master-tab-1', 'slave-A');
+      expect(controller.getSlaveTabForMaster('master-tab-1', 'slave-A')).toBeNull();
+      expect(controller.getSlaveTabForMaster('master-tab-1', 'slave-B')).toBe('slave-tab-B');
+      expect(controller.tabIndex).toEqual(['master-tab-1']);
+      // последняя slave-связь удалена — master остаётся в реестре
+      controller.unmapSlaveTab('master-tab-1', 'slave-B');
+      expect(controller.getSlaveTabForMaster('master-tab-1')).toBeNull();
+      expect(controller.tabIndex).toEqual(['master-tab-1']);
     });
 
     it('stop clears tabMapping', () => {
@@ -1148,7 +1162,7 @@ describe('MultiController', () => {
       expect(controller.cdp.activateAndFocusTarget).not.toHaveBeenCalled();
     });
 
-    it('_syncActiveTabToSlaves находит таб в slave по URL при отсутствии маппинга', async () => {
+    it('_syncActiveTabToSlaves не маппит по URL/index при отсутствии mapping', async () => {
       controller.cdp = {
         activateAndFocusTarget: vi.fn().mockResolvedValue(undefined),
         getPageTargets: vi.fn((profileId) => {
@@ -1164,16 +1178,15 @@ describe('MultiController', () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
 
-      // Устанавливаем matching target как active и синхронизируем
+      // Identity mapping создаёт только pair-sync в api-слое; контроллер без
+      // готового mapping не должен искать таб по URL/индексу.
       await controller._syncActiveTabToSlaves('mt1');
 
-      // Должен найти st2 по URL и вызвать activateAndFocusTarget
-      expect(controller.cdp.activateAndFocusTarget).toHaveBeenCalledWith('slave-1', 'st2');
-      // Проверяем, что маппинг создан
-      expect(controller.getSlaveTabForMaster('mt1', 'slave-1')).toBe('st2');
+      expect(controller.cdp.activateAndFocusTarget).not.toHaveBeenCalled();
+      expect(controller.getSlaveTabForMaster('mt1', 'slave-1')).toBeNull();
     });
 
-    it('_syncActiveTabToSlaves использует index fallback если URL не совпадает', async () => {
+    it('_syncActiveTabToSlaves использует только готовый mapping', async () => {
       controller.cdp = {
         activateAndFocusTarget: vi.fn().mockResolvedValue(undefined),
         getPageTargets: vi.fn((profileId) => {
@@ -1194,7 +1207,6 @@ describe('MultiController', () => {
       controller.mapTab('mt1', 'slave-1', 'st1');
       controller.mapTab('mt2', 'slave-1', 'st2');
 
-      // mt2 already has mapping — should use it
       await controller._syncActiveTabToSlaves('mt2');
       expect(controller.cdp.activateAndFocusTarget).toHaveBeenCalledWith('slave-1', 'st2');
     });
@@ -1227,24 +1239,35 @@ describe('MultiController', () => {
       expect(controller.tabIndex).toEqual(['master-tab-1']);
     });
 
-    it('unmapTab removes from tabIndex', () => {
+    it('registerMasterTab is idempotent', () => {
+      controller.registerMasterTab('tab-x');
+      controller.registerMasterTab('tab-x');
+      controller.registerMasterTab('tab-x');
+      expect(controller.tabIndex).toEqual(['tab-x']);
+    });
+
+    it('unmapSlaveTab не удаляет master из tabIndex (registry)', () => {
       controller.mapTab('master-tab-1', 'slave-A', 'slave-tab-A');
       controller.mapTab('master-tab-2', 'slave-A', 'slave-tab-B');
-      controller.unmapTab('master-tab-1');
+      controller.unmapSlaveTab('master-tab-1', 'slave-A');
+
+      expect(controller.tabIndex).toEqual(['master-tab-1', 'master-tab-2']);
+    });
+
+    it('removeMasterTab удаляет из tabIndex', () => {
+      controller.mapTab('master-tab-1', 'slave-A', 'slave-tab-A');
+      controller.mapTab('master-tab-2', 'slave-A', 'slave-tab-B');
+      controller.removeMasterTab('master-tab-1');
 
       expect(controller.tabIndex).toEqual(['master-tab-2']);
     });
 
-    it('unmapTab with slaveId removes from tabIndex when last slave', () => {
+    it('известный master без mapping остаётся в реестре', () => {
       controller.mapTab('master-tab-1', 'slave-A', 'slave-tab-A');
-      controller.mapTab('master-tab-1', 'slave-B', 'slave-tab-B');
-      controller.unmapTab('master-tab-1', 'slave-A');
+      controller.unmapSlaveTab('master-tab-1', 'slave-A');
 
+      expect(controller.tabMapping.has('master-tab-1')).toBe(false);
       expect(controller.tabIndex).toEqual(['master-tab-1']);
-
-      controller.unmapTab('master-tab-1', 'slave-B');
-
-      expect(controller.tabIndex).toEqual([]);
     });
 
     it('stop clears tabIndex', () => {
@@ -1282,45 +1305,29 @@ describe('MultiController', () => {
     });
   });
 
-  describe('tab focus on destroy', () => {
-    it('_maybeSwitchToPrevTab switches to previous tab in tabIndex', () => {
+  describe('master lifecycle и slave destruction разделены', () => {
+    it('removeMasterTab не выбирает новый активный tab', () => {
       controller.cdp = { activateAndFocusTarget: vi.fn().mockResolvedValue(undefined), getPageTargets: vi.fn().mockResolvedValue([]) };
       controller.setMaster('master-1');
       controller.mapTab('tab-1', 'slave-1', 'st1');
       controller.mapTab('tab-2', 'slave-1', 'st2');
-      controller.mapTab('tab-3', 'slave-1', 'st3');
+      controller.setActiveMasterTab('tab-2');
 
-      controller.setActiveMasterTab('tab-3');
-      controller._maybeSwitchToPrevTab('tab-3');
-
-      expect(controller.activeMasterTab).toBe('tab-2');
-    });
-
-    it('_maybeSwitchToPrevTab does nothing if destroyed tab not active', () => {
-      controller.cdp = { activateAndFocusTarget: vi.fn().mockResolvedValue(undefined), getPageTargets: vi.fn().mockResolvedValue([]) };
-      controller.setMaster('master-1');
-      controller.mapTab('tab-1', 'slave-1', 'st1');
-      controller.setActiveMasterTab('tab-1');
-
-      controller._maybeSwitchToPrevTab('tab-2');
-
-      expect(controller.activeMasterTab).toBe('tab-1');
-    });
-
-    it('_maybeSwitchToPrevTab switches to first tab when destroying first active tab', () => {
-      controller.cdp = { activateAndFocusTarget: vi.fn().mockResolvedValue(undefined), getPageTargets: vi.fn().mockResolvedValue([]) };
-      controller.setMaster('master-1');
-      controller.mapTab('tab-1', 'slave-1', 'st1');
-      controller.mapTab('tab-2', 'slave-1', 'st2');
-
-      controller.setActiveMasterTab('tab-1');
-      controller.unmapTab('tab-1');
-      controller._maybeSwitchToPrevTab('tab-1');
+      controller.removeMasterTab('tab-2');
 
       expect(controller.activeMasterTab).toBe('tab-2');
+      expect(controller.tabIndex).toEqual(['tab-1']);
+      expect(controller.tabMapping.has('tab-2')).toBe(false);
     });
 
-    it('_unmapBySlaveTargetId calls _maybeSwitchToPrevTab', () => {
+    it('removeMasterTab чистит newMasterTabs', () => {
+      controller.setMaster('master-1');
+      controller.markNewMasterTab('tab-x');
+      controller.removeMasterTab('tab-x');
+      expect(controller.newMasterTabs.has('tab-x')).toBe(false);
+    });
+
+    it('_unmapBySlaveTargetId не меняет activeMasterTab и registry', () => {
       controller.cdp = { activateAndFocusTarget: vi.fn().mockResolvedValue(undefined), getPageTargets: vi.fn().mockResolvedValue([]) };
       controller.setMaster('master-1');
       controller.mapTab('tab-1', 'slave-1', 'st1');
@@ -1328,7 +1335,21 @@ describe('MultiController', () => {
       controller.setActiveMasterTab('tab-2');
 
       controller._unmapBySlaveTargetId('st2');
-      expect(controller.activeMasterTab).toBe('tab-1');
+      expect(controller.activeMasterTab).toBe('tab-2');
+      expect(controller.tabIndex).toEqual(['tab-1', 'tab-2']);
+      expect(controller.getSlaveTabForMaster('tab-2', 'slave-1')).toBeNull();
+    });
+
+    it('ручное закрытие одного slave-target не трогает остальные mappings', () => {
+      controller.setMaster('master-1');
+      controller.mapTab('tab-1', 'slave-1', 'st1');
+      controller.mapTab('tab-1', 'slave-2', 'st2');
+
+      controller._unmapBySlaveTargetId('st1');
+
+      expect(controller.getSlaveTabForMaster('tab-1', 'slave-1')).toBeNull();
+      expect(controller.getSlaveTabForMaster('tab-1', 'slave-2')).toBe('st2');
+      expect(controller.tabIndex).toEqual(['tab-1']);
     });
   });
 
@@ -1549,6 +1570,137 @@ describe('MultiController', () => {
         expect(params.text).toBe('');
       }
       expect(mockCdp.insertText).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('_getSlaveSession: mapped session для mouse/scroll/keyboard', () => {
+    it('возвращает mapped session для activeMasterTab', () => {
+      controller.setMaster('master-1');
+      controller.addSlave('slave-1');
+      seedSlaveSession('slave-1', 'first-sess', 'first-target');
+      seedSlaveSession('slave-1', 'mapped-sess', 'mapped-target');
+      controller.mapTab('active-tab', 'slave-1', 'mapped-target');
+      controller.activeMasterTab = 'active-tab';
+
+      expect(controller._getSlaveSession('slave-1').sessionId).toBe('mapped-sess');
+    });
+
+    it('не откатывается на первую session для нового unmapped master-tab', () => {
+      controller.setMaster('master-1');
+      controller.addSlave('slave-1');
+      seedSlaveSession('slave-1', 'first-sess', 'first-target');
+      seedSlaveSession('slave-1', 'second-sess', 'second-target');
+      controller.markNewMasterTab('new-tab');
+      controller.activeMasterTab = 'new-tab';
+
+      expect(controller._getSlaveSession('slave-1')).toBeNull();
+    });
+
+    it('legacy-fallback на первую session доступен только когда активный tab неизвестен', () => {
+      controller.setMaster('master-1');
+      controller.addSlave('slave-1');
+      seedSlaveSession('slave-1', 'first-sess', 'first-target');
+
+      // Активация ещё не происходила — активный tab null, допустим fallback.
+      expect(controller._getSlaveSession('slave-1').sessionId).toBe('first-sess');
+
+      // Любой известный/unregistered target без mapping — fallback запрещён.
+      controller.activeMasterTab = 'unmapped-known-tab';
+      expect(controller._getSlaveSession('slave-1')).toBeNull();
+    });
+
+    it('после восстановления mapping возвращает mapped session', () => {
+      controller.setMaster('master-1');
+      controller.addSlave('slave-1');
+      seedSlaveSession('slave-1', 'first-sess', 'first-target');
+      seedSlaveSession('slave-1', 'recovered-sess', 'recovered-target');
+      controller.markNewMasterTab('new-tab');
+      controller.mapTab('new-tab', 'slave-1', 'recovered-target');
+      controller.activeMasterTab = 'new-tab';
+
+      expect(controller._getSlaveSession('slave-1').sessionId).toBe('recovered-sess');
+    });
+
+    it('unmark/remove: target без mapping не возвращает первую session', () => {
+      controller.setMaster('master-1');
+      controller.addSlave('slave-1');
+      seedSlaveSession('slave-1', 'first-sess', 'first-target');
+
+      controller.markNewMasterTab('tab-x');
+      controller.activeMasterTab = 'tab-x';
+      expect(controller._getSlaveSession('slave-1')).toBeNull();
+
+      controller.unmarkNewMasterTab('tab-x');
+      // Даже после unmark известный target без mapping не использует fallback.
+      expect(controller._getSlaveSession('slave-1')).toBeNull();
+    });
+
+    it('keyboard использует mapped session, а не первую', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      seedSlaveSession('slave-1', 'first-sess', 'first-target');
+      seedSlaveSession('slave-1', 'mapped-sess', 'mapped-target');
+      controller.mapTab('active-tab', 'slave-1', 'mapped-target');
+      controller.activeMasterTab = 'active-tab';
+
+      await controller.onKeyDown({ key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '' });
+
+      expect(mockCdp.dispatchKeyEventToSession).toHaveBeenCalledWith('slave-1', 'mapped-sess', 'keyDown', expect.anything());
+      expect(mockCdp.dispatchKeyEvent).not.toHaveBeenCalled();
+    });
+
+    it('keyboard для нового unmapped tab не уходит в первую session', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      seedSlaveSession('slave-1', 'first-sess', 'first-target');
+      controller.markNewMasterTab('new-tab');
+      controller.activeMasterTab = 'new-tab';
+
+      await controller.onKeyDown({ key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '' });
+
+      expect(mockCdp.dispatchKeyEvent).not.toHaveBeenCalled();
+      expect(mockCdp.dispatchKeyEventToSession).not.toHaveBeenCalled();
+    });
+
+    it('scroll использует mapped session', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      seedSlaveSession('slave-1', 'first-sess', 'first-target');
+      seedSlaveSession('slave-1', 'mapped-sess', 'mapped-target');
+      controller.mapTab('active-tab', 'slave-1', 'mapped-target');
+      controller.activeMasterTab = 'active-tab';
+
+      await controller.scrollTo({ scrollX: 0, scrollY: 120 });
+      await new Promise(r => setTimeout(r, 40));
+
+      expect(mockCdp.scrollToSession).toHaveBeenCalledWith('slave-1', 'mapped-sess', 0, 120);
+    });
+
+    it('scroll для нового unmapped tab не применяется к первой session', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      seedSlaveSession('slave-1', 'first-sess', 'first-target');
+      controller.markNewMasterTab('new-tab');
+      controller.activeMasterTab = 'new-tab';
+
+      await controller.scrollTo({ scrollX: 0, scrollY: 120 });
+      await new Promise(r => setTimeout(r, 40));
+
+      expect(mockCdp.scrollToSession).not.toHaveBeenCalled();
+    });
+
+    it('после восстановления mapping focus активирует нужный slave-target', async () => {
+      const bc = mockCdp.browserConnections.get('slave-1') || { ws: {}, targetSessions: new Map(), cdpPort: 1 };
+      bc.targetSessions.set('recovered-target', { ws: {}, sessionId: 'recovered-sess', targetId: 'recovered-target', profileId: 'slave-1' });
+      mockCdp.browserConnections.set('slave-1', bc);
+      controller.setMaster('master-1');
+      controller.markNewMasterTab('new-tab');
+      controller.mapTab('new-tab', 'slave-1', 'recovered-target');
+
+      controller.setActiveMasterTab('new-tab');
+      await new Promise(r => setTimeout(r, 0));
+
+      expect(mockCdp.activateAndFocusTarget).toHaveBeenCalledWith('slave-1', 'recovered-target');
     });
   });
 });

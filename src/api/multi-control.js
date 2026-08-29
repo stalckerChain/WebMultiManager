@@ -42,8 +42,21 @@ const router = express.Router();
 
 controller.cdp = cdpManager;
 
-const pendingSync = new Set();
 const attachedMasterTabs = new Set();
+
+// Состояние обычного/new-tab/extension-tab sync (единственный источник правды):
+// masterTabStates — актуальный URL/тип мастера + revision,
+// pendingTabSyncs — не более одного Promise на пару masterTargetId:slaveId,
+// createdSyncTargets — targets, созданные обычным sync (не найденные native),
+// pairAppliedRevision — revision, уже применённая для пары.
+const masterTabStates = new Map(); // masterTargetId -> { url, type, revision }
+const pendingTabSyncs = new Map(); // `${masterTargetId}:${slaveId}` -> Promise
+const createdSyncTargets = new Map(); // `${masterTargetId}:${slaveId}` -> slaveTargetId
+const pairAppliedRevision = new Map(); // `${masterTargetId}:${slaveId}` -> revision
+
+// Двухфазное закрытие master-вкладки (Ctrl+W и mouse-close).
+const CLOSE_ACTIVATION_FALLBACK_MS = 500;
+const pendingMasterTabClosures = new Map(); // masterTargetId -> { prevTabId, nextTabId, slaveTargets, fallbackTimer }
 
 // Zerion popup reconciliation state
 const pendingPopupReconciliations = new Map(); // key `${masterTargetId}:${slaveId}` -> entry
@@ -87,6 +100,23 @@ function getChromeExtensionInfo(url) {
   }
 }
 
+/**
+ * Служебные URL новой/пустой вкладки браузера (Ctrl+T, about:blank и варианты,
+ * которые отдаёт используемый антидетект-браузер CloakBrowser/Chromium).
+ * Такие вкладки не должны классифицироваться как расширение: для них нужен
+ * собственный flow создания/mapping в slave.
+ */
+function isNewTabUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  if (url.startsWith('about:blank')) return true;
+  if (url === 'about:newtab' || url === 'about:home') return true;
+  if (url.startsWith('chrome://newtab')) return true;
+  if (url.startsWith('chrome://new-tab-page')) return true;
+  if (url.startsWith('edge://newtab')) return true;
+  if (url.startsWith('brave://newtab')) return true;
+  return false;
+}
+
 async function getZerionRuntimeIdForProfile(profileId) {
   const cached = runtimeIdCache.get(profileId);
   if (cached && Date.now() - cached.fetchedAt < RUNTIME_ID_CACHE_TTL_MS) return cached.id;
@@ -128,26 +158,114 @@ async function getZerionRuntimeIdForProfile(profileId) {
   }
 }
 
+function parseChromeExtensionUrl(url) {
+  if (!url || typeof url !== 'string' || !url.startsWith('chrome-extension://')) return null;
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'chrome-extension:') return null;
+    const extId = u.hostname;
+    if (!/^[a-z]{32}$/.test(extId)) return null;
+    return {
+      extId,
+      pathname: u.pathname || '/',
+      searchParams: u.searchParams,
+      hash: u.hash || '',
+      href: u.href,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Семантическая классификация master URL. Правила выполняются строго по
+ * порядку после разбора через URL:
+ *
+ * 1. protocol не chrome-extension → browser/http правила.
+ * 2. hostname != runtime ID Zerion master → `other-extension` (не создавать/навигировать).
+ * 3. windowType=tab, либо appMode=onboarding, либо hash начинается с
+ *    `#/onboarding/` → `zerion-tab`.
+ * 4. windowType = dialog|popup → `zerion-popup`.
+ * 5. windowType отсутствует и pathname = /^\/popup(?:\.[a-z0-9]+)?\.html$/i → `zerion-popup`.
+ * 6. любой другой URL подтверждённого Zerion runtime → `zerion-tab`.
+ *
+ * Имя файла `popup.*.html` никогда не переопределяет явный `windowType=tab`.
+ */
 async function classifyMasterUrl(url) {
   if (!url || typeof url !== 'string') return 'http';
+  if (isNewTabUrl(url)) return 'new-tab';
   if (url.startsWith('chrome-extension://')) {
-    const info = getChromeExtensionInfo(url);
-    if (!info) return 'unknown-extension';
+    const ext = parseChromeExtensionUrl(url);
+    if (!ext) return 'other-extension';
     try {
       const runtimeId = await getZerionRuntimeIdForProfile(controller.masterId);
       if (!runtimeId) {
         logger.warn({ masterId: controller.masterId }, 'Could not resolve Zerion runtime ID for master');
-        return 'unknown-extension';
+        return 'other-extension';
       }
-      if (info.extId === runtimeId) return 'zerion-popup';
-      return 'unknown-extension';
+      if (ext.extId !== runtimeId) return 'other-extension';
+      const windowType = ext.searchParams.get('windowType');
+      const appMode = ext.searchParams.get('appMode');
+      if (windowType === 'tab' || appMode === 'onboarding' || ext.hash.startsWith('#/onboarding/')) return 'zerion-tab';
+      if (windowType === 'dialog' || windowType === 'popup') return 'zerion-popup';
+      if (!windowType && /^\/popup(?:\.[a-z0-9]+)?\.html$/i.test(ext.pathname)) return 'zerion-popup';
+      return 'zerion-tab';
     } catch (err) {
       logger.warn({ error: err.message }, 'Failed to classify chrome-extension URL');
-      return 'unknown-extension';
+      return 'other-extension';
     }
   }
-  if (url.startsWith('http://') || url.startsWith('https://')) return 'http';
-  return 'unknown-extension';
+  return 'http';
+}
+
+/** Убрать только пустой завершающий `#` (нормализация URL для identity). */
+function normalizeUrl(url) {
+  if (!url || typeof url !== 'string') return url;
+  return url.replace(/#$/, '');
+}
+
+/** Заменить hostname chrome-extension URL на runtime ID slave, сохранив pathname/query/hash. */
+function translateExtensionUrl(masterUrl, slaveRuntimeId) {
+  const u = new URL(masterUrl);
+  u.hostname = slaveRuntimeId;
+  return u.href;
+}
+
+/** /profile-info/<masterId> → /profile-info/<encodeURIComponent(slaveId)>; origin/query сохраняются. */
+function translateProfileInfoUrl(masterUrl, slaveId) {
+  const u = new URL(masterUrl);
+  const segments = u.pathname.split('/').filter(Boolean);
+  if (segments.length > 0) {
+    segments[segments.length - 1] = encodeURIComponent(slaveId);
+    u.pathname = '/' + segments.join('/');
+  }
+  return u.href;
+}
+
+/**
+ * Ожидаемый URL slave для пары по правилам identity:
+ * - http(s): полный master URL после удаления пустого завершающего `#`;
+ * - /profile-info/<masterId>: последний path segment → encodeURIComponent(slaveId);
+ * - zerion-tab: hostname → runtime ID этого slave, pathname/query/hash сохраняются;
+ * - new-tab: null (создаётся about:blank).
+ * Возвращает null, если URL вычислить нельзя (runtime slave не разрешён).
+ */
+async function _expectedSlaveUrl(slaveId, masterUrl, type) {
+  if (type === 'new-tab') return null;
+  if (type === 'zerion-tab') {
+    const slaveRuntimeId = await getZerionRuntimeIdForProfile(slaveId);
+    if (!slaveRuntimeId) return null;
+    return translateExtensionUrl(masterUrl, slaveRuntimeId);
+  }
+  let normalized = normalizeUrl(masterUrl);
+  if (/^https?:\/\//i.test(normalized)) {
+    const m = normalized.match(/^https?:\/\/[^/]+\/profile-info\/[^/?#]+/i);
+    if (m) {
+      const lastSeg = normalized.slice(m[0].lastIndexOf('/') + 1);
+      return normalized.slice(0, m[0].lastIndexOf('/') + 1) + encodeURIComponent(slaveId) + normalized.slice(m[0].length);
+    }
+  }
+  return normalized;
 }
 
 function registerPendingPopupSync(masterTargetId, masterUrl, slaveId, expectedPathname, slaveRuntimeId, masterRuntimeId) {
@@ -262,97 +380,220 @@ async function reconcilePendingPopups() {
 }
 
 /**
- * Синхронизация нового таба мастера в слейвы.
- *
- * Для каждого слейва: создаёт таб через CDP, немедленно attach'ит его (антидетект
- * не шлёт Target.attachedToTarget), маппит и активирует. Также attach'ит таб в самом
- * мастере и переводит activeMasterTab на него (вновь открытый таб = активный).
- *
- * @param {string} masterTargetId - targetId нового таба мастера
- * @param {string} masterTabUrl - URL нового таба (для создания аналогичных в слейвах)
+ * Обновить состояние master-target и вернуть новое state (или null, если
+ * URL/тип не изменились). При изменении увеличивается revision.
  */
-async function syncNewMasterTab(masterTargetId, masterTabUrl) {
-  if (!controller.active || !controller.masterId) return;
-  if (pendingSync.has(masterTargetId)) return;
-  pendingSync.add(masterTargetId);
+function updateMasterTabState(masterTargetId, url, type) {
+  const prev = masterTabStates.get(masterTargetId);
+  if (prev && prev.url === url && prev.type === type) return null;
+  const state = { url, type, revision: (prev ? prev.revision : 0) + 1 };
+  masterTabStates.set(masterTargetId, state);
+  return state;
+}
 
-  try {
-    // Attach таб мастера (если ещё не подключён), чтобы на нём работал ввод
-    if (!attachedMasterTabs.has(masterTargetId)) {
-      const masterBc = cdpManager.browserConnections.get(controller.masterId);
-      if (masterBc && !masterBc.targetSessions.has(masterTargetId)) {
-        await cdpManager.attachToExistingTarget(controller.masterId, masterTargetId);
-      }
-      attachedMasterTabs.add(masterTargetId);
-    }
-
-    logger.info({ masterTargetId, url: masterTabUrl }, 'SYNC: discovered new master tab, syncing slaves');
-    const urlType = await classifyMasterUrl(masterTabUrl);
-    const slaves = Array.from(controller.slaves.keys());
-    if (urlType === 'zerion-popup') {
-      const info = getChromeExtensionInfo(masterTabUrl);
-      const expectedPathname = info ? info.pathname : '/';
-      const masterRuntimeId = await getZerionRuntimeIdForProfile(controller.masterId);
-      await Promise.all(slaves.map(async (slaveId) => {
-        try {
-          const nativeTab = await _findNativeSlaveTab(slaveId, masterTabUrl);
-          if (nativeTab) {
-            await cdpManager.attachToExistingTarget(slaveId, nativeTab.targetId);
-            controller.mapTab(masterTargetId, slaveId, nativeTab.targetId);
-            if (masterTargetId !== controller.activeMasterTab) {
-              await controller._enforceSlaveFocusOnActiveTab(slaveId);
-            }
-            logger.info({ slaveId, slaveTargetId: nativeTab.targetId }, 'SYNC: mapped existing native slave popup');
-            const key = `${masterTargetId}:${slaveId}`;
-            pendingPopupReconciliations.delete(key);
-          } else {
-            logger.warn({ slaveId, masterTargetId, url: masterTabUrl }, 'SYNC: Zerion popup not found in slave within timeout, not creating fallback tab');
-            const slaveRuntimeId = await getZerionRuntimeIdForProfile(slaveId);
-            registerPendingPopupSync(masterTargetId, masterTabUrl, slaveId, expectedPathname, slaveRuntimeId, masterRuntimeId);
-          }
-        } catch (err) {
-          logger.error({ slaveId, error: err.message }, 'SYNC: failed to sync slave popup tab');
-        }
-      }));
-    } else if (urlType === 'unknown-extension') {
-      logger.warn({ masterTargetId, url: masterTabUrl }, 'SYNC: unknown chrome-extension URL, not creating fallback tab');
-      const info = getChromeExtensionInfo(masterTabUrl);
-      const expectedPathname = info ? info.pathname : '/';
-      const masterRuntimeId = await getZerionRuntimeIdForProfile(controller.masterId);
-      await Promise.all(slaves.map(async (slaveId) => {
-        const slaveRuntimeId = await getZerionRuntimeIdForProfile(slaveId);
-        registerPendingPopupSync(masterTargetId, masterTabUrl, slaveId, expectedPathname, slaveRuntimeId, masterRuntimeId);
-      }));
-    } else {
-      await Promise.all(slaves.map(async (slaveId) => {
-        try {
-          const nativeTab = await _findNativeSlaveTab(slaveId, masterTabUrl);
-          if (nativeTab) {
-            await cdpManager.attachToExistingTarget(slaveId, nativeTab.targetId);
-            controller.mapTab(masterTargetId, slaveId, nativeTab.targetId);
-            if (masterTargetId !== controller.activeMasterTab) {
-              await controller._enforceSlaveFocusOnActiveTab(slaveId);
-            }
-            logger.info({ slaveId, slaveTargetId: nativeTab.targetId }, 'SYNC: mapped existing native slave tab');
-          } else {
-            const slaveTargetId = await cdpManager.createTab(slaveId, masterTabUrl);
-            if (slaveTargetId) {
-              await cdpManager.attachToExistingTarget(slaveId, slaveTargetId);
-              controller.mapTab(masterTargetId, slaveId, slaveTargetId);
-              if (masterTargetId !== controller.activeMasterTab) {
-                await controller._enforceSlaveFocusOnActiveTab(slaveId);
-              }
-              logger.info({ slaveId, slaveTargetId }, 'SYNC: created and mapped slave tab');
-            }
-          }
-        } catch (err) {
-          logger.error({ slaveId, error: err.message }, 'SYNC: failed to sync slave tab');
-        }
-      }));
-    }
-  } finally {
-    pendingSync.delete(masterTargetId);
+function _hasUnmappedSlave(masterTargetId) {
+  for (const slaveId of controller.slaves.keys()) {
+    if (!controller.getSlaveTabForMaster(masterTargetId, slaveId)) return true;
   }
+  return false;
+}
+
+/**
+ * Запустить pair-sync по всем slave для master-target. Не более одного Promise
+ * на пару: существующая операция после каждого await перечитывает последнюю
+ * revision и применяет актуальное состояние.
+ */
+function triggerMasterTabSync(masterTargetId) {
+  const state = masterTabStates.get(masterTargetId);
+  if (!state) return;
+  controller.registerMasterTab(masterTargetId);
+  for (const slaveId of controller.slaves.keys()) {
+    const key = `${masterTargetId}:${slaveId}`;
+    if (pendingTabSyncs.has(key)) continue;
+    const promise = _syncTabPair(masterTargetId, slaveId);
+    pendingTabSyncs.set(key, promise);
+    promise.catch(err => logger.error({ masterTargetId, slaveId, error: err.message }, 'SYNC: pair sync error'));
+    promise.finally(() => {
+      if (pendingTabSyncs.get(key) === promise) pendingTabSyncs.delete(key);
+    });
+  }
+}
+
+/**
+ * Операция sync одной пары `masterTargetId:slaveId`. Детерминированно применяет
+ * последнее состояние из masterTabStates (цикл в той же Promise до актуальной
+ * revision). HTTP discovery/attach — максимум 3 попытки с интервалом 200 мс.
+ */
+async function _syncTabPair(masterTargetId, slaveId) {
+  const key = `${masterTargetId}:${slaveId}`;
+  let failures = 0;
+  for (;;) {
+    if (pendingMasterTabClosures.has(masterTargetId)) return;
+    const state = masterTabStates.get(masterTargetId);
+    if (!state) return;
+    const { type, revision } = state;
+
+    if (type === 'zerion-popup') {
+      await _handlePopupForPair(masterTargetId, slaveId, state.url);
+      pairAppliedRevision.set(key, revision);
+      return;
+    }
+    if (type === 'other-extension') {
+      pairAppliedRevision.set(key, revision);
+      return;
+    }
+    if (pairAppliedRevision.get(key) === revision) return;
+
+    const outcome = await _applyPairState(masterTargetId, slaveId, state);
+    if (outcome === 'applied') {
+      pairAppliedRevision.set(key, revision);
+      const latest = masterTabStates.get(masterTargetId);
+      if (!latest || latest.revision === revision) return;
+      failures = 0;
+      continue;
+    }
+    failures += 1;
+    if (failures >= 3) {
+      logger.warn({ masterTargetId, slaveId, type }, 'SYNC: pair sync gave up after 3 retries (runtime/discovery unavailable)');
+      return;
+    }
+    await new Promise(r => setTimeout(r, 200));
+  }
+}
+
+/**
+ * Применить текущее состояние пары: найти/создать/навигировать ровно один
+ * slave target. Возвращает 'applied' или 'retry'.
+ */
+async function _applyPairState(masterTargetId, slaveId, state) {
+  const key = `${masterTargetId}:${slaveId}`;
+  const { url, type } = state;
+  const expectedUrl = await _expectedSlaveUrl(slaveId, url, type);
+  if (type !== 'new-tab' && !expectedUrl) return 'retry';
+
+  const existing = controller.getSlaveTabForMaster(masterTargetId, slaveId);
+  if (existing) {
+    return _applyMapping(masterTargetId, slaveId, key, existing, type, expectedUrl);
+  }
+
+  const created = createdSyncTargets.get(key);
+  if (created) {
+    controller.mapTab(masterTargetId, slaveId, created);
+    return _applyMapping(masterTargetId, slaveId, key, created, type, expectedUrl);
+  }
+
+  const candidate = await _findIdentityCandidate(slaveId, type, expectedUrl);
+  if (candidate === 'retry') return 'retry';
+  if (candidate && candidate !== 'ambiguous') {
+    await cdpManager.attachToExistingTarget(slaveId, candidate.targetId);
+    controller.mapTab(masterTargetId, slaveId, candidate.targetId);
+    return _applyMapping(masterTargetId, slaveId, key, candidate.targetId, type, expectedUrl);
+  }
+
+  // Ноль кандидатов или неоднозначность (2+) — создать ровно один target.
+  const createUrl = type === 'new-tab' ? 'about:blank' : (expectedUrl || 'about:blank');
+  const slaveTargetId = await cdpManager.createTab(slaveId, createUrl);
+  if (!slaveTargetId) return 'retry';
+  controller.mapTab(masterTargetId, slaveId, slaveTargetId);
+  createdSyncTargets.set(key, slaveTargetId);
+  return _applyMapping(masterTargetId, slaveId, key, slaveTargetId, type, expectedUrl);
+}
+
+async function _applyMapping(masterTargetId, slaveId, key, slaveTargetId, type, expectedUrl) {
+  let session = _getAttachedSession(slaveId, slaveTargetId);
+  if (!session) {
+    session = await cdpManager.attachToExistingTarget(slaveId, slaveTargetId);
+  }
+  if (!session) return 'retry';
+  if (type !== 'new-tab' && expectedUrl) {
+    cdpManager.navigateToSession(slaveId, session.sessionId, expectedUrl);
+    logger.info({ slaveId, slaveTargetId, masterTargetId, url: expectedUrl }, 'SYNC: navigated slave session');
+  }
+  return 'applied';
+}
+
+function _getAttachedSession(slaveId, slaveTargetId) {
+  const bc = cdpManager.browserConnections.get(slaveId);
+  return bc ? bc.targetSessions.get(slaveTargetId) || null : null;
+}
+
+/**
+ * Identity-based поиск существующего незамапленного slave-target.
+ * Принимает существующий target только если найден ровно один кандидат с
+ * ожидаемым типом и нормализованным URL. Ноль → создать новый. Два и более →
+ * неоднозначность: создать новый, существующие не закрывать.
+ */
+async function _findIdentityCandidate(slaveId, type, expectedUrl) {
+  const mappedIds = _getMappedSlaveTabIds(slaveId);
+  const tabs = await cdpManager.getHttpTabs(slaveId);
+  const unmapped = tabs.filter(t => t.type === 'page' && !mappedIds.has(t.targetId));
+
+  if (type === 'new-tab') {
+    const candidates = unmapped.filter(t => isNewTabUrl(t.url));
+    if (candidates.length === 1) return candidates[0];
+    if (candidates.length === 0) return null;
+    return 'ambiguous';
+  }
+
+  if (!expectedUrl) return 'retry';
+  const norm = normalizeUrl(expectedUrl);
+  const candidates = unmapped.filter(t => normalizeUrl(t.url) === norm);
+  if (candidates.length === 1) return candidates[0];
+  if (candidates.length === 0) return null;
+  return 'ambiguous';
+}
+
+/**
+ * Переход пары в popup flow: закрывает синтетический target (если mapping создан
+ * обычным sync), удаляет slave-связь и запускает native-popup reconciliation.
+ */
+async function _handlePopupForPair(masterTargetId, slaveId, masterUrl) {
+  const key = `${masterTargetId}:${slaveId}`;
+  const existing = controller.getSlaveTabForMaster(masterTargetId, slaveId);
+  const synthetic = createdSyncTargets.get(key);
+  if (existing && synthetic === existing) {
+    try {
+      cdpManager.closeTarget(slaveId, existing);
+      logger.info({ slaveId, slaveTargetId: existing, masterTargetId }, 'SYNC: closed synthetic tab for popup transition');
+    } catch (e) {
+      logger.warn({ slaveId, error: e.message }, 'SYNC: close synthetic tab failed');
+    }
+    controller.unmapSlaveTab(masterTargetId, slaveId);
+    createdSyncTargets.delete(key);
+  } else if (existing) {
+    controller.unmapSlaveTab(masterTargetId, slaveId);
+  }
+  const info = parseChromeExtensionUrl(masterUrl);
+  const expectedPathname = info ? info.pathname : '/';
+  const masterRuntimeId = await getZerionRuntimeIdForProfile(controller.masterId);
+  const nativeTab = await _findNativeSlaveTab(slaveId, masterUrl);
+  if (nativeTab) {
+    await cdpManager.attachToExistingTarget(slaveId, nativeTab.targetId);
+    controller.mapTab(masterTargetId, slaveId, nativeTab.targetId);
+    if (masterTargetId !== controller.activeMasterTab) {
+      await controller._enforceSlaveFocusOnActiveTab(slaveId);
+    }
+    logger.info({ slaveId, slaveTargetId: nativeTab.targetId }, 'SYNC: mapped native slave popup');
+    pendingPopupReconciliations.delete(key);
+    return;
+  }
+  const slaveRuntimeId = await getZerionRuntimeIdForProfile(slaveId);
+  registerPendingPopupSync(masterTargetId, masterUrl, slaveId, expectedPathname, slaveRuntimeId, masterRuntimeId);
+}
+
+async function _ensureMasterAttached(masterTargetId) {
+  if (attachedMasterTabs.has(masterTargetId)) return;
+  const masterBc = cdpManager.browserConnections.get(controller.masterId);
+  if (masterBc && !masterBc.targetSessions.has(masterTargetId)) {
+    await cdpManager.attachToExistingTarget(controller.masterId, masterTargetId);
+  }
+  attachedMasterTabs.add(masterTargetId);
+}
+
+async function _ensureSlaveAttached(slaveId, slaveTargetId) {
+  const bc = cdpManager.browserConnections.get(slaveId);
+  if (!bc || bc.targetSessions.has(slaveTargetId)) return;
+  await cdpManager.attachToExistingTarget(slaveId, slaveTargetId);
 }
 
 /**
@@ -437,12 +678,24 @@ function _getMappedSlaveTabIds(slaveId) {
 let discovering = false;
 
 /**
- * Обнаружение новых табов мастера через HTTP /json.
- *
- * Антидетект НЕ шлёт Target.targetCreated для нативно открытых табов через WS,
- * поэтому единственный надёжный источник — HTTP DevTools endpoint. Сравниваем
- * список табов из /json с уже подключёнными (targetSessions) мастера. Вновь
- * появившийся page-таб = новый активный таб (браузер автофокусирует его).
+ * Зарегистрировать master page target и запустить pair-sync по актуальному URL.
+ * Повторная обработка идемпотентна (revision увеличивается только при изменении,
+ * pair-операции не дублируются через pendingTabSyncs).
+ */
+async function _registerMasterState(masterTargetId, url) {
+  if (!masterTargetId) return;
+  const type = await classifyMasterUrl(url);
+  const state = updateMasterTabState(masterTargetId, url, type);
+  await _ensureMasterAttached(masterTargetId);
+  if (state || _hasUnmappedSlave(masterTargetId)) {
+    triggerMasterTabSync(masterTargetId);
+  }
+}
+
+/**
+ * Обнаружение master page targets через HTTP /json. Регистрирует ВСЕ известные
+ * master targets независимо от наличия mappings и запускает identity-based
+ * reconciliation по каждому slave (отдельная pending-операция на пару).
  */
 async function discoverActiveTab() {
   if (!controller.active || !controller.masterId || discovering) return;
@@ -453,22 +706,10 @@ async function discoverActiveTab() {
       await reconcilePendingPopups().catch(() => {});
       return;
     }
-
-    const masterBc = cdpManager.browserConnections.get(controller.masterId);
-    const knownTargets = masterBc ? masterBc.targetSessions : null;
-
-    // Новый таб = его ещё нет в targetSessions мастера
-    const newTab = knownTargets
-      ? tabs.find(t => !knownTargets.has(t.targetId))
-      : tabs[0];
-
-    if (newTab) {
-      const urlType = await classifyMasterUrl(newTab.url);
-      if (urlType === 'zerion-popup') {
-        syncNewMasterTab(newTab.targetId, newTab.url).catch(err => logger.error({ error: err.message }, 'DISCOVERY: syncNewMasterTab failed'));
-      } else {
-        await syncNewMasterTab(newTab.targetId, newTab.url);
-      }
+    for (const tab of tabs) {
+      if (tab.type !== 'page') continue;
+      controller.registerMasterTab(tab.targetId);
+      await _registerMasterState(tab.targetId, tab.url);
     }
     await reconcilePendingPopups().catch(() => {});
   } catch (err) {
@@ -523,6 +764,124 @@ function unwireInputFromController() {
   logger.info('MULTI-CONTROL: Input unwired from controller');
 }
 
+function _isMasterTabInRegistry(targetId) {
+  return targetId && controller.getTabIndex(targetId) !== -1;
+}
+
+/**
+ * Фаза 1 закрытия master-вкладки: зафиксировать соседей и копию slave targets,
+ * закрыть только сохранённые slave targets. Не трогает mapping/index/focus —
+ * браузер master сам закроет таб. Идемпотентно.
+ */
+async function prepareMasterTabClosure(masterTargetId) {
+  if (!masterTargetId || pendingMasterTabClosures.has(masterTargetId)) return;
+  const idx = controller.getTabIndex(masterTargetId);
+  const prevTabId = idx > 0 ? controller.tabIndex[idx - 1] : null;
+  const nextTabId = (idx >= 0 && idx + 1 < controller.tabIndex.length) ? controller.tabIndex[idx + 1] : null;
+  const bySlave = controller.tabMapping.get(masterTargetId);
+  const slaveTargets = new Map();
+  if (bySlave) {
+    for (const [slaveId, slaveTargetId] of bySlave) slaveTargets.set(slaveId, slaveTargetId);
+  }
+  pendingMasterTabClosures.set(masterTargetId, { prevTabId, nextTabId, slaveTargets, fallbackTimer: null, finalized: false });
+  logger.info({ masterTargetId, prevTabId, nextTabId, slaveCount: slaveTargets.size }, 'CLOSE: prepared master tab closure');
+  for (const [slaveId, slaveTargetId] of slaveTargets) {
+    try {
+      cdpManager.closeTarget(slaveId, slaveTargetId);
+    } catch (err) {
+      logger.warn({ slaveId, slaveTargetId, error: err.message }, 'CLOSE: closeTarget failed');
+    }
+  }
+}
+
+/**
+ * Фаза 2 закрытия master-вкладки (вызывается при master Target.targetDestroyed):
+ * атомарно удаляет master-target и очищает sync/recovery state, затем либо
+ * снимает pending без таймера (если активный tab уже изменён реальной
+ * активацией), либо запускает один post-close fallback-таймер.
+ */
+function finalizeMasterTabClosure(masterTargetId) {
+  const entry = pendingMasterTabClosures.get(masterTargetId);
+  masterTabStates.delete(masterTargetId);
+  for (const key of Array.from(pendingTabSyncs.keys())) {
+    if (key.startsWith(masterTargetId + ':')) pendingTabSyncs.delete(key);
+  }
+  for (const key of Array.from(createdSyncTargets.keys())) {
+    if (key.startsWith(masterTargetId + ':')) createdSyncTargets.delete(key);
+  }
+  for (const key of Array.from(pairAppliedRevision.keys())) {
+    if (key.startsWith(masterTargetId + ':')) pairAppliedRevision.delete(key);
+  }
+  for (const key of Array.from(pendingPopupReconciliations.keys())) {
+    if (key.startsWith(masterTargetId + ':')) pendingPopupReconciliations.delete(key);
+  }
+  attachedMasterTabs.delete(masterTargetId);
+  controller.removeMasterTab(masterTargetId);
+
+  if (!entry || entry.finalized) return;
+  entry.finalized = true;
+  if (controller.activeMasterTab !== masterTargetId && controller.activeMasterTab !== null) {
+    // активный tab уже изменён реальным activation event
+    if (entry.fallbackTimer) clearTimeout(entry.fallbackTimer);
+    pendingMasterTabClosures.delete(masterTargetId);
+    return;
+  }
+  if (entry.fallbackTimer) clearTimeout(entry.fallbackTimer);
+  entry.fallbackTimer = setTimeout(() => {
+    const current = pendingMasterTabClosures.get(masterTargetId);
+    pendingMasterTabClosures.delete(masterTargetId);
+    if (!current) return;
+    let fallback = current.nextTabId;
+    if (!_isMasterTabInRegistry(fallback)) fallback = current.prevTabId;
+    if (!_isMasterTabInRegistry(fallback)) fallback = null;
+    if (fallback) {
+      logger.info({ masterTargetId, fallback }, 'CLOSE: activation fallback selecting neighbor');
+      controller.setActiveMasterTab(fallback);
+    } else {
+      logger.info({ masterTargetId }, 'CLOSE: no live neighbor, active tab set to null');
+      controller.activeMasterTab = null;
+    }
+  }, CLOSE_ACTIVATION_FALLBACK_MS);
+}
+
+/**
+ * Обработка реального activation события master (binding focus). Отменяет все
+ * post-close таймеры и корректирует активный tab + slave focus.
+ */
+function _handleMasterActivation(targetId) {
+  if (!targetId) return;
+  for (const [, entry] of pendingMasterTabClosures) {
+    if (entry.fallbackTimer) {
+      clearTimeout(entry.fallbackTimer);
+      entry.fallbackTimer = null;
+    }
+  }
+  pendingMasterTabClosures.clear();
+  controller.setActiveMasterTab(targetId);
+}
+
+function handleMasterTabDestroyed(masterTargetId) {
+  if (!pendingMasterTabClosures.has(masterTargetId)) {
+    // Закрытие мышью/нативно без Ctrl+W: готовим closure, пока ID ещё в tabIndex.
+    prepareMasterTabClosure(masterTargetId).catch(err => {
+      logger.warn({ masterTargetId, error: err.message }, 'CLOSE: prepare closure failed');
+    });
+  }
+  finalizeMasterTabClosure(masterTargetId);
+}
+
+function handleSlaveTabDestroyed(slaveId, targetId) {
+  // Target, закрытый инициированным закрытием master (Ctrl+W/mouse), удаляет
+  // только свою slave-связь: master lifecycle/registry и focus не трогаем.
+  for (const [masterTargetId, entry] of pendingMasterTabClosures) {
+    if (entry.slaveTargets.get(slaveId) === targetId) {
+      controller.unmapSlaveTab(masterTargetId, slaveId);
+      return;
+    }
+  }
+  controller._unmapBySlaveTargetId(targetId);
+}
+
 router.get('/status', (req, res) => {
   res.json(controller.getStatus());
 });
@@ -541,39 +900,40 @@ router.post('/start', async (req, res) => {
 
   try {
     cdpManager.onEvent = (profileId, event, sessionId) => {
-      if (profileId === masterId && controller.active) {
-        logger.debug({
-          eventType: event.type,
-          sessionId,
-          activeMasterTab: controller.activeMasterTab,
-        }, 'MC-EVENT: received from master');
+      if (profileId !== masterId || !controller.active) return;
+      logger.debug({
+        eventType: event.type,
+        sessionId,
+        activeMasterTab: controller.activeMasterTab,
+      }, 'MC-EVENT: received from master');
 
-        if (event.type === 'tabActivated') {
-          const targetId = cdpManager.targetBySid.get(sessionId);
-          if (targetId) {
-            controller.setActiveMasterTab(targetId);
-          }
-          return;
-        }
-        const targetId = cdpManager.targetBySid.get(sessionId);
-        if (targetId) {
-          controller.setActiveMasterTab(targetId);
-        }
-        inputCapture.injectFromCdp(event);
+      const targetId = cdpManager.targetBySid.get(sessionId);
+      if (!targetId) return;
+      if (event.type === 'tabActivated') {
+        // Реальное focus/activation событие master (binding visibilitychange).
+        _handleMasterActivation(targetId);
+        return;
       }
+      // Ввод в конкретный tab тоже подтверждает его активность.
+      _handleMasterActivation(targetId);
+      inputCapture.injectFromCdp(event);
     };
 
     cdpManager.onNewTab = async (profileId, targetInfo, newSession) => {
       if (!controller.active) return;
 
       if (profileId === masterId) {
-        attachedMasterTabs.add(targetInfo.targetId);
-        logger.info({ masterTargetId: targetInfo.targetId, url: targetInfo.url }, 'MULTI-CONTROL: master new tab tracked, waiting for activation');
+        controller.markNewMasterTab(targetInfo.targetId);
+        logger.info({ masterTargetId: targetInfo.targetId, url: targetInfo.url }, 'MULTI-CONTROL: master new tab auto-attached, syncing to slaves');
+        await _registerMasterState(targetInfo.targetId, targetInfo.url);
         return;
       }
 
+      // Slave extension target может совпасть с pending popup reconciliation.
+      // Позиционного mapping по tabIndex больше нет — пары синхронизируются
+      // только через pending-операции с известным masterTargetId.
       if (getChromeExtensionInfo(targetInfo.url)) {
-        logger.info({ slaveId: profileId, targetId: targetInfo.targetId, url: targetInfo.url }, 'MULTI-CONTROL: slave extension target detected, skipping tabIndex mapping');
+        logger.info({ slaveId: profileId, targetId: targetInfo.targetId }, 'MULTI-CONTROL: slave extension target detected, checking pending popup reconciliation');
         for (const [key, entry] of pendingPopupReconciliations) {
           if (entry.slaveId !== profileId) continue;
           const candInfo = getChromeExtensionInfo(targetInfo.url);
@@ -589,70 +949,23 @@ router.post('/start', async (req, res) => {
         }
         return;
       }
-
-      const bc = cdpManager.browserConnections.get(profileId);
-      if (bc) {
-        const slaveIdx = bc.targetSessions.size - 1;
-        const masterTargetId = controller.tabIndex[slaveIdx];
-        if (masterTargetId) {
-          controller.mapTab(masterTargetId, profileId, targetInfo.targetId);
-          logger.info({ slaveId: profileId, masterTargetId, slaveTargetId: targetInfo.targetId, tabIndex: slaveIdx }, 'MULTI-CONTROL: mapped slave tab by tabIndex order');
-        } else {
-          logger.info({ profileId, targetId: targetInfo.targetId, url: targetInfo.url, slaveIdx }, 'MULTI-CONTROL: slave opened new tab (no matching master tab in tabIndex)');
-        }
-      }
     };
 
-    cdpManager.onTabAttached = (profileId, targetInfo, newSession) => {
-      if (!controller.active) return;
-      if (profileId === masterId) return;
-      if (getChromeExtensionInfo(targetInfo.url)) return;
+    cdpManager.onTabAttached = null;
 
-      const bc = cdpManager.browserConnections.get(profileId);
-      if (bc) {
-        const slaveIdx = bc.targetSessions.size - 1;
-        const masterTargetId = controller.tabIndex[slaveIdx];
-        if (masterTargetId && masterTargetId !== controller.activeMasterTab) {
-          controller._enforceSlaveFocusOnActiveTab(profileId).catch(err => {
-            logger.error({ slaveId: profileId, error: err.message }, 'MULTI-CONTROL: _enforceSlaveFocusOnActiveTab failed after attach');
-          });
-          logger.info({ slaveId: profileId, masterTargetId, slaveTargetId: targetInfo.targetId }, 'MULTI-CONTROL: enforced focus on active tab after attach');
-        }
+    cdpManager.onNavigate = async (profileId, navUrl, sessionId) => {
+      if (profileId !== masterId || !controller.active) return;
+      logger.info({ masterId, url: navUrl, sessionId }, 'MULTI-CONTROL: master navigated, updating tab state');
+
+      const masterTargetId = sessionId ? cdpManager.targetBySid.get(sessionId) : null;
+      if (!masterTargetId) {
+        logger.debug({ sessionId }, 'MULTI-CONTROL: navigation with unknown master target, skipping');
+        return;
       }
-    };
-
-    cdpManager.onNavigate = (profileId, navUrl, sessionId) => {
-      if (profileId === masterId && controller.active) {
-        logger.info({ masterId, url: navUrl, sessionId }, 'MULTI-CONTROL: master navigated, syncing to slaves');
-
-        if (sessionId) {
-          const masterTargetId = cdpManager.targetBySid.get(sessionId);
-          if (masterTargetId) {
-            controller.setActiveMasterTab(masterTargetId);
-            let navigatedMapped = false;
-            for (const [slaveId] of controller.slaves) {
-              const slaveTargetId = controller.getSlaveTabForMaster(masterTargetId, slaveId);
-              if (slaveTargetId) {
-                const bc = cdpManager.browserConnections.get(slaveId);
-                if (bc) {
-                  const slaveSession = bc.targetSessions.get(slaveTargetId);
-                  if (slaveSession) {
-                    cdpManager.navigateToSession(slaveId, slaveSession.sessionId, navUrl);
-                    logger.info({ slaveId, slaveTargetId, url: navUrl }, 'MULTI-CONTROL: navigated mapped slave tab');
-                    navigatedMapped = true;
-                    continue;
-                  }
-                }
-              }
-            }
-            if (navigatedMapped) return;
-          }
-        }
-
-        for (const [slaveId] of controller.slaves) {
-          cdpManager.navigateTo(slaveId, navUrl);
-        }
-      }
+      controller.registerMasterTab(masterTargetId);
+      // Навигация — изменение URL, а не активация вкладки: активный tab меняется
+      // только реальным focus/activation событием.
+      await _registerMasterState(masterTargetId, navUrl);
     };
 
     cdpManager.onTabDestroyed = (profileId, targetId) => {
@@ -661,33 +974,14 @@ router.post('/start', async (req, res) => {
         return;
       }
       if (profileId === masterId) {
-        const bySlave = controller.tabMapping.get(targetId);
-        logger.info({
-          masterTargetId: targetId,
-          hasMapping: !!bySlave,
-          slaveCount: bySlave ? bySlave.size : 0,
-          activeMasterTab: controller.activeMasterTab,
-        }, 'MC-DESTROYED: master tab destroyed');
-        if (bySlave) {
-          for (const [slaveId, slaveTargetId] of bySlave) {
-            cdpManager.closeTarget(slaveId, slaveTargetId);
-            logger.info({ slaveId, slaveTargetId, masterTargetId: targetId }, 'MC-DESTROYED: closed slave tab');
-          }
-        }
-        controller.unmapTab(targetId);
-        controller._maybeSwitchToPrevTab(targetId);
-        logger.info({ targetId, newActiveTab: controller.activeMasterTab }, 'MC-DESTROYED: done');
+        logger.info({ masterTargetId: targetId, activeMasterTab: controller.activeMasterTab }, 'MC-DESTROYED: master tab destroyed');
+        handleMasterTabDestroyed(targetId);
       } else {
-        controller._unmapBySlaveTargetId(targetId);
+        handleSlaveTabDestroyed(profileId, targetId);
       }
     };
 
-    cdpManager.onTabActivated = (profileId, targetId) => {
-      if (profileId === masterId && controller.active) {
-        controller.setActiveMasterTab(targetId);
-        controller._syncActiveTabToSlaves(targetId);
-      }
-    };
+    cdpManager.onTabActivated = null;
 
     await cdpManager.connect(masterId, port, { enableInput: true });
 
@@ -723,7 +1017,14 @@ router.post('/stop', async (req, res) => {
     clearInterval(controller._discoveryTimer);
     controller._discoveryTimer = null;
   }
-  pendingSync.clear();
+  for (const [, entry] of pendingMasterTabClosures) {
+    if (entry.fallbackTimer) clearTimeout(entry.fallbackTimer);
+  }
+  pendingMasterTabClosures.clear();
+  masterTabStates.clear();
+  pendingTabSyncs.clear();
+  createdSyncTargets.clear();
+  pairAppliedRevision.clear();
   attachedMasterTabs.clear();
   pendingPopupReconciliations.clear();
   createdPopupFallbackTargets.clear();
@@ -761,11 +1062,19 @@ router.post('/slave/add', async (req, res) => {
   try {
     await cdpManager.connect(profileId, port, { enableInput: false });
 
+    await controller.addSlave(profileId);
+
+    // Identity-based initial reconciliation: регистрируем master page target и
+    // запускаем pair-sync. Initial mapping master→slave создаётся только если
+    // ожидаемый URL slave совпадает (иначе пара уходит в обычный reconciliation).
     const masterSession = cdpManager.sessions.get(controller.masterId);
-    const slaveSession = cdpManager.sessions.get(profileId);
-    if (masterSession && slaveSession) {
-      controller.mapTab(masterSession.targetId, profileId, slaveSession.targetId);
-      logger.info({ masterTargetId: masterSession.targetId, slaveId: profileId, slaveTargetId: slaveSession.targetId }, 'MULTI-CONTROL: mapped initial tabs');
+    if (masterSession) {
+      controller.registerMasterTab(masterSession.targetId);
+      const masterTabs = await cdpManager.getHttpTabs(controller.masterId);
+      const masterTab = masterTabs.find(t => t.targetId === masterSession.targetId);
+      if (masterTab) {
+        await _registerMasterState(masterTab.targetId, masterTab.url);
+      }
     }
 
     const db = getDatabase();
@@ -775,7 +1084,6 @@ router.post('/slave/add', async (req, res) => {
       cdpManager.setWindowTitle(profileId, `${profile.name} [SYNC]`);
     }
 
-    await controller.addSlave(profileId);
     res.json({ status: 'added', profileId, slaveCount: controller.getStatus().slaveCount });
   } catch (err) {
     logger.error({ err: err.message }, `Multi-control: failed to connect CDP to slave ${profileId}`);
@@ -797,6 +1105,15 @@ router.post('/slave/remove', (req, res) => {
   }
   for (const key of Array.from(createdPopupFallbackTargets.keys())) {
     if (key.endsWith(`:${profileId}`)) createdPopupFallbackTargets.delete(key);
+  }
+  for (const key of Array.from(pendingTabSyncs.keys())) {
+    if (key.endsWith(`:${profileId}`)) pendingTabSyncs.delete(key);
+  }
+  for (const key of Array.from(createdSyncTargets.keys())) {
+    if (key.endsWith(`:${profileId}`)) createdSyncTargets.delete(key);
+  }
+  for (const key of Array.from(pairAppliedRevision.keys())) {
+    if (key.endsWith(`:${profileId}`)) pairAppliedRevision.delete(key);
   }
   runtimeIdCache.delete(profileId);
   res.json({ status: 'removed', profileId });
@@ -854,22 +1171,13 @@ router.post('/os-keyboard', async (req, res) => {
     }
 
     if (key === 'w') {
-      logger.info({ activeMasterTab: controller.activeMasterTab }, 'OS-KEYBOARD: Ctrl+W detected, closing slave tabs via CDP');
+      logger.info({ activeMasterTab: controller.activeMasterTab }, 'OS-KEYBOARD: Ctrl+W detected, preparing two-phase closure');
       const activeTab = controller.activeMasterTab;
       if (activeTab) {
-        const bySlave = controller.tabMapping.get(activeTab);
-        if (bySlave) {
-          for (const [slaveId, slaveTargetId] of bySlave) {
-            cdpManager.closeTarget(slaveId, slaveTargetId);
-            logger.info({ slaveId, slaveTargetId, masterTargetId: activeTab }, 'OS-KEYBOARD: closed slave tab on Ctrl+W');
-          }
-        }
-        controller.unmapTab(activeTab);
+        // Фаза 1: фиксируем соседей и копию slave targets, закрываем только их.
+        // Mapping/index/focus НЕ трогаем — браузер master сам закроет таб.
+        await prepareMasterTabClosure(activeTab);
       }
-      logger.info({
-        activeMasterTab: controller.activeMasterTab,
-        tabMappingHadEntry: !!controller.tabMapping.get(activeTab || ''),
-      }, 'OS-KEYBOARD: Ctrl+W handling complete');
       // Browser сам закроет master-таб (preventDefault для KeyW удалён из sync script)
       return res.json({ ok: true, action: 'closeTab' });
     }
@@ -987,12 +1295,32 @@ module.exports.wireInputToController = wireInputToController;
 module.exports.unwireInputFromController = unwireInputFromController;
 module.exports.getChromeExtensionInfo = getChromeExtensionInfo;
 module.exports.getZerionRuntimeIdForProfile = getZerionRuntimeIdForProfile;
+module.exports.isNewTabUrl = isNewTabUrl;
+module.exports.parseChromeExtensionUrl = parseChromeExtensionUrl;
+module.exports.normalizeUrl = normalizeUrl;
+module.exports.translateExtensionUrl = translateExtensionUrl;
+module.exports.translateProfileInfoUrl = translateProfileInfoUrl;
 module.exports.classifyMasterUrl = classifyMasterUrl;
+module.exports.updateMasterTabState = updateMasterTabState;
+module.exports.triggerMasterTabSync = triggerMasterTabSync;
+module.exports._syncTabPair = _syncTabPair;
+module.exports._applyPairState = _applyPairState;
+module.exports._findIdentityCandidate = _findIdentityCandidate;
+module.exports._registerMasterState = _registerMasterState;
+module.exports._expectedSlaveUrl = _expectedSlaveUrl;
 module.exports._findNativeSlaveTab = _findNativeSlaveTab;
-module.exports.syncNewMasterTab = syncNewMasterTab;
+module.exports.prepareMasterTabClosure = prepareMasterTabClosure;
+module.exports.finalizeMasterTabClosure = finalizeMasterTabClosure;
+module.exports._handleMasterActivation = _handleMasterActivation;
+module.exports.handleMasterTabDestroyed = handleMasterTabDestroyed;
+module.exports.handleSlaveTabDestroyed = handleSlaveTabDestroyed;
 module.exports.discoverActiveTab = discoverActiveTab;
 module.exports.reconcilePendingPopups = reconcilePendingPopups;
 module.exports.pendingPopupReconciliations = pendingPopupReconciliations;
 module.exports.createdPopupFallbackTargets = createdPopupFallbackTargets;
-module.exports.pendingSync = pendingSync;
+module.exports.masterTabStates = masterTabStates;
+module.exports.pendingTabSyncs = pendingTabSyncs;
+module.exports.createdSyncTargets = createdSyncTargets;
+module.exports.pairAppliedRevision = pairAppliedRevision;
+module.exports.pendingMasterTabClosures = pendingMasterTabClosures;
 module.exports.attachedMasterTabs = attachedMasterTabs;

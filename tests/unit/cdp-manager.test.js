@@ -184,7 +184,7 @@ describe('CdpManager', () => {
       expect(mgr.onTabActivated).toBeNull();
     });
 
-    it('вызывается при Target.targetInfoChanged через _setupBrowserMessageHandler', () => {
+    it('Target.targetInfoChanged НЕ вызывает onTabActivated (изменение URL/title — не активация)', () => {
       const callback = vi.fn();
       mgr.onTabActivated = callback;
 
@@ -205,7 +205,7 @@ describe('CdpManager', () => {
         }));
       }
 
-      expect(callback).toHaveBeenCalledWith('p1', 'tab-1');
+      expect(callback).not.toHaveBeenCalled();
     });
 
     it('не вызывает onTabActivated для не-page targetInfoChanged', () => {

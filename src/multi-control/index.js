@@ -15,6 +15,7 @@ class MultiController {
     this.tabMapping = new Map();
     this.tabIndex = [];
     this.activeMasterTab = null;
+    this.newMasterTabs = new Set();
     this._throttleInterval = 16;
     this._throttleTimer = null;
     this._pendingMove = null;
@@ -28,6 +29,10 @@ class MultiController {
     for (const smoother of this.smoothers.values()) smoother.stop();
     this.smoothers.clear();
     this.slaves.clear();
+    this.tabMapping.clear();
+    this.tabIndex = [];
+    this.activeMasterTab = null;
+    this.newMasterTabs.clear();
     this.active = true;
     this._clearThrottle();
     this._debugStats = this._createDebugStats();
@@ -59,6 +64,11 @@ class MultiController {
     this.slaves.delete(profileId);
     this._cancelScrollTimers(profileId);
     this._scrollRunners.delete(profileId);
+    for (const [masterTid, bySlave] of this.tabMapping) {
+      if (bySlave.delete(profileId)) {
+        if (bySlave.size === 0) this.tabMapping.delete(masterTid);
+      }
+    }
     if (this.slaves.size === 0) {
       this._clearThrottle();
     } else {
@@ -83,6 +93,7 @@ class MultiController {
     this.tabMapping.clear();
     this.tabIndex = [];
     this.activeMasterTab = null;
+    this.newMasterTabs.clear();
     this._debugStats = this._createDebugStats();
     this._lastDebugLogAt = 0;
     logger.info('Multi-control: остановлен');
@@ -93,32 +104,65 @@ class MultiController {
   }
 
   mapTab(masterTargetId, slaveId, slaveTargetId) {
+    this.registerMasterTab(masterTargetId);
     let bySlave = this.tabMapping.get(masterTargetId);
     if (!bySlave) {
       bySlave = new Map();
       this.tabMapping.set(masterTargetId, bySlave);
-      this.tabIndex.push(masterTargetId);
     }
     bySlave.set(slaveId, slaveTargetId);
     logger.info({ masterTargetId, slaveId, slaveTargetId }, 'Multi-control: tab mapped');
   }
 
-  unmapTab(masterTargetId, slaveId) {
+  /**
+   * Реестр известных master-target IDs. Идемпотентно добавляет ID в `tabIndex`.
+   * `tabIndex` НЕ является следствием наличия slave mapping: известный
+   * master-target остаётся в реестре даже без mappings и ожидает recovery.
+   */
+  registerMasterTab(masterTargetId) {
+    if (!masterTargetId || this.tabIndex.includes(masterTargetId)) return;
+    this.tabIndex.push(masterTargetId);
+    logger.debug({ masterTargetId }, 'Multi-control: master tab registered');
+  }
+
+  /**
+   * Удалить ровно одну slave-связь. Не трогает `tabIndex`, `activeMasterTab`
+   * и `newMasterTabs`: потеря slave-target не означает закрытие master-tab.
+   */
+  unmapSlaveTab(masterTargetId, slaveId) {
     const bySlave = this.tabMapping.get(masterTargetId);
-    if (!bySlave) {
-      logger.debug({ masterTargetId, slaveId }, 'MC-UNMAP: no mapping found');
-      return;
+    if (!bySlave) return;
+    if (bySlave.delete(slaveId)) {
+      logger.info({ masterTargetId, slaveId }, 'Multi-control: slave link unmapped');
     }
-    if (slaveId) {
-      bySlave.delete(slaveId);
-      if (bySlave.size === 0) {
-        this.tabMapping.delete(masterTargetId);
-        this._removeFromTabIndex(masterTargetId);
-      }
-    } else {
+    if (bySlave.size === 0) {
       this.tabMapping.delete(masterTargetId);
-      this._removeFromTabIndex(masterTargetId);
     }
+  }
+
+  /**
+   * Атомарно удалить master-target: все его slave mappings, запись из
+   * `tabIndex` и признак нового таба. Не выбирает новый active tab — это делает
+   * слой api через post-close fallback либо реальное activation событие.
+   */
+  removeMasterTab(masterTargetId) {
+    this.tabMapping.delete(masterTargetId);
+    this._removeFromTabIndex(masterTargetId);
+    this.newMasterTabs.delete(masterTargetId);
+    logger.info({ masterTargetId }, 'Multi-control: master tab removed');
+  }
+
+  /**
+   * Пометить master-target как новый/discovered таб. Для таких табов до создания
+   * mapping запрещён fallback на первую CDP-сессию (info-tab): mouse/scroll/
+   * keyboard возвращают отсутствие сессии, пока mapping не восстановлен.
+   */
+  markNewMasterTab(targetId) {
+    this.newMasterTabs.add(targetId);
+  }
+
+  unmarkNewMasterTab(targetId) {
+    this.newMasterTabs.delete(targetId);
   }
 
   _removeFromTabIndex(masterTargetId) {
@@ -126,17 +170,19 @@ class MultiController {
     if (idx !== -1) this.tabIndex.splice(idx, 1);
   }
 
+  /**
+   * Удалить slave-связь по закрытому slave-target. Потеря slave-target не меняет
+   * master registry и не переключает активный master-tab.
+   */
   _unmapBySlaveTargetId(slaveTargetId) {
     for (const [masterTid, bySlave] of this.tabMapping) {
       for (const [sid, stid] of bySlave) {
         if (stid === slaveTargetId) {
           bySlave.delete(sid);
-          logger.info({ masterTargetId: masterTid, slaveId: sid, slaveTargetId }, 'Multi-control: slave tab destroyed, unmapped');
+          logger.info({ masterTargetId: masterTid, slaveId: sid, slaveTargetId }, 'Multi-control: slave tab destroyed, slave link unmapped');
           if (bySlave.size === 0) {
             this.tabMapping.delete(masterTid);
-            this._removeFromTabIndex(masterTid);
           }
-          this._maybeSwitchToPrevTab(masterTid);
           return;
         }
       }
@@ -148,22 +194,6 @@ class MultiController {
     if (!bySlave) return null;
     if (slaveId) return bySlave.get(slaveId) || null;
     return bySlave.values().next().value || null;
-  }
-
-  _maybeSwitchToPrevTab(destroyedMasterTargetId) {
-    if (this.activeMasterTab !== destroyedMasterTargetId) return;
-    const destroyedIdx = this.tabIndex.indexOf(destroyedMasterTargetId);
-    if (destroyedIdx <= 0) {
-      if (this.tabIndex.length > 0) {
-        this.setActiveMasterTab(this.tabIndex[0]);
-      }
-      return;
-    }
-    const prevIdx = destroyedIdx - 1;
-    const prevTargetId = this.tabIndex[prevIdx];
-    if (prevTargetId) {
-      this.setActiveMasterTab(prevTargetId);
-    }
   }
 
   async _enforceSlaveFocusOnActiveTab(slaveId) {
@@ -200,41 +230,12 @@ class MultiController {
     if (!this.cdp) return;
 
     const bySlave = this.tabMapping.get(masterTargetId);
-    if (bySlave && bySlave.size > 0) {
-      for (const [slaveId, slaveTargetId] of bySlave) {
-        try {
-          await this.cdp.activateAndFocusTarget(slaveId, slaveTargetId);
-        } catch (err) {
-          logger.error(`Multi-control: activateAndFocusTarget error slave ${slaveId}`, { error: err.message });
-        }
-      }
-      return;
-    }
-
-    const masterTargets = await this.cdp.getPageTargets(this.masterId);
-    const masterTarget = masterTargets.find(t => t.targetId === masterTargetId);
-    if (!masterTarget) {
-      logger.warn({ masterTargetId }, 'Multi-control: master target not found in getPageTargets');
-      return;
-    }
-
-    const masterUrl = masterTarget.url;
-    const masterIndex = this.getTabIndex(masterTargetId);
-
-    for (const [slaveId] of this.slaves) {
+    if (!bySlave || bySlave.size === 0) return;
+    for (const [slaveId, slaveTargetId] of bySlave) {
       try {
-        const slaveTargets = await this.cdp.getPageTargets(slaveId);
-        let slaveTarget = slaveTargets.find(t => t.url === masterUrl && t.url && t.url !== 'about:blank');
-        if (!slaveTarget && masterIndex >= 0 && masterIndex < slaveTargets.length) {
-          slaveTarget = slaveTargets[masterIndex];
-        }
-        if (slaveTarget) {
-          this.mapTab(masterTargetId, slaveId, slaveTarget.targetId);
-          await this.cdp.activateAndFocusTarget(slaveId, slaveTarget.targetId);
-          logger.info({ slaveId, slaveTargetId: slaveTarget.targetId, url: masterUrl }, 'Multi-control: synced slave tab by URL/index');
-        }
+        await this.cdp.activateAndFocusTarget(slaveId, slaveTargetId);
       } catch (err) {
-        logger.error(`Multi-control: tab sync error slave ${slaveId}`, { error: err.message });
+        logger.error(`Multi-control: activateAndFocusTarget error slave ${slaveId}`, { error: err.message });
       }
     }
   }
@@ -459,7 +460,7 @@ class MultiController {
         const session = this._getSlaveSession(id);
         if (session) {
           this.cdp.dispatchKeyEventToSession(id, session.sessionId, 'keyDown', keyParams);
-        } else {
+        } else if (this._shouldUseLegacyFallbackSession()) {
           this.cdp.dispatchKeyEvent(id, 'keyDown', keyParams);
         }
       } catch (err) {
@@ -475,7 +476,7 @@ class MultiController {
         const session = this._getSlaveSession(id);
         if (session) {
           this.cdp.dispatchKeyEventToSession(id, session.sessionId, 'keyUp', params);
-        } else {
+        } else if (this._shouldUseLegacyFallbackSession()) {
           this.cdp.dispatchKeyEvent(id, 'keyUp', params);
         }
       } catch (err) {
@@ -491,7 +492,7 @@ class MultiController {
         const session = this._getSlaveSession(id);
         if (session) {
           this.cdp.insertTextToSession(id, session.sessionId, params.text);
-        } else {
+        } else if (this._shouldUseLegacyFallbackSession()) {
           this.cdp.insertText(id, params.text);
         }
       } catch (err) {
@@ -659,7 +660,7 @@ class MultiController {
     const session = this._getSlaveSession(slaveId);
     if (session) {
       this.cdp.dispatchMouseEventToSession(slaveId, session.sessionId, 'mouseMoved', { x, y });
-    } else {
+    } else if (this._shouldUseLegacyFallbackSession()) {
       this.cdp.dispatchMouseEvent(slaveId, 'mouseMoved', { x, y });
     }
     this._logDebugStats();
@@ -683,7 +684,7 @@ class MultiController {
             deltaX: params.deltaX,
             deltaY: params.deltaY,
           });
-        } else {
+        } else if (this._shouldUseLegacyFallbackSession()) {
           this.cdp.dispatchMouseEvent(id, type, {
             ...coords,
             button: cdpBtn,
@@ -712,9 +713,23 @@ class MultiController {
           if (mapped) return mapped;
         }
       }
+      // Известный master-target без готового mapping (включая новый/discovered
+      // и закрытый, ожидающий fallback) не откатывается на первую session —
+      // это разрушило бы info-tab вводом. Возвращаем null до восстановления.
+      return null;
     }
     const first = bc.targetSessions.values().next().value;
     return first || null;
+  }
+
+  /**
+   * Разрешён ли legacy-fallback на первую/default session для ввода.
+   * Fallback допустим только когда активный master-tab ещё не известен
+   * (активация не происходила). Любой известный/новый/закрытый target без
+   * готового mapping не должен писать в default/info session.
+   */
+  _shouldUseLegacyFallbackSession() {
+    return this.activeMasterTab === null;
   }
 
   getStatus() {

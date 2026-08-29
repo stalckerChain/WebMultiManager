@@ -267,11 +267,11 @@ class CdpManager {
           }
         }
 
+        // Target.targetInfoChanged приходит при изменении URL/title и НЕ является
+        // доказательством активации вкладки. Активация обрабатывается только
+        // реальным focus/activation событием (binding 'tabActivated').
         if (msg.method === 'Target.targetInfoChanged') {
-          const { targetInfo } = msg.params;
-          if (targetInfo.type === 'page' && this.onTabActivated) {
-            this.onTabActivated(profileId, targetInfo.targetId);
-          }
+          // намеренно игнорируем
         }
 
         if (msg.method === 'Target.targetCreated') {
