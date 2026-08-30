@@ -13,10 +13,12 @@ CDP SYNC_EVENT_SCRIPT (инжектится в master page)
   │                                   → отменяет post-close fallback-таймеры
   │                                   → controller.setActiveMasterTab(targetId)
   │                                   → _syncActiveTabToSlaves → activateAndFocusTarget
+  ├── event.type === 'wheel' → controller.onWheel()
+  │                           → CDP Input.dispatchMouseEvent('mouseWheel')
+  │                           → mapped session каждого slave (browser-native hit testing)
   ├── event.type === 'scroll' → controller.scrollTo()
   │                            → _runScrollLoop → _applyDocumentScroll
   │                            → CDP Runtime.callFunctionOn(window.scrollTo) → slave windows
-  ├── event.type === 'wheel' → диагностика (НЕ authoritative scroll, runner не запускается)
   ├── other master-input events → _handleMasterActivation(targetId)
   │                 → inputCapture.injectFromCdp()
   ↓ MultiController → broadcast → _getSlaveSession(slaveId)
@@ -32,7 +34,7 @@ master-target. `Target.targetInfoChanged` (изменение URL/title) НЕ я
 
 ### CDP-based синхронизация (mouse/wheel/scroll)
 - Мышь: движение, клик
-- Скролл: authoritative document scroll из фактического `window.scroll` (wheel — только диагностика)
+- Скролл: два канала — (1) wheel → `Input.dispatchMouseEvent('mouseWheel')` в mapped session (container/SPA scroll, browser-native hit testing), (2) authoritative document scroll из фактического `window.scroll` → `window.scrollTo(x, y)` (выравнивание/clamp, программный scroll)
 - Навигация: master переходит → slave следует
 - Переключение вкладок: активация в master → активация в slaves
 - Клавиатура через CDP **удалена** — единственный источник клавиатуры — native hook (см. ниже)
@@ -94,15 +96,15 @@ newMasterTabs = Set<masterTargetId>                             // новые/di
 
 ### CDP SYNC_EVENT_SCRIPT (DOM-события + tabActivated)
 - Инжектится в master page через `Page.addScriptToEvaluateOnNewDocument`
-- Ловит DOM-события: mousemove, mousedown, mouseup, wheel (только диагностика), click
+- Ловит DOM-события: mousemove, mousedown, mouseup, wheel (основной канал прокрутки), click
 - Ловит authoritative scroll: `window.addEventListener('scroll', …)` → абсолютные `scrollX: window.scrollX`, `scrollY: window.scrollY` (после изменения прокрутки)
 - Ловит `visibilitychange` → при `document.hidden === false` эмитит `tabActivated`
 - `tabActivated` → `Runtime.bindingCalled` → `onEvent` → `targetId = targetBySid.get(sessionId)` → `setActiveMasterTab(targetId)` → `_syncActiveTabToSlaves` → `activateAndFocusTarget`
 - Активация Slaves происходит **только** через `tabActivated` (Master реально переключился на вкладку). Фоновое создание вкладок (middle-click, контекстное меню) не триггерит синхронизацию
 - **Не ловит** события в browser chrome: адресная строка, tab bar, меню
 - `tabActivated` не вызывает `injectFromCdp()` (фокус синхронизируется через CDP, не через OS input)
-- Остальные события идут через `injectFromCdp()` → `controller.onMousePressed/onMouseMoved`; `scroll` → `controller.scrollTo()`
-- **Wheel не становится authoritative scroll**: обработчик `wheel` в скрипте выполняется ДО browser default action и `window.scrollX/scrollY` в нём ещё не отражают новую прокрутку. Wheel — только диагностика; `inputCapture` в `case 'wheel'` не запускает scroll runner. Единственный authoritative источник — событие `window.scroll` (`type: 'scroll'`)
+- Остальные события идут через `injectFromCdp()` → `controller.onMousePressed/onMouseMoved`; `wheel` → `controller.onWheel()`; `scroll` → `controller.scrollTo()`
+- **Wheel — основной канал прокрутки (v0.20.0):** обработчик wheel шлёт `{clientX, clientY, deltaX, deltaY, deltaMode, ctrlKey/altKey/shiftKey/metaKey, scrollX, scrollY}`. `InputCapture` нормализует delta ровно один раз (deltaMode 0/1/2 → ×1/×16/×800, отсутствующий → 0, ненумерические → 0) и эмитит `wheel`; `controller.onWheel` диспатчит `Input.dispatchMouseEvent('mouseWheel')` в mapped session каждого slave (viewport-координаты, modifiers bitmask Alt=1/Ctrl=2/Meta=4/Shift=8, `pointerType:'mouse'`), один wheel → один dispatch на slave; default/info fallback запрещён даже при `activeMasterTab === null`. Wheel не порождает synthetic scroll
 - **keydown/keyup/charInput из скрипта удалены** — клавиатура не идёт по CDP
 
 ### Native hooks (WH_KEYBOARD_LL)
@@ -132,21 +134,36 @@ newMasterTabs = Set<masterTargetId>                             // новые/di
 
 **Решение:** CDP-клавиатура полностью удалена — `SYNC_EVENT_SCRIPT` больше не ловит `keydown`/`keyup`/`charInput`, `injectFromCdp` не эмитит клавиатурные события. Единственный источник клавиатуры — native hook `WH_KEYBOARD_LL` → `/api/multi-control/os-keyboard`. Клавиша уходит в slave ровно один раз.
 
-### Scroll (authoritative document scroll, v0.17.0)
+### Scroll и wheel (v0.20.0) — два независимых канала
 
-Прокрутка синхронизируется по **фактическому** документному скроллу мастера, а не по сумме дельт wheel и не по wheel-dispatch'ам.
+Прокрутка синхронизируется двумя каналами:
 
-**Проблема (v0.15.0→):** wheel-обработчик выполняется до browser default action, поэтому `window.scrollX/scrollY` в нём ещё не отражают новую прокрутку. Использование wheel как источника давало отставание на одно событие; эмуляция скролла серией `Input.dispatchMouseEvent('mouseWheel')` не учитывает инерцию/плавный скролл/трекпад.
+**1. Wheel → mapped `mouseWheel` (основной способ пользовательской прокрутки):**
+1. `SYNC_EVENT_SCRIPT` вешает `document.addEventListener('wheel', …)`: шлёт `{ x, y, clientX, clientY, deltaX, deltaY, deltaMode, ctrlKey, altKey, shiftKey, metaKey, scrollX, scrollY }`. `preventDefault` не вызывается, поведение wheel в master не меняется.
+2. `InputCapture._normalizeWheel` нормализует delta ровно один раз: `deltaMode === 0` — без изменений; `1` → ×16 CSS px; `2` → ×800; отсутствующий `deltaMode` → 0; ненумерические delta/coordinates → 0. После нормализации дальше передаётся `deltaMode: 0`.
+3. `wireInputToController` регистрирует ровно один listener `wheel → controller.onWheel`; `unwireInputFromController` снимает его (start/stop/start не дублирует).
+4. `controller.onWheel` для каждого slave: `_getSlaveSession(slaveId)` (mapped session active master tab; fallback на default/info запрещён даже при `activeMasterTab === null`), viewport-координаты `x = max(0, round(clientX))`, `y = max(0, round(clientY))` (не `pageX/pageY`, не позиции окон), CDP modifiers bitmask (Alt=1, Ctrl=2, Meta=4, Shift=8), `Input.dispatchMouseEvent('mouseWheel', {x, y, deltaX, deltaY, modifiers, pointerType:'mouse'})`. Один wheel → максимум один `mouseWheel` на slave. Browser выполняет native hit testing и прокручивает document либо контейнер под курсором (container/SPA scroll, где `window.scrollY` не меняется).
 
-**Решение — единственный authoritative источник `window.scroll`:**
+**2. Authoritative document scroll (`window.scroll` → `window.scrollTo`) — отдельный канал коррекции:**
 1. `SYNC_EVENT_SCRIPT` вешает `window.addEventListener('scroll', …)`: событие выполняется ПОСЛЕ изменения `window.scrollX/scrollY` и шлёт абсолютное состояние `{ scrollX: window.scrollX, scrollY: window.scrollY }` (`type: 'scroll'`). Частые scroll-события коалесцируются до последнего состояния (буфер `_scrollBuf`/`_scrollTimer`, THROTTLE 16мс).
-2. `wheel` — только диагностика (`type: 'wheel'`): не является authoritative scroll и не запускает scroll runner.
-3. `inputCapture.injectFromCdp` в `case 'scroll'` пробрасывает `scrollX/scrollY` как есть → `controller.scrollTo()`; в `case 'wheel'` — no-op.
-4. `scrollTo()` берёт абсолютное состояние мастера из события (без накопления дельт), `masterScroll = { scrollX, scrollY }`, и для каждого slave инкрементирует `generation` + кладёт `pending` с последним состоянием (коалесцирование на стороне контроллера, backlog не накапливается).
-5. `_runScrollLoop` → `_applyDocumentScroll` применяет document scroll только через CDP `Runtime.callFunctionOn('function(x, y) { window.scrollTo(x, y); }', [{ value: scrollX }, { value: scrollY }])` в сессии slave с `executionContextId` (`mouseWheel` для document scroll не используется).
-6. После стабилизации серии `_syncSlaveScroll` читает фактический `window.scrollX/scrollY` slave через `getPageScrollForSession` и пишет в `slaveData.scroll` (с учётом clamp); `generation` защищает от записи результата устаревшей операции.
-7. **`_callFunctionOnSession`** — единственный разрешённый путь `Runtime.callFunctionOn` с `sessionId` + числовыми `arguments` + `executionContextId` сессии. Fallback на `Runtime.evaluate`/objectId **не используется**: при отсутствии корректной сессии/context применение считается неуспешным (`{ applied: false }`), состояние slave фиктивным значением не подменяется, инкрементируется диагностический счётчик `scrollSyncDiscarded`.
-8. Для наличия `executionContextId` `Runtime.enable` отправляется для **всех** сессий (в т.ч. slave с `enableInput: false`) — `executionContextId` захватывается из `Runtime.executionContextCreated`.
+2. `inputCapture.injectFromCdp` в `case 'scroll'` пробрасывает `scrollX/scrollY` как есть → `controller.scrollTo()`.
+3. `scrollTo()` берёт абсолютное состояние мастера из события (без накопления дельт), `masterScroll = { scrollX, scrollY }`, для каждого slave инкрементирует `generation` + кладёт `pending` с последним состоянием (коалесцирование на стороне контроллера, backlog не накапливается).
+4. `_runScrollLoop` → `_applyDocumentScroll` применяет document scroll только через CDP `Runtime.callFunctionOn('function(x, y) { window.scrollTo(x, y); }', [{ value: scrollX }, { value: scrollY }])` в mapped сессии slave. `mouseWheel` для document scroll не используется.
+5. Если browser после wheel создаёт настоящий `window.scroll`, wheel сначала прокручивает slave нативно, затем absolute correction устанавливает итоговую позицию — это не двойное накопление (correction использует абсолютное состояние).
+
+Wheel не создаёт synthetic `scroll`; для container scroll события `window.scroll` нет — результат обеспечивает только mapped `mouseWheel`.
+
+**Готовность default execution context (v0.20.0):**
+1. Каждая CDP-сессия хранит `executionContextId`, `executionContextRevision` (начало `0`) и `contextWaiters: Set` (создаются во всех путях: initial attach, auto-attach, `_attachToTarget`, `attachToExistingTarget`).
+2. `Runtime.executionContextCreated` (default) — записать ID, `revision += 1`, разрешить и удалить все waiters. `Runtime.executionContextDestroyed` — очистить ID только если совпал, waiters не разрешать. `Runtime.executionContextsCleared` — очистить ID, waiters не разрешать. Main-frame `Page.frameNavigated` — очистить ID до re-injection, revision сохраняется.
+3. `waitForDefaultExecutionContext(profileId, sessionId, {timeoutMs, afterRevision})` — немедленно возвращает готовый context (ID числовой и revision > afterRevision либо afterRevision не задан); иначе регистрирует waiter; при новом context возвращает `{executionContextId, revision}`; по timeout — `null`; waiter удаляется по resolve/timeout; при disconnect/target destruction/stop все waiters завершаются `null`.
+4. `_applyDocumentScroll` вызывает `waitForDefaultExecutionContext(…, {timeoutMs: 1000})`; после await повторно проверяет активность controller, существование slave, что session всё ещё является mapped session active master tab, и `st.generation === pending.generation`. Timeout при актуальной generation → pending возвращается в `st.pending`, повторная попытка через 50 мс (макс. 20 на generation, затем `scrollSyncDiscarded`). `scrollToSession` при context-lost очищает только совпавший `executionContextId` и возвращает `{applied:false, reason:'context-lost'}` → те же retry-правила.
+
+**Навигация без повторного `Page.navigate` (v0.20.0):**
+- `navigateToSession(profileId, sessionId, url)` асинхронный: сохранить `beforeRevision` → `Page.navigate` → `executionContextId = null` → дождаться `waitForDefaultExecutionContext(…, {afterRevision: beforeRevision})` → `{navigated:true, contextReady}`.
+- Pair-sync (`_applyPairState`/`_applyMapping`): identity candidate и target, созданный с expected URL, получают только attach/map (без `Page.navigate`); существующий mapping сравнивает текущий URL через HTTP `/json` (совпал → не навигировать, иначе ровно одна `navigateToSession`); new-tab blank при смене master на реальный URL навигируется один раз; `contextReady:false` → pair outcome `retry` (существующие 3 попытки по 200 мс).
+
+**Console fallback (v0.20.0):** `Runtime.consoleAPICalled` передаёт фактический `sessionId` в `onEvent` (как `Runtime.bindingCalled`); API разрешает master-target только через `targetBySid.get(sessionId)`, unknown session безопасно пропускается.
 
 `_toSlaveCoords(pageX, pageY, slaveId)` использует `slaveData.scroll`: `slaveX = pageX - slaveScroll.scrollX`, `slaveY = pageY - slaveScroll.scrollY` (без `masterScroll` — координаты уже в page-системе мастера).
 
@@ -396,12 +413,12 @@ if (event.type === 'keyDown' && event.key === 'Enter') {
 
 | Файл | Назначение |
 |------|-----------|
-| `src/multi-control/cdp-manager.js` | CDP connection, dispatch, navigation, createTab, activateTarget, SYNC_EVENT_SCRIPT (mouse + wheel-диагностика + authoritative window.scroll), `Runtime.callFunctionOn` для scroll (executionContextId) |
+| `src/multi-control/cdp-manager.js` | CDP connection, dispatch, navigation, createTab, activateTarget, SYNC_EVENT_SCRIPT (mouse + wheel payload + authoritative window.scroll), context lifecycle (`executionContextId`/revision/waiters), `Runtime.callFunctionOn` для scroll (executionContextId), async `navigateToSession` |
 | `src/multi-control/index.js` | MultiController (broadcast, tabMapping 1:N, tabIndex matrix, focus switching, MouseSmoother integration) |
 | `src/multi-control/mouse-smoothing.js` | MouseSmoother: ghost-cursor path() trajectory + setTimeout dispatch loop |
 | `src/api/multi-control.js` | API routes + CDP event wiring + os-keyboard + tab mapping + slave tab discovery |
 | `src/api/window-arranger.js` | Window arranger (taskbar-aware) |
-| `src/os-input/input-capture.js` | EventEmitter wrapper (mouse/scroll from CDP; wheel — диагностика; клавиатура НЕ проходит) |
+| `src/os-input/input-capture.js` | EventEmitter wrapper (mouse/scroll/wheel from CDP; wheel-нормализация deltaMode 0/1/2 → 1/16/800; клавиатура НЕ проходит) |
 | `src/os-input/native-hooks/hooks.cc` | C++ addon: WH_KEYBOARD_LL via N-API + ToUnicodeEx (раскладка/Shift/CapsLock/AltGr/dead keys) |
 | `src/os-input/native-hooks/index.js` | Backend-обёртка native hooks (эмитит text/altGr, фильтр plain text) |
 | `gui/src/main/keyboard-hooks.js` | Electron main process: bridges native hooks to backend API |
@@ -424,13 +441,35 @@ if (event.type === 'keyDown' && event.key === 'Enter') {
 13. **`visibilitychange` как единственный надёжный детектор переключения вкладок** — `Target.targetInfoChanged` не содержит признака активации вкладки. `visibilitychange` ловит все сценарии: Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1..9, клики по tab bar. Событие передаётся через `Runtime.bindingCalled` → разрешение `targetId` из `sessionId`
 14. **Принудительная реактивация фона в Slave при background-табах** — `_enforceSlaveFocusOnActiveTab` отправляет полную цепочку фокуса (`activateAndFocusTarget`: `Target.activateTarget` → `Page.bringToFront` → `DOM.focus` → `body.focus()`) сразу после `mapTab`, если новый таб не является `activeMasterTab`. Chromium в Slave автоактивирует табы, созданные через `Input.dispatchMouseEvent` — одного `Target.activateTarget` недостаточно для закрепления DOM-фокуса, поэтому используется та же цепочка, что и в `_syncActiveTabToSlaves`
 15. **Гибрид: наш MouseSmoother loop + математика ghost-cursor path()** — high-level API GhostCursor.click/scroll требует Puppeteer/Playwright page object, что недоступно на голом CDP. Экспорт `path(start, end, options)` — чистая синхронная функция, возвращающая массив точек {x,y} с кубической Безье, Fitts's Law и overshoot. Наш loop диспатчит точки через setTimeout, flush() перед кликом гарантирует точную позицию
-16. **Authoritative scroll = фактический `window.scroll`, а не wheel** — wheel-обработчик выполняется до browser default action (отставание на одно событие). Единственный источник — `window.addEventListener('scroll')` с абсолютными `scrollX/scrollY` после изменения прокрутки. Применение в slave — только `Runtime.callFunctionOn('window.scrollTo(x,y)')` по `executionContextId` сессии (без `Runtime.evaluate` fallback); неуспешное применение фиксируется счётчиком `scrollSyncDiscarded` без подмены состояния slave
+16. **Wheel — основной канал прокрутки, `window.scroll` — канал коррекции (v0.20.0)** — wheel диспатчится как `Input.dispatchMouseEvent('mouseWheel')` в mapped session (browser-native hit testing прокручивает document или контейнер под курсором, включая container/SPA scroll без изменения `window.scrollY`). Authoritative document scroll (`window.scroll` → абсолютные `scrollX/scrollY`) сохранён отдельным каналом коррекции для clamp/layout-выравнивания, программного scroll и PageUp/Home и т.п. Применение в slave — только `Runtime.callFunctionOn('window.scrollTo(x,y)')` по `executionContextId` сессии (без `Runtime.evaluate` fallback); готовность контекста обеспечивается `waitForDefaultExecutionContext` с retry (макс. 20 × 50 мс на generation); неуспешное применение фиксируется счётчиком `scrollSyncDiscarded` без подмены состояния slave
 
 ## Версия
 
-Текущая: v0.18.0 (source PID в native keyboard events + фильтрация ввода master + единый текстовый канал printable-символа)
+Текущая: v0.20.0 (wheel → mapped `mouseWheel` + absolute `window.scroll` коррекция, lifecycle default execution context, navigation без повторного `Page.navigate`, console fallback с sessionId)
 
 ## История версий
+
+### v0.20.0 — Синхронизация wheel и scroll в mapped вкладках
+
+**Проблема:** вращение колеса в master не прокручивало slave: `SYNC_EVENT_SCRIPT` создавал `wheel`, но `input-capture` намеренно его игнорировал; authoritative scroll строился только из `window.addEventListener('scroll')`, поэтому container/SPA scroll не синхронизировался; slave прокручивался только через `window.scrollTo`, который не прокручивает внутренние контейнеры; `attachToExistingTarget` возвращал session до готовности default `executionContextId`, controller удалял pending scroll без повторения; stale `executionContextId` не очищался при navigation; pair-sync повторно навигировал созданный target; console fallback терял session identity master-target.
+
+**Решение:**
+1. Wheel — основной канал прокрутки: `SYNC_EVENT_SCRIPT` шлёт `{clientX, clientY, deltaX, deltaY, deltaMode, ctrlKey/altKey/shiftKey/metaKey, scrollX, scrollY}`; `InputCapture` нормализует delta (deltaMode 0/1/2 → ×1/×16/×800, ненумерические → 0) и эмитит `wheel`; `controller.onWheel` диспатчит `Input.dispatchMouseEvent('mouseWheel')` в mapped session (viewport-координаты, modifiers bitmask, `pointerType:'mouse'`); fallback на default/info запрещён.
+2. Absolute `window.scroll` сохранён отдельным каналом коррекции (`window.scrollTo` через `Runtime.callFunctionOn`), wheel не создаёт synthetic scroll.
+3. Lifecycle default execution context: `executionContextId`/`executionContextRevision`/`contextWaiters`, обработка Created/Destroyed/Cleared/frameNavigated, `waitForDefaultExecutionContext` (afterRevision, timeout, завершение waiters при disconnect/destruction/stop).
+4. `_applyDocumentScroll` ждёт context (1000 мс) с повторной проверкой актуальности и retry 20 × 50 мс; `scrollToSession` при context-lost возвращает `{applied:false, reason:'context-lost'}` и очищает только совпавший ID.
+5. `navigateToSession` async + ожидание нового context по revision; pair-sync не навигирует повторно (identity candidate / created-with-expectedUrl — attach/map; существующий mapping — `/json` сравнение URL; new-tab→onboarding — одна navigation; `contextReady:false` → retry).
+6. Console fallback передаёт фактический `sessionId` в `onEvent`; unknown session пропускается.
+
+| Файл | Изменение |
+|------|-----------|
+| `src/multi-control/cdp-manager.js` | wheel payload в SYNC_EVENT_SCRIPT; context lifecycle (ID/revision/waiters, Created/Destroyed/Cleared/frameNavigated); `waitForDefaultExecutionContext`; async `navigateToSession`; `scrollToSession` context-lost; console fallback с sessionId; очистка waiters |
+| `src/os-input/input-capture.js` | `_normalizeWheel` (deltaMode 1/16/800); emit `wheel` вместо no-op |
+| `src/api/multi-control.js` | wheel wiring/unwiring; pair-sync navigation (без повторного `Page.navigate`, await `navigateToSession`, `contextReady:false` → retry) |
+| `src/multi-control/index.js` | `onWheel` (mapped mouseWheel dispatch, modifiers); `_applyDocumentScroll` wait/retry context; debug counters |
+| `tests/unit/cdp-manager.test.js` | wheel payload, context lifecycle, wait helper, navigateToSession, scrollToSession context-lost, console fallback sessionId |
+| `tests/unit/multi-control.test.js` | mapped wheel dispatch, container/document scroll каналы, scroll во время attach/navigation (context wait/retry) |
+| `tests/unit/multi-control-api.test.js` | InputCapture wheel-нормализация, wheel wiring start/stop/start, pair-sync navigation |
 
 ### v0.18.0 — Источник ввода по PID master + единый канал printable-текста
 

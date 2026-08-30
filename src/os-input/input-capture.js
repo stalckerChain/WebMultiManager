@@ -38,11 +38,11 @@ class InputCapture extends EventEmitter {
         }
         break;
       case 'wheel':
-        // Wheel — только диагностика: обработчик wheel выполняется ДО browser
-        // default action и не отражает фактический document scroll. Authoritative
-        // scroll приходит событием type 'scroll' из window.scroll listener.
-        // inputCapture НЕ превращает wheel в authoritative scroll и не запускает
-        // scroll runner.
+        // Wheel — основной способ пользовательской прокрутки. Нормализует delta
+        // ровно один раз и эмитит 'wheel' для controller (mapped mouseWheel
+        // dispatch). НЕ превращает wheel в synthetic 'scroll': authoritative
+        // document scroll остаётся отдельным каналом коррекции (window.scroll).
+        this.emit('wheel', this._normalizeWheel(event));
         break;
       case 'scroll':
         // Сохраняем scrollX/scrollY как есть: document scroll в slave применяется
@@ -62,6 +62,45 @@ class InputCapture extends EventEmitter {
         });
         break;
     }
+  }
+
+  // Нормализация delta происходит ровно один раз здесь. deltaMode: 0 — пиксели,
+  // 1 — строки (×16 CSS px), 2 — страницы (×800 CSS px). Отсутствующий deltaMode
+  // считается равным 0. Ненумерические delta и coordinates заменяются на 0.
+  // После нормализации дальше передаётся deltaMode: 0.
+  _normalizeWheel(event) {
+    let deltaMode = event.deltaMode;
+    if (typeof deltaMode !== 'number' || !Number.isFinite(deltaMode)) deltaMode = 0;
+
+    let deltaX = typeof event.deltaX === 'number' && Number.isFinite(event.deltaX) ? event.deltaX : 0;
+    let deltaY = typeof event.deltaY === 'number' && Number.isFinite(event.deltaY) ? event.deltaY : 0;
+    if (deltaMode === 1) {
+      deltaX = deltaX * 16;
+      deltaY = deltaY * 16;
+    } else if (deltaMode === 2) {
+      deltaX = deltaX * 800;
+      deltaY = deltaY * 800;
+    }
+
+    const clientX = typeof event.clientX === 'number' && Number.isFinite(event.clientX) ? event.clientX : 0;
+    const clientY = typeof event.clientY === 'number' && Number.isFinite(event.clientY) ? event.clientY : 0;
+
+    return {
+      type: 'wheel',
+      x: event.x,
+      y: event.y,
+      clientX,
+      clientY,
+      deltaX,
+      deltaY,
+      deltaMode: 0,
+      ctrlKey: !!event.ctrlKey,
+      altKey: !!event.altKey,
+      shiftKey: !!event.shiftKey,
+      metaKey: !!event.metaKey,
+      scrollX: event.scrollX,
+      scrollY: event.scrollY,
+    };
   }
 
   _onMouseMove(data) {

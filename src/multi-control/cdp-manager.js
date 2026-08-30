@@ -39,11 +39,11 @@ const SYNC_EVENT_SCRIPT = `
   document.addEventListener('mousemove', function(e) { emit('mouseMove', { x: e.pageX, y: e.pageY, clientX: e.clientX, clientY: e.clientY, scrollX: window.scrollX, scrollY: window.scrollY }); }, true);
   document.addEventListener('mousedown', function(e) { emit('mouseDown', { x: e.pageX, y: e.pageY, clientX: e.clientX, clientY: e.clientY, button: e.button, clickCount: e.detail || 1, scrollX: window.scrollX, scrollY: window.scrollY }); }, true);
   document.addEventListener('mouseup', function(e) { emit('mouseUp', { x: e.pageX, y: e.pageY, clientX: e.clientX, clientY: e.clientY, button: e.button, scrollX: window.scrollX, scrollY: window.scrollY }); }, true);
-  // Wheel — только диагностика: обработчик wheel выполняется ДО browser default
-  // action, window.scrollX/scrollY в нём ещё не отражают новую прокрутку.
-  // Authoritative scroll формируется из события window.scroll (после изменения
-  // window.scrollX/scrollY) и не должен исходить из wheel.
-  document.addEventListener('wheel', function(e) { emit('wheel', { x: e.pageX, y: e.pageY, clientX: e.clientX, clientY: e.clientY, deltaX: e.deltaX, deltaY: e.deltaY, scrollX: window.scrollX, scrollY: window.scrollY }); }, true);
+  // Wheel — основной способ пользовательской прокрутки. Помимо координат и delta
+  // несёт deltaMode и модификаторы (Ctrl+wheel = zoom). window.scrollX/scrollY в
+  // обработчике wheel ещё не отражают новую прокрутку — они диагностические;
+  // authoritative document scroll формируется отдельным событием window.scroll.
+  document.addEventListener('wheel', function(e) { emit('wheel', { x: e.pageX, y: e.pageY, clientX: e.clientX, clientY: e.clientY, deltaX: e.deltaX, deltaY: e.deltaY, deltaMode: e.deltaMode, ctrlKey: e.ctrlKey, altKey: e.altKey, shiftKey: e.shiftKey, metaKey: e.metaKey, scrollX: window.scrollX, scrollY: window.scrollY }); }, true);
   window.addEventListener('scroll', function() { emit('scroll', { scrollX: window.scrollX, scrollY: window.scrollY }); }, true);
   document.addEventListener('click', function(e) {
     emit('click', { x: e.pageX, y: e.pageY, clientX: e.clientX, clientY: e.clientY, button: e.button, clickCount: e.detail || 1, scrollX: window.scrollX, scrollY: window.scrollY });
@@ -162,12 +162,7 @@ class CdpManager {
             sessionId: newSid,
           }, 'CDP: AUTO-ATTACHED to new target');
 
-          const newSession = {
-            ws,
-            sessionId: newSid,
-            targetId: targetInfo.targetId,
-            profileId,
-          };
+          const newSession = this._createSession(ws, newSid, targetInfo.targetId, profileId);
 
           this.sessionBySid.set(newSid, profileId);
           this.targetBySid.set(newSid, targetInfo.targetId);
@@ -206,6 +201,7 @@ class CdpManager {
           if (bc) {
             const deadSession = bc.targetSessions.get(targetId);
             if (deadSession) {
+              this._rejectContextWaiters(deadSession);
               this.sessionBySid.delete(deadSession.sessionId);
               this.targetBySid.delete(deadSession.sessionId);
               bc.targetSessions.delete(targetId);
@@ -239,6 +235,9 @@ class CdpManager {
             if (bc) {
               for (const [, s] of bc.targetSessions) {
                 if (s.sessionId === navSid) {
+                  // Main-frame navigation: старый context недействителен до
+                  // появления нового default context. Revision сохраняется.
+                  s.executionContextId = null;
                   this._reAddBinding(s);
                   break;
                 }
@@ -303,7 +302,9 @@ class CdpManager {
               try {
                 const event = JSON.parse(args[0].value);
                 if (event.__mm_event) {
-                  this.onEvent(consoleProfileId, event);
+                  // sessionId обязателен: API разрешает master-target только через
+                  // targetBySid.get(sessionId). Unknown session → event пропускается.
+                  this.onEvent(consoleProfileId, event, msg.sessionId);
                 }
               } catch (err) {
                 logger.debug({ error: err.message }, 'CDP: ошибка парсинга console event');
@@ -323,6 +324,45 @@ class CdpManager {
               for (const [, s] of bc.targetSessions) {
                 if (s.sessionId === msg.sessionId) {
                   s.executionContextId = ctx.id;
+                  s.executionContextRevision = (s.executionContextRevision || 0) + 1;
+                  this._resolveContextWaiters(s);
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        // Уничтожение контекста: stale executionContextId очищается, но waiters НЕ
+        // разрешаются — они дожидаются нового default context.
+        if (msg.method === 'Runtime.executionContextDestroyed') {
+          const destroyedProfileId = this.sessionBySid.get(msg.sessionId);
+          const destroyedId = msg.params?.executionContextId;
+          if (destroyedProfileId && typeof destroyedId === 'number') {
+            const bc = this.browserConnections.get(destroyedProfileId);
+            if (bc) {
+              for (const [, s] of bc.targetSessions) {
+                if (s.sessionId === msg.sessionId) {
+                  if (s.executionContextId === destroyedId) {
+                    s.executionContextId = null;
+                  }
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        // Полная очистка контекстов (навигация/вкладка): ID сбрасывается, waiters
+        // НЕ разрешаются — они дожидаются нового default context.
+        if (msg.method === 'Runtime.executionContextsCleared') {
+          const clearedProfileId = this.sessionBySid.get(msg.sessionId);
+          if (clearedProfileId) {
+            const bc = this.browserConnections.get(clearedProfileId);
+            if (bc) {
+              for (const [, s] of bc.targetSessions) {
+                if (s.sessionId === msg.sessionId) {
+                  s.executionContextId = null;
                   break;
                 }
               }
@@ -372,7 +412,7 @@ class CdpManager {
             return;
           }
 
-          const session = { ws, sessionId, targetId, profileId };
+          const session = this._createSession(ws, sessionId, targetId, profileId);
 
           this.sessionBySid.set(sessionId, profileId);
           this.targetBySid.set(sessionId, targetId);
@@ -581,6 +621,85 @@ class CdpManager {
     return null;
   }
 
+  // Единое создание сессии: все пути (auto-attach, _attachToTarget,
+  // attachToExistingTarget) заводят context lifecycle-поля.
+  _createSession(ws, sessionId, targetId, profileId) {
+    return {
+      ws,
+      sessionId,
+      targetId,
+      profileId,
+      executionContextId: null,
+      executionContextRevision: 0,
+      contextWaiters: new Set(),
+    };
+  }
+
+  _resolveContextWaiters(session) {
+    if (!session || !session.contextWaiters) return;
+    const waiters = Array.from(session.contextWaiters);
+    session.contextWaiters.clear();
+    for (const waiter of waiters) {
+      waiter({ executionContextId: session.executionContextId, revision: session.executionContextRevision });
+    }
+  }
+
+  // Waiters завершаются null при disconnect / target destruction / stop.
+  _rejectContextWaiters(session) {
+    if (!session || !session.contextWaiters) return;
+    const waiters = Array.from(session.contextWaiters);
+    session.contextWaiters.clear();
+    for (const waiter of waiters) {
+      waiter(null);
+    }
+  }
+
+  /**
+   * Дождаться готового default execution context сессии.
+   *
+   * - Немедленно возвращает контекст, если ID числовой и revision больше
+   *   `afterRevision` (либо `afterRevision` не передан).
+   * - Иначе регистрирует waiter и возвращает {executionContextId, revision} при
+   *   появлении нового default context, либо null по timeout.
+   * - Waiter удаляется по resolve/timeout. При disconnect/destruction/stop все
+   *   waiters завершаются null.
+   */
+  async waitForDefaultExecutionContext(profileId, sessionId, options = {}) {
+    const { timeoutMs = 1000, afterRevision } = options;
+    const session = this._findSessionBySessionId(profileId, sessionId);
+    if (!session) return null;
+    // Сессии, созданные вне _createSession (тесты, legacy), получают lifecycle-поля.
+    if (!session.contextWaiters) session.contextWaiters = new Set();
+    if (typeof session.executionContextId !== 'number') session.executionContextId = null;
+    if (typeof session.executionContextRevision !== 'number') session.executionContextRevision = 0;
+
+    const ready = () => {
+      if (typeof session.executionContextId !== 'number') return null;
+      if (afterRevision !== undefined && (session.executionContextRevision || 0) <= afterRevision) return null;
+      return {
+        executionContextId: session.executionContextId,
+        revision: session.executionContextRevision,
+      };
+    };
+
+    const immediate = ready();
+    if (immediate) return immediate;
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        session.contextWaiters.delete(waiter);
+        clearTimeout(timer);
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish(null), timeoutMs);
+      const waiter = (value) => finish(value);
+      session.contextWaiters.add(waiter);
+    });
+  }
+
   // Выполнение функции в конкретной slave-сессии через Runtime.callFunctionOn.
   // Значения передаются аргументами (числовыми), а не конкатенацией в JS-строку.
   // Единственный разрешённый путь — executionContextId сессии (захватывается из
@@ -606,6 +725,8 @@ class CdpManager {
   }
 
   async scrollToSession(profileId, sessionId, scrollX, scrollY) {
+    const session = this._findSessionBySessionId(profileId, sessionId);
+    const usedContextId = session ? session.executionContextId : null;
     try {
       await this._callFunctionOnSession(
         profileId,
@@ -616,9 +737,22 @@ class CdpManager {
       );
       return { applied: true };
     } catch (err) {
+      if (this._isContextLostError(err)) {
+        const s = this._findSessionBySessionId(profileId, sessionId);
+        if (s && s.executionContextId === usedContextId) {
+          s.executionContextId = null;
+        }
+        logger.debug({ profileId, sessionId, error: err.message }, 'CDP: scroll context lost, scheduling retry');
+        return { applied: false, reason: 'context-lost' };
+      }
       logger.debug({ profileId, sessionId, error: err.message }, 'CDP: ошибка применения scroll');
       return { applied: false };
     }
+  }
+
+  _isContextLostError(err) {
+    const msg = (err && err.message) || '';
+    return /cannot find context with specified id|execution context was destroyed|execution context is not available|context was destroyed|inspected target navigated or closed/i.test(msg);
   }
 
   async getPageScrollForSession(profileId, sessionId) {
@@ -691,13 +825,27 @@ class CdpManager {
     });
   }
 
-  navigateToSession(profileId, sessionId, url) {
+  async navigateToSession(profileId, sessionId, url) {
     const bc = this.browserConnections.get(profileId);
-    if (!bc) return;
-    const session = bc.targetSessions.values().find(s => s.sessionId === sessionId);
-    if (!session) return;
+    if (!bc) return { navigated: false, contextReady: false };
+    const session = this._findSessionBySessionId(profileId, sessionId);
+    if (!session) return { navigated: false, contextReady: false };
+    const beforeRevision = session.executionContextRevision || 0;
     logger.info({ profileId, sessionId, url }, 'CDP: navigating session');
-    this._send(session, 'Page.navigate', { url });
+    try {
+      await this._sendAndWait(bc.ws, 'Page.navigate', { url }, session.sessionId);
+    } catch (err) {
+      logger.error({ profileId, sessionId, error: err.message }, 'CDP: navigation failed');
+      return { navigated: false, contextReady: false };
+    }
+    // Старый context после navigation недействителен: ждём новый default context
+    // (revision выше, чем до навигации).
+    session.executionContextId = null;
+    const ctx = await this.waitForDefaultExecutionContext(profileId, sessionId, {
+      timeoutMs: 1000,
+      afterRevision: beforeRevision,
+    });
+    return { navigated: true, contextReady: Boolean(ctx) };
   }
 
   dispatchMouseEventToSession(profileId, sessionId, type, params) {
@@ -738,6 +886,7 @@ class CdpManager {
     const bc = this.browserConnections.get(profileId);
     if (bc) {
       for (const [targetId, session] of bc.targetSessions) {
+        this._rejectContextWaiters(session);
         this.sessionBySid.delete(session.sessionId);
         this.targetBySid.delete(session.sessionId);
       }
@@ -901,7 +1050,7 @@ class CdpManager {
               resolve(bc.targetSessions.get(targetId) || null);
               return;
             }
-            const session = { ws: bc.ws, sessionId, targetId, profileId };
+            const session = this._createSession(bc.ws, sessionId, targetId, profileId);
             this.sessionBySid.set(sessionId, profileId);
             this.targetBySid.set(sessionId, targetId);
             bc.targetSessions.set(targetId, session);

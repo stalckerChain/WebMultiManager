@@ -5,6 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { createProfileQueries } from '../../src/db/queries.js';
+import { InputCapture } from '../../src/os-input/input-capture.js';
 
 // ============================================================
 // ����� ������������ � ������� �����, ����� ����������� ������������
@@ -901,6 +902,104 @@ describe('inputCapture lifecycle (wireInputToController)', () => {
     inputCapture.injectFromCdp({ type: 'mouseMove', x: 1, y: 2 });
     expect(spy).toHaveBeenCalledTimes(1);
   });
+
+  it('wheel listener не дублируется при start/stop/start', () => {
+    const spy = vi.spyOn(controller, 'onWheel').mockResolvedValue(undefined);
+    controller.active = true;
+
+    mc.wireInputToController();
+    mc.unwireInputFromController();
+    mc.wireInputToController();
+
+    inputCapture.start();
+    inputCapture.injectFromCdp({ type: 'wheel', deltaX: 0, deltaY: 60 });
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('unwire снимает wheel listener, CDP wheel event не вызывает controller', () => {
+    const spy = vi.spyOn(controller, 'onWheel').mockResolvedValue(undefined);
+    controller.active = true;
+
+    mc.wireInputToController();
+    inputCapture.start();
+    mc.unwireInputFromController();
+
+    inputCapture.injectFromCdp({ type: 'wheel', deltaX: 0, deltaY: 60 });
+    expect(spy).not.toHaveBeenCalled();
+  });
+});
+
+// ============================================================
+// InputCapture: нормализация wheel (deltaMode 0/1/2, координаты, modifiers)
+// ============================================================
+describe('InputCapture: wheel нормализация', () => {
+  function freshCapture() {
+    const ic = new InputCapture();
+    const wheel = vi.fn();
+    ic.on('wheel', wheel);
+    ic.start();
+    return { ic, wheel };
+  }
+
+  it('injectFromCdp wheel эмитит ровно один wheel event', () => {
+    const { wheel } = freshCapture();
+    const ic = new InputCapture();
+    ic.on('wheel', wheel);
+    ic.start();
+    ic.injectFromCdp({ type: 'wheel', deltaX: 0, deltaY: 100 });
+    expect(wheel).toHaveBeenCalledTimes(1);
+  });
+
+  it('deltaMode 0/1/2 нормализуются по правилам 1/16/800', () => {
+    const { ic, wheel } = freshCapture();
+    ic.injectFromCdp({ type: 'wheel', deltaX: 1, deltaY: 2, deltaMode: 0 });
+    ic.injectFromCdp({ type: 'wheel', deltaX: 1, deltaY: 2, deltaMode: 1 });
+    ic.injectFromCdp({ type: 'wheel', deltaX: 1, deltaY: 2, deltaMode: 2 });
+    ic.injectFromCdp({ type: 'wheel', deltaX: 1, deltaY: 2 });
+    const events = wheel.mock.calls.map(c => c[0]);
+    expect(events[0].deltaX).toBe(1);
+    expect(events[0].deltaY).toBe(2);
+    expect(events[1].deltaX).toBe(16);
+    expect(events[1].deltaY).toBe(32);
+    expect(events[2].deltaX).toBe(800);
+    expect(events[2].deltaY).toBe(1600);
+    expect(events[3].deltaX).toBe(1);
+    for (const e of events) expect(e.deltaMode).toBe(0);
+  });
+
+  it('ненумерические delta и coordinates заменяются на 0', () => {
+    const { ic, wheel } = freshCapture();
+    ic.injectFromCdp({ type: 'wheel', deltaX: 'abc', deltaY: null, clientX: undefined, clientY: 'x' });
+    const e = wheel.mock.calls[0][0];
+    expect(e.deltaX).toBe(0);
+    expect(e.deltaY).toBe(0);
+    expect(e.clientX).toBe(0);
+    expect(e.clientY).toBe(0);
+  });
+
+  it('wheel payload сохраняет client coordinates и modifiers', () => {
+    const { ic, wheel } = freshCapture();
+    ic.injectFromCdp({ type: 'wheel', clientX: 15, clientY: 30, deltaX: 0, deltaY: 50, ctrlKey: true, altKey: false, shiftKey: true, metaKey: false });
+    const e = wheel.mock.calls[0][0];
+    expect(e.clientX).toBe(15);
+    expect(e.clientY).toBe(30);
+    expect(e.ctrlKey).toBe(true);
+    expect(e.altKey).toBe(false);
+    expect(e.shiftKey).toBe(true);
+    expect(e.metaKey).toBe(false);
+  });
+
+  it('wheel не превращается в synthetic scroll', () => {
+    const ic = new InputCapture();
+    const wheel = vi.fn();
+    const scroll = vi.fn();
+    ic.on('wheel', wheel);
+    ic.on('scroll', scroll);
+    ic.start();
+    ic.injectFromCdp({ type: 'wheel', deltaX: 0, deltaY: 60 });
+    expect(wheel).toHaveBeenCalledTimes(1);
+    expect(scroll).not.toHaveBeenCalled();
+  });
 });
 
 // ============================================================
@@ -933,11 +1032,12 @@ describe('production-������� CDP event > InputCapture > controller
     controller.cdp = cdpManager;
     const spy = vi.spyOn(cdpManager, 'scrollToSession').mockResolvedValue({ applied: true });
     const wheelSpy = vi.spyOn(cdpManager, 'dispatchMouseEvent').mockReturnValue(undefined);
+    const readSpy = vi.spyOn(cdpManager, 'getPageScrollForSession').mockResolvedValue({ scrollX: 50, scrollY: 140 });
     try {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
       const bc = cdpManager.browserConnections.get('slave-1') || { ws: {}, targetSessions: new Map(), cdpPort: 0 };
-      bc.targetSessions.set('slave-current-tab', { ws: {}, sessionId: 's1', targetId: 'slave-current-tab', profileId: 'slave-1' });
+      bc.targetSessions.set('slave-current-tab', { ws: {}, sessionId: 's1', targetId: 'slave-current-tab', profileId: 'slave-1', executionContextId: 7 });
       cdpManager.browserConnections.set('slave-1', bc);
 
       mc.wireInputToController();
@@ -960,6 +1060,7 @@ describe('production-������� CDP event > InputCapture > controller
     } finally {
       spy.mockRestore();
       wheelSpy.mockRestore();
+      readSpy.mockRestore();
     }
   });
 
@@ -990,6 +1091,7 @@ describe('production-������� CDP event > InputCapture > controller
   it('wheel ��� ������������ scroll �� �������� controller.scrollTo (wheel � ������ �����������)', async () => {
     controller.cdp = cdpManager;
     const scrollToSpy = vi.spyOn(controller, 'scrollTo');
+    const onWheelSpy = vi.spyOn(controller, 'onWheel').mockResolvedValue(undefined);
     try {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
@@ -1004,9 +1106,11 @@ describe('production-������� CDP event > InputCapture > controller
 
       await new Promise(r => setTimeout(r, 40));
 
+      expect(onWheelSpy).toHaveBeenCalledTimes(2);
       expect(scrollToSpy).not.toHaveBeenCalled();
     } finally {
       scrollToSpy.mockRestore();
+      onWheelSpy.mockRestore();
     }
   });
 
@@ -1717,6 +1821,10 @@ describe('os-keyboard Enter �� ����������� ����
     await supertest(app).post('/api/multi-control/os-keyboard').send({ type: 'keyDown', key: 'Enter', sourcePid: 9999 }).expect(200);
     const dur = Date.now() - start;
     expect(dur).toBeLessThan(1000);
+    // Enter не блокирует popup-wait (discoverActiveTab вернулся быстро). Но
+    // фоновый pair-sync продолжается: дожидаемся его, чтобы не оставить
+    // continuation после восстановления mocks (unhandled bc.ws.on в следующем describe).
+    await Promise.all(Array.from(mc2.pendingTabSyncs.values()));
     spyRes.mockRestore();
     controllerCb.stop();
     const { closeDatabase } = require('../../src/db/index.js');
@@ -2182,6 +2290,79 @@ describe('multi-control lifecycle: Ctrl+W, onboarding, activation, reconciliatio
       const s2Url = mc.translateExtensionUrl(ONBOARDING_URL, fakeRuntimeSlave2);
       expect(cdpManager.navigateToSession.mock.calls.some(c => c[0] === slaveId1 && c[2] === s1Url)).toBe(true);
       expect(cdpManager.navigateToSession.mock.calls.some(c => c[0] === slaveId2 && c[2] === s2Url)).toBe(true);
+    });
+  });
+
+  describe('pair-sync navigation: без повторного Page.navigate', () => {
+    it('target, созданный с expected URL, не получает Page.navigate', async () => {
+      const url = 'https://example.com/page';
+      await syncMasterState(mc, 'master-nav-1', url);
+      expect(mc.createCalls).toHaveLength(2);
+      expect(cdpManager.navigateToSession).not.toHaveBeenCalled();
+    });
+
+    it('identity candidate с expected URL не получает Page.navigate', async () => {
+      const url = 'https://example.com/page';
+      cdpManager.getHttpTabs.mockImplementation(async (pid) => {
+        if (pid === slaveId1) return [{ targetId: 'native-cand', url, type: 'page' }];
+        return [];
+      });
+      await syncMasterState(mc, 'master-nav-2', url);
+      expect(controller.getSlaveTabForMaster('master-nav-2', slaveId1)).toBe('native-cand');
+      expect(cdpManager.navigateToSession).not.toHaveBeenCalled();
+    });
+
+    it('mapped blank target при new-tab → onboarding получает ровно одну navigation', async () => {
+      await syncMasterState(mc, 'master-nav-3', 'chrome://newtab/');
+      expect(mc.createCalls).toHaveLength(2);
+      cdpManager.navigateToSession.mockClear();
+      await syncMasterState(mc, 'master-nav-3', ONBOARDING_URL);
+      const s1Nav = cdpManager.navigateToSession.mock.calls.filter(c => c[0] === slaveId1);
+      const s2Nav = cdpManager.navigateToSession.mock.calls.filter(c => c[0] === slaveId2);
+      expect(s1Nav).toHaveLength(1);
+      expect(s2Nav).toHaveLength(1);
+    });
+
+    it('existing mapped target с уже совпавшим URL не навигируется', async () => {
+      const url = 'https://example.com/page';
+      await syncMasterState(mc, 'master-nav-4', url);
+      cdpManager.navigateToSession.mockClear();
+      cdpManager.getHttpTabs.mockImplementation(async (pid) => {
+        const mapped = controller.getSlaveTabForMaster('master-nav-4', pid);
+        return mapped ? [{ targetId: mapped, url, type: 'page' }] : [];
+      });
+      const outcome = await mc._applyPairState('master-nav-4', slaveId1, { url, type: 'http', revision: 5 });
+      expect(outcome).toBe('applied');
+      expect(cdpManager.navigateToSession).not.toHaveBeenCalled();
+    });
+
+    it('existing mapped target с другим URL навигируется ровно один раз', async () => {
+      const url1 = 'https://example.com/one';
+      const url2 = 'https://example.com/two';
+      await syncMasterState(mc, 'master-nav-5', url1);
+      cdpManager.navigateToSession.mockClear();
+      cdpManager.navigateToSession.mockResolvedValue({ navigated: true, contextReady: true });
+      cdpManager.getHttpTabs.mockImplementation(async (pid) => {
+        const mapped = controller.getSlaveTabForMaster('master-nav-5', pid);
+        return mapped ? [{ targetId: mapped, url: url1, type: 'page' }] : [];
+      });
+      const outcome = await mc._applyPairState('master-nav-5', slaveId1, { url: url2, type: 'http', revision: 5 });
+      expect(outcome).toBe('applied');
+      const navCalls = cdpManager.navigateToSession.mock.calls.filter(c => c[0] === slaveId1);
+      expect(navCalls).toHaveLength(1);
+      expect(navCalls[0][2]).toBe(url2);
+    });
+
+    it('pair revision не applied при contextReady:false', async () => {
+      const url = 'https://example.com/page';
+      await syncMasterState(mc, 'master-nav-6', url);
+      cdpManager.getHttpTabs.mockImplementation(async (pid) => {
+        const mapped = controller.getSlaveTabForMaster('master-nav-6', pid);
+        return mapped ? [{ targetId: mapped, url: 'https://example.com/old', type: 'page' }] : [];
+      });
+      cdpManager.navigateToSession.mockResolvedValue({ navigated: true, contextReady: false });
+      const outcome = await mc._applyPairState('master-nav-6', slaveId1, { url, type: 'http', revision: 9 });
+      expect(outcome).toBe('retry');
     });
   });
 });

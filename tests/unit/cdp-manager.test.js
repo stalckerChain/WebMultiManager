@@ -780,3 +780,335 @@ describe('authoritative document scroll (Runtime.callFunctionOn)', () => {
     expect(targetSessions.get('t-attach')).toBeDefined();
   });
 });
+
+// Wheel — основной канал пользовательской прокрутки: payload обязан содержать
+// viewport-координаты, delta, deltaMode и модификаторы (Ctrl+wheel = zoom).
+describe('SYNC_EVENT_SCRIPT wheel payload', () => {
+  let mgr;
+  beforeEach(() => {
+    mgr = new CdpManager();
+  });
+
+  function captureInjectedScript() {
+    const sent = [];
+    const session = {
+      ws: { send: vi.fn((raw) => sent.push(JSON.parse(raw))) },
+      sessionId: 's-1',
+      targetId: 't-1',
+      profileId: 'p-1',
+    };
+    mgr._injectSyncScript(session, '__MM_SYNC_BIND__');
+    const evalMsg = sent.find(m => m.method === 'Runtime.evaluate');
+    return evalMsg.params.expression;
+  }
+
+  it('wheel содержит client coordinates, delta, deltaMode и modifiers', () => {
+    const script = captureInjectedScript();
+    expect(script).toMatch(/wheel[\s\S]*clientX:\s*e\.clientX/);
+    expect(script).toMatch(/wheel[\s\S]*clientY:\s*e\.clientY/);
+    expect(script).toMatch(/wheel[\s\S]*deltaX:\s*e\.deltaX/);
+    expect(script).toMatch(/wheel[\s\S]*deltaY:\s*e\.deltaY/);
+    expect(script).toMatch(/wheel[\s\S]*deltaMode:\s*e\.deltaMode/);
+    expect(script).toMatch(/wheel[\s\S]*ctrlKey:\s*e\.ctrlKey/);
+    expect(script).toMatch(/wheel[\s\S]*altKey:\s*e\.altKey/);
+    expect(script).toMatch(/wheel[\s\S]*shiftKey:\s*e\.shiftKey/);
+    expect(script).toMatch(/wheel[\s\S]*metaKey:\s*e\.metaKey/);
+  });
+
+  it('wheel не вызывает preventDefault и не эмитит synthetic scroll', () => {
+    const script = captureInjectedScript();
+    expect(script).not.toMatch(/wheel[\s\S]*preventDefault/);
+    expect(script).not.toMatch(/addEventListener\(['"]wheel['"][^\n]*emit\(['"]scroll['"]/);
+  });
+});
+
+// Lifecycle готовности default execution context: created/destroyed/cleared,
+// wait helper и завершение waiters при disconnect/destruction.
+describe('execution context lifecycle', () => {
+  let mgr;
+  beforeEach(() => {
+    mgr = new CdpManager();
+  });
+
+  function setupSession({ executionContextId, revision } = {}) {
+    const messageHandlers = [];
+    const mockWs = {
+      send: vi.fn(),
+      on: vi.fn((e, h) => { if (e === 'message') messageHandlers.push(h); }),
+      removeListener: vi.fn(),
+      close: vi.fn(),
+    };
+    const session = mgr._createSession(mockWs, 's-ctx', 't-ctx', 'p-ctx');
+    if (typeof executionContextId === 'number') session.executionContextId = executionContextId;
+    if (typeof revision === 'number') session.executionContextRevision = revision;
+    mgr.browserConnections.set('p-ctx', { ws: mockWs, targetSessions: new Map([['t-ctx', session]]), cdpPort: 9222 });
+    mgr.sessionBySid.set('s-ctx', 'p-ctx');
+    mgr.targetBySid.set('s-ctx', 't-ctx');
+    mgr._setupBrowserMessageHandler(mockWs, 'p-ctx', true, vi.fn(), vi.fn());
+    return { session, mockWs, handler: messageHandlers[0] };
+  }
+
+  it('executionContextCreated записывает ID/revision и разрешает waiter', async () => {
+    const { session, handler } = setupSession();
+    const waiter = mgr.waitForDefaultExecutionContext('p-ctx', 's-ctx', { timeoutMs: 1000 });
+    handler(JSON.stringify({
+      method: 'Runtime.executionContextCreated',
+      sessionId: 's-ctx',
+      params: { context: { id: 42, type: 'default' } },
+    }));
+    const result = await waiter;
+    expect(result).toEqual({ executionContextId: 42, revision: 1 });
+    expect(session.executionContextId).toBe(42);
+    expect(session.contextWaiters.size).toBe(0);
+  });
+
+  it('executionContextDestroyed очищает только совпавший ID', () => {
+    const { session, handler } = setupSession({ executionContextId: 42 });
+    handler(JSON.stringify({
+      method: 'Runtime.executionContextDestroyed',
+      sessionId: 's-ctx',
+      params: { executionContextId: 43 },
+    }));
+    expect(session.executionContextId).toBe(42);
+    handler(JSON.stringify({
+      method: 'Runtime.executionContextDestroyed',
+      sessionId: 's-ctx',
+      params: { executionContextId: 42 },
+    }));
+    expect(session.executionContextId).toBeNull();
+  });
+
+  it('executionContextsCleared очищает ID', () => {
+    const { session, handler } = setupSession({ executionContextId: 42 });
+    handler(JSON.stringify({ method: 'Runtime.executionContextsCleared', sessionId: 's-ctx' }));
+    expect(session.executionContextId).toBeNull();
+  });
+
+  it('main-frame navigation очищает старый ID до callback', () => {
+    const { session, handler } = setupSession({ executionContextId: 42 });
+    const navCb = vi.fn();
+    mgr.onNavigate = navCb;
+    handler(JSON.stringify({
+      method: 'Page.frameNavigated',
+      sessionId: 's-ctx',
+      params: { frame: { id: 'f1', url: 'http://example.com' } },
+    }));
+    expect(session.executionContextId).toBeNull();
+    expect(navCb).toHaveBeenCalled();
+  });
+
+  it('wait helper немедленно возвращает готовый context', async () => {
+    setupSession({ executionContextId: 7, revision: 2 });
+    const ctx = await mgr.waitForDefaultExecutionContext('p-ctx', 's-ctx', { timeoutMs: 100 });
+    expect(ctx).toEqual({ executionContextId: 7, revision: 2 });
+  });
+
+  it('wait helper с afterRevision ждёт именно новый context', async () => {
+    const { handler } = setupSession({ executionContextId: 7, revision: 2 });
+    const waiter = mgr.waitForDefaultExecutionContext('p-ctx', 's-ctx', { timeoutMs: 500, afterRevision: 2 });
+    handler(JSON.stringify({
+      method: 'Runtime.executionContextCreated',
+      sessionId: 's-ctx',
+      params: { context: { id: 8, type: 'default' } },
+    }));
+    const ctx = await waiter;
+    expect(ctx).toEqual({ executionContextId: 8, revision: 3 });
+  });
+
+  it('timeout возвращает null и удаляет waiter', async () => {
+    const { session } = setupSession();
+    const ctx = await mgr.waitForDefaultExecutionContext('p-ctx', 's-ctx', { timeoutMs: 30 });
+    expect(ctx).toBeNull();
+    expect(session.contextWaiters.size).toBe(0);
+  });
+
+  it('disconnect завершает waiters значением null', async () => {
+    setupSession();
+    const waiter = mgr.waitForDefaultExecutionContext('p-ctx', 's-ctx', { timeoutMs: 5000 });
+    mgr.disconnect('p-ctx');
+    const result = await waiter;
+    expect(result).toBeNull();
+  });
+
+  it('target destruction завершает waiters значением null', async () => {
+    const { handler } = setupSession();
+    const waiter = mgr.waitForDefaultExecutionContext('p-ctx', 's-ctx', { timeoutMs: 5000 });
+    handler(JSON.stringify({ method: 'Target.targetDestroyed', params: { targetId: 't-ctx' } }));
+    const result = await waiter;
+    expect(result).toBeNull();
+  });
+});
+
+// async navigateToSession: Page.navigate + ожидание нового default context
+// (revision выше, чем до навигации).
+describe('navigateToSession', () => {
+  let mgr;
+  beforeEach(() => {
+    mgr = new CdpManager();
+  });
+
+  function setupNavSession() {
+    const messageHandlers = [];
+    const ws = {
+      send: vi.fn((raw) => {
+        const msg = JSON.parse(raw);
+        if (msg.method === 'Page.navigate') {
+          setTimeout(() => {
+            for (const h of messageHandlers) h(JSON.stringify({ id: msg.id, result: {} }));
+          }, 0);
+        }
+      }),
+      on: vi.fn((e, h) => { if (e === 'message') messageHandlers.push(h); }),
+      removeListener: vi.fn(),
+      close: vi.fn(),
+    };
+    const session = mgr._createSession(ws, 's-nav', 't-nav', 'p-nav');
+    session.executionContextId = 5;
+    session.executionContextRevision = 1;
+    mgr.browserConnections.set('p-nav', { ws, targetSessions: new Map([['t-nav', session]]), cdpPort: 9222 });
+    mgr.sessionBySid.set('s-nav', 'p-nav');
+    return { session, ws, messageHandlers };
+  }
+
+  it('выполняет Page.navigate и ждёт новый context (contextReady:true)', async () => {
+    const { session } = setupNavSession();
+    const promise = mgr.navigateToSession('p-nav', 's-nav', 'http://example.com');
+    await new Promise(r => setTimeout(r, 10));
+    expect(session.executionContextId).toBeNull();
+    session.executionContextId = 6;
+    session.executionContextRevision = 2;
+    mgr._resolveContextWaiters(session);
+    const result = await promise;
+    expect(result).toEqual({ navigated: true, contextReady: true });
+  });
+
+  it('возвращает contextReady:false при недоступном контексте (timeout)', async () => {
+    setupNavSession();
+    vi.useFakeTimers();
+    try {
+      const promise = mgr.navigateToSession('p-nav', 's-nav', 'http://example.com');
+      await vi.advanceTimersByTimeAsync(20);
+      await vi.advanceTimersByTimeAsync(1500);
+      const result = await promise;
+      expect(result).toEqual({ navigated: true, contextReady: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// scrollToSession: при ошибке отсутствующего/stale context очищает ID сессии
+// (только если он равен использованному) и возвращает reason 'context-lost'.
+describe('scrollToSession context-lost', () => {
+  it('очищает executionContextId и возвращает reason при stale context', async () => {
+    const mgr = new CdpManager();
+    const messageHandlers = [];
+    const ws = {
+      send: vi.fn((raw) => {
+        const msg = JSON.parse(raw);
+        if (msg.method === 'Runtime.callFunctionOn') {
+          setTimeout(() => {
+            for (const h of messageHandlers) {
+              h(JSON.stringify({ id: msg.id, error: { message: 'Cannot find context with specified id' } }));
+            }
+          }, 0);
+        }
+      }),
+      on: vi.fn((e, h) => { if (e === 'message') messageHandlers.push(h); }),
+      removeListener: vi.fn(),
+      close: vi.fn(),
+    };
+    const session = mgr._createSession(ws, 's-c', 't-c', 'p-c');
+    session.executionContextId = 9;
+    mgr.browserConnections.set('p-c', { ws, targetSessions: new Map([['t-c', session]]), cdpPort: 9222 });
+    mgr.sessionBySid.set('s-c', 'p-c');
+
+    const result = await mgr.scrollToSession('p-c', 's-c', 0, 100);
+
+    expect(result).toEqual({ applied: false, reason: 'context-lost' });
+    expect(session.executionContextId).toBeNull();
+  });
+
+  it('очищает ID только если он равен использованному', async () => {
+    const mgr = new CdpManager();
+    const messageHandlers = [];
+    let releaseError;
+    const gate = new Promise(r => { releaseError = r; });
+    const ws = {
+      send: vi.fn((raw) => {
+        const msg = JSON.parse(raw);
+        if (msg.method === 'Runtime.callFunctionOn') {
+          gate.then(() => {
+            for (const h of messageHandlers) {
+              h(JSON.stringify({ id: msg.id, error: { message: 'Cannot find context with specified id' } }));
+            }
+          });
+        }
+      }),
+      on: vi.fn((e, h) => { if (e === 'message') messageHandlers.push(h); }),
+      removeListener: vi.fn(),
+      close: vi.fn(),
+    };
+    const session = mgr._createSession(ws, 's-c2', 't-c2', 'p-c2');
+    session.executionContextId = 9;
+    mgr.browserConnections.set('p-c2', { ws, targetSessions: new Map([['t-c2', session]]), cdpPort: 9222 });
+    mgr.sessionBySid.set('s-c2', 'p-c2');
+
+    const p1 = mgr.scrollToSession('p-c2', 's-c2', 0, 100);
+    session.executionContextId = 10;
+    releaseError();
+    const r1 = await p1;
+
+    expect(r1).toEqual({ applied: false, reason: 'context-lost' });
+    expect(session.executionContextId).toBe(10);
+  });
+});
+
+// Console fallback: Runtime.consoleAPICalled передаёт фактический sessionId в
+// onEvent (как Runtime.bindingCalled), unknown session безопасно пропускается.
+describe('console fallback session identity', () => {
+  let mgr;
+  beforeEach(() => {
+    mgr = new CdpManager();
+  });
+
+  function setupConsoleSession() {
+    const messageHandlers = [];
+    const mockWs = {
+      send: vi.fn(),
+      on: vi.fn((e, h) => { if (e === 'message') messageHandlers.push(h); }),
+      removeListener: vi.fn(),
+      close: vi.fn(),
+    };
+    const session = mgr._createSession(mockWs, 's-con', 't-con', 'p-con');
+    mgr.browserConnections.set('p-con', { ws: mockWs, targetSessions: new Map([['t-con', session]]), cdpPort: 9222 });
+    mgr.sessionBySid.set('s-con', 'p-con');
+    mgr.targetBySid.set('s-con', 't-con');
+    mgr._setupBrowserMessageHandler(mockWs, 'p-con', true, vi.fn(), vi.fn());
+    return messageHandlers[0];
+  }
+
+  it('Runtime.consoleAPICalled передаёт фактический sessionId в onEvent', () => {
+    const callback = vi.fn();
+    mgr.onEvent = callback;
+    const handler = setupConsoleSession();
+    handler(JSON.stringify({
+      method: 'Runtime.consoleAPICalled',
+      sessionId: 's-con',
+      params: { args: [{ type: 'string', value: JSON.stringify({ __mm_event: true, type: 'wheel', deltaY: 10 }) }] },
+    }));
+    expect(callback).toHaveBeenCalledWith('p-con', expect.objectContaining({ type: 'wheel' }), 's-con');
+  });
+
+  it('неизвестный sessionId не вызывает onEvent', () => {
+    const callback = vi.fn();
+    mgr.onEvent = callback;
+    const handler = setupConsoleSession();
+    handler(JSON.stringify({
+      method: 'Runtime.consoleAPICalled',
+      sessionId: 'unknown',
+      params: { args: [{ type: 'string', value: JSON.stringify({ __mm_event: true, type: 'wheel' }) }] },
+    }));
+    expect(callback).not.toHaveBeenCalled();
+  });
+});

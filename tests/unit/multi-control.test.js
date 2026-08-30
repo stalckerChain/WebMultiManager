@@ -1703,4 +1703,292 @@ describe('MultiController', () => {
       expect(mockCdp.activateAndFocusTarget).toHaveBeenCalledWith('slave-1', 'recovered-target');
     });
   });
+
+  describe('mapped wheel dispatch', () => {
+    function setupMapped(slaveId, sessionId, targetId) {
+      seedSlaveSession(slaveId, sessionId, targetId);
+    }
+
+    it('активный master tab с mapping отправляет mouseWheel в mapped session, не в первую session', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      setupMapped('slave-1', 'first-sess', 'first-target');
+      setupMapped('slave-1', 'mapped-sess', 'mapped-target');
+      controller.mapTab('active-tab', 'slave-1', 'mapped-target');
+      controller.activeMasterTab = 'active-tab';
+
+      controller.onWheel({ clientX: 10, clientY: 20, deltaX: 0, deltaY: 100 });
+
+      const wheelCalls = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[2] === 'mouseWheel');
+      expect(wheelCalls).toHaveLength(1);
+      expect(wheelCalls[0][0]).toBe('slave-1');
+      expect(wheelCalls[0][1]).toBe('mapped-sess');
+      expect(mockCdp.dispatchMouseEvent).not.toHaveBeenCalled();
+    });
+
+    it('передаёт clientX/clientY, normalized delta и modifiers bitmask', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      setupMapped('slave-1', 'mapped-sess', 'mapped-target');
+      controller.mapTab('active-tab', 'slave-1', 'mapped-target');
+      controller.activeMasterTab = 'active-tab';
+
+      controller.onWheel({ clientX: 10.6, clientY: 20.2, deltaX: 5, deltaY: 100, ctrlKey: true, altKey: true, shiftKey: true, metaKey: true });
+
+      const wheelCalls = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[2] === 'mouseWheel');
+      expect(wheelCalls).toHaveLength(1);
+      expect(wheelCalls[0][3]).toEqual(expect.objectContaining({
+        x: 11,
+        y: 20,
+        deltaX: 5,
+        deltaY: 100,
+        modifiers: 15,
+        pointerType: 'mouse',
+      }));
+    });
+
+    it('два slave получают по одному dispatch каждый', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      await controller.addSlave('slave-2');
+      setupMapped('slave-1', 'sess-1', 'target-1');
+      setupMapped('slave-2', 'sess-2', 'target-2');
+      controller.mapTab('active-tab', 'slave-1', 'target-1');
+      controller.mapTab('active-tab', 'slave-2', 'target-2');
+      controller.activeMasterTab = 'active-tab';
+
+      controller.onWheel({ clientX: 10, clientY: 20, deltaX: 0, deltaY: 100 });
+
+      const wheelCalls = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[2] === 'mouseWheel');
+      expect(wheelCalls).toHaveLength(2);
+      expect(wheelCalls[0][0]).toBe('slave-1');
+      expect(wheelCalls[1][0]).toBe('slave-2');
+    });
+
+    it('один slave без mapping пропускается, другой mapped продолжает', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      await controller.addSlave('slave-2');
+      setupMapped('slave-1', 'sess-1', 'target-1');
+      setupMapped('slave-2', 'sess-2', 'target-2');
+      controller.mapTab('active-tab', 'slave-1', 'target-1');
+      controller.activeMasterTab = 'active-tab';
+
+      controller.onWheel({ clientX: 10, clientY: 20, deltaX: 0, deltaY: 100 });
+
+      const wheelCalls = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[2] === 'mouseWheel');
+      expect(wheelCalls).toHaveLength(1);
+      expect(wheelCalls[0][0]).toBe('slave-1');
+      expect(controller._debugStats.wheelDispatchSkippedNoMapping).toBe(1);
+    });
+
+    it('при activeMasterTab === null default session не используется', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      setupMapped('slave-1', 'first-sess', 'first-target');
+      controller.activeMasterTab = null;
+
+      controller.onWheel({ clientX: 10, clientY: 20, deltaX: 0, deltaY: 100 });
+
+      expect(mockCdp.dispatchMouseEventToSession).not.toHaveBeenCalled();
+      expect(mockCdp.dispatchMouseEvent).not.toHaveBeenCalled();
+    });
+
+    it('после переключения tab wheel идёт в mapping нового active target', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      setupMapped('slave-1', 'sess-a', 'target-a');
+      setupMapped('slave-1', 'sess-b', 'target-b');
+      controller.mapTab('tab-a', 'slave-1', 'target-a');
+      controller.mapTab('tab-b', 'slave-1', 'target-b');
+      controller.activeMasterTab = 'tab-a';
+
+      controller.onWheel({ clientX: 10, clientY: 20, deltaX: 0, deltaY: 100 });
+      controller.activeMasterTab = 'tab-b';
+      controller.onWheel({ clientX: 10, clientY: 20, deltaX: 0, deltaY: 100 });
+
+      const wheelCalls = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[2] === 'mouseWheel');
+      expect(wheelCalls).toHaveLength(2);
+      expect(wheelCalls[0][1]).toBe('sess-a');
+      expect(wheelCalls[1][1]).toBe('sess-b');
+    });
+  });
+
+  describe('wheel и document scroll каналы', () => {
+    function setupMapped(slaveId, sessionId, targetId) {
+      seedSlaveSession(slaveId, sessionId, targetId);
+    }
+
+    it('только wheel вызывает mouseWheel, но не scrollToSession (container scroll)', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      setupMapped('slave-1', 'mapped-sess', 'mapped-target');
+      controller.mapTab('active-tab', 'slave-1', 'mapped-target');
+      controller.activeMasterTab = 'active-tab';
+
+      controller.onWheel({ clientX: 10, clientY: 20, deltaX: 0, deltaY: 100 });
+
+      const wheelCalls = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[2] === 'mouseWheel');
+      expect(wheelCalls).toHaveLength(1);
+      expect(mockCdp.scrollToSession).not.toHaveBeenCalled();
+    });
+
+    it('wheel → window.scroll вызывает один mouseWheel, затем одну absolute correction', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      setupMapped('slave-1', 'mapped-sess', 'mapped-target');
+      controller.mapTab('active-tab', 'slave-1', 'mapped-target');
+      controller.activeMasterTab = 'active-tab';
+      mockCdp.waitForDefaultExecutionContext = vi.fn().mockResolvedValue({ executionContextId: 7, revision: 1 });
+      mockCdp.scrollToSession = vi.fn().mockResolvedValue({ applied: true });
+      mockCdp.getPageScrollForSession = vi.fn().mockResolvedValue({ scrollX: 0, scrollY: 100 });
+
+      controller.onWheel({ clientX: 10, clientY: 20, deltaX: 0, deltaY: 100 });
+      await controller.scrollTo({ scrollX: 0, scrollY: 100 });
+      await new Promise(r => setTimeout(r, 40));
+
+      const wheelCalls = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[2] === 'mouseWheel');
+      expect(wheelCalls).toHaveLength(1);
+      expect(mockCdp.scrollToSession).toHaveBeenCalledWith('slave-1', 'mapped-sess', 0, 100);
+    });
+
+    it('программный window.scroll без wheel вызывает только absolute correction', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      setupMapped('slave-1', 'mapped-sess', 'mapped-target');
+      controller.mapTab('active-tab', 'slave-1', 'mapped-target');
+      controller.activeMasterTab = 'active-tab';
+      mockCdp.waitForDefaultExecutionContext = vi.fn().mockResolvedValue({ executionContextId: 7, revision: 1 });
+      mockCdp.scrollToSession = vi.fn().mockResolvedValue({ applied: true });
+      mockCdp.getPageScrollForSession = vi.fn().mockResolvedValue({ scrollX: 0, scrollY: 200 });
+
+      await controller.scrollTo({ scrollX: 0, scrollY: 200 });
+      await new Promise(r => setTimeout(r, 40));
+
+      expect(mockCdp.dispatchMouseEventToSession).not.toHaveBeenCalled();
+      expect(mockCdp.scrollToSession).toHaveBeenCalledWith('slave-1', 'mapped-sess', 0, 200);
+    });
+  });
+
+  describe('scroll во время attach/navigation (context wait/retry)', () => {
+    function setupMapped(slaveId, sessionId, targetId) {
+      seedSlaveSession(slaveId, sessionId, targetId);
+    }
+
+    it('scroll приходит до context; после появления context применяется к той же mapped session', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      setupMapped('slave-1', 'mapped-sess', 'mapped-target');
+      controller.mapTab('active-tab', 'slave-1', 'mapped-target');
+      controller.activeMasterTab = 'active-tab';
+      let ready = false;
+      mockCdp.waitForDefaultExecutionContext = vi.fn(async () => {
+        if (!ready) return null;
+        return { executionContextId: 7, revision: 1 };
+      });
+      mockCdp.scrollToSession = vi.fn().mockResolvedValue({ applied: true });
+      mockCdp.getPageScrollForSession = vi.fn().mockResolvedValue({ scrollX: 0, scrollY: 100 });
+
+      const p = controller.scrollTo({ scrollX: 0, scrollY: 100 });
+      await new Promise(r => setTimeout(r, 30));
+      expect(mockCdp.scrollToSession).not.toHaveBeenCalled();
+      ready = true;
+      await p;
+      expect(mockCdp.scrollToSession).toHaveBeenCalledWith('slave-1', 'mapped-sess', 0, 100);
+    });
+
+    it('пока context отсутствует, несколько absolute events оставляют только последнюю generation', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      setupMapped('slave-1', 'mapped-sess', 'mapped-target');
+      controller.mapTab('active-tab', 'slave-1', 'mapped-target');
+      controller.activeMasterTab = 'active-tab';
+      let resolveContext;
+      const gate = new Promise(r => { resolveContext = r; });
+      mockCdp.waitForDefaultExecutionContext = vi.fn(async () => {
+        await gate;
+        return { executionContextId: 7, revision: 1 };
+      });
+      mockCdp.scrollToSession = vi.fn().mockResolvedValue({ applied: true });
+      mockCdp.getPageScrollForSession = vi.fn().mockResolvedValue({ scrollX: 0, scrollY: 300 });
+
+      const p1 = controller.scrollTo({ scrollX: 0, scrollY: 100 });
+      const p2 = controller.scrollTo({ scrollX: 0, scrollY: 200 });
+      const p3 = controller.scrollTo({ scrollX: 0, scrollY: 300 });
+      await new Promise(r => setTimeout(r, 20));
+      resolveContext();
+      await Promise.all([p1, p2, p3]);
+
+      const calls = mockCdp.scrollToSession.mock.calls;
+      expect(calls.some(c => c[3] === 100)).toBe(false);
+      expect(calls.some(c => c[3] === 200)).toBe(false);
+      expect(calls.some(c => c[3] === 300)).toBe(true);
+    });
+
+    it('stale context error очищает ID и повторяет current generation после нового context', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      setupMapped('slave-1', 'mapped-sess', 'mapped-target');
+      controller.mapTab('active-tab', 'slave-1', 'mapped-target');
+      controller.activeMasterTab = 'active-tab';
+      mockCdp.waitForDefaultExecutionContext = vi.fn().mockResolvedValue({ executionContextId: 7, revision: 1 });
+      let lostOnce = true;
+      mockCdp.scrollToSession = vi.fn(async () => {
+        if (lostOnce) { lostOnce = false; return { applied: false, reason: 'context-lost' }; }
+        return { applied: true };
+      });
+      mockCdp.getPageScrollForSession = vi.fn().mockResolvedValue({ scrollX: 0, scrollY: 100 });
+
+      await controller.scrollTo({ scrollX: 0, scrollY: 100 });
+
+      await vi.waitFor(() => {
+        expect(mockCdp.scrollToSession).toHaveBeenCalledTimes(2);
+        expect(mockCdp.scrollToSession).toHaveBeenLastCalledWith('slave-1', 'mapped-sess', 0, 100);
+      });
+    });
+
+    it('после 20 timeout retries pending удаляется и увеличивается discard counter', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      setupMapped('slave-1', 'mapped-sess', 'mapped-target');
+      controller.mapTab('active-tab', 'slave-1', 'mapped-target');
+      controller.activeMasterTab = 'active-tab';
+      mockCdp.waitForDefaultExecutionContext = vi.fn().mockResolvedValue(null);
+      mockCdp.scrollToSession = vi.fn().mockResolvedValue({ applied: true });
+
+      await controller.scrollTo({ scrollX: 0, scrollY: 100 });
+
+      const st = controller._scrollRunners.get('slave-1');
+      expect(st.pending).toBeNull();
+      expect(controller._debugStats.scrollSyncDiscarded).toBe(1);
+      expect(mockCdp.scrollToSession).not.toHaveBeenCalled();
+    }, 10000);
+
+    it('смена active tab во время ожидания запрещает применение в старую session', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      setupMapped('slave-1', 'sess-a', 'target-a');
+      setupMapped('slave-1', 'sess-b', 'target-b');
+      controller.mapTab('tab-a', 'slave-1', 'target-a');
+      controller.mapTab('tab-b', 'slave-1', 'target-b');
+      controller.activeMasterTab = 'tab-a';
+      let resolveContext;
+      const gate = new Promise(r => { resolveContext = r; });
+      mockCdp.waitForDefaultExecutionContext = vi.fn(async () => {
+        await gate;
+        return { executionContextId: 7, revision: 1 };
+      });
+      mockCdp.scrollToSession = vi.fn().mockResolvedValue({ applied: true });
+      mockCdp.getPageScrollForSession = vi.fn().mockResolvedValue({ scrollX: 0, scrollY: 100 });
+
+      const p = controller.scrollTo({ scrollX: 0, scrollY: 100 });
+      await new Promise(r => setTimeout(r, 20));
+      controller.activeMasterTab = 'tab-b';
+      resolveContext();
+      await p;
+
+      const aCalls = mockCdp.scrollToSession.mock.calls.filter(c => c[1] === 'sess-a');
+      expect(aCalls).toHaveLength(0);
+    });
+  });
 });

@@ -2,6 +2,8 @@ const { logger } = require('../logger');
 const { MouseSmoother } = require('./mouse-smoothing');
 
 const SCROLL_TICK_MS = 16;
+const SCROLL_CONTEXT_RETRY_MS = 50;
+const MAX_SCROLL_CONTEXT_RETRIES = 20;
 
 class MultiController {
   constructor(cdpManagerRef) {
@@ -338,6 +340,12 @@ class MultiController {
       scrollEventsReceived: 0,
       scrollSyncApplied: 0,
       scrollSyncDiscarded: 0,
+      wheelEventsReceived: 0,
+      wheelDispatchApplied: 0,
+      wheelDispatchSkippedNoMapping: 0,
+      scrollContextWaits: 0,
+      scrollContextTimeouts: 0,
+      scrollContextRetries: 0,
       currentLagMs: 0,
       maxLagMs: 0,
       windowStartedAt: Date.now(),
@@ -371,6 +379,12 @@ class MultiController {
       scrollEventsReceived: d.scrollEventsReceived,
       scrollSyncApplied: d.scrollSyncApplied,
       scrollSyncDiscarded: d.scrollSyncDiscarded,
+      wheelEventsReceived: d.wheelEventsReceived,
+      wheelDispatchApplied: d.wheelDispatchApplied,
+      wheelDispatchSkippedNoMapping: d.wheelDispatchSkippedNoMapping,
+      scrollContextWaits: d.scrollContextWaits,
+      scrollContextTimeouts: d.scrollContextTimeouts,
+      scrollContextRetries: d.scrollContextRetries,
       currentLagMs: d.currentLagMs,
       maxLagMs: d.maxLagMs,
       dispatchPerSecond,
@@ -529,6 +543,7 @@ class MultiController {
       if (!this.smoothers.has(id)) continue;
       const st = this._getScrollState(id);
       st.generation += 1;
+      st.contextRetries = 0;
       st.pending = { scrollX, scrollY, generation: st.generation };
       runPromises.push(this._runScrollLoop(id));
     }
@@ -544,10 +559,60 @@ class MultiController {
         syncTimer: null,
         pending: null,
         generation: 0,
+        contextRetries: 0,
       };
       this._scrollRunners.set(slaveId, st);
     }
     return st;
+  }
+
+  /**
+   * Wheel → browser-native mouseWheel dispatch в mapped slave session.
+   *
+   * Один wheel event создаёт максимум один mouseWheel dispatch на каждый slave.
+   * Используются viewport-координаты (clientX/clientY), не pageX/pageY и не
+   * положения окон. Mapped session обязателен: fallback на default/info session
+   * запрещён даже при activeMasterTab === null.
+   */
+  onWheel(params) {
+    if (!this.active || !this.cdp) return;
+    this._debugStats.wheelEventsReceived += 1;
+
+    const activeTab = this.activeMasterTab;
+    if (!activeTab) {
+      this._debugStats.wheelDispatchSkippedNoMapping += this.slaves.size;
+      this._logDebugStats();
+      return;
+    }
+
+    const x = Math.max(0, Math.round(typeof params.clientX === 'number' ? params.clientX : 0));
+    const y = Math.max(0, Math.round(typeof params.clientY === 'number' ? params.clientY : 0));
+    const deltaX = typeof params.deltaX === 'number' && Number.isFinite(params.deltaX) ? params.deltaX : 0;
+    const deltaY = typeof params.deltaY === 'number' && Number.isFinite(params.deltaY) ? params.deltaY : 0;
+
+    let modifiers = 0;
+    if (params.altKey) modifiers |= 1;
+    if (params.ctrlKey) modifiers |= 2;
+    if (params.metaKey) modifiers |= 4;
+    if (params.shiftKey) modifiers |= 8;
+
+    for (const [slaveId] of this.slaves) {
+      const session = this._getSlaveSession(slaveId);
+      if (!session) {
+        this._debugStats.wheelDispatchSkippedNoMapping += 1;
+        continue;
+      }
+      this.cdp.dispatchMouseEventToSession(slaveId, session.sessionId, 'mouseWheel', {
+        x,
+        y,
+        deltaX,
+        deltaY,
+        modifiers,
+        pointerType: 'mouse',
+      });
+      this._debugStats.wheelDispatchApplied += 1;
+    }
+    this._logDebugStats();
   }
 
   _runScrollLoop(slaveId) {
@@ -560,7 +625,20 @@ class MultiController {
           const pending = st.pending;
           if (!pending) break;
           st.pending = null;
-          await this._applyDocumentScroll(slaveId, pending);
+          const status = await this._applyDocumentScroll(slaveId, pending);
+          if (status === 'retry') {
+            if (st.generation !== pending.generation) continue;
+            st.contextRetries += 1;
+            if (st.contextRetries >= MAX_SCROLL_CONTEXT_RETRIES) {
+              this._debugStats.scrollSyncDiscarded += 1;
+              this._logDebugStats();
+              st.contextRetries = 0;
+              st.pending = null;
+              break;
+            }
+            st.pending = pending;
+            await new Promise(r => setTimeout(r, SCROLL_CONTEXT_RETRY_MS));
+          }
         }
         if (this.active && this.slaves.has(slaveId) && st.generation > 0) {
           // После стабилизации серии читаем фактический scroll slave;
@@ -579,29 +657,53 @@ class MultiController {
 
   // Применение абсолютного состояния document scroll slave исключительно через
   // CDP Runtime.callFunctionOn(window.scrollTo) в соответствующей сессии slave.
-  // mouseWheel для document scroll не используется.
+  // mouseWheel для document scroll не используется (wheel — отдельный канал).
+  // Возвращает 'applied' | 'discard' | 'retry'.
   async _applyDocumentScroll(slaveId, pending) {
     const st = this._scrollRunners.get(slaveId);
     if (!st || st.generation !== pending.generation) {
       this._debugStats.scrollSyncDiscarded += 1;
       this._logDebugStats();
-      return;
+      return 'discard';
     }
     const session = this._getSlaveSession(slaveId);
     if (!session) {
       this._debugStats.scrollSyncDiscarded += 1;
       this._logDebugStats();
-      return;
+      return 'discard';
     }
+
+    // Ждём готовый default execution context сессии (1000 мс в production).
+    if (this.cdp.waitForDefaultExecutionContext) {
+      this._debugStats.scrollContextWaits += 1;
+      const ctx = await this.cdp.waitForDefaultExecutionContext(slaveId, session.sessionId, { timeoutMs: 1000 });
+      // После await повторно проверяем актуальность: controller активен, slave
+      // существует, session всё ещё является mapped session active master tab.
+      if (!this.active || !this.slaves.has(slaveId)) return 'discard';
+      if (st.generation !== pending.generation) return 'discard';
+      const currentSession = this._getSlaveSession(slaveId);
+      if (!currentSession || currentSession.sessionId !== session.sessionId) return 'discard';
+      if (!ctx) {
+        this._debugStats.scrollContextTimeouts += 1;
+        this._logDebugStats();
+        return 'retry';
+      }
+    }
+
     let applied = false;
+    let reason = null;
     try {
       const result = await this.cdp.scrollToSession(slaveId, session.sessionId, pending.scrollX, pending.scrollY);
       applied = Boolean(result && result.applied);
+      reason = result ? result.reason : null;
     } catch (err) {
       logger.debug({ slaveId, error: err.message }, 'Multi-control: ошибка применения document scroll');
     }
-    // Неуспешное применение (нет корректной сессии/context, например) — не
-    // подменяем состояние slave фиктивным значением, фиксируем discard.
+    if (!applied && reason === 'context-lost') {
+      this._debugStats.scrollContextRetries += 1;
+      this._logDebugStats();
+      return 'retry';
+    }
     if (!applied) {
       this._debugStats.scrollSyncDiscarded += 1;
     } else if (st.generation === pending.generation) {
@@ -611,6 +713,7 @@ class MultiController {
       if (slaveData) slaveData.scroll = { scrollX: pending.scrollX, scrollY: pending.scrollY };
     }
     this._logDebugStats();
+    return applied ? 'applied' : 'discard';
   }
 
   async _syncSlaveScroll(slaveId, generation) {
@@ -652,6 +755,7 @@ class MultiController {
         st.syncTimer = null;
       }
       st.pending = null;
+      st.contextRetries = 0;
     }
   }
 

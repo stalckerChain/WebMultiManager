@@ -1,515 +1,539 @@
-# TASK — Регрессии жизненного цикла вкладок multi-control
+# TASK — Надёжная синхронизация wheel и scroll в mapped вкладках
 
 ## Контекст
 
-Предыдущая задача по синхронизации вкладок реализована, собрана и установлена.
-При ручной проверке обнаружены две критичные регрессии:
+Задача жизненного цикла вкладок завершена коммитом `f891f31`. Mapping вкладок,
+`Ctrl+T`, `Ctrl+W`, Zerion onboarding и activation работают достаточно для
+ручной проверки кликов и переключения tabs.
 
-1. После `Ctrl+W` активная вкладка master закрывается, но в slave активными
-   становятся первые вкладки. Затем соответствия вкладок сдвигаются, и
-   дальнейшая синхронизация работает с неправильными target.
-2. Сразу после запуска `Ctrl+T` открыл в master страницу Zerion onboarding:
-   `chrome-extension://cdaelkdgoohjfchbbhlpaljfbimlkmmc/popup.8e8f209b.html?windowType=tab&appMode=onboarding#/onboarding/welcome`.
-   Для неё slave mapping не создался и синхронизация не заработала.
-
-Целевые тесты текущей реализации проходят (`221 passed`), но не покрывают
-реальную последовательность CDP/native-событий.
+Полноценная проверка заблокирована: вращение колеса мыши в master не прокручивает
+соответствующие slave tabs. Целевые тесты текущего состояния проходят
+(`296 passed`), но закрепляют неверную модель scroll и не воспроизводят реальный
+wheel lifecycle.
 
 ## Цель
 
-- Закрытие master-вкладки не сдвигает mapping остальных вкладок.
-- Закрытие slave-target не меняет активную master-вкладку.
-- Новый tab после любых закрытий сопоставляется по identity, а не по позиции в
-  `targetSessions`.
-- Zerion URL с `windowType=tab`, включая onboarding, синхронизируется как
-  обычная extension-вкладка.
-- Настоящий Zerion popup/dialog сохраняет отдельный native-popup flow.
-- Изменение URL/title не считается активацией вкладки.
+Обеспечить синхронизацию прокрутки в соответствующей mapped вкладке каждого
+slave для двух типов интерфейса:
+
+1. основной document scroll (`window.scrollX/window.scrollY`);
+2. прокручиваемые DOM-контейнеры, SPA-панели и extension pages, где
+   `window.scrollY` не изменяется.
+
+Scroll не должен попадать в default/info tab, не должен теряться во время
+attach/navigation и не должен создавать повторную навигацию target.
 
 ## Подтверждённые причины
 
-### Раннее удаление mapping при `Ctrl+W`
+### 1. Реальный `wheel` намеренно отбрасывается
 
-В `src/api/multi-control.js` `/os-keyboard` закрывает mapped slave-targets и
-сразу вызывает `controller.unmapTab(activeTab)`, до нативного закрытия master.
-Когда приходит `Target.targetDestroyed`, закрытый target уже отсутствует в
-`tabIndex`. `_maybeSwitchToPrevTab()` получает индекс `-1` и выбирает первый
-оставшийся tab.
+`SYNC_EVENT_SCRIPT` создаёт событие `wheel`, но
+`src/os-input/input-capture.js` намеренно игнорирует его. В slave не отправляется
+CDP `mouseWheel`.
 
-### Slave destruction управляет master lifecycle
+### 2. Поддерживается только window scroll
 
-`_unmapBySlaveTargetId()` при удалении последней slave-связи удаляет
-master-target из `tabIndex` и вызывает `_maybeSwitchToPrevTab()`. Потеря
-slave-target не означает закрытие master-tab и не должна менять master registry
-или active tab.
+Authoritative событие создаётся только обработчиком `window.addEventListener('scroll')`.
+Если wheel прокручивает внутренний контейнер, `window.scrollX/window.scrollY` не
+меняются и событие `scroll` не возникает.
 
-### Позиционное сопоставление невалидно
+### 3. Slave прокручивается только через `window.scrollTo`
 
-В callbacks `onNewTab`/`onTabAttached` используется:
+`MultiController._applyDocumentScroll()` вызывает
+`cdpManager.scrollToSession()`, который выполняет `window.scrollTo(x, y)`.
+Такой вызов не прокручивает внутренний контейнер.
 
-```text
-slaveIdx = targetSessions.size - 1
-masterTargetId = tabIndex[slaveIdx]
-```
+### 4. Mapping готов раньше execution context
 
-После закрытий порядок и размер `targetSessions` различаются между профилями.
-Порядок `Map` — это порядок подключения CDP-сессий, а не визуальный порядок
-вкладок. Поэтому новый slave-target может получить чужой master-target.
+Clicks используют `Input.dispatchMouseEvent` и работают сразу после attach.
+Document correction использует `Runtime.callFunctionOn` и требует актуальный
+default `executionContextId`.
 
-### Любая Zerion page ошибочно считается popup
+`attachToExistingTarget()` возвращает session сразу после отправки
+`Runtime.enable`, не дожидаясь `Runtime.executionContextCreated`. При отсутствии
+context `scrollToSession()` возвращает `applied:false`, а controller удаляет
+pending scroll без повторения.
 
-`classifyMasterUrl()` возвращает `zerion-popup` для любого extension URL с
-runtime ID Zerion. Проблемный URL содержит `windowType=tab`, то есть является
-обычной вкладкой, несмотря на имя файла `popup.*.html`. Popup flow не создаёт
-fallback-tab и оставляет target без mapping.
+### 5. Navigation lifecycle context не завершён
 
-### Разные runtime ID
+- `executionContextId` сохраняется при `Runtime.executionContextCreated`.
+- Он не очищается при `Runtime.executionContextDestroyed` и
+  `Runtime.executionContextsCleared`.
+- После main-frame navigation старый ID может использоваться до появления нового
+  context.
 
-Runtime ID Zerion может различаться между профилями. При синхронизации extension
-tab требуется заменить hostname master URL на runtime ID соответствующего slave,
-сохранив pathname, query и hash.
+### 6. Созданный target навигируется повторно
 
-### Ложная активация
+Pair-sync создаёт target сразу с `expectedUrl`, затем `_applyMapping()` повторно
+вызывает `navigateToSession()` на тот же URL. Это лишний раз пересоздаёт document
+и execution context во время начала синхронизации.
 
-В `src/multi-control/cdp-manager.js` любое `Target.targetInfoChanged` вызывает
-`onTabActivated`. Это событие также приходит при изменении URL/title и не
-доказывает, что tab активирован.
+### 7. Console fallback теряет identity master-target
+
+В ветке `Runtime.consoleAPICalled` `cdpManager.onEvent()` вызывается без
+`sessionId`. Пока binding ещё не готов и injected script использует
+`console.log`, API не может получить `masterTargetId` из `targetBySid` и
+отбрасывает wheel/scroll event.
 
 ## Согласованное решение
 
-### 1. Разделить master registry и slave mappings
+## 1. Wheel является основным способом пользовательской прокрутки
 
-`tabIndex` должен быть реестром известных master-target IDs, а не следствием
-наличия хотя бы одного slave mapping.
+### Browser injection
 
-- Регистрировать master-target идемпотентно при discovery/attach.
-- `mapTab()` не должен создавать дубликаты в `tabIndex`.
-- Удалять master-target из `tabIndex` только при подтверждённом закрытии самого
-  master-target либо при `stop()`.
-- Удаление mapping одного slave не должно удалять master-target из `tabIndex`,
-  даже если mappings временно не осталось.
-- Удаление slave из multi-control очищает только его связи.
-- Известный master-target без mapping остаётся известным и ожидает recovery без
-  fallback на default/info session.
+В `SYNC_EVENT_SCRIPT` событие `wheel` обязано содержать:
 
-В `MultiControlController` реализовать ровно три отдельные операции:
+- `clientX`, `clientY`;
+- `deltaX`, `deltaY`;
+- `deltaMode`;
+- `ctrlKey`, `altKey`, `shiftKey`, `metaKey`;
+- диагностические `scrollX`, `scrollY` master на момент wheel.
 
-- `registerMasterTab(masterTargetId)` — добавить ID в `tabIndex`, только если его
-  там ещё нет;
-- `unmapSlaveTab(masterTargetId, slaveId)` — удалить только одну slave-связь, не
-  менять `tabIndex` и `activeMasterTab`;
-- `removeMasterTab(masterTargetId)` — удалить все mappings этого master-target,
-  удалить его из `tabIndex` и `newMasterTabs`, не выбирать новый active tab.
+Не вызывать `preventDefault()` и не менять поведение wheel в master.
 
-`mapTab()` обязан сначала вызвать `registerMasterTab()`. Существующие вызовы
-`unmapTab()` перевести на одну из двух однозначных операций выше. После перевода
-не оставлять метод, который одновременно может означать удаление slave mapping
-и удаление master lifecycle.
+### InputCapture
 
-### 2. Сделать `Ctrl+W` двухфазным и идемпотентным
-
-1. Добавить константу `CLOSE_ACTIVATION_FALLBACK_MS = 500` и Map
-   `pendingMasterTabClosures` со значением
-   `{ prevTabId, nextTabId, slaveTargets: Map<slaveId, slaveTargetId>, fallbackTimer }`.
-   Добавить helpers `prepareMasterTabClosure(masterTargetId)` и
-   `finalizeMasterTabClosure(masterTargetId)`; оба helper идемпотентны.
-2. При `Ctrl+W` до любого закрытия найти индекс `masterTargetId` в `tabIndex` и
-   сохранить `prevTabId = tabIndex[index - 1] || null`,
-   `nextTabId = tabIndex[index + 1] || null`, а также копию mapped slave targets.
-   Fallback-кандидат всегда определяется как `nextTabId || prevTabId || null`.
-3. Поместить запись в `pendingMasterTabClosures`, чтобы destroy инициированных
-   slave-targets не менял master lifecycle.
-4. Закрыть только slave-targets из сохранённой копии.
-5. Не удалять master mapping/index и не переключать focus в `/os-keyboard`.
-6. Позволить браузеру нативно закрыть master-tab.
-7. При destroy slave-target, который присутствует в `slaveTargets` любой pending
-   closure, удалить только соответствующую slave-связь; не удалять master ID из
-   `tabIndex`, не запускать fallback и не менять focus.
-8. При master `Target.targetDestroyed` вызвать `removeMasterTab()`, очистить его
-   sync/recovery state и затем:
-   - если `activeMasterTab` уже изменён реальным activation event, удалить pending
-     closure без таймера;
-   - иначе запустить один timer на 500 мс;
-   - по timer установить active tab в сохранённый `nextTabId`, если он ещё жив;
-     иначе в сохранённый `prevTabId`, если он ещё жив; иначе установить `null`.
-9. Реальное master activation любого живого target немедленно отменяет все
-   post-close timers, относящиеся к уже закрытым tabs, и вызывает
-   `setActiveMasterTab()` с фактическим target ID.
-10. Если master tab закрыт мышью и pending-записи нет, обработчик
-    `Target.targetDestroyed` сначала вызывает `prepareMasterTabClosure()` пока
-    закрываемый ID ещё присутствует в `tabIndex`, закрывает сохранённые slave
-    targets, а затем выполняет шаг 8.
-
-Повторные и переставленные destroy callbacks должны быть безопасны. Pending
-close state очищать при `/stop`. При отсутствии mapping не закрывать
-default/info target.
-
-### 3. Активироваться только по фактическому master focus
-
-- Slave destruction не меняет `activeMasterTab`.
-- Основной источник post-close active tab — фактическое binding
-  focus/activation событие master.
-- Не трактовать `Target.targetInfoChanged` как activation без отдельного
-  надёжного признака.
-- Если в течение `CLOSE_ACTIVATION_FALLBACK_MS` после master destruction не
-  пришло реальное activation событие, использовать сохранённый
-  `nextTabId || prevTabId`. Соседи фиксируются до закрытия и никогда не
-  вычисляются из уже изменённого `tabIndex`.
-- Запоздалая реальная activation авторитетнее fallback и корректирует focus.
-
-Не определять active tab по размеру/порядку `targetSessions`, изменению title
-или навигации фонового target.
-
-### 4. Удалить позиционный mapping
-
-Убрать из `onNewTab` и `onTabAttached` сопоставление через
-`targetSessions.size - 1` и `tabIndex[slaveIdx]`.
-
-Mapping slave-target допустим только в операции, где известен конкретный
-master-target:
-
-- `syncNewMasterTab(masterTargetId, ...)`;
-- `_ensureSlaveMapped(slaveId, masterTargetId, ...)`;
-- popup reconciliation с ключом `masterTargetId:slaveId`;
-- recovery конкретного master-target.
-
-Callback неизвестного slave target только сохраняет уже созданную CDP session в
-`targetSessions`. Он не изменяет `tabMapping`, `tabIndex` или active tab. Pending
-sync пары сам перечитывает HTTP `/json` и применяет правила identity раздела 7.
-Без pending operation target остаётся unmapped.
-
-### 5. Семантически классифицировать extension targets
-
-Различать:
-
-- browser `new-tab`/blank;
-- обычный `http(s)` tab;
-- подтверждённый Zerion popup/dialog;
-- Zerion extension tab;
-- другую/неразрешённую extension page.
-
-Правила выполнять строго в указанном порядке после разбора через `URL`:
-
-1. Если protocol не `chrome-extension:`, применить browser/http правила.
-2. Если hostname не равен разрешённому runtime ID Zerion master, вернуть
-   `other-extension`; такой target не создавать и не навигировать в slave.
-3. Если `searchParams.get('windowType') === 'tab'`, либо
-   `searchParams.get('appMode') === 'onboarding'`, либо hash начинается с
-   `#/onboarding/`, вернуть `zerion-tab`.
-4. Если `windowType` равен `dialog` или `popup`, вернуть `zerion-popup`.
-5. Если `windowType` отсутствует и pathname соответствует
-   `/^\/popup(?:\.[a-z0-9]+)?\.html$/i`, вернуть `zerion-popup` для совместимости
-   с существующим popup flow.
-6. Любой другой URL подтверждённого Zerion runtime вернуть как `zerion-tab`.
-
-Имя файла `popup.*.html` никогда не переопределяет явный `windowType=tab`.
-Полный URL с query/hash в лог не писать.
-
-### 6. Синхронизировать Zerion extension tab с заменой runtime ID
-
-Для каждого slave:
-
-1. Разрешить его runtime ID Zerion.
-2. Построить slave URL, заменив только hostname extension URL.
-3. Сохранить pathname, query string и hash route.
-4. Искать незамапленный native target только по ожидаемому slave URL и pending
-   operation данного master-target.
-5. Если target отсутствует, создать отдельный target для переведённого URL.
-6. Attach-нуть его и создать mapping с конкретным `masterTargetId`.
-7. При последующей navigation снова переводить URL для каждого slave.
-
-Проблемный сценарий должен открыть:
+В `src/os-input/input-capture.js` ветка `case 'wheel'` обязана вызвать:
 
 ```text
-chrome-extension://<slave-runtime-id>/popup.8e8f209b.html?windowType=tab&appMode=onboarding#/onboarding/welcome
+emit('wheel', normalizedWheelEvent)
 ```
 
-Настоящий popup/dialog оставить в native-popup flow без искусственного fallback.
+Передать все перечисленные поля. Не превращать wheel в `scroll` и не изменять
+абсолютное document state.
 
-### 7. Исправить initial reconciliation
+Нормализация delta выполняется ровно один раз в `InputCapture`:
 
-- Initial/default mapping не считать доказательством согласованности всех tabs.
-- При старте discovery и добавлении slave зарегистрировать известные master page
-  targets независимо от наличия mappings.
-- Несколько initial tabs не сопоставлять по позиции CDP Map.
-- Для каждой пары `masterTargetId:slaveId` выполнять reconciliation отдельно.
-  Сначала сформировать `mappedSlaveTargetIds` из всего `tabMapping`, затем
-  рассматривать только page-targets данного slave, отсутствующие в этом наборе.
-- Ожидаемый URL вычислять однозначно:
-  - для `http(s)` использовать полный master URL после удаления только пустого
-    завершающего `#`;
-  - для локального `/profile-info/<masterId>` заменить последний path segment на
-    `encodeURIComponent(slaveId)`; origin, остальные path segments и query
-    сохранить;
-  - для Zerion extension tab заменить hostname на runtime ID этого slave и
-    сохранить pathname, query и hash без изменений;
-  - для browser new-tab использовать тип `new-tab`, а не строковое равенство
-    конкретному варианту `chrome://newtab/`/`about:blank`.
-- Из незамапленных targets принимать существующий target только тогда, когда
-  найден ровно один кандидат с ожидаемым типом и нормализованным URL.
-- При нуле кандидатов создать новый target для ожидаемого URL (`about:blank` для
-  `new-tab`) и использовать возвращённый `targetId` напрямую.
-- При двух и более кандидатах не выбирать по `tabIndex`, порядку `/json`, времени
-  attach или размеру `targetSessions`: создать новый target и использовать его
-  возвращённый `targetId`. Существующие неоднозначные targets не закрывать.
-- `tabIndex` используется только как реестр и для сохранения соседей при
-  закрытии; он никогда не участвует в доказательстве identity slave-target.
-- Существующий initial mapping `masterSession.targetId → slaveSession.targetId`
-  создавать только после проверки ожидаемого URL по правилам выше и только если
-  оба target имеют type `page`. При несовпадении не создавать initial mapping, а
-  передать пару в обычный reconciliation.
-- До mapping нового активного target запрещён fallback ввода на первую session.
-- Немедленный `Ctrl+T` во время initial reconciliation обрабатывать отдельной
-  pending operation по `masterTargetId` и `slaveId`; медленный slave не блокирует
-  остальные.
+- `deltaMode === 0`: оставить delta без изменения;
+- `deltaMode === 1`: умножить `deltaX/deltaY` на `16` CSS px;
+- `deltaMode === 2`: умножить `deltaX/deltaY` на `800` CSS px;
+- отсутствующий `deltaMode` считать равным `0`.
 
-### 8. Детерминированно обработать переход `new-tab → onboarding`
+Ненумерические delta заменить на `0`. Ненумерические coordinates заменить на
+`0`. После нормализации в controller передаётся `deltaMode: 0`.
 
-Заменить обычный `pendingSync` на
-`masterTabStates: Map<masterTargetId, { url, type, revision }>` и
-`pendingTabSyncs: Map<masterTargetId:slaveId, Promise>`. Эти структуры являются
-единственным состоянием обычного/new-tab/extension-tab sync; параллельный второй
-sync одной пары запрещён.
+### API wiring
 
-Добавить `createdSyncTargets: Map<masterTargetId:slaveId, slaveTargetId>` и
-записывать туда только targets, созданные обычным/new-tab/zerion-tab sync. Native
-targets, найденные reconciliation, в эту Map не записывать.
+В `wireInputToController()` добавить ровно один listener:
 
-При discovery или master navigation:
+```text
+wheel → controller.onWheel(event)
+```
 
-1. Повторно классифицировать фактический текущий URL.
-2. Обновить `masterTabStates`: записать URL/type и увеличить `revision`.
-3. Для каждого slave вызвать sync пары `masterTargetId:slaveId`. Если Promise
-   пары уже существует, не запускать второй: существующая операция после каждого
-   await обязана перечитать последнюю `revision`.
-4. Если mapping уже создан как blank-tab, сохранить тот же slave target и
-   навигировать его mapped session на URL, вычисленный из последнего state.
-5. Если mapping ещё отсутствует, выполнить правила reconciliation раздела 7 и
-   создать не более одного target.
-6. Перед завершением операции сравнить применённую revision с текущей. При
-   несовпадении продолжить цикл в той же Promise и применить последнее state.
-7. HTTP discovery/attach выполнять максимум три попытки с интервалом 200 мс.
-   Если после третьей попытки target/runtime ID недоступен, записать redacted
-   warning, удалить Promise пары и оставить mapping отсутствующим. Следующий
-   300-мс discovery tick создаёт новую операцию с текущей revision.
-8. Удалить Promise из `pendingTabSyncs` только когда применена актуальная
-   revision или исчерпаны три попытки.
+`unwireInputFromController()` обязан снять его вместе с остальными listeners.
+Повторный start/stop/start не создаёт дубликаты.
 
-Для последовательности
-`chrome://newtab/ → chrome-extension://<master-id>/...windowType=tab...` нельзя
-создавать второй slave target: уже mapped blank target навигируется на URL с
-runtime ID соответствующего slave.
+## 2. Отправлять wheel только в mapped slave session
 
-Если latest state классифицирован как `zerion-popup`, обычная pair-operation
-завершается и запускается popup reconciliation. Если текущий mapping пары равен
-ID из `createdSyncTargets`, закрыть этот синтетический slave target, вызвать
-`unmapSlaveTab()`, удалить запись `createdSyncTargets` и только затем искать
-native popup. Mapping, не отмеченный в `createdSyncTargets`, не закрывать; удалить
-только его slave-связь и передать пару popup reconciliation. Popup flow никогда
-не навигирует существующий blank/обычный tab в popup URL.
+В `MultiController` добавить `onWheel(params)`.
+
+Алгоритм для каждого slave:
+
+1. Вызвать `_getSlaveSession(slaveId)`.
+2. Если mapped session отсутствует, пропустить slave. Legacy/default fallback для
+   wheel запрещён даже при `activeMasterTab === null`.
+3. Использовать viewport coordinates:
+   `x = max(0, round(clientX))`, `y = max(0, round(clientY))`.
+   Не использовать `pageX/pageY`, `masterScroll`, `slaveScroll` и положения окон.
+4. Сформировать CDP modifiers bitmask:
+   - Alt = `1`;
+   - Ctrl = `2`;
+   - Meta = `4`;
+   - Shift = `8`.
+5. Вызвать `dispatchMouseEventToSession()` с type `mouseWheel` и параметрами:
+   `x`, `y`, нормализованные `deltaX/deltaY`, `modifiers`, `pointerType:'mouse'`.
+
+Не вызывать `window.scrollTo()` непосредственно из wheel handler. Wheel должен
+выполнить browser-native hit testing и прокрутить document либо контейнер под
+курсором.
+
+Один master wheel event создаёт не более одного `mouseWheel` dispatch на каждого
+slave.
+
+## 3. Сохранить absolute document correction
+
+Существующий `window.scroll` flow оставить отдельным каналом коррекции:
+
+```text
+master window.scroll
+  → absolute scrollX/scrollY
+  → mapped slave session
+  → window.scrollTo(scrollX, scrollY)
+```
+
+Он нужен для:
+
+- выравнивания document scroll после browser clamp/layout differences;
+- программного scroll master без wheel;
+- PageUp/PageDown/Home/End и других способов изменения window scroll.
+
+Wheel не создаёт synthetic `scroll` event. Если browser после wheel создаёт
+настоящий `window.scroll`, wheel сначала прокручивает slave нативно, затем
+absolute correction устанавливает итоговую позицию. Это не является двойным
+накоплением: correction использует абсолютное состояние.
+
+Для container scroll `window.scroll` отсутствует; результат обеспечивает только
+mapped `mouseWheel`.
+
+## 4. Ввести lifecycle готовности default execution context
+
+### Session state
+
+Для каждой CDP session хранить:
+
+- `executionContextId: number | null`;
+- `executionContextRevision: number`, начальное значение `0`;
+- `contextWaiters: Set` ожидающих Promise.
+
+Создавать эти поля во всех путях создания session:
+
+- initial attach;
+- auto-attach;
+- `_attachToTarget()`;
+- `attachToExistingTarget()`.
+
+### Context events
+
+При default `Runtime.executionContextCreated`:
+
+1. Записать новый `executionContextId`.
+2. Увеличить `executionContextRevision` на `1`.
+3. Разрешить и удалить все `contextWaiters` этой session.
+
+При `Runtime.executionContextDestroyed`:
+
+- если уничтоженный ID равен session `executionContextId`, установить его в
+  `null`;
+- waiters не разрешать.
+
+При `Runtime.executionContextsCleared`:
+
+- установить `executionContextId = null` для session события;
+- waiters не разрешать.
+
+При main-frame `Page.frameNavigated` до re-injection и callbacks:
+
+- установить `executionContextId = null` для session навигации;
+- сохранить текущую revision до появления нового default context.
+
+### Wait helper
+
+Добавить:
+
+```text
+waitForDefaultExecutionContext(profileId, sessionId, options)
+```
+
+`options` содержит:
+
+- `timeoutMs`, в production всегда `1000`;
+- `afterRevision`, необязательный номер.
+
+Helper:
+
+- немедленно возвращает context, если ID числовой и revision больше
+  `afterRevision` либо `afterRevision` не передан;
+- иначе регистрирует waiter;
+- возвращает `{executionContextId, revision}` при новом context;
+- возвращает `null` по timeout;
+- удаляет waiter по resolve/timeout;
+- все waiters завершаются `null` при disconnect/target destruction/stop.
+
+## 5. Не терять последнее absolute scroll state
+
+В `_applyDocumentScroll(slaveId, pending)`:
+
+1. Получить mapped session.
+2. Вызвать `waitForDefaultExecutionContext(..., {timeoutMs:1000})`.
+3. После await повторно проверить:
+   - controller активен;
+   - slave существует;
+   - session всё ещё является mapped session active master tab;
+   - `st.generation === pending.generation`.
+4. Если generation устарела, не применять старое состояние: цикл обработает
+   последнее `st.pending`.
+5. Если context timeout и generation всё ещё актуальна, вернуть pending в
+   `st.pending` и запланировать одну повторную попытку через `50` мс.
+6. Максимум context retry для одной generation — `20` попыток. После этого
+   увеличить `scrollSyncDiscarded` и удалить pending.
+7. При готовом context вызвать `scrollToSession()`.
+
+Scroll runner хранит только последнее абсолютное состояние. Новое master scroll
+увеличивает generation и заменяет старый pending; backlog промежуточных позиций
+не создавать.
+
+`scrollToSession()` не использует default session и не выполняет
+`Runtime.evaluate` fallback. Он вызывает `Runtime.callFunctionOn` только в
+переданном готовом mapped context.
+
+Если `Runtime.callFunctionOn` вернул ошибку отсутствующего/stale context:
+
+1. очистить session `executionContextId`, только если он равен использованному;
+2. вернуть `{applied:false, reason:'context-lost'}`;
+3. controller применяет те же правила retry текущей generation.
+
+## 6. Убрать повторную навигацию и ожидать новый context после реальной navigation
+
+### `navigateToSession`
+
+Сделать `navigateToSession(profileId, sessionId, url)` асинхронным:
+
+1. Получить конкретную session.
+2. Сохранить `beforeRevision`.
+3. Выполнить `Page.navigate` через `_sendAndWait`.
+4. Установить `executionContextId = null`.
+5. Дождаться `waitForDefaultExecutionContext(..., {timeoutMs:1000, afterRevision: beforeRevision})`.
+6. Вернуть `{navigated:true, contextReady:boolean}`.
+
+### Pair-sync
+
+В `_applyPairState/_applyMapping` решение о navigation принимать однозначно:
+
+- identity candidate уже имеет `expectedUrl`: attach/map без `Page.navigate`;
+- новый target создан непосредственно с `expectedUrl`: attach/map без повторного
+  `Page.navigate`;
+- new-tab создан с `about:blank` и master state изменился на другой URL:
+  навигировать существующий mapped target ровно один раз;
+- существующий mapping: получить текущий URL этого target через HTTP `/json`;
+  если normalized current URL равен normalized expected URL — не навигировать;
+  иначе вызвать и await `navigateToSession()` ровно один раз.
+
+Pair revision считается applied только после attach и, когда navigation реально
+потребовалась, после завершения `navigateToSession()`. `contextReady:false`
+возвращает pair outcome `retry`; действуют существующие три pair-attempt с
+интервалом 200 мс.
+
+Для `new-tab` готовность context не требуется до первой реальной navigation.
+
+## 7. Сохранить session identity в console fallback
+
+В `Runtime.consoleAPICalled` вызывать:
+
+```text
+onEvent(consoleProfileId, event, msg.sessionId)
+```
+
+точно так же, как в `Runtime.bindingCalled`.
+
+API `onEvent` продолжает получать `targetId` только через
+`cdpManager.targetBySid.get(sessionId)`. Если session неизвестна, event безопасно
+пропускается; default/info fallback запрещён.
+
+## 8. Диагностика
+
+Расширить debug counters:
+
+- `wheelEventsReceived`;
+- `wheelDispatchApplied`;
+- `wheelDispatchSkippedNoMapping`;
+- `scrollContextWaits`;
+- `scrollContextTimeouts`;
+- `scrollContextRetries`;
+- существующие `scrollSyncApplied/Discarded` сохранить.
+
+Не логировать координаты, delta и URL на info level. Ошибки context логировать с
+`profileId`, `targetId`, `sessionId` и reason без содержимого страницы.
 
 ## Затрагиваемые файлы
 
-### Backend
+### Production
 
-- `src/api/multi-control.js`
-  - двухфазный `Ctrl+W` и pending close state;
-  - semantic popup/tab classification;
-  - преобразование extension URL под slave runtime ID;
-  - удаление позиционного mapping;
-  - identity-based startup/Ctrl+T reconciliation;
-  - безопасная navigation extension tab.
-- `src/multi-control/index.js`
-  - отделение `tabIndex` от slave mappings;
-  - очистка отдельной slave-связи без смены focus;
-  - атомарное удаление master tab;
-  - post-close fallback и запрет default-session fallback.
 - `src/multi-control/cdp-manager.js`
-  - не считать любой `Target.targetInfoChanged` activation;
-  - удалить вызов `onTabActivated` из общей ветки
-    `Target.targetInfoChanged`;
-  - сохранить передачу `Target.targetDestroyed`, attach и navigation callbacks;
-    mapping-логику в CDP manager не добавлять.
+  - расширенный wheel payload injected script;
+  - session context state/waiters;
+  - context created/destroyed/cleared lifecycle;
+  - async `navigateToSession`;
+  - context-aware `scrollToSession` result;
+  - sessionId в console fallback;
+  - очистка waiters.
+- `src/os-input/input-capture.js`
+  - нормализация wheel;
+  - emit wheel вместо игнорирования.
+- `src/api/multi-control.js`
+  - wheel wiring/unwiring;
+  - устранение повторной navigation в pair-sync;
+  - await context-ready navigation.
+- `src/multi-control/index.js`
+  - `onWheel()` и mapped session dispatch;
+  - context wait/retry absolute correction;
+  - диагностические counters.
 
-Не изменять GUI, native hook, REST-контракты и схему БД.
+GUI, native keyboard hook, REST API и SQLite не изменять.
 
-### Тесты
+### Tests
 
+- `tests/unit/cdp-manager.test.js`
 - `tests/unit/multi-control-api.test.js`
 - `tests/unit/multi-control.test.js`
 
-Отдельный test-файл не создавать. Все новые проверки добавить в эти два файла и
-вызывать production helpers/routes/callbacks, а не их копии.
+Новый test-файл не создавать.
 
-## Требования к тестам
+## Обязательные тесты
 
-Новые тесты должны вызывать реальные экспортированные helpers/routes или
-зарегистрированные callbacks. Не тестировать только «точную копию функции из
-production».
+### Injected script и InputCapture
 
-### `Ctrl+W`
+1. Wheel payload содержит client coordinates, delta, deltaMode и modifiers.
+2. `InputCapture.injectFromCdp({type:'wheel', ...})` emits один `wheel`.
+3. Delta modes 0/1/2 нормализуются по правилам 1/16/800.
+4. Wheel не превращается в synthetic `scroll`.
+5. start/stop/start не дублирует wheel listener.
 
-Покрыть:
+### Mapped wheel dispatch
 
-1. Средний active tab:
-   `Ctrl+W → slave destroyed → master destroyed → master activation`.
-2. Master destroyed приходит раньше slave destroyed.
-3. Несколько slave присылают события в разном порядке.
-4. Повторные callbacks не повреждают mapping.
-5. Закрытие первой, средней и последней вкладки.
-6. Master tab без mapping не закрывает info/default tab.
-7. Новый tab после закрытия получает правильный mapping.
-8. Ручное закрытие одного slave-target не меняет `activeMasterTab` и не удаляет
-   master target из registry.
+1. Active master tab с mapping отправляет `mouseWheel` в mapped session, не в
+   первую session.
+2. Проверить `clientX/clientY`, normalized delta и modifiers bitmask.
+3. Два slave получают по одному dispatch каждый.
+4. Один slave без mapping пропускается, другой mapped продолжает работать.
+5. При `activeMasterTab === null` default session не используется.
+6. После закрытия/переключения tab wheel идёт в mapping нового active target.
 
-После каждого сценария проверить:
+### Container и document scroll
 
-- `tabIndex` содержит ровно живые master-target IDs;
-- mappings остальных master tabs сохранили target IDs;
-- slave focus соответствует фактически активному master;
-- mapping не зависит от `targetSessions.size`.
+1. Последовательность только `wheel`, без `window.scroll`, вызывает
+   `mouseWheel`, но не `scrollToSession`: модель container scroll.
+2. `wheel → window.scroll` вызывает один `mouseWheel`, затем одну absolute
+   correction на mapped session.
+3. Программный `window.scroll` без wheel вызывает только absolute correction.
+4. Никакой путь не использует default/info session.
 
-### Onboarding
+### Execution context lifecycle
 
-Использовать точную семантику URL:
+1. `executionContextCreated` записывает ID/revision и разрешает waiter.
+2. `executionContextDestroyed` очищает только совпавший ID.
+3. `executionContextsCleared` очищает ID.
+4. Main-frame navigation очищает старый ID до callback.
+5. Wait helper немедленно возвращает готовый context.
+6. Wait helper с `afterRevision` ждёт именно новый context.
+7. Timeout возвращает null и удаляет waiter.
+8. Disconnect/target destruction завершает waiters значением null.
 
-```text
-chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/popup.8e8f209b.html?windowType=tab&appMode=onboarding#/onboarding/welcome
-```
+### Scroll во время attach/navigation
 
-Проверить:
+1. Scroll приходит до context; после `executionContextCreated` применяется к той
+   же mapped session.
+2. Пока context отсутствует, несколько absolute events оставляют только
+   последнюю generation.
+3. После появления context применяется только последняя позиция.
+4. Stale context error очищает ID и повторяет текущую generation после нового
+   context.
+5. После 20 timeout retries pending удаляется и увеличивается discard counter.
+6. Смена active tab во время ожидания запрещает применение в старую session.
 
-- классификацию как Zerion extension tab;
-- отсутствие popup reconciliation;
-- правильную замену runtime ID для slave;
-- сохранение pathname, query и hash;
-- ровно один target и mapping на slave;
-- отсутствие дублей при повторном discovery/attach;
-- navigation через mapped session и переведённый slave URL;
-- отсутствие навигации info-tab.
-- два незамапленных slave targets с одинаковым ожидаемым URL считаются
-  неоднозначными: ни один не выбирается, создаётся один новый target;
-- initial master/slave sessions с несовпадающими ожидаемыми URL не маппятся;
-- `/profile-info/<masterId>` преобразуется ровно в
-  `/profile-info/<encodeURIComponent(slaveId)>` и может быть initial mapping.
+### Pair-sync navigation
 
-Сохранить отдельные тесты настоящего popup/dialog, включая timeout и поздний
-native popup.
+1. Target, созданный с expected URL, не получает второй `Page.navigate`.
+2. Identity candidate с expected URL не получает `Page.navigate`.
+3. Mapped blank target при `new-tab → onboarding` получает ровно одну navigation.
+4. Existing mapped target с уже совпавшим URL не навигируется.
+5. Existing mapped target с другим URL навигируется ровно один раз и ждёт новую
+   context revision.
+6. Pair revision не applied при `contextReady:false`.
 
-### Activation
+### Console fallback
 
-Проверить:
+1. `Runtime.consoleAPICalled` передаёт фактический `sessionId` в `onEvent`.
+2. Wheel/scroll console event разрешается в правильный master target.
+3. Неизвестный sessionId не отправляет input в slave.
 
-- `Target.targetInfoChanged` фонового target не меняет active tab;
-- реальное focus/activation событие меняет active tab и slave focus;
-- закрытие master → activation не приходит 500 мс → fallback выбирает сохранённый
-  `nextTabId`, а при его отсутствии сохранённый `prevTabId`;
-- activation приходит до 500 мс → timer отменён и fallback не вызывается;
-- fallback уже выбрал соседа → позднее реальное activation другого живого
-  target вызывает `setActiveMasterTab(actualTargetId)` и корректирует slave
-  focus;
-- закрытие последнего живого target без соседей устанавливает active tab в
-  `null`.
-
-### Startup race
-
-1. Multi-control только запущен.
-2. Initial reconciliation ещё выполняется.
-3. Сразу появляется `chrome://newtab/`; sync одного slave искусственно
-   задерживается до создания target, второго — после создания blank target.
-4. До завершения обоих sync master target навигируется в точный onboarding URL.
-5. Проверить увеличение revision и отсутствие второй Promise для каждой пары.
-6. Slave с уже созданным blank mapping навигирует тот же target на переведённый
-   onboarding URL; slave без mapping создаёт ровно один target сразу для
-   актуального переведённого URL.
-7. После завершения каждый slave имеет ровно один mapping/target, применённую
-   последнюю revision и собственный runtime ID.
-8. Повторить с очередностью navigation → auto-attach → polling и убедиться, что
-   результат идентичен.
+Тесты должны проверять production functions/callbacks. Не создавать копии
+реализации внутри test-файлов.
 
 ## Автоматическая проверка
 
-1. `npx vitest run tests/unit/multi-control-api.test.js tests/unit/multi-control.test.js`
+1. `npx vitest run tests/unit/cdp-manager.test.js tests/unit/multi-control-api.test.js tests/unit/multi-control.test.js`
 2. `npm test`
 3. `npm run lint`
-4. Убедиться, что тесты падают при возврате каждого дефекта:
-   - раннего `unmapTab()` в `Ctrl+W`;
-   - mapping через `targetSessions.size - 1`;
-   - правила «любой Zerion URL = popup»;
-   - любого `targetInfoChanged` как activation.
+4. Убедиться, что целевые тесты падают при возврате каждого дефекта:
+   - игнорирование wheel;
+   - wheel dispatch в default session;
+   - только `window.scrollTo` без container wheel;
+   - немедленный discard до готовности context;
+   - сохранение stale executionContextId;
+   - повторный `Page.navigate` созданного target;
+   - console event без sessionId.
 
 ## Ручная проверка
 
-### Закрытие
+Проверять master и минимум четыре slave.
 
-1. Запустить master и минимум четыре slave с тремя mapped tabs.
-2. Закрыть через `Ctrl+W` среднюю master-вкладку.
-3. Убедиться, что в slave закрылись только соответствующие tabs.
-4. Проверить соответствие active tabs реальному master, не первым tabs.
-5. Проверить mouse, scroll, keyboard и navigation.
-6. Повторить для первой и последней вкладки.
-7. После нескольких закрытий создать `Ctrl+T`, открыть сайт и проверить mapping.
+### Обычная document page
 
-### Onboarding сразу после запуска
+1. Открыть длинную обычную страницу.
+2. Медленно прокрутить вниз/вверх колесом.
+3. Выполнить быстрые серии вниз/вверх/вниз.
+4. Проверить одинаковую итоговую window scroll position.
+5. Проверить click после scroll: координаты должны остаться корректными.
 
-1. Запустить master и минимум четыре slave.
-2. Сразу нажать `Ctrl+T`.
-3. При появлении Zerion onboarding с `windowType=tab` убедиться, что каждый slave
-   получил соответствующий tab со своим runtime ID.
-4. Убедиться, что info-tabs не изменились.
-5. Проверить input/click/scroll/navigation.
-6. Повторить после stop/start и с задержкой одного slave.
+### Scrollable container
 
-### Popup regression
+1. Открыть страницу с внутренней прокручиваемой панелью.
+2. Навести курсор внутрь панели.
+3. Прокрутить wheel, не изменяя `window.scrollY`.
+4. Проверить прокрутку соответствующей панели во всех slave.
+5. Навести курсор вне панели и проверить document scroll отдельно.
 
-1. Открыть настоящий Zerion popup/dialog.
-2. Проверить native mapping без дублей.
-3. Закрыть popup и убедиться, что обычные mappings и active tab не изменились.
+### Zerion onboarding/tab
 
-## API, БД и безопасность
+1. Сразу после запуска открыть Zerion onboarding с `windowType=tab`.
+2. Дождаться mapping.
+3. Прокрутить onboarding wheel.
+4. Проверить все slave runtime-specific tabs.
+5. Переключить tab и вернуться; scroll должен идти в актуальный mapping.
 
-- REST API и SQLite не изменять.
-- Не логировать полные URL с чувствительными query/hash; логировать тип target,
-  pathname или редактированный URL.
-- Не логировать cookies, токены, пароли и proxy credentials.
-- URL преобразовывать стандартным `URL` API, не конкатенацией JS-кода.
-- `pendingMasterTabClosures`, `masterTabStates`, `pendingTabSyncs`,
-  `createdSyncTargets`, popup reconciliation maps и все timers очищать при
-  `/stop`.
-- При удалении slave удалить только ключи `pendingTabSyncs` и popup
-  reconciliation этого slave, а также его записи `createdSyncTargets`; master
-  state и `tabIndex` сохранить. Созданный target при удалении slave из режима не
-  закрывать: профиль продолжает работать самостоятельно.
+### Context races
 
-## Риски и trade-offs
+1. Нажать `Ctrl+T` и сразу начать scroll до завершения navigation.
+2. Ввести URL и продолжать wheel во время загрузки.
+3. Проверить, что после готовности применяется последнее состояние, а info-tab
+   не изменяется.
+4. Повторить с медленным slave: остальные работают независимо.
 
-- Отделение `tabIndex` от `tabMapping` меняет инвариант контроллера. Все места,
-  полагающиеся на автоматическое удаление master при потере slave mappings,
-  должны перейти на явный lifecycle.
-- Отказ от позиционного mapping может временно оставить неизвестный slave target
-  unmapped. Это безопаснее ошибочного mapping; завершение выполняет
-  identity-based reconciliation.
-- Activation binding может задерживаться. Fallback допустим только ограниченный
-  и отменяемый реальной master activation.
-- Имя `popup.*.html` не доказывает popup: Zerion использует тот же bundle с
-  `windowType=tab`.
-- Если runtime ID отдельного slave не разрешился, не трогать default/info tab;
-  выполнить ограниченный retry, не блокируя остальные slave.
-- Нельзя закрывать/переназначать extension target только по совпадению pathname:
-  нужны runtime ID, semantic type и конкретная pending operation.
+### Lifecycle regression
+
+1. Повторить `Ctrl+W` первой/средней/последней вкладки.
+2. Создать новый tab после серии закрытий.
+3. Проверить tabs/clicks/keyboard и wheel.
+4. Убедиться, что исправление scroll не меняет mapping lifecycle из `f891f31`.
+
+## API, безопасность и очистка
+
+- REST API и DB schema не изменять.
+- Wheel отправлять только в mapped target ID/session.
+- Не выполнять пользовательские значения через JS-конкатенацию.
+- `window.scrollTo` arguments передавать через `Runtime.callFunctionOn.arguments`.
+- Context waiters/timers очищать при target destruction, slave remove, stop и
+  disconnect.
+- Не логировать полный URL, page content, cookies, credentials и input values.
+
+## Риски и принятые решения
+
+- Native wheel может давать небольшие layout-dependent различия document scroll.
+  Absolute `window.scroll` correction является авторитетным выравниванием.
+- Для container scroll абсолютной коррекции нет; browser-native wheel выбран
+  намеренно, потому что только он выполняет корректный hit testing.
+- При разных layout контейнер под одинаковыми viewport coordinates может
+  отличаться. Проект уже синхронизирует размеры/fingerprint; дополнительный DOM
+  selector mapping в эту задачу не входит.
+- Ctrl+wheel передаётся с CDP Ctrl modifier и повторяет browser-native действие в
+  mapped tab. Отдельный API zoom не вводить.
+- Context wait ограничен: 1000 мс на ожидание и 20 retries по 50 мс. Бесконечные
+  timers запрещены.
+- Временно unmapped slave пропускает wheel вместо отправки в info-tab. Recovery
+  существующей tab lifecycle задачи создаст mapping, последующие wheel events
+  начнут работать.
 
 ## Критерии приёмки
 
-- `Ctrl+W` закрывает только соответствующие master/slave tabs.
-- Mappings остальных tabs сохраняют прежние target IDs.
-- Slave active tabs соответствуют фактически активному master и не переходят
-  самовольно на первые tabs.
-- Потеря отдельного slave-target не меняет master active tab/registry.
-- Новый tab после серии закрытий получает mapping без позиционного алгоритма.
-- Точный onboarding URL синхронизируется как Zerion tab с заменой runtime ID.
-- Настоящий popup/dialog сохраняет native-popup flow без дублей.
-- `Target.targetInfoChanged` без реальной activation не меняет active tab.
-- Немедленный `Ctrl+T` после запуска работает во время initial reconciliation.
-- Info-tabs не используются как fallback неизвестного/unmapped target.
-- Повторные, переставленные и запоздалые callbacks идемпотентны.
+- Wheel прокручивает mapped slave tabs на document pages.
+- Wheel прокручивает внутренние контейнеры при неизменном `window.scrollY`.
+- Один wheel создаёт максимум один `mouseWheel` dispatch на slave.
+- Document scroll дополнительно выравнивается абсолютной correction без backlog.
+- Ни wheel, ни correction не используют default/info session.
+- Scroll до готовности context не теряется: применяется последняя generation.
+- Stale context после navigation не используется.
+- Target, созданный с expected URL, не навигируется повторно.
+- Console fallback сохраняет master session identity.
+- `Ctrl+T`, `Ctrl+W`, Zerion tab/popup, clicks, keyboard и tab focus не
+  регрессируют.
 - Целевые тесты, `npm test` и `npm run lint` проходят.

@@ -48,10 +48,12 @@ const attachedMasterTabs = new Set();
 // masterTabStates — актуальный URL/тип мастера + revision,
 // pendingTabSyncs — не более одного Promise на пару masterTargetId:slaveId,
 // createdSyncTargets — targets, созданные обычным sync (не найденные native),
+//   значение { targetId, url } — url, с которым target был создан (для решения
+//   о повторной navigation),
 // pairAppliedRevision — revision, уже применённая для пары.
 const masterTabStates = new Map(); // masterTargetId -> { url, type, revision }
 const pendingTabSyncs = new Map(); // `${masterTargetId}:${slaveId}` -> Promise
-const createdSyncTargets = new Map(); // `${masterTargetId}:${slaveId}` -> slaveTargetId
+const createdSyncTargets = new Map(); // `${masterTargetId}:${slaveId}` -> { targetId, url }
 const pairAppliedRevision = new Map(); // `${masterTargetId}:${slaveId}` -> revision
 
 // Двухфазное закрытие master-вкладки (Ctrl+W и mouse-close).
@@ -261,7 +263,6 @@ async function _expectedSlaveUrl(slaveId, masterUrl, type) {
   if (/^https?:\/\//i.test(normalized)) {
     const m = normalized.match(/^https?:\/\/[^/]+\/profile-info\/[^/?#]+/i);
     if (m) {
-      const lastSeg = normalized.slice(m[0].lastIndexOf('/') + 1);
       return normalized.slice(0, m[0].lastIndexOf('/') + 1) + encodeURIComponent(slaveId) + normalized.slice(m[0].length);
     }
   }
@@ -473,13 +474,20 @@ async function _applyPairState(masterTargetId, slaveId, state) {
 
   const existing = controller.getSlaveTabForMaster(masterTargetId, slaveId);
   if (existing) {
-    return _applyMapping(masterTargetId, slaveId, key, existing, type, expectedUrl);
+    // Существующий mapping: текущий URL проверяется через HTTP /json. Совпадает →
+    // не навигировать; отличается/не определён → навигировать ровно один раз.
+    const needsNavigation = await _existingTargetNeedsNavigation(slaveId, existing, type, expectedUrl);
+    return _applyMapping(masterTargetId, slaveId, key, existing, type, expectedUrl, needsNavigation);
   }
 
   const created = createdSyncTargets.get(key);
   if (created) {
-    controller.mapTab(masterTargetId, slaveId, created);
-    return _applyMapping(masterTargetId, slaveId, key, created, type, expectedUrl);
+    controller.mapTab(masterTargetId, slaveId, created.targetId);
+    // Target создан ранее. Если он создан с текущим expectedUrl — повторный
+    // Page.navigate не нужен. Иначе (new-tab blank → реальный URL, или URL
+    // изменился) навигировать один раз.
+    const needsNavigation = _createdTargetNeedsNavigation(type, expectedUrl, created.url);
+    return _applyMapping(masterTargetId, slaveId, key, created.targetId, type, expectedUrl, needsNavigation);
   }
 
   const candidate = await _findIdentityCandidate(slaveId, type, expectedUrl);
@@ -487,7 +495,8 @@ async function _applyPairState(masterTargetId, slaveId, state) {
   if (candidate && candidate !== 'ambiguous') {
     await cdpManager.attachToExistingTarget(slaveId, candidate.targetId);
     controller.mapTab(masterTargetId, slaveId, candidate.targetId);
-    return _applyMapping(masterTargetId, slaveId, key, candidate.targetId, type, expectedUrl);
+    // Identity candidate уже имеет expectedUrl: attach/map без Page.navigate.
+    return _applyMapping(masterTargetId, slaveId, key, candidate.targetId, type, expectedUrl, false);
   }
 
   // Ноль кандидатов или неоднозначность (2+) — создать ровно один target.
@@ -495,21 +504,56 @@ async function _applyPairState(masterTargetId, slaveId, state) {
   const slaveTargetId = await cdpManager.createTab(slaveId, createUrl);
   if (!slaveTargetId) return 'retry';
   controller.mapTab(masterTargetId, slaveId, slaveTargetId);
-  createdSyncTargets.set(key, slaveTargetId);
-  return _applyMapping(masterTargetId, slaveId, key, slaveTargetId, type, expectedUrl);
+  createdSyncTargets.set(key, { targetId: slaveTargetId, url: createUrl });
+  // Target создан непосредственно с expectedUrl (или about:blank для new-tab):
+  // повторная navigation не нужна.
+  return _applyMapping(masterTargetId, slaveId, key, slaveTargetId, type, expectedUrl, false);
 }
 
-async function _applyMapping(masterTargetId, slaveId, key, slaveTargetId, type, expectedUrl) {
+async function _applyMapping(masterTargetId, slaveId, key, slaveTargetId, type, expectedUrl, needsNavigation) {
   let session = _getAttachedSession(slaveId, slaveTargetId);
   if (!session) {
     session = await cdpManager.attachToExistingTarget(slaveId, slaveTargetId);
   }
   if (!session) return 'retry';
-  if (type !== 'new-tab' && expectedUrl) {
-    cdpManager.navigateToSession(slaveId, session.sessionId, expectedUrl);
+  if (needsNavigation && expectedUrl) {
+    const result = await cdpManager.navigateToSession(slaveId, session.sessionId, expectedUrl);
     logger.info({ slaveId, slaveTargetId, masterTargetId, url: expectedUrl }, 'SYNC: navigated slave session');
+    // contextReady:false → pair ещё не applied; _syncTabPair повторит попытку.
+    if (result && result.contextReady === false) return 'retry';
   }
   return 'applied';
+}
+
+/**
+ * Решение о navigation для существующего mapping: текущий URL target через
+ * HTTP /json сравнивается с expectedUrl. Target не найден — навигировать
+ * консервативно (URL определить нельзя).
+ */
+async function _existingTargetNeedsNavigation(slaveId, slaveTargetId, type, expectedUrl) {
+  if (type === 'new-tab') return false;
+  if (!expectedUrl) return false;
+  let tabs;
+  try {
+    tabs = await cdpManager.getHttpTabs(slaveId);
+  } catch {
+    return true;
+  }
+  const target = tabs.find(t => t.targetId === slaveTargetId);
+  if (!target) return true;
+  return normalizeUrl(target.url) !== normalizeUrl(expectedUrl);
+}
+
+/**
+ * Решение о navigation для target, созданного обычным sync. Создан с текущим
+ * expectedUrl (или new-tab blank с null) → navigation не нужна. URL изменился с
+ * момента создания → нужна ровно одна navigation.
+ */
+function _createdTargetNeedsNavigation(type, expectedUrl, createdUrl) {
+  if (type === 'new-tab') return false;
+  if (!expectedUrl) return false;
+  if (createdUrl && normalizeUrl(createdUrl) === normalizeUrl(expectedUrl)) return false;
+  return true;
 }
 
 function _getAttachedSession(slaveId, slaveTargetId) {
@@ -550,7 +594,8 @@ async function _findIdentityCandidate(slaveId, type, expectedUrl) {
 async function _handlePopupForPair(masterTargetId, slaveId, masterUrl) {
   const key = `${masterTargetId}:${slaveId}`;
   const existing = controller.getSlaveTabForMaster(masterTargetId, slaveId);
-  const synthetic = createdSyncTargets.get(key);
+  const syntheticEntry = createdSyncTargets.get(key);
+  const synthetic = syntheticEntry ? syntheticEntry.targetId : null;
   if (existing && synthetic === existing) {
     try {
       cdpManager.closeTarget(slaveId, existing);
@@ -588,12 +633,6 @@ async function _ensureMasterAttached(masterTargetId) {
     await cdpManager.attachToExistingTarget(controller.masterId, masterTargetId);
   }
   attachedMasterTabs.add(masterTargetId);
-}
-
-async function _ensureSlaveAttached(slaveId, slaveTargetId) {
-  const bc = cdpManager.browserConnections.get(slaveId);
-  if (!bc || bc.targetSessions.has(slaveTargetId)) return;
-  await cdpManager.attachToExistingTarget(slaveId, slaveTargetId);
 }
 
 /**
@@ -742,6 +781,9 @@ function wireInputToController() {
     },
     mouseUp: (event) => {
       if (controller.active) controller.onMouseReleased(event);
+    },
+    wheel: (event) => {
+      if (controller.active) controller.onWheel(event);
     },
     scroll: (event) => {
       if (controller.active) controller.scrollTo(event);
@@ -919,7 +961,7 @@ router.post('/start', async (req, res) => {
       inputCapture.injectFromCdp(event);
     };
 
-    cdpManager.onNewTab = async (profileId, targetInfo, newSession) => {
+    cdpManager.onNewTab = async (profileId, targetInfo, _newSession) => {
       if (!controller.active) return;
 
       if (profileId === masterId) {
