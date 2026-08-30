@@ -29,7 +29,7 @@
   }
   .hud b { color: #20201c; }
   #grid {
-    padding: 80px 16px 60vh 16px;
+    padding: 160px 16px 60vh 16px;
     user-select: none;
   }
   .cell {
@@ -89,7 +89,6 @@
 </div>
 <script>
 (function () {
-  const CELL = 64;
   const ROWS = 60;
   const COLS = 24;
   const grid = document.getElementById('grid');
@@ -121,28 +120,23 @@
   const clickEl = document.getElementById('hud-click');
   let clickCount = 0;
 
-  // Клетка под точкой: координаты относительно content-box сетки
-  // (getBoundingClientRect включает padding; клетки начинаются после него),
-  // row из Y, column из X.
-  function cellFromClient(clientX, clientY) {
-    const rect = grid.getBoundingClientRect();
-    const style = getComputedStyle(grid);
-    const padLeft = parseFloat(style.paddingLeft) || 0;
-    const padTop = parseFloat(style.paddingTop) || 0;
-    const x = clientX - rect.left - padLeft;
-    const y = clientY - rect.top - padTop;
-    const c = Math.floor(x / CELL);
-    const r = Math.floor(y / CELL);
-    return { r, c };
+  // Клетка под точкой через фактический DOM: document.elementFromPoint ->
+  // closest('.cell') + dataset.row/col. Устойчиво к переносу float-ячеек в
+  // узких окнах и к padding сетки (не считаем координаты «непрерывной» сеткой).
+  function cellAtPoint(clientX, clientY) {
+    const el = document.elementFromPoint(clientX, clientY);
+    const cell = el && el.closest ? el.closest('.cell') : null;
+    if (!cell) return null;
+    return { cell, r: parseInt(cell.dataset.row, 10), c: parseInt(cell.dataset.col, 10) };
   }
 
   function updateHud(clientX, clientY) {
     const pageX = clientX + window.scrollX;
     const pageY = clientY + window.scrollY;
-    const { r, c } = cellFromClient(clientX, clientY);
+    const found = cellAtPoint(clientX, clientY);
     clientEl.textContent = Math.round(clientX) + ', ' + Math.round(clientY);
     pageEl.textContent = Math.round(pageX) + ', ' + Math.round(pageY);
-    cellEl.textContent = (r >= 0 && c >= 0) ? r + ':' + c : '—';
+    cellEl.textContent = found ? found.r + ':' + found.c : '—';
   }
 
   document.addEventListener('mousemove', function (e) {
@@ -157,8 +151,8 @@
     clickEl.textContent = Math.round(e.clientX) + ', ' + Math.round(e.clientY);
 
     // Клетка определяется по фактической DOM-цели (устойчиво к padding/офсетам).
-    const cell = e.target.closest ? e.target.closest('.cell') : null;
-    if (cell) cell.classList.add('highlight');
+    const found = cellAtPoint(e.clientX, e.clientY);
+    if (found) found.cell.classList.add('highlight');
 
     // Метка клика закрепляется в документной точке (pageX/pageY), position:absolute.
     const cm = el('div', 'click-marker');
