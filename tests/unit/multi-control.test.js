@@ -27,6 +27,7 @@ function createMockCdp() {
     dispatchKeyEventToSession: vi.fn(),
     insertText: vi.fn(),
     insertTextToSession: vi.fn(),
+    reloadSession: vi.fn().mockResolvedValue({ applied: true, status: 'ok' }),
     getPageScroll: vi.fn().mockResolvedValue({ scrollX: 0, scrollY: 0 }),
     scrollToSession: vi.fn().mockResolvedValue({ applied: true }),
     getPageScrollForSession: vi.fn().mockResolvedValue({ scrollX: 0, scrollY: 0 }),
@@ -119,8 +120,8 @@ describe('MultiController', () => {
       await controller.addSlave('slave-1');
       await controller.addSlave('slave-2');
 
-      await controller.onMousePressed({ x: 100, y: 200, button: 0, clickCount: 1 });
-      await controller.onMouseReleased({ x: 100, y: 200, button: 0 });
+      await controller.onMousePressed({ x: 100, y: 200, clientX: 100, clientY: 200, button: 0, clickCount: 1 });
+      await controller.onMouseReleased({ x: 100, y: 200, clientX: 100, clientY: 200, button: 0 });
 
       expect(mockCdp.dispatchMouseEvent).toHaveBeenCalledTimes(4);
     });
@@ -162,7 +163,7 @@ describe('MultiController', () => {
       await controller.onKeyDown({ key: '1', code: 'Digit1', windowsVirtualKeyCode: 49, ctrlKey: true });
 
       expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledTimes(1);
-      expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledWith('slave-1', 'keyDown', expect.objectContaining({ key: '1', ctrlKey: true }));
+      expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledWith('slave-1', 'keyDown', expect.objectContaining({ key: '1', modifiers: 2 }));
     });
 
     it('транслирует scroll как authoritative document scroll (scrollToSession, без mouseWheel)', async () => {
@@ -179,163 +180,211 @@ describe('MultiController', () => {
     });
   });
 
-  describe('relative coordinates', () => {
-    it('не добавляет offset окон: viewport-координаты CDP не зависят от положения окон', async () => {
-      controller.setMaster('master-1');
-      controller.setWindowPosition('master-1', 0, 0, 1920, 1080);
-      controller.setWindowPosition('slave-1', 2000, 0, 1920, 1080);
-      await controller.addSlave('slave-1');
+  describe('viewport coordinates (clientX/clientY)', () => {
+  async function setupMappedSlaves(slaveIds, { activeTab = 'active-tab' } = {}) {
+    controller.setMaster('master-1');
+    for (let i = 0; i < slaveIds.length; i++) {
+      const sid = slaveIds[i];
+      await controller.addSlave(sid);
+      const tid = `${sid}-target`;
+      const sess = `sess-${i + 1}`;
+      seedSlaveSession(sid, sess, tid);
+      controller.mapTab(activeTab, sid, tid);
+    }
+    controller.activeMasterTab = activeTab;
+  }
 
-      // slaveWindow=(2000,0), masterWindow=(0,0) — offset не участвует,
-      // т.к. Input.dispatchMouseEvent принимает viewport-координаты.
-      await controller.onMousePressed({ x: 100, y: 200, button: 0, clickCount: 1 });
+  it('master + четыре mapped slave получают press/release в одинаковых rounded client coordinates', async () => {
+    const ids = ['slave-1', 'slave-2', 'slave-3', 'slave-4'];
+    for (const id of ids) controller.setWindowPosition(id, 0, 0, 1920, 1080);
+    await setupMappedSlaves(ids);
 
-      expect(mockCdp.dispatchMouseEvent).toHaveBeenCalledWith(
-        'slave-1',
-        'mousePressed',
-        expect.objectContaining({ x: 100, y: 200 })
-      );
-    });
+    // page (999,999) игнорируется; используются viewport client coordinates
+    await controller.onMousePressed({ x: 999, y: 999, clientX: 100.6, clientY: 200.4, button: 0, clickCount: 1 });
+    await controller.onMouseReleased({ x: 999, y: 999, clientX: 100.6, clientY: 200.4, button: 0 });
 
-    it('_toSlaveCoords не зависит от windowPositions при одинаковых page и slaveScroll', () => {
-      controller.setMaster('master-1');
-      controller.setWindowPosition('master-1', 0, 0, 1920, 1080);
-      controller.setWindowPosition('slave-1', 1920, 0, 1920, 1080);
-      controller.slaves.set('slave-1', { scroll: { scrollX: 0, scrollY: 0 } });
-
-      expect(controller._toSlaveCoords(150, 200, 'slave-1')).toEqual({ x: 150, y: 200 });
-
-      // Другие позиции окон (второй монитор) — результат не меняется.
-      controller.setWindowPosition('master-1', 1920, 0, 1920, 1080);
-      controller.setWindowPosition('slave-1', 0, 1080, 1920, 1080);
-      expect(controller._toSlaveCoords(150, 200, 'slave-1')).toEqual({ x: 150, y: 200 });
-    });
-
-    it('учитывает scroll slave при пересчёте координат', async () => {
-      controller.setMaster('master-1');
-      controller.setWindowPosition('master-1', 0, 0, 1920, 1080);
-      controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
-      await controller.addSlave('slave-1');
-      const slaveData = controller.slaves.get('slave-1');
-      slaveData.scroll = { scrollX: 0, scrollY: 100 };
-
-      await controller.onMousePressed({ x: 100, y: 300, button: 0, clickCount: 1 });
-
-      expect(mockCdp.dispatchMouseEvent).toHaveBeenCalledWith(
-        'slave-1',
-        'mousePressed',
-        expect.objectContaining({ x: 100, y: 200 })
-      );
-    });
-
-    it('не вычитает scroll master из page-координат', async () => {
-      controller.setMaster('master-1');
-      controller.setWindowPosition('master-1', 0, 0, 1920, 1080);
-      controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
-      await controller.addSlave('slave-1');
-
-      await controller.onMousePressed({ x: 100, y: 300, button: 0, clickCount: 1, scrollX: 0, scrollY: 100 });
-
-      expect(mockCdp.dispatchMouseEvent).toHaveBeenCalledWith(
-        'slave-1',
-        'mousePressed',
-        expect.objectContaining({ x: 100, y: 300 })
-      );
-    });
-
-    it('вычитает только slave scroll при различающемся scroll master и slave', async () => {
-      controller.setMaster('master-1');
-      controller.setWindowPosition('master-1', 0, 0, 1920, 1080);
-      controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
-      await controller.addSlave('slave-1');
-      const slaveData = controller.slaves.get('slave-1');
-      slaveData.scroll = { scrollX: 0, scrollY: 50 };
-
-      // pageY=400 — документная координата; slaveY = 400 - 50 = 350
-      await controller.onMousePressed({ x: 100, y: 400, button: 0, clickCount: 1, scrollX: 0, scrollY: 100 });
-
-      expect(mockCdp.dispatchMouseEvent).toHaveBeenCalledWith(
-        'slave-1',
-        'mousePressed',
-        expect.objectContaining({ x: 100, y: 350 })
-      );
-    });
-
-    it('координаты без scroll равны page (без offsets окон)', async () => {
-      controller.setMaster('master-1');
-      controller.setWindowPosition('master-1', 100, 100, 1920, 1080);
-      controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
-      await controller.addSlave('slave-1');
-
-      // page=(50,50), slaveScroll=(0,0) → { x: 50, y: 50 }
-      await controller.onMousePressed({ x: 50, y: 50, button: 0, clickCount: 1 });
-
-      expect(mockCdp.dispatchMouseEvent).toHaveBeenCalledWith(
-        'slave-1',
-        'mousePressed',
-        expect.objectContaining({ x: 50, y: 50 })
-      );
-    });
-
-    it('clamp к нулю при page < slaveScroll', async () => {
-      controller.setMaster('master-1');
-      controller.setWindowPosition('master-1', 100, 100, 1920, 1080);
-      controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
-      await controller.addSlave('slave-1');
-      const slaveData = controller.slaves.get('slave-1');
-      slaveData.scroll = { scrollX: 0, scrollY: 100 };
-
-      await controller.onMousePressed({ x: 50, y: 50, button: 0, clickCount: 1 });
-
-      const calls = mockCdp.dispatchMouseEvent.mock.calls.filter(c => c[0] === 'slave-1');
-      expect(calls.length).toBeGreaterThan(0);
-      expect(calls[0][2].x).toBeGreaterThanOrEqual(0);
-      expect(calls[0][2].y).toBeGreaterThanOrEqual(0);
-    });
+    for (const id of ids) {
+      const pressed = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[0] === id && c[2] === 'mousePressed');
+      expect(pressed).toHaveLength(1);
+      expect(pressed[0][3]).toEqual(expect.objectContaining({ x: 101, y: 200 }));
+      const released = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[0] === id && c[2] === 'mouseReleased');
+      expect(released).toHaveLength(1);
+      expect(released[0][3]).toEqual(expect.objectContaining({ x: 101, y: 200 }));
+    }
   });
 
-  // Регрессия: рассинхрон курсора после прокрутки колесом.
-  // Раньше scroll считался накоплением дельт → slaveScroll опережал реальный
-  // window.scrollY, masterScroll не вычитался из page-координат. Курсор в slave
-  // «уплывал» после скролла, клики уходили мимо. Фикс: реальный scroll из событий.
-  describe('регрессия: рассинхрон курсора после wheel-скролла', () => {
-    it('_toSlaveCoords не вычитает masterScroll из page-координат (баг 1)', () => {
-      controller.setMaster('master-1');
-      controller.setWindowPosition('master-1', 0, 0, 1920, 1080);
-      controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
-      controller.slaves.set('slave-1', { scroll: { scrollX: 0, scrollY: 0 } });
+  it('разные stale scroll у slave не влияют на mouse результат', async () => {
+    controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
+    controller.setWindowPosition('slave-2', 0, 0, 1920, 1080);
+    await setupMappedSlaves(['slave-1', 'slave-2']);
+    // Намеренно разные/устаревшие scroll разных вкладок — не должны применяться.
+    controller.slaves.get('slave-1').scroll = { scrollX: 0, scrollY: 100 };
+    controller.slaves.get('slave-2').scroll = { scrollX: 0, scrollY: 340 };
 
-      // pageX/pageY — документные координаты: masterScroll уже учтён в них.
-      // master прокручен на 300, slave — нет, поэтому slaveY остаётся 500.
-      const coords = controller._toSlaveCoords(100, 500, 'slave-1');
-      expect(coords).toEqual({ x: 100, y: 500 });
+    await controller.onMousePressed({ x: 300, y: 400, clientX: 50, clientY: 60, button: 0, clickCount: 1 });
+
+    for (const id of ['slave-1', 'slave-2']) {
+      const pressed = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[0] === id && c[2] === 'mousePressed');
+      expect(pressed[0][3]).toEqual(expect.objectContaining({ x: 50, y: 60 }));
+    }
+  });
+
+  it('разные windowPositions не меняют coordinates', async () => {
+    controller.setWindowPosition('slave-1', 2000, 0, 1920, 1080);
+    controller.setWindowPosition('slave-2', 0, 1080, 1920, 1080);
+    await setupMappedSlaves(['slave-1', 'slave-2']);
+
+    await controller.onMousePressed({ x: 777, y: 777, clientX: 150, clientY: 200, button: 0, clickCount: 1 });
+
+    for (const id of ['slave-1', 'slave-2']) {
+      const pressed = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[0] === id && c[2] === 'mousePressed');
+      expect(pressed[0][3]).toEqual(expect.objectContaining({ x: 150, y: 200 }));
+    }
+  });
+
+  it('после scroll pageY != clientY: используется client coordinate', async () => {
+    controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
+    await setupMappedSlaves(['slave-1']);
+
+    // page (300,400), client (50,60) — dispatch обязан использовать (50,60)
+    await controller.onMousePressed({ x: 300, y: 400, clientX: 50, clientY: 60, button: 0, clickCount: 1, scrollX: 0, scrollY: 340 });
+
+    const pressed = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[2] === 'mousePressed');
+    expect(pressed[0][3]).toEqual(expect.objectContaining({ x: 50, y: 60 }));
+  });
+
+  it('invalid client coordinates не вызывают dispatch в (0,0)', async () => {
+    controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
+    await setupMappedSlaves(['slave-1']);
+
+    // Отсутствующие clientX/clientY — событие пропускается целиком.
+    await controller.onMousePressed({ x: 100, y: 200, button: 0, clickCount: 1 });
+
+    expect(mockCdp.dispatchMouseEventToSession).not.toHaveBeenCalled();
+    expect(controller._debugStats.mouseEventsSkippedInvalidViewport).toBe(1);
+
+    // Нечисловые client-координаты также пропускаются.
+    await controller.onMousePressed({ clientX: 'a', clientY: null, x: 10, y: 10, button: 0, clickCount: 1 });
+    expect(mockCdp.dispatchMouseEventToSession).not.toHaveBeenCalled();
+    expect(controller._debugStats.mouseEventsSkippedInvalidViewport).toBe(2);
+  });
+
+  it('unmapped slave пропускается, остальные продолжают', async () => {
+    controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
+    controller.setWindowPosition('slave-2', 0, 0, 1920, 1080);
+    await setupMappedSlaves(['slave-1', 'slave-2']);
+    // slave-2 не имеет сессии в targetSessions (mapping есть, но session отсутствует)
+    const bc2 = mockCdp.browserConnections.get('slave-2');
+    bc2.targetSessions.delete('slave-2-target');
+    mockCdp.browserConnections.set('slave-2', bc2);
+
+    await controller.onMousePressed({ clientX: 100, clientY: 200, x: 100, y: 200, button: 0, clickCount: 1 });
+
+    const slave1Pressed = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[0] === 'slave-1' && c[2] === 'mousePressed');
+    const slave2Pressed = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[0] === 'slave-2');
+    expect(slave1Pressed).toHaveLength(1);
+    expect(slave2Pressed).toHaveLength(0);
+    expect(controller._debugStats.mouseDispatchSkippedNoMapping).toBeGreaterThanOrEqual(1);
+  });
+
+  it('dispatch идёт в session active mapping, не first/default session', async () => {
+    controller.setMaster('master-1');
+    await controller.addSlave('slave-1');
+    seedSlaveSession('slave-1', 'first-sess', 'first-target');
+    seedSlaveSession('slave-1', 'mapped-sess', 'mapped-target');
+    controller.mapTab('active-tab', 'slave-1', 'mapped-target');
+    controller.activeMasterTab = 'active-tab';
+
+    await controller.onMousePressed({ clientX: 100, clientY: 200, x: 100, y: 200, button: 0, clickCount: 1 });
+
+    const pressed = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[2] === 'mousePressed');
+    expect(pressed).toHaveLength(1);
+    expect(pressed[0][1]).toBe('mapped-sess');
+    expect(mockCdp.dispatchMouseEvent).not.toHaveBeenCalled();
+  });
+
+  it('press после pending move выполняет setTarget(clientX, clientY), flush(), затем press', async () => {
+    controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
+    await setupMappedSlaves(['slave-1']);
+    controller.onMouseMoved({ clientX: 10, clientY: 10, x: 10, y: 10 });
+    expect(controller._pendingMove).not.toBeNull();
+
+    const smoother = controller.smoothers.get('slave-1');
+    const setTargetSpy = vi.spyOn(smoother, 'setTarget');
+    const flushSpy = vi.spyOn(smoother, 'flush');
+    mockCdp.dispatchMouseEventToSession.mockClear();
+
+    await controller.onMousePressed({ clientX: 200, clientY: 300, x: 200, y: 300, button: 0, clickCount: 1 });
+
+    expect(setTargetSpy).toHaveBeenCalledWith(200, 300);
+    expect(flushSpy).toHaveBeenCalled();
+
+    const moved = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[2] === 'mouseMoved');
+    const pressed = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[2] === 'mousePressed');
+    expect(moved.length).toBeGreaterThan(0);
+    expect(moved[moved.length - 1][3]).toEqual(expect.objectContaining({ x: 200, y: 300 }));
+    expect(pressed[pressed.length - 1][3]).toEqual(expect.objectContaining({ x: 200, y: 300 }));
+  });
+
+  it('дополнительный synthetic click не появляется', async () => {
+    controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
+    await setupMappedSlaves(['slave-1']);
+
+    await controller.onClick({ clientX: 100, clientY: 200, button: 0, clickCount: 1 });
+
+    const clickCalls = [
+      ...mockCdp.dispatchMouseEvent.mock.calls.filter(c => c[1] === 'click'),
+      ...mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[2] === 'click'),
+    ];
+    expect(clickCalls).toHaveLength(0);
+  });
+
+  it('_viewportCoords возвращает null для нечисловых client координат', () => {
+    expect(controller._viewportCoords({ clientX: 5, clientY: 6 })).toEqual({ x: 5, y: 6 });
+    expect(controller._viewportCoords({ clientX: 5.4, clientY: 6.6 })).toEqual({ x: 5, y: 7 });
+    expect(controller._viewportCoords({ clientX: -3, clientY: 6 })).toEqual({ x: 0, y: 6 });
+    expect(controller._viewportCoords({ clientX: 'a', clientY: 6 })).toBeNull();
+    expect(controller._viewportCoords({ x: 5, y: 6 })).toBeNull();
+    expect(controller._viewportCoords({})).toBeNull();
+  });
+});
+
+  // Регрессия: рассинхрон курсора после прокрутки колесом.
+  // Раньше scroll считался накоплением дельт, а mouse hit-testing вычитал
+  // slaveScroll из page-координат. Фикс: mouse использует viewport clientX/clientY,
+  // scroll остаётся отдельным authoritative каналом (window.scrollTo).
+  describe('регрессия: mouse-координаты не зависят от scroll state', () => {
+    it('_viewportCoords использует client координаты без master/slave scroll (баг 1)', () => {
+      // master прокручен на 300, slave — на 100; mouse результат одинаков (client).
+      expect(controller._viewportCoords({ clientX: 100, clientY: 500, x: 800, y: 800 })).toEqual({ x: 100, y: 500 });
     });
 
-    it('onMouseMoved не вычитает masterScroll из page-координат', async () => {
+    it('onMouseMoved использует clientX/clientY, а не pageX/pageY', async () => {
       controller.setMaster('master-1');
       controller.setWindowPosition('master-1', 0, 0, 1920, 1080);
       controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
       await controller.addSlave('slave-1');
 
-      await controller.onMouseMoved({ x: 100, y: 500, scrollX: 0, scrollY: 300 });
+      // page (400,500), client (100,150); scroll мастера 300 в расчёт не идёт.
+      await controller.onMouseMoved({ x: 400, y: 500, clientX: 100, clientY: 150, scrollX: 0, scrollY: 300 });
       await new Promise(r => setTimeout(r, 25));
 
       const smoother = controller.smoothers.get('slave-1');
-      expect(smoother._target).toEqual({ x: 100, y: 500 });
+      expect(smoother._target).toEqual({ x: 100, y: 150 });
     });
 
-    it('_broadcastMouse (клик) не вычитает masterScroll из page-координат', async () => {
+    it('_broadcastMouse (клик) использует clientX/clientY, а не pageX/pageY', async () => {
       controller.setMaster('master-1');
       controller.setWindowPosition('master-1', 0, 0, 1920, 1080);
       controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
       await controller.addSlave('slave-1');
 
-      await controller.onMousePressed({ x: 100, y: 500, button: 0, clickCount: 1, scrollX: 0, scrollY: 300 });
+      await controller.onMousePressed({ x: 400, y: 500, clientX: 100, clientY: 150, button: 0, clickCount: 1, scrollX: 0, scrollY: 300 });
 
       expect(mockCdp.dispatchMouseEvent).toHaveBeenCalledWith(
         'slave-1',
         'mousePressed',
-        expect.objectContaining({ x: 100, y: 500 })
+        expect.objectContaining({ x: 100, y: 150 })
       );
     });
 
@@ -388,7 +437,7 @@ describe('MultiController', () => {
       controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
       await controller.addSlave('slave-1');
 
-      await controller.onMouseMoved({ x: 100, y: 200 });
+      await controller.onMouseMoved({ x: 100, y: 200, clientX: 100, clientY: 200 });
       await new Promise(r => setTimeout(r, 25));
 
       const smoother = controller.smoothers.get('slave-1');
@@ -402,12 +451,12 @@ describe('MultiController', () => {
         controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
         await controller.addSlave('slave-1');
 
-        controller.onMouseMoved({ x: 100, y: 200 });
+        controller.onMouseMoved({ x: 100, y: 200, clientX: 100, clientY: 200 });
         await new Promise(r => setTimeout(r, 2));
 
         mockCdp.dispatchMouseEvent.mockClear();
         mockCdp.dispatchMouseEventToSession.mockClear();
-        await controller.onMousePressed({ x: 100, y: 200, button: 0, clickCount: 1 });
+        await controller.onMousePressed({ x: 100, y: 200, clientX: 100, clientY: 200, button: 0, clickCount: 1 });
 
         const allMouseMoved = [
           ...mockCdp.dispatchMouseEvent.mock.calls.filter(c => c[1] === 'mouseMoved'),
@@ -451,9 +500,9 @@ describe('MultiController', () => {
       await controller.addSlave('slave-1');
       const spy = vi.spyOn(controller.smoothers.get('slave-1'), 'setTarget');
 
-      controller.onMouseMoved({ x: 10, y: 10 });
-      controller.onMouseMoved({ x: 50, y: 50 });
-      controller.onMouseMoved({ x: 100, y: 100 });
+      controller.onMouseMoved({ x: 10, y: 10, clientX: 10, clientY: 10 });
+      controller.onMouseMoved({ x: 50, y: 50, clientX: 50, clientY: 50 });
+      controller.onMouseMoved({ x: 100, y: 100, clientX: 100, clientY: 100 });
       expect(spy).not.toHaveBeenCalled();
 
       vi.advanceTimersByTime(16);
@@ -469,9 +518,9 @@ describe('MultiController', () => {
       const spy1 = vi.spyOn(controller.smoothers.get('slave-1'), 'setTarget');
       const spy2 = vi.spyOn(controller.smoothers.get('slave-2'), 'setTarget');
 
-      controller.onMouseMoved({ x: 10, y: 20 });
-      controller.onMouseMoved({ x: 30, y: 40 });
-      controller.onMouseMoved({ x: 50, y: 60 });
+      controller.onMouseMoved({ x: 10, y: 20, clientX: 10, clientY: 20 });
+      controller.onMouseMoved({ x: 30, y: 40, clientX: 30, clientY: 40 });
+      controller.onMouseMoved({ x: 50, y: 60, clientX: 50, clientY: 60 });
       vi.advanceTimersByTime(16);
 
       expect(spy1).toHaveBeenCalledTimes(1);
@@ -486,7 +535,7 @@ describe('MultiController', () => {
       const spy = vi.spyOn(controller.smoothers.get('slave-1'), 'setTarget');
 
       for (let i = 0; i < 25; i++) {
-        controller.onMouseMoved({ x: i, y: 0 });
+        controller.onMouseMoved({ x: i, y: 0, clientX: i, clientY: 0 });
       }
       expect(spy).not.toHaveBeenCalled();
 
@@ -500,7 +549,7 @@ describe('MultiController', () => {
       await controller.addSlave('slave-1');
       const spy = vi.spyOn(controller.smoothers.get('slave-1'), 'setTarget');
 
-      controller.onMouseMoved({ x: 10, y: 10 });
+      controller.onMouseMoved({ x: 10, y: 10, clientX: 10, clientY: 10 });
       expect(controller._throttleTimer).not.toBeNull();
 
       controller.stop();
@@ -582,10 +631,10 @@ describe('MultiController', () => {
       controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
       await controller.addSlave('slave-1');
 
-      controller.onMouseMoved({ x: 10, y: 10 });
+      controller.onMouseMoved({ x: 10, y: 10, clientX: 10, clientY: 10 });
       const spy = vi.spyOn(controller.smoothers.get('slave-1'), 'setTarget');
 
-      await controller.onMousePressed({ x: 200, y: 300, button: 0, clickCount: 1 });
+      await controller.onMousePressed({ x: 200, y: 300, clientX: 200, clientY: 300, button: 0, clickCount: 1 });
 
       // pending mousemove отменён, клик становится целью smoother
       expect(spy).toHaveBeenCalledWith(200, 300);
@@ -610,7 +659,7 @@ describe('MultiController', () => {
       mockCdp.dispatchMouseEvent.mockClear();
       mockCdp.dispatchKeyEvent.mockClear();
 
-      controller.onMouseMoved({ x: 10, y: 10 });
+      controller.onMouseMoved({ x: 10, y: 10, clientX: 10, clientY: 10 });
 
       await controller.onKeyDown({ key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
       await controller.scrollTo({ scrollX: 0, scrollY: 40 });
@@ -634,7 +683,7 @@ describe('MultiController', () => {
       const spy1 = vi.spyOn(controller.smoothers.get('slave-1'), 'setTarget');
       const spy2 = vi.spyOn(controller.smoothers.get('slave-2'), 'setTarget');
 
-      controller.onMouseMoved({ x: 10, y: 20 });
+      controller.onMouseMoved({ x: 10, y: 20, clientX: 10, clientY: 20 });
       controller.removeSlave('slave-2');
 
       vi.advanceTimersByTime(25);
@@ -648,7 +697,7 @@ describe('MultiController', () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
 
-      controller.onMouseMoved({ x: 10, y: 10 });
+      controller.onMouseMoved({ x: 10, y: 10, clientX: 10, clientY: 10 });
       expect(controller._throttleTimer).not.toBeNull();
 
       controller.removeSlave('slave-1');
@@ -742,9 +791,9 @@ describe('MultiController', () => {
       // Ждём финальный sync фактического scroll slave.
       await vi.waitFor(() => expect(controller.slaves.get('slave-1').scroll.scrollY).toBe(160));
 
-      // Hover после scroll учитывает фактический slave scroll.
-      const coords = controller._toSlaveCoords(150, 200, 'slave-1');
-      expect(coords).toEqual({ x: 150, y: 40 });
+      // Mouse hover использует viewport client coordinates независимо от slave scroll.
+      const coords = controller._viewportCoords({ clientX: 150, clientY: 200, x: 300, y: 400 });
+      expect(coords).toEqual({ x: 150, y: 200 });
 
       // После прекращения scroll новых вызовов не появляется (нет backlog).
       const countAfter = mockCdp.scrollToSession.mock.calls.length;
@@ -821,13 +870,13 @@ describe('MultiController', () => {
       await new Promise(r => setTimeout(r, 40));
       expect(controller.slaves.get('slave-1').scroll).toEqual({ scrollX: 0, scrollY: 120 });
 
-      // mousemove: pageY=400 → slaveY = 400 - 120 = 280
-      await controller.onMouseMoved({ x: 100, y: 400, scrollX: 0, scrollY: 100 });
+      // mousemove: client (100, 280) используется как есть, slave scroll (120) не влияет
+      await controller.onMouseMoved({ x: 400, y: 520, clientX: 100, clientY: 280, scrollX: 0, scrollY: 100 });
       await new Promise(r => setTimeout(r, 25));
       expect(controller.smoothers.get('slave-1')._target).toEqual({ x: 100, y: 280 });
 
-      // click: pageY=400 → 280; с сессией slave dispatch идёт через *ToSession
-      await controller.onMousePressed({ x: 100, y: 400, button: 0, clickCount: 1, scrollX: 0, scrollY: 100 });
+      // click: client (100, 280); с сессией slave dispatch идёт через *ToSession
+      await controller.onMousePressed({ x: 400, y: 520, clientX: 100, clientY: 280, button: 0, clickCount: 1, scrollX: 0, scrollY: 100 });
       expect(mockCdp.dispatchMouseEventToSession).toHaveBeenCalledWith(
         'slave-1',
         's-1',
@@ -937,8 +986,8 @@ describe('MultiController', () => {
     });
   });
 
-  describe('координаты после scroll: двойное вычитание', () => {
-    it('одинаковый scroll master и slave не даёт двойную поправку', async () => {
+  describe('координаты после scroll: viewport client coordinates', () => {
+    it('одинаковый scroll master и slave не влияет на mouse-координаты', async () => {
       controller.setMaster('master-1');
       controller.setWindowPosition('master-1', 0, 0, 1920, 1080);
       controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
@@ -946,9 +995,8 @@ describe('MultiController', () => {
       const slaveData = controller.slaves.get('slave-1');
       slaveData.scroll = { scrollX: 0, scrollY: 300 };
 
-      // master и slave одинаково прокручены на 300. pageY=800 — документная
-      // координата; slaveY = 800 - 300 = 500 (masterScroll не вычитается).
-      await controller.onMousePressed({ x: 100, y: 800, button: 0, clickCount: 1, scrollX: 0, scrollY: 300 });
+      // master и slave одинаково прокручены на 300. mouse использует client (100, 500).
+      await controller.onMousePressed({ x: 800, y: 800, clientX: 100, clientY: 500, button: 0, clickCount: 1, scrollX: 0, scrollY: 300 });
 
       expect(mockCdp.dispatchMouseEvent).toHaveBeenCalledWith(
         'slave-1',
@@ -957,7 +1005,7 @@ describe('MultiController', () => {
       );
     });
 
-    it('mousemove и click при разных scroll master/slave после authoritative scroll', async () => {
+    it('mousemove и click при разных scroll master/slave после authoritative scroll используют client', async () => {
       controller.setMaster('master-1');
       controller.setWindowPosition('master-1', 0, 0, 1920, 1080);
       controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
@@ -969,13 +1017,13 @@ describe('MultiController', () => {
       await new Promise(r => setTimeout(r, 40));
       expect(controller.slaves.get('slave-1').scroll).toEqual({ scrollX: 0, scrollY: 120 });
 
-      // mousemove: pageY=400 → slaveY = 400 - 120 = 280
-      await controller.onMouseMoved({ x: 100, y: 400, scrollX: 0, scrollY: 100 });
+      // mousemove: client (100, 280); slave scroll (120) не вычитается.
+      await controller.onMouseMoved({ x: 400, y: 520, clientX: 100, clientY: 280, scrollX: 0, scrollY: 100 });
       await new Promise(r => setTimeout(r, 25));
       expect(controller.smoothers.get('slave-1')._target).toEqual({ x: 100, y: 280 });
 
-      // click: pageY=400 → 280; с сессией slave dispatch идёт через *ToSession
-      await controller.onMousePressed({ x: 100, y: 400, button: 0, clickCount: 1, scrollX: 0, scrollY: 100 });
+      // click: client (100, 280); с сессией slave dispatch идёт через *ToSession
+      await controller.onMousePressed({ x: 400, y: 520, clientX: 100, clientY: 280, button: 0, clickCount: 1, scrollX: 0, scrollY: 100 });
       expect(mockCdp.dispatchMouseEventToSession).toHaveBeenCalledWith(
         'slave-1',
         's-1',
@@ -992,10 +1040,10 @@ describe('MultiController', () => {
       controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
       await controller.addSlave('slave-1');
 
-      controller.onMouseMoved({ x: 10, y: 10 });
-      controller.onMouseMoved({ x: 20, y: 20 });
+      controller.onMouseMoved({ x: 10, y: 10, clientX: 10, clientY: 10 });
+      controller.onMouseMoved({ x: 20, y: 20, clientX: 20, clientY: 20 });
       await new Promise(r => setTimeout(r, 25));
-      controller.onMouseMoved({ x: 30, y: 30 });
+      controller.onMouseMoved({ x: 30, y: 30, clientX: 30, clientY: 30 });
       await new Promise(r => setTimeout(r, 25));
 
       expect(controller._debugStats.mousemoveReceived).toBe(3);
@@ -1013,7 +1061,7 @@ describe('MultiController', () => {
       controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
       await controller.addSlave('slave-1');
 
-      await controller.onMouseMoved({ x: 100, y: 100 });
+      await controller.onMouseMoved({ x: 100, y: 100, clientX: 100, clientY: 100 });
       await vi.waitFor(() => expect(controller._debugStats.dispatchCount).toBeGreaterThan(0), { timeout: 1000 });
 
       expect(controller._debugStats.stalePointsSkipped).toBeGreaterThanOrEqual(0);
@@ -1027,7 +1075,7 @@ describe('MultiController', () => {
       await controller.addSlave('slave-1');
       await controller.addSlave('slave-2');
 
-      controller.onMouseMoved({ x: 10, y: 10 });
+      controller.onMouseMoved({ x: 10, y: 10, clientX: 10, clientY: 10 });
       await new Promise(r => setTimeout(r, 25));
       const before = controller._debugStats.mousemoveProcessed;
 
@@ -1482,7 +1530,7 @@ describe('MultiController', () => {
       });
 
       expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledTimes(1);
-      expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledWith('slave-1', 'keyDown', expect.objectContaining({ key: '1', ctrlKey: true }));
+      expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledWith('slave-1', 'keyDown', expect.objectContaining({ key: '1', modifiers: 2 }));
       expect(mockCdp.insertText).not.toHaveBeenCalled();
     });
 
@@ -1570,6 +1618,175 @@ describe('MultiController', () => {
         expect(params.text).toBe('');
       }
       expect(mockCdp.insertText).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('keyboard modifiers (CDP bitmask) и sanitised payload', () => {
+    async function setupSingleSlave() {
+      controller.setMaster('master-1');
+      return controller.addSlave('slave-1');
+    }
+
+    it('Alt/Ctrl/Meta/Shift формируют 1/2/4/8 и комбинации', async () => {
+      await setupSingleSlave();
+      await controller.onKeyDown({ key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, altKey: true });
+      await controller.onKeyDown({ key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, ctrlKey: true });
+      await controller.onKeyDown({ key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, metaKey: true });
+      await controller.onKeyDown({ key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, shiftKey: true });
+      await controller.onKeyDown({ key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, ctrlKey: true, shiftKey: true });
+
+      const downCalls = mockCdp.dispatchKeyEvent.mock.calls.filter(c => c[1] === 'keyDown');
+      expect(downCalls).toHaveLength(5);
+      expect(downCalls[0][2].modifiers).toBe(1);
+      expect(downCalls[1][2].modifiers).toBe(2);
+      expect(downCalls[2][2].modifiers).toBe(4);
+      expect(downCalls[3][2].modifiers).toBe(8);
+      expect(downCalls[4][2].modifiers).toBe(10);
+    });
+
+    it('transport-only поля не попадают в CDP payload', async () => {
+      await setupSingleSlave();
+      await controller.onKeyDown({
+        key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13,
+        sourcePid: 1234, ctrlKey: true, altGr: true, altKey: false, shiftKey: false, metaKey: false,
+      });
+
+      const down = mockCdp.dispatchKeyEvent.mock.calls[0][2];
+      expect(down.sourcePid).toBeUndefined();
+      expect(down.ctrlKey).toBeUndefined();
+      expect(down.altGr).toBeUndefined();
+      expect(down.altKey).toBeUndefined();
+      expect(down.modifiers).toBe(2);
+    });
+
+    it('Enter/Backspace/navigation keys продолжают dispatch-иться', async () => {
+      await setupSingleSlave();
+      await controller.onKeyDown({ key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '' });
+      await controller.onKeyDown({ key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, text: '\b' });
+      await controller.onKeyDown({ key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 });
+      expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledTimes(3);
+    });
+
+    it('printable symbols идут только через insertText', async () => {
+      await setupSingleSlave();
+      await controller.onKeyDown({ key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, text: 'a' });
+      await controller.onCharInput({ text: 'a' });
+      expect(mockCdp.dispatchKeyEvent).not.toHaveBeenCalled();
+      expect(mockCdp.insertText).toHaveBeenCalledTimes(1);
+    });
+
+    it('keyUp payload также sanitised (modifiers вместо boolean-флагов)', async () => {
+      await setupSingleSlave();
+      await controller.onKeyUp({ key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, shiftKey: true, sourcePid: 9 });
+
+      const up = mockCdp.dispatchKeyEvent.mock.calls[0][2];
+      expect(up.modifiers).toBe(8);
+      expect(up.sourcePid).toBeUndefined();
+      expect(up.shiftKey).toBeUndefined();
+    });
+
+    it('Ctrl+T/W/N не регрессируют (блокируются в controller)', async () => {
+      await setupSingleSlave();
+      await controller.onKeyDown({ key: 't', code: 'KeyT', windowsVirtualKeyCode: 84, ctrlKey: true });
+      await controller.onKeyDown({ key: 'w', code: 'KeyW', windowsVirtualKeyCode: 87, ctrlKey: true });
+      await controller.onKeyDown({ key: 'n', code: 'KeyN', windowsVirtualKeyCode: 78, ctrlKey: true });
+      expect(mockCdp.dispatchKeyEvent).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('mapped reload (reloadActiveSlaves)', () => {
+    async function setupMapped(slaveIds, { activeTab = 'active-tab' } = {}) {
+      controller.setMaster('master-1');
+      for (let i = 0; i < slaveIds.length; i++) {
+        const sid = slaveIds[i];
+        await controller.addSlave(sid);
+        const tid = `${sid}-target`;
+        const sess = `sess-${i + 1}`;
+        seedSlaveSession(sid, sess, tid);
+        controller.mapTab(activeTab, sid, tid);
+      }
+      controller.activeMasterTab = activeTab;
+    }
+
+    it('master + четыре mapped slave: каждый slave получает ровно один reload своей mapped session', async () => {
+      const ids = ['slave-1', 'slave-2', 'slave-3', 'slave-4'];
+      await setupMapped(ids);
+
+      const result = await controller.reloadActiveSlaves({ ignoreCache: false });
+
+      expect(result).toEqual({ requests: 4, applied: 4, skipped: 0, failed: 0 });
+      expect(mockCdp.reloadSession).toHaveBeenCalledTimes(4);
+      for (let i = 0; i < ids.length; i++) {
+        expect(mockCdp.reloadSession).toHaveBeenCalledWith(ids[i], `sess-${i + 1}`, { ignoreCache: false });
+      }
+      // master не reload-ится
+      expect(mockCdp.reloadSession.mock.calls.some(c => c[0] === 'master-1')).toBe(false);
+    });
+
+    it('ignoreCache:true для Ctrl+Shift+R (hard reload)', async () => {
+      await setupMapped(['slave-1']);
+      await controller.reloadActiveSlaves({ ignoreCache: true });
+      expect(mockCdp.reloadSession).toHaveBeenCalledWith('slave-1', 'sess-1', { ignoreCache: true });
+    });
+
+    it('один slave без mapping пропускается, остальные reload-ятся', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      await controller.addSlave('slave-2');
+      seedSlaveSession('slave-1', 'sess-1', 'target-1');
+      controller.mapTab('active-tab', 'slave-1', 'target-1');
+      controller.activeMasterTab = 'active-tab';
+
+      const result = await controller.reloadActiveSlaves({ ignoreCache: false });
+
+      expect(result.skipped).toBe(1);
+      expect(result.applied).toBe(1);
+      expect(mockCdp.reloadSession).toHaveBeenCalledTimes(1);
+      expect(mockCdp.reloadSession).toHaveBeenCalledWith('slave-1', 'sess-1', { ignoreCache: false });
+      expect(controller._debugStats.reloadSkippedNoMapping).toBe(1);
+    });
+
+    it('reject одного slave не отменяет остальные', async () => {
+      await setupMapped(['slave-1', 'slave-2']);
+      mockCdp.reloadSession
+        .mockImplementationOnce(() => Promise.reject(new Error('CDP down')))
+        .mockResolvedValue({ applied: true, status: 'ok' });
+
+      const result = await controller.reloadActiveSlaves({ ignoreCache: false });
+
+      expect(result).toEqual({ requests: 2, applied: 1, skipped: 0, failed: 1 });
+      expect(controller._debugStats.reloadFailed).toBe(1);
+    });
+
+    it('applied:false (session-not-found) учитывается как failed', async () => {
+      await setupMapped(['slave-1']);
+      mockCdp.reloadSession.mockResolvedValue({ applied: false, reason: 'session-not-found' });
+      const result = await controller.reloadActiveSlaves({ ignoreCache: false });
+      expect(result).toEqual({ requests: 1, applied: 0, skipped: 0, failed: 1 });
+      expect(controller._debugStats.reloadFailed).toBe(1);
+    });
+
+    it('без activeMasterTab ничего не reload-ится', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      seedSlaveSession('slave-1', 'sess-1', 'target-1');
+      controller.mapTab('active-tab', 'slave-1', 'target-1');
+
+      const result = await controller.reloadActiveSlaves({ ignoreCache: false });
+      expect(result).toEqual({ requests: 0, applied: 0, skipped: 0, failed: 0 });
+      expect(mockCdp.reloadSession).not.toHaveBeenCalled();
+    });
+
+    it('не использует default session: reload уходит в mapped session активного tab', async () => {
+      controller.setMaster('master-1');
+      await controller.addSlave('slave-1');
+      seedSlaveSession('slave-1', 'first-sess', 'first-target');
+      seedSlaveSession('slave-1', 'mapped-sess', 'mapped-target');
+      controller.mapTab('active-tab', 'slave-1', 'mapped-target');
+      controller.activeMasterTab = 'active-tab';
+
+      await controller.reloadActiveSlaves({ ignoreCache: false });
+      expect(mockCdp.reloadSession).toHaveBeenCalledWith('slave-1', 'mapped-sess', { ignoreCache: false });
     });
   });
 

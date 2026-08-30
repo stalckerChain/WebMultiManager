@@ -165,7 +165,62 @@ Wheel не создаёт synthetic `scroll`; для container scroll событ
 
 **Console fallback (v0.20.0):** `Runtime.consoleAPICalled` передаёт фактический `sessionId` в `onEvent` (как `Runtime.bindingCalled`); API разрешает master-target только через `targetBySid.get(sessionId)`, unknown session безопасно пропускается.
 
-`_toSlaveCoords(pageX, pageY, slaveId)` использует `slaveData.scroll`: `slaveX = pageX - slaveScroll.scrollX`, `slaveY = pageY - slaveScroll.scrollY` (без `masterScroll` — координаты уже в page-системе мастера).
+`_toSlaveCoords(pageX, pageY, slaveId)` удалён. Mouse hit-testing использует единые viewport-координаты `clientX/clientY` через helper `_viewportCoords(params)`:
+
+```
+x = max(0, round(clientX))
+y = max(0, round(clientY))
+```
+
+Одна и та же пара применяется для каждого slave. `slaves.get(slaveId).scroll`, `masterScroll`, `windowPositions` и device pixel ratio в mouse hit-testing НЕ участвуют (scroll остаётся отдельным authoritative каналом `window.scrollTo`). Событие без двух конечных `clientX/clientY` пропускается с debug-счётчиком `mouseEventsSkippedInvalidViewport` — fallback на `pageX/pageY` запрещён (иначе dispatch ушёл бы в левый верхний угол).
+
+Lifecycle мыши:
+
+```
+master clientX/clientY
+  -> controller throttle/latest-event-wins
+  -> MouseSmoother.setTarget(clientX, clientY)
+  -> промежуточные Input.dispatchMouseEvent('mouseMoved')
+  -> flush() перед press/release
+  -> mousePressed/mouseReleased в точной конечной точке
+```
+
+Отдельный synthetic `click` не добавляется: браузер slave формирует click из пары `mousePressed + mouseReleased`. Debug-счётчики dispatch: `mouseDispatchApplied`, `mouseDispatchSkippedNoMapping`, `mouseEventsSkippedInvalidViewport`.
+
+### Mapped reload (Ctrl+R / Ctrl+Shift+R)
+
+Native hook шлёт `Ctrl+R` в `/api/multi-control/os-keyboard`; route распознаёт физическую клавишу R по нормализованному `event.key`/`event.code` (независимо от раскладки), после проверки `sourcePid === masterPid`:
+
+- `Ctrl+R` (без Alt/Meta) → `reloadActiveSlaves({ ignoreCache: false })`;
+- `Ctrl+Shift+R` → `reloadActiveSlaves({ ignoreCache: true })` (hard reload без cache).
+
+`R keyDown` НЕ передаётся в обычный `controller.onKeyDown()`. Route запускает mapped reload fire-and-forget и сразу возвращает `{ok:true, action:'reload'}` — не блокирует native-hook HTTP request долгим CDP timeout. `R keyUp`, пока Ctrl нажат, не форвардится (славы не получают несбалансированный keyUp); редкий обратный порядок отпускания не требует глобального состояния клавиш.
+
+`reloadActiveSlaves({ignoreCache})`:
+1. Фиксирует текущий `activeMasterTab`.
+2. Для каждого slave получает session через `_getSlaveSession(slaveId)` — только mapped session активной вкладки, без default/info fallback.
+3. Slave без mapping пропускается (`reloadSkippedNoMapping`).
+4. `cdp.reloadSession(profileId, sessionId, {ignoreCache})` отправляет `Page.reload` ровно в эту session; существующий `Page.frameNavigated` lifecycle переустанавливает binding.
+5. Ошибки изолируются через `Promise.allSettled`; отказ одного slave не блокирует остальные.
+6. Master не reload-ится — master Chromium обрабатывает сочетание нативно.
+
+Debug-счётчики: `reloadRequests`, `reloadApplied`, `reloadSkippedNoMapping`, `reloadFailed`. Route-level special handling `Ctrl+T`/`Ctrl+W` и controller-level block `Ctrl+N` сохраняются.
+
+### Уменьшенный spread кривой Безье (spreadFactor = 1/3)
+
+`MouseSmoother.setTarget()` вызывает `path()` из ghost-cursor со стандартным spread (clamp distance 2..200 CSS px). Для менее «дёрганой» траектории и боковой амплитуды примерно втрое меньше вычисляется:
+
+```
+distance = hypot(target.x - from.x, target.y - from.y)
+defaultSpread = clamp(distance, 2, 200)
+spreadOverride = defaultSpread * spreadFactor   // spreadFactor default 1/3
+```
+
+`spreadOverride` передаётся в `path({ moveSpeed, useTimestamps, spreadOverride })`. `moveSpeed = 5`, stepInterval/maxPoints profiles (8/12/16, 60/40/30), timestamp scheduling, backpressure `maxLagMs`, `_resamplePoints()` и точный `flush()` перед кликом не меняются.
+
+### Локальный HTML-стенд для ручной проверки
+
+`tests/manual/multi-control-input-grid.html` — автономная страница без CDN/network/build step, открывается как `file:///...` во всех профилях. Большая регулярная сетка с фиксированным размером клетки (64 CSS px), страница выше viewport, sticky HUD (clientX/clientY, pageX/pageY, row/column, последний клик, счётчик кликов). На `mousemove` показывает overlay-marker (pointer-events:none) в `clientX/clientY` — в slave маркер двигается от синтетических CDP `mouseMoved` и показывает промежуточные точки Безье. Клики persistent-подсвечивают клетку до reload; предыдущие highlights не снимаются; localStorage не используется.
 
 ## Создание новых вкладок (Tab Creation)
 
@@ -413,9 +468,9 @@ if (event.type === 'keyDown' && event.key === 'Enter') {
 
 | Файл | Назначение |
 |------|-----------|
-| `src/multi-control/cdp-manager.js` | CDP connection, dispatch, navigation, createTab, activateTarget, SYNC_EVENT_SCRIPT (mouse + wheel payload + authoritative window.scroll), context lifecycle (`executionContextId`/revision/waiters), `Runtime.callFunctionOn` для scroll (executionContextId), async `navigateToSession` |
-| `src/multi-control/index.js` | MultiController (broadcast, tabMapping 1:N, tabIndex matrix, focus switching, MouseSmoother integration) |
-| `src/multi-control/mouse-smoothing.js` | MouseSmoother: ghost-cursor path() trajectory + setTimeout dispatch loop |
+| `src/multi-control/cdp-manager.js` | CDP connection, dispatch, navigation, createTab, activateTarget, SYNC_EVENT_SCRIPT (mouse + wheel payload + authoritative window.scroll), context lifecycle (`executionContextId`/revision/waiters), `Runtime.callFunctionOn` для scroll (executionContextId), async `navigateToSession`, `reloadSession` (session-specific `Page.reload`) |
+| `src/multi-control/index.js` | MultiController (broadcast, tabMapping 1:N, tabIndex matrix, focus switching, MouseSmoother integration, viewport mouse coords, keyboard modifiers, mapped reload) |
+| `src/multi-control/mouse-smoothing.js` | MouseSmoother: ghost-cursor path() trajectory + setTimeout dispatch loop, `spreadFactor=1/3` |
 | `src/api/multi-control.js` | API routes + CDP event wiring + os-keyboard + tab mapping + slave tab discovery |
 | `src/api/window-arranger.js` | Window arranger (taskbar-aware) |
 | `src/os-input/input-capture.js` | EventEmitter wrapper (mouse/scroll/wheel from CDP; wheel-нормализация deltaMode 0/1/2 → 1/16/800; клавиатура НЕ проходит) |
@@ -440,7 +495,7 @@ if (event.type === 'keyDown' && event.key === 'Enter') {
 12. **Трёхшаговая активация фокуса в Slave** — `Target.activateTarget` (переключение вкладки) → `Page.bringToFront` (вывод на передний план) → `DOM.focus` (программный фокус ввода). Без `DOM.focus` движок Chromium игнорирует эмулируемые события `Input.dispatchKeyEvent`/`dispatchMouseEvent`
 13. **`visibilitychange` как единственный надёжный детектор переключения вкладок** — `Target.targetInfoChanged` не содержит признака активации вкладки. `visibilitychange` ловит все сценарии: Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1..9, клики по tab bar. Событие передаётся через `Runtime.bindingCalled` → разрешение `targetId` из `sessionId`
 14. **Принудительная реактивация фона в Slave при background-табах** — `_enforceSlaveFocusOnActiveTab` отправляет полную цепочку фокуса (`activateAndFocusTarget`: `Target.activateTarget` → `Page.bringToFront` → `DOM.focus` → `body.focus()`) сразу после `mapTab`, если новый таб не является `activeMasterTab`. Chromium в Slave автоактивирует табы, созданные через `Input.dispatchMouseEvent` — одного `Target.activateTarget` недостаточно для закрепления DOM-фокуса, поэтому используется та же цепочка, что и в `_syncActiveTabToSlaves`
-15. **Гибрид: наш MouseSmoother loop + математика ghost-cursor path()** — high-level API GhostCursor.click/scroll требует Puppeteer/Playwright page object, что недоступно на голом CDP. Экспорт `path(start, end, options)` — чистая синхронная функция, возвращающая массив точек {x,y} с кубической Безье, Fitts's Law и overshoot. Наш loop диспатчит точки через setTimeout, flush() перед кликом гарантирует точную позицию
+15. **Гибрид: наш MouseSmoother loop + математика ghost-cursor path()** — high-level API GhostCursor.click/scroll требует Puppeteer/Playwright page object, что недоступно на голом CDP. Экспорт `path(start, end, options)` — чистая синхронная функция, возвращающая массив точек {x,y} с кубической Безье, Fitts's Law и overshoot. Наш loop диспатчит точки через setTimeout, flush() перед кликом гарантирует точную позицию. Боковой spread сжимается `spreadFactor = 1/3` (`spreadOverride = clamp(distance, 2, 200) * spreadFactor`) — амплитуда кривой примерно втрое меньше стандартной
 16. **Wheel — основной канал прокрутки, `window.scroll` — канал коррекции (v0.20.0)** — wheel диспатчится как `Input.dispatchMouseEvent('mouseWheel')` в mapped session (browser-native hit testing прокручивает document или контейнер под курсором, включая container/SPA scroll без изменения `window.scrollY`). Authoritative document scroll (`window.scroll` → абсолютные `scrollX/scrollY`) сохранён отдельным каналом коррекции для clamp/layout-выравнивания, программного scroll и PageUp/Home и т.п. Применение в slave — только `Runtime.callFunctionOn('window.scrollTo(x,y)')` по `executionContextId` сессии (без `Runtime.evaluate` fallback); готовность контекста обеспечивается `waitForDefaultExecutionContext` с retry (макс. 20 × 50 мс на generation); неуспешное применение фиксируется счётчиком `scrollSyncDiscarded` без подмены состояния slave
 
 ## Версия
@@ -448,6 +503,32 @@ if (event.type === 'keyDown' && event.key === 'Enter') {
 Текущая: v0.20.0 (wheel → mapped `mouseWheel` + absolute `window.scroll` коррекция, lifecycle default execution context, navigation без повторного `Page.navigate`, console fallback с sessionId)
 
 ## История версий
+
+### Viewport-координаты мыши + mapped reload Ctrl+R + уменьшенный spread (подготовка релиза)
+
+**Проблема:** mouse events теряли viewport-координаты: `InputCapture` сохранял только `x/y` (page), а `_toSlaveCoords` вычитал один `slaves.get(slaveId).scroll` на профиль (не на mapped tab), поэтому разные slave получали разные конечные точки одного клика; manual reload мог временно скрыть ошибку. `Ctrl+R` не был реализован как mapped browser action: boolean-модификаторы из native hook не являются CDP-параметрами (`Input.dispatchKeyEvent` ожидает integer bitmask), renderer slave не видел Ctrl. Ghost-cursor default spread (до 200 CSS px на длинном движении) давал слишком широкие, «дёрганые» кривые.
+
+**Решение:**
+1. Единые viewport-координаты: `InputCapture` для `mouseMove`/`mouseDown`/`mouseUp` сохраняет `clientX/clientY` (+ диагностические `x/y`, `button`/`clickCount`); `MultiController` использует `_viewportCoords` (`max(0, round(clientX/clientY))`) во всех mouse-путях (`_processMove`, `onMousePressed/Released`, `_broadcastMouse`, smoother target перед `flush()`). Scroll/windowPositions/monitor coordinates не участвуют. Событие без двух конечных чисел пропускается (`mouseEventsSkippedInvalidViewport`), fallback на `pageX/pageY` запрещён. `_toSlaveCoords` удалён.
+2. CDP keyboard modifiers: `_toCdpModifiers` (Alt=1, Ctrl=2, Meta=4, Shift=8) + `_toCdpKeyParams` — sanitised payload (`key`/`code`/`windowsVirtualKeyCode`, `nativeVirtualKeyCode`, `autoRepeat`, `isKeypad`, `isSystemKey`, `location`, `modifiers`; `text:''` для управляющего keyDown). `sourcePid`, boolean modifiers, `altGr` в CDP не уходят.
+3. Mapped reload: `cdpManager.reloadSession(profileId, sessionId, {ignoreCache})` (Page.reload ровно в mapped session, без default/info fallback); `controller.reloadActiveSlaves({ignoreCache})` (по одному reload на slave, skip без mapping, `Promise.allSettled`, master не reload-ится); `/os-keyboard` распознаёт физическую R (key/code), fire-and-forget + `{ok:true, action:'reload'}`, `R keyUp` с Ctrl пропускается.
+4. `MouseSmoother`: `spreadFactor = 1/3` (default), `spreadOverride = clamp(distance, 2, 200) * spreadFactor` передаётся в `path({ moveSpeed, useTimestamps, spreadOverride })`. Profiles, timestamps, backpressure, resampling, flush не меняются.
+5. Debug-счётчики: `mouseEventsSkippedInvalidViewport`, `mouseDispatchApplied`, `mouseDispatchSkippedNoMapping`, `reloadRequests`, `reloadApplied`, `reloadSkippedNoMapping`, `reloadFailed`.
+6. Manual stand: `tests/manual/multi-control-input-grid.html` — автономная сетка для проверки движения курсора (overlay marker, промежуточные точки Безье), координат и persistent click highlights.
+
+| Файл | Изменение |
+|------|-----------|
+| `src/os-input/input-capture.js` | mouseMove/mouseDown/mouseUp: clientX/clientY + диагностические x/y, button/clickCount |
+| `src/multi-control/index.js` | `_viewportCoords` вместо `_toSlaveCoords`; keyboard modifiers bitmask + sanitised payload; `reloadActiveSlaves`; debug-счётчики mouse/reload |
+| `src/multi-control/mouse-smoothing.js` | `spreadFactor=1/3`, `spreadOverride` в `path()` |
+| `src/multi-control/cdp-manager.js` | `reloadSession` (session-specific `Page.reload`) |
+| `src/api/multi-control.js` | `/os-keyboard`: Ctrl+R/Ctrl+Shift+R mapped reload, R keyUp skip |
+| `tests/manual/multi-control-input-grid.html` | новый автономный стенд |
+| `tests/unit/os-input.test.js` | client coordinates move/down/up, missing coords passthrough, button/clickCount |
+| `tests/unit/mouse-smoothing.test.js` | `spreadOverride` в options, distance 300→66.67 / 90→30 / min spread |
+| `tests/unit/cdp-manager.test.js` | `reloadSession` (sessionId, ignoreCache, без default fallback, cdp-error) |
+| `tests/unit/multi-control.test.js` | viewport dispatch (одинаковые client coords, stale scroll/windowPositions не влияют, invalid coords, unmapped skip, mapped session), keyboard modifiers, reload orchestration |
+| `tests/unit/multi-control-api.test.js` | `/os-keyboard` Ctrl+R route (ignoreCache, fire-and-forget, R keyUp, Ctrl+T/W/N сохранены) |
 
 ### v0.20.0 — Синхронизация wheel и scroll в mapped вкладках
 

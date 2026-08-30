@@ -27,10 +27,10 @@ class InputCapture extends EventEmitter {
         this._onMouseMove(event);
         break;
       case 'mouseDown':
-        this.emit('mouseDown', { x: event.x, y: event.y, button: event.button });
+        this.emit('mouseDown', this._mousePayload(event));
         break;
       case 'mouseUp':
-        this.emit('mouseUp', { x: event.x, y: event.y, button: event.button });
+        this.emit('mouseUp', this._mousePayload(event));
         break;
       case 'click':
         if ((event.button || 0) === 0) {
@@ -103,9 +103,30 @@ class InputCapture extends EventEmitter {
     };
   }
 
+  // Общий payload для mouseDown/mouseUp: clientX/clientY — viewport-координаты
+  // для CDP Input.dispatchMouseEvent, x/y — диагностические page coordinates.
+  // Отсутствующие clientX/clientY НЕ подменяются нулями: controller пропускает
+  // событие без двух конечных чисел (иначе dispatch ушёл бы в левый верхний угол).
+  _mousePayload(event) {
+    const payload = {
+      x: event.x,
+      y: event.y,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      button: event.button,
+    };
+    if (event.clickCount !== undefined) payload.clickCount = event.clickCount;
+    return payload;
+  }
+
   _onMouseMove(data) {
     if (!this.active) return;
-    this.emit('mouseMove', { x: data.x, y: data.y });
+    this.emit('mouseMove', {
+      x: data.x,
+      y: data.y,
+      clientX: data.clientX,
+      clientY: data.clientY,
+    });
   }
 }
 

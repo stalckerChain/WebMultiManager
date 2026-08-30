@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Multi-Control Input Grid</title>
+<style>
+  :root {
+    --cell: 64px;
+    --bg: #f4f4f0;
+    --grid-line: #d8d8d0;
+    --text: #3a3a35;
+    --hud-bg: rgba(255,255,255,0.92);
+    --highlight: rgba(90,140,200,0.35);
+    --marker: #c0392b;
+  }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .hud {
+    position: fixed; top: 8px; left: 8px; z-index: 1000;
+    background: var(--hud-bg);
+    border: 1px solid #c9c9c0;
+    border-radius: 6px;
+    padding: 8px 12px;
+    font-size: 12px;
+    line-height: 1.5;
+    box-shadow: 0 1px 4px rgba(0,0,0,0.15);
+    pointer-events: none;
+    min-width: 210px;
+  }
+  .hud b { color: #20201c; }
+  #grid {
+    padding: 80px 16px 60vh 16px;
+    user-select: none;
+  }
+  .cell {
+    box-sizing: border-box;
+    width: var(--cell);
+    height: var(--cell);
+    float: left;
+    border-right: 1px solid var(--grid-line);
+    border-bottom: 1px solid var(--grid-line);
+    position: relative;
+  }
+  .cell .num {
+    position: absolute; top: 3px; left: 5px;
+    font-size: 10px; color: #9a9a90; line-height: 1;
+  }
+  .cell.highlight { background: var(--highlight); }
+  .row-end { clear: both; }
+  .cursor-marker, .click-marker {
+    position: fixed; top: 0; left: 0;
+    pointer-events: none; z-index: 900;
+    transform: translate(-50%, -50%);
+  }
+  .cursor-marker {
+    width: 18px; height: 18px;
+    border: 2px solid #2c3e50;
+    border-radius: 50%;
+    background: rgba(44,62,80,0.15);
+  }
+  .click-marker {
+    width: 10px; height: 10px;
+    border-radius: 50%;
+    background: var(--marker);
+    border: 1px solid #7f1d1d;
+  }
+  .footer-note { clear: both; padding: 16px; font-size: 12px; color: #8a8a80; }
+</style>
+</head>
+<body>
+<div class="hud" id="hud">
+  <div>client: <b id="hud-client">&mdash;</b></div>
+  <div>page: <b id="hud-page">&mdash;</b></div>
+  <div>cell: <b id="hud-cell">&mdash;</b></div>
+  <div>last click: <b id="hud-click">&mdash;</b></div>
+  <div>clicks: <b id="hud-count">0</b></div>
+</div>
+<div class="cursor-marker" id="cursorMarker"></div>
+<div id="grid"></div>
+<div class="footer-note">
+  Multi-Control input stand. Двигайте курсор: overlay показывает синтетические
+  промежуточные точки (mouseMoved от CDP). Клики подсвечивают ячейку persistent
+  до reload. Все overlay элементы имеют pointer-events:none и не меняют hit testing.
+</div>
+<script>
+(function () {
+  const CELL = 64;
+  const ROWS = 60;
+  const COLS = 24;
+  const grid = document.getElementById('grid');
+  const marker = document.getElementById('cursorMarker');
+
+  function el(tag, cls) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    return e;
+  }
+
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const cell = el('div', 'cell');
+      cell.dataset.row = r;
+      cell.dataset.col = c;
+      const num = el('span', 'num');
+      num.textContent = r + ':' + c;
+      cell.appendChild(num);
+      grid.appendChild(cell);
+    }
+    grid.appendChild(el('div', 'row-end'));
+  }
+
+  const countEl = document.getElementById('hud-count');
+  const clientEl = document.getElementById('hud-client');
+  const pageEl = document.getElementById('hud-page');
+  const cellEl = document.getElementById('hud-cell');
+  const clickEl = document.getElementById('hud-click');
+  let clickCount = 0;
+
+  function updateHud(clientX, clientY) {
+    const pageX = clientX + window.scrollX;
+    const pageY = clientY + window.scrollY;
+    const r = Math.floor(pageY / CELL);
+    const c = Math.floor(pageX / CELL);
+    clientEl.textContent = Math.round(clientX) + ', ' + Math.round(clientY);
+    pageEl.textContent = Math.round(pageX) + ', ' + Math.round(pageY);
+    cellEl.textContent = (r >= 0 && c >= 0) ? r + ':' + c : '—';
+  }
+
+  document.addEventListener('mousemove', function (e) {
+    marker.style.left = e.clientX + 'px';
+    marker.style.top = e.clientY + 'px';
+    updateHud(e.clientX, e.clientY);
+  }, true);
+
+  document.addEventListener('click', function (e) {
+    clickCount++;
+    countEl.textContent = clickCount;
+    clickEl.textContent = Math.round(e.clientX) + ', ' + Math.round(e.clientY);
+    const r = Math.floor((e.clientX + window.scrollX) / CELL);
+    const c = Math.floor((e.clientY + window.scrollY) / CELL);
+    const cell = grid.querySelector('.cell[data-row="' + r + '"][data-col="' + c + '"]');
+    if (cell) cell.classList.add('highlight');
+    const cm = el('div', 'click-marker');
+    cm.style.left = e.clientX + 'px';
+    cm.style.top = e.clientY + 'px';
+    document.body.appendChild(cm);
+  }, true);
+})();
+</script>
+</body>
+</html>

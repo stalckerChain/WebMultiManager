@@ -62,7 +62,7 @@ describe('MouseSmoother', () => {
     expect(pathSpy).toHaveBeenCalledWith(
       expect.objectContaining({ x: midX }),
       { x: 200, y: 100 },
-      { moveSpeed: 5, useTimestamps: true }
+      expect.objectContaining({ moveSpeed: 5, useTimestamps: true })
     );
   });
 
@@ -97,13 +97,17 @@ describe('MouseSmoother', () => {
     expect(smoother._points).toBeNull();
   });
 
-  it('calls pathFn with correct options', () => {
+  it('calls pathFn with correct options including spreadOverride', () => {
     smoother.setTarget(50, 50);
 
     expect(pathSpy).toHaveBeenCalledWith(
       { x: 0, y: 0 },
       { x: 50, y: 50 },
-      { moveSpeed: 5, useTimestamps: true }
+      {
+        moveSpeed: 5,
+        useTimestamps: true,
+        spreadOverride: Math.hypot(50, 50) / 3,
+      }
     );
   });
 
@@ -123,6 +127,59 @@ describe('MouseSmoother', () => {
       const gap = timestamps[1] - timestamps[0];
       expect(gap).toBeGreaterThanOrEqual(14);
     }
+  });
+
+  describe('spreadOverride (spreadFactor default 1/3)', () => {
+    function setup(factor) {
+      const optsCaptured = [];
+      const pathSpy = vi.fn((from, to, opts) => {
+        optsCaptured.push(opts);
+        return mockPath(from, to);
+      });
+      const s = new MouseSmoother({ dispatch: () => {}, pathFn: pathSpy, ...(factor !== undefined ? { spreadFactor: factor } : {}) });
+      s.setCurrent(0, 0);
+      return { s, pathSpy, optsCaptured };
+    }
+
+    it('pathFn получает spreadOverride', () => {
+      const { s, pathSpy, optsCaptured } = setup();
+      s.setTarget(90, 0);
+      expect(pathSpy).toHaveBeenCalledTimes(1);
+      expect(optsCaptured[0]).toHaveProperty('spreadOverride');
+      expect(typeof optsCaptured[0].spreadOverride).toBe('number');
+    });
+
+    it('distance 300: стандартный spread 200 превращается примерно в 66.67', () => {
+      const { s, optsCaptured } = setup();
+      s.setTarget(300, 0);
+      expect(optsCaptured[0].spreadOverride).toBeCloseTo(200 / 3, 2);
+    });
+
+    it('distance 90: spread примерно 30', () => {
+      const { s, optsCaptured } = setup();
+      s.setTarget(90, 0);
+      expect(optsCaptured[0].spreadOverride).toBeCloseTo(30, 2);
+    });
+
+    it('для короткого расстояния factor применяется к minimum spread', () => {
+      const { s, optsCaptured } = setup();
+      s.setTarget(1, 0);
+      // distance=1 → defaultSpread=clamp(1,2,200)=2 → spreadOverride=2/3
+      expect(optsCaptured[0].spreadOverride).toBeCloseTo(2 / 3, 5);
+    });
+
+    it('moveSpeed и useTimestamps не меняются', () => {
+      const { s, optsCaptured } = setup();
+      s.setTarget(50, 50);
+      expect(optsCaptured[0].moveSpeed).toBe(5);
+      expect(optsCaptured[0].useTimestamps).toBe(true);
+    });
+
+    it('spreadFactor можно переопределить в options', () => {
+      const { s, optsCaptured } = setup(0.5);
+      s.setTarget(90, 0);
+      expect(optsCaptured[0].spreadOverride).toBeCloseTo(45, 5);
+    });
   });
 
   describe('backpressure устаревших точек', () => {

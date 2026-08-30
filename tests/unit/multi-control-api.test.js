@@ -1273,6 +1273,158 @@ describe('POST /os-keyboard �������������', () => {
   });
 });
 
+describe('POST /os-keyboard: Ctrl+R mapped reload', () => {
+  let app;
+  let controller;
+  let tmpDir;
+  let originalAppData;
+  let masterPid;
+  let masterId;
+
+  function createMasterProfile(db, pid) {
+    const pq = createProfileQueries(db);
+    const profile = pq.create({
+      name: 'Master Reload',
+      platform: 'windows',
+      fingerprint_seed: 'e73d9c0c-3960-4d9c-8096-b8359a39fe94',
+      user_agent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36',
+      screen_resolution: '1920x1080',
+      hardware_cores: 8,
+      hardware_memory: 16,
+    });
+    pq.updatePid(profile.id, pid);
+    return profile;
+  }
+
+  beforeEach(() => {
+    originalAppData = process.env.APPDATA;
+    tmpDir = path.join(os.tmpdir(), 'mc-reload-test-' + Date.now());
+    process.env.APPDATA = tmpDir;
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const { initDatabase } = require('../../src/db/index.js');
+    const db = initDatabase();
+    const profile = createMasterProfile(db, 9001);
+    masterId = profile.id;
+    masterPid = 9001;
+
+    controller = require('../../src/multi-control').controller;
+    controller.stop();
+    controller.setMaster(masterId);
+
+    app = express();
+    app.use(express.json());
+    app.use('/api/multi-control', require('../../src/api/multi-control.js'));
+  });
+
+  afterEach(() => {
+    controller.stop();
+    const { closeDatabase } = require('../../src/db/index.js');
+    closeDatabase();
+    process.env.APPDATA = originalAppData;
+    if (tmpDir) {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    }
+    vi.restoreAllMocks();
+  });
+
+  it('Ctrl+R keyDown вызывает reloadActiveSlaves({ignoreCache:false}) и не форвардит в onKeyDown', async () => {
+    const reloadSpy = vi.spyOn(controller, 'reloadActiveSlaves').mockResolvedValue({ requests: 0, applied: 0, skipped: 0, failed: 0 });
+    const onKeyDownSpy = vi.spyOn(controller, 'onKeyDown').mockResolvedValue(undefined);
+    const res = await supertest(app)
+      .post('/api/multi-control/os-keyboard')
+      .send({ type: 'keyDown', key: 'r', code: 'KeyR', windowsVirtualKeyCode: 82, ctrlKey: true, sourcePid: masterPid })
+      .expect(200);
+    expect(res.body).toEqual({ ok: true, action: 'reload' });
+    expect(reloadSpy).toHaveBeenCalledWith({ ignoreCache: false });
+    expect(onKeyDownSpy).not.toHaveBeenCalled();
+  });
+
+  it('Ctrl+Shift+R вызывает hard reload (ignoreCache:true)', async () => {
+    const reloadSpy = vi.spyOn(controller, 'reloadActiveSlaves').mockResolvedValue({});
+    await supertest(app)
+      .post('/api/multi-control/os-keyboard')
+      .send({ type: 'keyDown', key: 'r', code: 'KeyR', windowsVirtualKeyCode: 82, ctrlKey: true, shiftKey: true, sourcePid: masterPid })
+      .expect(200);
+    expect(reloadSpy).toHaveBeenCalledWith({ ignoreCache: true });
+  });
+
+  it('физическая R определяется по code KeyR, даже если key отсутствует', async () => {
+    const reloadSpy = vi.spyOn(controller, 'reloadActiveSlaves').mockResolvedValue({});
+    await supertest(app)
+      .post('/api/multi-control/os-keyboard')
+      .send({ type: 'keyDown', code: 'KeyR', windowsVirtualKeyCode: 82, ctrlKey: true, sourcePid: masterPid })
+      .expect(200);
+    expect(reloadSpy).toHaveBeenCalled();
+  });
+
+  it('R keyUp пока Ctrl нажат — пропускается', async () => {
+    const reloadSpy = vi.spyOn(controller, 'reloadActiveSlaves').mockResolvedValue({});
+    const keyUpSpy = vi.spyOn(controller, 'onKeyUp').mockResolvedValue(undefined);
+    const res = await supertest(app)
+      .post('/api/multi-control/os-keyboard')
+      .send({ type: 'keyUp', key: 'r', code: 'KeyR', windowsVirtualKeyCode: 82, ctrlKey: true, sourcePid: masterPid })
+      .expect(200);
+    expect(res.body).toEqual({ ok: true, action: 'skip' });
+    expect(reloadSpy).not.toHaveBeenCalled();
+    expect(keyUpSpy).not.toHaveBeenCalled();
+  });
+
+  it('R keyUp без Ctrl форвардится в onKeyUp (обратный порядок отпускания)', async () => {
+    const keyUpSpy = vi.spyOn(controller, 'onKeyUp').mockResolvedValue(undefined);
+    await supertest(app)
+      .post('/api/multi-control/os-keyboard')
+      .send({ type: 'keyUp', key: 'r', code: 'KeyR', windowsVirtualKeyCode: 82, ctrlKey: false, sourcePid: masterPid })
+      .expect(200);
+    expect(keyUpSpy).toHaveBeenCalled();
+  });
+
+  it('route отвечает сразу, не ожидая завершения reload', async () => {
+    let resolveReload;
+    const gate = new Promise(r => { resolveReload = r; });
+    vi.spyOn(controller, 'reloadActiveSlaves').mockReturnValue(gate);
+    const start = Date.now();
+    await supertest(app)
+      .post('/api/multi-control/os-keyboard')
+      .send({ type: 'keyDown', key: 'r', code: 'KeyR', windowsVirtualKeyCode: 82, ctrlKey: true, sourcePid: masterPid })
+      .expect(200);
+    const dur = Date.now() - start;
+    expect(dur).toBeLessThan(500);
+    resolveReload({ requests: 0, applied: 0, skipped: 0, failed: 0 });
+    await new Promise(r => setTimeout(r, 10));
+  });
+
+  it('Ctrl+T / Ctrl+W handling сохраняется', async () => {
+    const reloadSpy = vi.spyOn(controller, 'reloadActiveSlaves').mockResolvedValue({});
+    const onKeyDownSpy = vi.spyOn(controller, 'onKeyDown').mockResolvedValue(undefined);
+    const resT = await supertest(app).post('/api/multi-control/os-keyboard').send({ type: 'keyDown', key: 't', code: 'KeyT', ctrlKey: true, sourcePid: masterPid });
+    expect(resT.body.action).toBe('skip');
+    const resW = await supertest(app).post('/api/multi-control/os-keyboard').send({ type: 'keyDown', key: 'w', code: 'KeyW', ctrlKey: true, sourcePid: masterPid });
+    expect(resW.body.action).toBe('closeTab');
+    expect(reloadSpy).not.toHaveBeenCalled();
+    expect(onKeyDownSpy).not.toHaveBeenCalled();
+  });
+
+  it('Ctrl+N по-прежнему уходит в controller.onKeyDown (блок в controller)', async () => {
+    const reloadSpy = vi.spyOn(controller, 'reloadActiveSlaves').mockResolvedValue({});
+    const onKeyDownSpy = vi.spyOn(controller, 'onKeyDown').mockResolvedValue(undefined);
+    await supertest(app)
+      .post('/api/multi-control/os-keyboard')
+      .send({ type: 'keyDown', key: 'n', code: 'KeyN', ctrlKey: true, sourcePid: masterPid })
+      .expect(200);
+    expect(onKeyDownSpy).toHaveBeenCalled();
+    expect(reloadSpy).not.toHaveBeenCalled();
+  });
+
+  it('Ctrl+R от slave PID игнорируется', async () => {
+    const reloadSpy = vi.spyOn(controller, 'reloadActiveSlaves').mockResolvedValue({});
+    await supertest(app)
+      .post('/api/multi-control/os-keyboard')
+      .send({ type: 'keyDown', key: 'r', code: 'KeyR', ctrlKey: true, sourcePid: masterPid + 1 })
+      .expect(200);
+    expect(reloadSpy).not.toHaveBeenCalled();
+  });
+});
+
 describe('POST /os-keyboard ��� ������������� PID master', () => {
   let app;
   let controller;

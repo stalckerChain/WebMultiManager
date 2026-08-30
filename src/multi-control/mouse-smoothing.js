@@ -41,6 +41,10 @@ class MouseSmoother {
     this._pathFn = opts.pathFn || path;
     this.maxLagMs = opts.maxLagMs ?? 75;
     this._onStats = opts.onStats || null;
+    // Коэффициент бокового spread кривой Безье относительно стандартного
+    // ghost-cursor spread (clamp distance 2..200 CSS px). Default 1/3 уменьшает
+    // амплитуду примерно втрое, сохраняя форму и скорость движения.
+    this.spreadFactor = opts.spreadFactor ?? (1 / 3);
 
     this.current = { x: 0, y: 0 };
     this._points = null;
@@ -73,7 +77,17 @@ class MouseSmoother {
     this._generation += 1;
 
     this._target = target;
-    this._points = this._pathFn(from, target, { moveSpeed: this.moveSpeed, useTimestamps: this.useTimestamps });
+    // Стандартный ghost-cursor spread ограничен 2..200 CSS px; сжимаем его
+    // spreadFactor раз для более узкой, менее «дёрганой» дуги.
+    const distance = Math.hypot(target.x - from.x, target.y - from.y);
+    const defaultSpread = Math.max(2, Math.min(200, distance));
+    const spreadOverride = defaultSpread * this.spreadFactor;
+
+    this._points = this._pathFn(from, target, {
+      moveSpeed: this.moveSpeed,
+      useTimestamps: this.useTimestamps,
+      spreadOverride,
+    });
 
     // Clamp количество точек — path() может генерировать тысячи при низком moveSpeed.
     // Оставляем начало и конец, прореживаем середину (timestamp сохраняются/интерполируются).

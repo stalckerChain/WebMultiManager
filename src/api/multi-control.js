@@ -103,6 +103,16 @@ function getChromeExtensionInfo(url) {
 }
 
 /**
+ * Физическая клавиша R независимо от раскладки: достаточно совпадения по
+ * нормализованному `event.key` ИЛИ физическому `event.code` (KeyR).
+ */
+function isPhysicalR(event) {
+  const key = (event.key || '').toLowerCase();
+  const code = (event.code || '').toLowerCase();
+  return key === 'r' || code === 'keyr';
+}
+
+/**
  * Служебные URL новой/пустой вкладки браузера (Ctrl+T, about:blank и варианты,
  * которые отдаёт используемый антидетект-браузер CloakBrowser/Chromium).
  * Такие вкладки не должны классифицироваться как расширение: для них нужен
@@ -1223,6 +1233,18 @@ router.post('/os-keyboard', async (req, res) => {
       // Browser сам закроет master-таб (preventDefault для KeyW удалён из sync script)
       return res.json({ ok: true, action: 'closeTab' });
     }
+
+    // Ctrl+R / Ctrl+Shift+R: mapped reload активной вкладки каждого slave.
+    // R keyDown НЕ передаётся в обычный onKeyDown. Fire-and-forget: не блокируем
+    // native-hook HTTP request долгим CDP timeout; ошибки slave логируются внутри.
+    if (isPhysicalR(event)) {
+      const ignoreCache = !!event.shiftKey;
+      logger.info({ ignoreCache }, 'OS-KEYBOARD: Ctrl+R detected, reloading mapped slave tabs');
+      controller.reloadActiveSlaves({ ignoreCache }).catch((err) => {
+        logger.error({ error: err.message }, 'OS-KEYBOARD: mapped reload failed');
+      });
+      return res.json({ ok: true, action: 'reload' });
+    }
   }
 
   // Перед Enter убеждаемся, что activeMasterTab актуален. Антидетект не сообщает
@@ -1231,6 +1253,14 @@ router.post('/os-keyboard', async (req, res) => {
   // только накапливаются в адресной строке. Без этого Enter уходит в устаревший таб.
   if (event.type === 'keyDown' && event.key === 'Enter') {
     await discoverActiveTab();
+  }
+
+  // R keyUp, пока Ctrl ещё нажат, не форвардим: R keyDown был обработан как mapped
+  // reload, и славы получили бы несбалансированный keyUp. Обратный порядок
+  // отпускания (Ctrl раньше R) редок и не требует глобального состояния клавиш.
+  if (event.type === 'keyUp' && event.ctrlKey && !event.altKey && !event.metaKey && isPhysicalR(event)) {
+    logger.debug('OS-KEYBOARD: R keyUp skipped while Ctrl held (Ctrl+R handled by mapped reload)');
+    return res.json({ ok: true, action: 'skip' });
   }
 
   if (event.type === 'keyDown') {

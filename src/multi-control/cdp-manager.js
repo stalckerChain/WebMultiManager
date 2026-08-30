@@ -848,6 +848,30 @@ class CdpManager {
     return { navigated: true, contextReady: Boolean(ctx) };
   }
 
+  /**
+   * Перезагрузить ровно одну mapped session через Page.reload (Ctrl+R).
+   *
+   * Session ищется ТОЛЬКО в `browserConnections.get(profileId).targetSessions`;
+   * default/info fallback (sessions.get) не используется. Page.frameNavigated
+   * переустановит binding после reload. Не вызывает Page.navigate и не создаёт
+   * вторую navigation.
+   *
+   * @returns {Promise<{applied:boolean, reason?:string, status?:string, error?:string}>}
+   */
+  async reloadSession(profileId, sessionId, { ignoreCache = false } = {}) {
+    const bc = this.browserConnections.get(profileId);
+    if (!bc) return { applied: false, reason: 'no-browser-connection' };
+    const session = this._findSessionBySessionId(profileId, sessionId);
+    if (!session) return { applied: false, reason: 'session-not-found' };
+    try {
+      await this._sendAndWait(bc.ws, 'Page.reload', { ignoreCache }, session.sessionId);
+      return { applied: true, status: 'ok' };
+    } catch (err) {
+      logger.warn({ profileId, sessionId, error: err.message }, 'CDP: Page.reload failed');
+      return { applied: false, reason: 'cdp-error', error: err.message };
+    }
+  }
+
   dispatchMouseEventToSession(profileId, sessionId, type, params) {
     const bc = this.browserConnections.get(profileId);
     if (!bc) {

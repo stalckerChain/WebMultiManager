@@ -33,18 +33,55 @@ describe('InputCapture', () => {
     expect(h).not.toHaveBeenCalled();
   });
 
-  it('emits mouseDown', () => {
+  it('emits mouseDown with client/viewport and diagnostic page coordinates', () => {
+    const h = vi.fn();
+    cap.on('mouseDown', h);
+    cap.injectFromCdp({ type: 'mouseDown', x: 50, y: 60, clientX: 40, clientY: 45, button: 0, clickCount: 1 });
+    expect(h).toHaveBeenCalledWith({ x: 50, y: 60, clientX: 40, clientY: 45, button: 0, clickCount: 1 });
+  });
+
+  it('mouseDown сохраняет button и clickCount когда они присутствуют', () => {
+    const h = vi.fn();
+    cap.on('mouseDown', h);
+    cap.injectFromCdp({ type: 'mouseDown', x: 10, y: 20, clientX: 8, clientY: 12, button: 2, clickCount: 3 });
+    const emitted = h.mock.calls[0][0];
+    expect(emitted.button).toBe(2);
+    expect(emitted.clickCount).toBe(3);
+  });
+
+  it('mouseDown без clickCount не получает фиктивный clickCount', () => {
+    const h = vi.fn();
+    cap.on('mouseDown', h);
+    cap.injectFromCdp({ type: 'mouseDown', x: 10, y: 20, clientX: 8, clientY: 12, button: 0 });
+    const emitted = h.mock.calls[0][0];
+    expect(emitted.clickCount).toBeUndefined();
+  });
+
+  it('emits mouseUp with client/viewport and diagnostic page coordinates', () => {
+    const h = vi.fn();
+    cap.on('mouseUp', h);
+    cap.injectFromCdp({ type: 'mouseUp', x: 50, y: 60, clientX: 40, clientY: 45, button: 0 });
+    expect(h).toHaveBeenCalledWith({ x: 50, y: 60, clientX: 40, clientY: 45, button: 0 });
+  });
+
+  it('mouseUp сохраняет button и clickCount когда они присутствуют', () => {
+    const h = vi.fn();
+    cap.on('mouseUp', h);
+    cap.injectFromCdp({ type: 'mouseUp', x: 10, y: 20, clientX: 8, clientY: 12, button: 1, clickCount: 1 });
+    const emitted = h.mock.calls[0][0];
+    expect(emitted.button).toBe(1);
+    expect(emitted.clickCount).toBe(1);
+  });
+
+  it('missing client coordinates не заменяются нулями (пробрасываются undefined)', () => {
     const h = vi.fn();
     cap.on('mouseDown', h);
     cap.injectFromCdp({ type: 'mouseDown', x: 50, y: 60, button: 0 });
-    expect(h).toHaveBeenCalledWith({ x: 50, y: 60, button: 0 });
-  });
-
-  it('emits mouseUp', () => {
-    const h = vi.fn();
-    cap.on('mouseUp', h);
-    cap.injectFromCdp({ type: 'mouseUp', x: 50, y: 60, button: 0 });
-    expect(h).toHaveBeenCalledWith({ x: 50, y: 60, button: 0 });
+    const emitted = h.mock.calls[0][0];
+    expect(emitted.clientX).toBeUndefined();
+    expect(emitted.clientY).toBeUndefined();
+    expect(emitted.x).toBe(50);
+    expect(emitted.y).toBe(60);
   });
 
   it('emits click on mouseUp button 0', () => {
@@ -148,22 +185,34 @@ describe('InputCapture', () => {
     expect(h).not.toHaveBeenCalled();
   });
 
-  it('emits mouseMove immediately without throttle', () => {
+  it('emits mouseMove with client/viewport and diagnostic page coordinates', () => {
+    const h = vi.fn();
+    cap.on('mouseMove', h);
+    cap.injectFromCdp({ type: 'mouseMove', x: 100, y: 200, clientX: 55, clientY: 66 });
+    expect(h).toHaveBeenCalledTimes(1);
+    expect(h).toHaveBeenCalledWith({ x: 100, y: 200, clientX: 55, clientY: 66 });
+  });
+
+  it('mouseMove без clientX/clientY пробрасывает undefined (controller пропустит)', () => {
     const h = vi.fn();
     cap.on('mouseMove', h);
     cap.injectFromCdp({ type: 'mouseMove', x: 1, y: 1 });
     expect(h).toHaveBeenCalledTimes(1);
-    expect(h).toHaveBeenCalledWith({ x: 1, y: 1 });
+    const emitted = h.mock.calls[0][0];
+    expect(emitted.x).toBe(1);
+    expect(emitted.y).toBe(1);
+    expect(emitted.clientX).toBeUndefined();
+    expect(emitted.clientY).toBeUndefined();
   });
 
   it('emits each mouseMove without buffering', () => {
     const h = vi.fn();
     cap.on('mouseMove', h);
-    cap.injectFromCdp({ type: 'mouseMove', x: 1, y: 1 });
-    cap.injectFromCdp({ type: 'mouseMove', x: 2, y: 2 });
-    cap.injectFromCdp({ type: 'mouseMove', x: 3, y: 3 });
+    cap.injectFromCdp({ type: 'mouseMove', x: 1, y: 1, clientX: 1, clientY: 1 });
+    cap.injectFromCdp({ type: 'mouseMove', x: 2, y: 2, clientX: 2, clientY: 2 });
+    cap.injectFromCdp({ type: 'mouseMove', x: 3, y: 3, clientX: 3, clientY: 3 });
     expect(h).toHaveBeenCalledTimes(3);
-    expect(h).toHaveBeenLastCalledWith({ x: 3, y: 3 });
+    expect(h).toHaveBeenLastCalledWith({ x: 3, y: 3, clientX: 3, clientY: 3 });
   });
 
   it('stop clears state', () => {

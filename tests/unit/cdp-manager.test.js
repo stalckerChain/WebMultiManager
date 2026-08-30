@@ -997,6 +997,105 @@ describe('navigateToSession', () => {
   });
 });
 
+// reloadSession: session-specific Page.reload (Ctrl+R/Ctrl+Shift+R). Session
+// ищется ТОЛЬКО в browserConnections.get(profileId).targetSessions, default
+// fallback (sessions.get) не используется.
+describe('reloadSession (Page.reload mapped session)', () => {
+  let mgr;
+
+  beforeEach(() => {
+    mgr = new CdpManager();
+  });
+
+  function createWsWithAutoReply() {
+    const messageHandlers = [];
+    const ws = {
+      send: vi.fn((msgStr) => {
+        const msg = JSON.parse(msgStr);
+        setTimeout(() => {
+          for (const h of messageHandlers) h(JSON.stringify({ id: msg.id, result: {} }));
+        }, 0);
+      }),
+      on: vi.fn((event, handler) => { if (event === 'message') messageHandlers.push(handler); }),
+      removeListener: vi.fn(),
+      close: vi.fn(),
+    };
+    return { ws, messageHandlers };
+  }
+
+  function setup({ profileId = 'p1', sessionId = 's1', targetId = 't1' } = {}) {
+    const { ws, messageHandlers } = createWsWithAutoReply();
+    const session = { ws, sessionId, targetId, profileId };
+    const targetSessions = new Map();
+    targetSessions.set(targetId, session);
+    mgr.browserConnections.set(profileId, { ws, targetSessions, cdpPort: 9222 });
+    // default session (sessions.get) — НЕ должен использоваться для reload
+    mgr.sessions.set(profileId, { ws, sessionId: 'default-session', targetId: 'default-target', profileId });
+    return { ws, messageHandlers, session };
+  }
+
+  it('отправляет Page.reload в конкретную session с ignoreCache:false', async () => {
+    const { ws } = setup();
+    const result = await mgr.reloadSession('p1', 's1', { ignoreCache: false });
+    expect(result).toEqual({ applied: true, status: 'ok' });
+    const sent = ws.send.mock.calls.map(c => JSON.parse(c[0]));
+    const reload = sent.find(m => m.method === 'Page.reload');
+    expect(reload).toBeDefined();
+    expect(reload.sessionId).toBe('s1');
+    expect(reload.params).toEqual({ ignoreCache: false });
+  });
+
+  it('ignoreCache:true для hard reload (Ctrl+Shift+R)', async () => {
+    const { ws } = setup();
+    await mgr.reloadSession('p1', 's1', { ignoreCache: true });
+    const sent = ws.send.mock.calls.map(c => JSON.parse(c[0]));
+    const reload = sent.find(m => m.method === 'Page.reload');
+    expect(reload.params).toEqual({ ignoreCache: true });
+  });
+
+  it('не использует default session из sessions.get', async () => {
+    const { ws } = setup();
+    await mgr.reloadSession('p1', 's1', { ignoreCache: false });
+    const sent = ws.send.mock.calls.map(c => JSON.parse(c[0]));
+    expect(sent.every(m => m.sessionId === 's1')).toBe(true);
+    expect(sent.some(m => m.sessionId === 'default-session')).toBe(false);
+  });
+
+  it('missing profile возвращает applied:false без отправки', async () => {
+    const result = await mgr.reloadSession('nonexistent', 's1', {});
+    expect(result).toEqual({ applied: false, reason: 'no-browser-connection' });
+  });
+
+  it('missing session не использует default session', async () => {
+    const { ws } = setup();
+    const result = await mgr.reloadSession('p1', 'unknown-session', {});
+    expect(result).toEqual({ applied: false, reason: 'session-not-found' });
+    expect(ws.send).not.toHaveBeenCalled();
+  });
+
+  it('CDP-ошибка возвращает applied:false reason cdp-error', async () => {
+    const messageHandlers = [];
+    const ws = {
+      send: vi.fn((msgStr) => {
+        const msg = JSON.parse(msgStr);
+        setTimeout(() => {
+          for (const h of messageHandlers) h(JSON.stringify({ id: msg.id, error: { message: 'Target is closing' } }));
+        }, 0);
+      }),
+      on: vi.fn((event, handler) => { if (event === 'message') messageHandlers.push(handler); }),
+      removeListener: vi.fn(),
+      close: vi.fn(),
+    };
+    const session = { ws, sessionId: 's1', targetId: 't1', profileId: 'p1' };
+    const targetSessions = new Map();
+    targetSessions.set('t1', session);
+    mgr.browserConnections.set('p1', { ws, targetSessions, cdpPort: 9222 });
+    const result = await mgr.reloadSession('p1', 's1', {});
+    expect(result.applied).toBe(false);
+    expect(result.reason).toBe('cdp-error');
+  });
+});
+
 // scrollToSession: при ошибке отсутствующего/stale context очищает ID сессии
 // (только если он равен использованному) и возвращает reason 'context-lost'.
 describe('scrollToSession context-lost', () => {

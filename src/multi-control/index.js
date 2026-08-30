@@ -249,18 +249,18 @@ class MultiController {
     return 'left';
   }
 
-  // pageX/pageY — документные координаты события (e.pageX/e.pageY): masterScroll
-  // уже учтён в них. CDP Input.dispatchMouseEvent принимает viewport-координаты
-  // slave, поэтому вычитаем только фактический slaveScroll. Положение окон на
-  // рабочем столе (windowPositions) не участвует: оно не меняет систему
-  // координат CDP target/session.
-  _toSlaveCoords(pageX, pageY, slaveId) {
-    const slaveScroll = this.slaves.get(slaveId)?.scroll || { scrollX: 0, scrollY: 0 };
-
-    const slaveX = pageX - (slaveScroll.scrollX || 0);
-    const slaveY = pageY - (slaveScroll.scrollY || 0);
-
-    return { x: Math.max(0, Math.round(slaveX)), y: Math.max(0, Math.round(slaveY)) };
+  // Viewport-координаты для CDP Input.dispatchMouseEvent: CDP ожидает
+  // clientX/clientY главного frame в CSS pixels, без slaveScroll, window offsets
+  // и device pixel ratio. Одна и та же пара используется для каждого slave.
+  // Возвращает null, если обе конечные координаты отсутствуют: событие без
+  // viewport-координат пропускается (fallback на pageX/pageY запрещён), иначе
+  // dispatch ушёл бы в левый верхний угол (0,0).
+  _viewportCoords(params) {
+    if (!params || typeof params.clientX !== 'number' || !Number.isFinite(params.clientX) ||
+        typeof params.clientY !== 'number' || !Number.isFinite(params.clientY)) {
+      return null;
+    }
+    return { x: Math.max(0, Math.round(params.clientX)), y: Math.max(0, Math.round(params.clientY)) };
   }
 
   async _loadMasterScroll() {
@@ -290,8 +290,10 @@ class MultiController {
     // только последнее событие master, по истечении интервала обрабатывается оно.
     this._debugStats.mousemoveReceived += 1;
     this._pendingMove = {
-      x: params.x || 0,
-      y: params.y || 0,
+      clientX: params.clientX,
+      clientY: params.clientY,
+      x: params.x,
+      y: params.y,
       scrollX: params.scrollX || 0,
       scrollY: params.scrollY || 0,
     };
@@ -310,8 +312,13 @@ class MultiController {
 
   _processMove(params) {
     this._debugStats.mousemoveProcessed += 1;
+    const coords = this._viewportCoords(params);
+    if (!coords) {
+      this._debugStats.mouseEventsSkippedInvalidViewport += 1;
+      this._logDebugStats();
+      return;
+    }
     for (const [slaveId] of this.slaves) {
-      const coords = this._toSlaveCoords(params.x || 0, params.y || 0, slaveId);
       const smoother = this.smoothers.get(slaveId);
       if (smoother) smoother.setTarget(coords.x, coords.y);
     }
@@ -337,6 +344,13 @@ class MultiController {
       mousemoveCoalesced: 0,
       stalePointsSkipped: 0,
       dispatchCount: 0,
+      mouseEventsSkippedInvalidViewport: 0,
+      mouseDispatchApplied: 0,
+      mouseDispatchSkippedNoMapping: 0,
+      reloadRequests: 0,
+      reloadApplied: 0,
+      reloadSkippedNoMapping: 0,
+      reloadFailed: 0,
       scrollEventsReceived: 0,
       scrollSyncApplied: 0,
       scrollSyncDiscarded: 0,
@@ -376,6 +390,13 @@ class MultiController {
       mousemoveCoalesced: d.mousemoveCoalesced,
       stalePointsSkipped: d.stalePointsSkipped,
       dispatchCount: d.dispatchCount,
+      mouseEventsSkippedInvalidViewport: d.mouseEventsSkippedInvalidViewport,
+      mouseDispatchApplied: d.mouseDispatchApplied,
+      mouseDispatchSkippedNoMapping: d.mouseDispatchSkippedNoMapping,
+      reloadRequests: d.reloadRequests,
+      reloadApplied: d.reloadApplied,
+      reloadSkippedNoMapping: d.reloadSkippedNoMapping,
+      reloadFailed: d.reloadFailed,
       scrollEventsReceived: d.scrollEventsReceived,
       scrollSyncApplied: d.scrollSyncApplied,
       scrollSyncDiscarded: d.scrollSyncDiscarded,
@@ -410,30 +431,40 @@ class MultiController {
     if (!this.active) return;
     const hasPendingMove = this._pendingMove !== null || this._throttleTimer !== null;
     this._clearThrottle();
-    for (const [slaveId, smoother] of this.smoothers) {
+    const coords = this._viewportCoords(params);
+    if (!coords) {
+      this._debugStats.mouseEventsSkippedInvalidViewport += 1;
+      this._logDebugStats();
+      return;
+    }
+    for (const [, smoother] of this.smoothers) {
       // Если последний mousemove ещё не обработан throttling — координаты клика
       // становятся актуальной целью smoother, чтобы курсор точно попал в цель.
       if (hasPendingMove) {
-        const coords = this._toSlaveCoords(params.x || 0, params.y || 0, slaveId);
         smoother.setTarget(coords.x, coords.y);
       }
       smoother.flush();
     }
-    await this._broadcastMouse('mousePressed', params);
+    await this._broadcastMouse('mousePressed', params, coords);
   }
 
   async onMouseReleased(params) {
     if (!this.active) return;
     const hasPendingMove = this._pendingMove !== null || this._throttleTimer !== null;
     this._clearThrottle();
-    for (const [slaveId, smoother] of this.smoothers) {
+    const coords = this._viewportCoords(params);
+    if (!coords) {
+      this._debugStats.mouseEventsSkippedInvalidViewport += 1;
+      this._logDebugStats();
+      return;
+    }
+    for (const [, smoother] of this.smoothers) {
       if (hasPendingMove) {
-        const coords = this._toSlaveCoords(params.x || 0, params.y || 0, slaveId);
         smoother.setTarget(coords.x, coords.y);
       }
       smoother.flush();
     }
-    await this._broadcastMouse('mouseReleased', params);
+    await this._broadcastMouse('mouseReleased', params, coords);
   }
 
   // Printable-символ, который пойдёт в slave единым текстовым каналом
@@ -455,6 +486,37 @@ class MultiController {
     return true;
   }
 
+  // CDP Input.dispatchKeyEvent ожидает integer bitmask modifiers:
+  // Alt=1, Ctrl=2, Meta=4, Shift=8. Boolean-флаги из native hook не являются
+  // CDP-параметрами.
+  _toCdpModifiers(params) {
+    let m = 0;
+    if (params && params.altKey) m |= 1;
+    if (params && params.ctrlKey) m |= 2;
+    if (params && params.metaKey) m |= 4;
+    if (params && params.shiftKey) m |= 8;
+    return m;
+  }
+
+  // Разрешённый CDP payload клавиши: только поля Input.dispatchKeyEvent.
+  // Transport-only поля (sourcePid, boolean modifiers, altGr) в CDP не уходят.
+  // Для управляющего keyDown text принудительно очищается (CDP не вставит \b/\t/\r).
+  _toCdpKeyParams(type, params) {
+    const out = {
+      key: params.key,
+      code: params.code,
+      windowsVirtualKeyCode: params.windowsVirtualKeyCode,
+      modifiers: this._toCdpModifiers(params),
+    };
+    if (params.nativeVirtualKeyCode !== undefined) out.nativeVirtualKeyCode = params.nativeVirtualKeyCode;
+    if (params.autoRepeat !== undefined) out.autoRepeat = params.autoRepeat;
+    if (params.isKeypad !== undefined) out.isKeypad = params.isKeypad;
+    if (params.isSystemKey !== undefined) out.isSystemKey = params.isSystemKey;
+    if (params.location !== undefined) out.location = params.location;
+    if (type === 'keyDown') out.text = '';
+    return out;
+  }
+
   async onKeyDown(params) {
     if (!this.active || !this.cdp) return;
     if (params.ctrlKey && ['t', 'n', 'w'].includes((params.key || '').toLowerCase())) {
@@ -468,7 +530,7 @@ class MultiController {
     // Управляющая клавиша (Backspace/Tab/Enter/Delete/стрелки/Ctrl+...). Текст
     // принудительно очищается: у неё он либо пуст, либо содержит управляющий
     // символ (\b, \t, \r, \x7f) из ToUnicodeEx, который CDP вставил бы в input.
-    const keyParams = { ...params, text: '' };
+    const keyParams = this._toCdpKeyParams('keyDown', params);
     for (const [id] of this.slaves) {
       try {
         const session = this._getSlaveSession(id);
@@ -485,13 +547,14 @@ class MultiController {
 
   async onKeyUp(params) {
     if (!this.active || !this.cdp) return;
+    const keyParams = this._toCdpKeyParams('keyUp', params);
     for (const [id] of this.slaves) {
       try {
         const session = this._getSlaveSession(id);
         if (session) {
-          this.cdp.dispatchKeyEventToSession(id, session.sessionId, 'keyUp', params);
+          this.cdp.dispatchKeyEventToSession(id, session.sessionId, 'keyUp', keyParams);
         } else if (this._shouldUseLegacyFallbackSession()) {
-          this.cdp.dispatchKeyEvent(id, 'keyUp', params);
+          this.cdp.dispatchKeyEvent(id, 'keyUp', keyParams);
         }
       } catch (err) {
         logger.error(`Multi-control: keyboard error slave ${id}`, { error: err.message });
@@ -513,6 +576,61 @@ class MultiController {
         logger.error(`Multi-control: charInput error slave ${id}`, { error: err.message });
       }
     }
+  }
+
+  /**
+   * Явный mapped reload активной вкладки каждого slave (Ctrl+R/Ctrl+Shift+R).
+   *
+   * Использует session текущего `activeMasterTab` без default/info fallback.
+   * Slave без mapping пропускается (reloadSkippedNoMapping); ошибка одного slave
+   * не блокирует остальные (Promise.allSettled). Master не reload-ится: master
+   * Chromium обрабатывает сочетание нативно.
+   *
+   * @returns {Promise<{requests:number, applied:number, skipped:number, failed:number}>}
+   */
+  async reloadActiveSlaves({ ignoreCache = false } = {}) {
+    const summary = { requests: 0, applied: 0, skipped: 0, failed: 0 };
+    if (!this.active || !this.cdp) return summary;
+    const masterTab = this.activeMasterTab;
+    if (!masterTab) return summary;
+    const bySlave = this.tabMapping.get(masterTab);
+    if (!bySlave || bySlave.size === 0) return summary;
+
+    const pending = [];
+    for (const slaveId of this.slaves.keys()) {
+      const session = this._getSlaveSession(slaveId);
+      if (!session) {
+        this._debugStats.reloadSkippedNoMapping += 1;
+        summary.skipped += 1;
+        continue;
+      }
+      this._debugStats.reloadRequests += 1;
+      summary.requests += 1;
+      pending.push(
+        this.cdp.reloadSession(slaveId, session.sessionId, { ignoreCache })
+          .then((result) => {
+            if (result && result.applied) {
+              this._debugStats.reloadApplied += 1;
+              summary.applied += 1;
+            } else {
+              this._debugStats.reloadFailed += 1;
+              summary.failed += 1;
+              logger.warn(
+                { slaveId, sessionId: session.sessionId, reason: result && result.reason },
+                'Multi-control: mapped reload not applied'
+              );
+            }
+          })
+          .catch((err) => {
+            this._debugStats.reloadFailed += 1;
+            summary.failed += 1;
+            logger.error({ slaveId, error: err.message }, 'Multi-control: mapped reload failed');
+          })
+      );
+    }
+    await Promise.allSettled(pending);
+    this._logDebugStats();
+    return summary;
   }
 
   async onClick(params) {
@@ -764,43 +882,46 @@ class MultiController {
     const session = this._getSlaveSession(slaveId);
     if (session) {
       this.cdp.dispatchMouseEventToSession(slaveId, session.sessionId, 'mouseMoved', { x, y });
+      this._debugStats.mouseDispatchApplied += 1;
     } else if (this._shouldUseLegacyFallbackSession()) {
       this.cdp.dispatchMouseEvent(slaveId, 'mouseMoved', { x, y });
+      this._debugStats.mouseDispatchApplied += 1;
+    } else {
+      this._debugStats.mouseDispatchSkippedNoMapping += 1;
     }
     this._logDebugStats();
   }
 
-  async _broadcastMouse(type, params) {
+  async _broadcastMouse(type, params, coords) {
     if (!this.cdp) {
       logger.warn('Multi-control: _broadcastMouse called but cdp is null');
       return;
     }
     for (const [id] of this.slaves) {
       try {
-        const coords = this._toSlaveCoords(params.x || 0, params.y || 0, id);
         const session = this._getSlaveSession(id);
         const cdpBtn = this._toCdpButton(params.button);
+        const payload = {
+          ...coords,
+          button: cdpBtn,
+          clickCount: params.clickCount,
+          deltaX: params.deltaX,
+          deltaY: params.deltaY,
+        };
         if (session) {
-          this.cdp.dispatchMouseEventToSession(id, session.sessionId, type, {
-            ...coords,
-            button: cdpBtn,
-            clickCount: params.clickCount,
-            deltaX: params.deltaX,
-            deltaY: params.deltaY,
-          });
+          this.cdp.dispatchMouseEventToSession(id, session.sessionId, type, payload);
+          this._debugStats.mouseDispatchApplied += 1;
         } else if (this._shouldUseLegacyFallbackSession()) {
-          this.cdp.dispatchMouseEvent(id, type, {
-            ...coords,
-            button: cdpBtn,
-            clickCount: params.clickCount,
-            deltaX: params.deltaX,
-            deltaY: params.deltaY,
-          });
+          this.cdp.dispatchMouseEvent(id, type, payload);
+          this._debugStats.mouseDispatchApplied += 1;
+        } else {
+          this._debugStats.mouseDispatchSkippedNoMapping += 1;
         }
       } catch (err) {
         logger.error(`Multi-control: mouse error slave ${id}`, { error: err.message });
       }
     }
+    this._logDebugStats();
   }
 
   _getSlaveSession(slaveId) {
