@@ -130,6 +130,7 @@ import { ref, computed, onMounted } from 'vue';
 import { useTranslation } from 'i18next-vue';
 import { ReloadOutlined } from '@ant-design/icons-vue';
 import { useAutomationStore } from '../stores/automation.js';
+import { formatLocalDateTime, getTimestampMs } from '../utils/dateTime.js';
 
 const { t } = useTranslation();
 const store = useAutomationStore();
@@ -167,16 +168,15 @@ function progressColor(run) {
 }
 
 function formatDate(dateStr) {
-  if (!dateStr) return '';
-  const d = new Date(dateStr);
-  return d.toLocaleString();
+  return formatLocalDateTime(dateStr, '');
 }
 
 function duration(run) {
-  if (!run.started_at || !run.completed_at) return '';
-  const start = new Date(run.started_at);
-  const end = new Date(run.completed_at);
+  const start = getTimestampMs(run.started_at);
+  const end = getTimestampMs(run.completed_at);
+  if (start == null || end == null) return '';
   const diff = Math.round((end - start) / 1000);
+  if (diff < 0) return '';
   if (diff < 60) return `${diff}s`;
   if (diff < 3600) return `${Math.floor(diff / 60)}m ${diff % 60}s`;
   return `${Math.floor(diff / 3600)}h ${Math.floor((diff % 3600) / 60)}m`;

@@ -47,7 +47,7 @@
       </div>
     </header>
 
-    <main class="flex-1 overflow-auto p-4">
+    <main class="flex-1 overflow-auto p-4 min-h-0">
       <slot />
     </main>
 

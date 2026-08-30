@@ -1,128 +1,132 @@
 <template>
-  <div>
-    <div class="flex items-center justify-between mb-4">
-      <h1 class="text-xl font-bold">{{ t('profiles.title') }}</h1>
-      <div class="flex items-center gap-2">
-        <a-input-search v-model:value="search" :placeholder="t('profiles.search')" style="width: 250px" />
-        <a-button type="primary" @click="showCreateModal">
-          {{ t('profiles.create') }}
-        </a-button>
-        <a-button @click="handleOneClick">
-          {{ t('profiles.createOneClick') }}
-        </a-button>
+  <div class="profiles-root h-full min-h-0 flex flex-col overflow-hidden">
+    <div class="flex-none">
+      <div class="flex items-center justify-between mb-4">
+        <h1 class="text-xl font-bold">{{ t('profiles.title') }}</h1>
+        <div class="flex items-center gap-2">
+          <a-input-search v-model:value="search" :placeholder="t('profiles.search')" style="width: 250px" />
+          <a-button type="primary" @click="showCreateModal">
+            {{ t('profiles.create') }}
+          </a-button>
+          <a-button @click="handleOneClick">
+            {{ t('profiles.createOneClick') }}
+          </a-button>
+        </div>
+      </div>
+
+      <div class="mb-3 flex items-center gap-2">
+        <a-space>
+          <a-button size="small" :disabled="selectedRowKeys.length === 0" @click="bulkStart">{{ t('profiles.bulkStart') }}</a-button>
+          <a-button size="small" :disabled="selectedRowKeys.length === 0" @click="bulkStop">{{ t('profiles.bulkStop') }}</a-button>
+          <a-button size="small" danger :disabled="selectedRowKeys.length === 0" @click="openBulkDelete">{{ t('profiles.bulkDelete') }}</a-button>
+          <a-button size="small" :disabled="selectedRowKeys.length === 0" @click="bulkClean">{{ t('profiles.bulkClean') }}</a-button>
+        </a-space>
+        <span class="text-xs text-slate-400">Selected: {{ selectedRowKeys.length }}</span>
       </div>
     </div>
 
-    <div class="mb-3 flex items-center gap-2">
-      <a-space>
-        <a-button size="small" :disabled="selectedRowKeys.length === 0" @click="bulkStart">{{ t('profiles.bulkStart') }}</a-button>
-        <a-button size="small" :disabled="selectedRowKeys.length === 0" @click="bulkStop">{{ t('profiles.bulkStop') }}</a-button>
-        <a-button size="small" danger :disabled="selectedRowKeys.length === 0" @click="openBulkDelete">{{ t('profiles.bulkDelete') }}</a-button>
-        <a-button size="small" :disabled="selectedRowKeys.length === 0" @click="bulkClean">{{ t('profiles.bulkClean') }}</a-button>
-      </a-space>
-      <span class="text-xs text-slate-400">Selected: {{ selectedRowKeys.length }}</span>
+    <div ref="tableContainer" class="flex-1 min-h-0 flex flex-col">
+      <a-table :columns="columns" :data-source="filteredProfiles" :loading="profilesStore.loading"
+        row-key="id" :pagination="pagination" @change="handleTableChange" :row-selection="rowSelection"
+        :row-class-name="rowClassName"
+        size="small" :scroll="{ x: 'max-content', y: scrollY }">
+        <template #bodyCell="{ column, record }">
+          <template v-if="column.key === 'name'">
+            <div>
+              <span class="font-medium">{{ record.name }}</span>
+              <div class="flex gap-1 mt-1">
+                <a-tag v-for="tag in parseTags(record.tags)" :key="tag" size="small" color="blue">{{ tag }}</a-tag>
+              </div>
+            </div>
+          </template>
+
+          <template v-if="column.key === 'data'">
+            <div class="text-xs space-y-1">
+              <div class="flex items-center gap-1 min-w-0">
+                <span class="text-slate-500 whitespace-nowrap">{{ t('profiles.data.evm') }}:</span>
+                <button
+                  v-if="record.wallet_evm_address"
+                  class="cursor-pointer text-blue-400 hover:text-blue-300 font-mono truncate"
+                  :title="t('profiles.data.copy')"
+                  @click.stop="copyToClipboard(record.wallet_evm_address)"
+                >
+                  {{ record.wallet_evm_address }}
+                </button>
+                <span v-else class="text-slate-500">—</span>
+              </div>
+              <div class="flex items-center gap-1 min-w-0">
+                <span class="text-slate-500 whitespace-nowrap">{{ t('profiles.data.email') }}:</span>
+                <button
+                  v-if="record.email"
+                  class="cursor-pointer text-blue-400 hover:text-blue-300 truncate"
+                  :title="t('profiles.data.copy')"
+                  @click.stop="copyToClipboard(record.email)"
+                >
+                  {{ record.email }}
+                </button>
+                <span v-else class="text-slate-500">—</span>
+              </div>
+            </div>
+          </template>
+
+          <template v-if="column.key === 'proxy'">
+            <div v-if="record.proxy_id && getProxyById(record.proxy_id)" class="cursor-pointer" @click.stop="showEditProxyModal(record.proxy_id)">
+              <div class="text-xs font-mono">{{ getProxyById(record.proxy_id).host }}:{{ getProxyById(record.proxy_id).port }}</div>
+              <div v-if="getProxyById(record.proxy_id).location" class="text-xs text-slate-500">{{ getProxyById(record.proxy_id).location }}</div>
+            </div>
+            <span v-else class="text-slate-500">—</span>
+          </template>
+
+          <template v-if="column.key === 'proxy_status'">
+            <div v-if="record.proxy_id && getProxyById(record.proxy_id)" class="flex items-center gap-1">
+              <a-badge :status="getProxyById(record.proxy_id).is_active ? 'success' : 'error'" />
+              <a-button size="small" :loading="checkLoading === record.proxy_id" @click.stop="handleCheckProxy(record.proxy_id)">
+                Check
+              </a-button>
+            </div>
+            <span v-else class="text-slate-500">—</span>
+          </template>
+
+          <template v-if="column.key === 'fingerprint'">
+            <div class="text-xs">
+              <div>{{ record.platform }} · {{ record.hardware_cores }}C / {{ record.hardware_memory }}GB</div>
+              <div class="text-slate-500">{{ record.screen_resolution }}</div>
+            </div>
+          </template>
+
+          <template v-if="column.key === 'status'">
+            <a-badge :status="statusBadge(record.status)" :text="t(`profiles.status.${record.status}`)" />
+            <span v-if="record.pid" class="text-xs text-slate-500 ml-1">PID: {{ record.pid }}</span>
+          </template>
+
+          <template v-if="column.key === 'actions'">
+            <a-space>
+              <a-button v-if="record.status === 'stopped'" size="small" type="primary" @click="startProfile(record.id)">
+                {{ t('common.start') }}
+              </a-button>
+              <a-button v-else size="small" danger @click="stopProfile(record.id)">
+                {{ t('common.stop') }}
+              </a-button>
+              <a-button size="small" @click="showEditModal(record)">
+                {{ t('profiles.edit') }}
+              </a-button>
+              <a-dropdown>
+                <a-button size="small">...</a-button>
+                <template #overlay>
+                  <a-menu @click="handleContext($event, record)">
+                    <a-menu-item key="regenerate">Regenerate</a-menu-item>
+                    <a-menu-item key="clean">Clean Cache</a-menu-item>
+                    <a-menu-item key="importCookies">Import Cookies</a-menu-item>
+                    <a-menu-item key="exportCookies">Export Cookies</a-menu-item>
+                    <a-menu-item key="delete" danger>Delete</a-menu-item>
+                  </a-menu>
+                </template>
+              </a-dropdown>
+            </a-space>
+          </template>
+        </template>
+      </a-table>
     </div>
-
-    <a-table :columns="columns" :data-source="filteredProfiles" :loading="profilesStore.loading"
-      row-key="id" :pagination="pagination" @change="handleTableChange" :row-selection="rowSelection"
-      :row-class-name="rowClassName"
-      size="small" :scroll="{ y: 'calc(100vh - 260px)' }">
-      <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'name'">
-          <div>
-            <span class="font-medium">{{ record.name }}</span>
-            <div class="flex gap-1 mt-1">
-              <a-tag v-for="tag in parseTags(record.tags)" :key="tag" size="small" color="blue">{{ tag }}</a-tag>
-            </div>
-          </div>
-        </template>
-
-        <template v-if="column.key === 'data'">
-          <div class="text-xs space-y-1">
-            <div class="flex items-center gap-1 min-w-0">
-              <span class="text-slate-500 whitespace-nowrap">{{ t('profiles.data.evm') }}:</span>
-              <button
-                v-if="record.wallet_evm_address"
-                class="cursor-pointer text-blue-400 hover:text-blue-300 font-mono truncate"
-                :title="t('profiles.data.copy')"
-                @click.stop="copyToClipboard(record.wallet_evm_address)"
-              >
-                {{ record.wallet_evm_address }}
-              </button>
-              <span v-else class="text-slate-500">—</span>
-            </div>
-            <div class="flex items-center gap-1 min-w-0">
-              <span class="text-slate-500 whitespace-nowrap">{{ t('profiles.data.email') }}:</span>
-              <button
-                v-if="record.email"
-                class="cursor-pointer text-blue-400 hover:text-blue-300 truncate"
-                :title="t('profiles.data.copy')"
-                @click.stop="copyToClipboard(record.email)"
-              >
-                {{ record.email }}
-              </button>
-              <span v-else class="text-slate-500">—</span>
-            </div>
-          </div>
-        </template>
-
-        <template v-if="column.key === 'proxy'">
-          <div v-if="record.proxy_id && getProxyById(record.proxy_id)" class="cursor-pointer" @click.stop="showEditProxyModal(record.proxy_id)">
-            <div class="text-xs font-mono">{{ getProxyById(record.proxy_id).host }}:{{ getProxyById(record.proxy_id).port }}</div>
-            <div v-if="getProxyById(record.proxy_id).location" class="text-xs text-slate-500">{{ getProxyById(record.proxy_id).location }}</div>
-          </div>
-          <span v-else class="text-slate-500">—</span>
-        </template>
-
-        <template v-if="column.key === 'proxy_status'">
-          <div v-if="record.proxy_id && getProxyById(record.proxy_id)" class="flex items-center gap-1">
-            <a-badge :status="getProxyById(record.proxy_id).is_active ? 'success' : 'error'" />
-            <a-button size="small" :loading="checkLoading === record.proxy_id" @click.stop="handleCheckProxy(record.proxy_id)">
-              Check
-            </a-button>
-          </div>
-          <span v-else class="text-slate-500">—</span>
-        </template>
-
-        <template v-if="column.key === 'fingerprint'">
-          <div class="text-xs">
-            <div>{{ record.platform }} · {{ record.hardware_cores }}C / {{ record.hardware_memory }}GB</div>
-            <div class="text-slate-500">{{ record.screen_resolution }}</div>
-          </div>
-        </template>
-
-        <template v-if="column.key === 'status'">
-          <a-badge :status="statusBadge(record.status)" :text="t(`profiles.status.${record.status}`)" />
-          <span v-if="record.pid" class="text-xs text-slate-500 ml-1">PID: {{ record.pid }}</span>
-        </template>
-
-        <template v-if="column.key === 'actions'">
-          <a-space>
-            <a-button v-if="record.status === 'stopped'" size="small" type="primary" @click="startProfile(record.id)">
-              {{ t('common.start') }}
-            </a-button>
-            <a-button v-else size="small" danger @click="stopProfile(record.id)">
-              {{ t('common.stop') }}
-            </a-button>
-            <a-button size="small" @click="showEditModal(record)">
-              {{ t('profiles.edit') }}
-            </a-button>
-            <a-dropdown>
-              <a-button size="small">...</a-button>
-              <template #overlay>
-                <a-menu @click="handleContext($event, record)">
-                  <a-menu-item key="regenerate">Regenerate</a-menu-item>
-                  <a-menu-item key="clean">Clean Cache</a-menu-item>
-                  <a-menu-item key="importCookies">Import Cookies</a-menu-item>
-                  <a-menu-item key="exportCookies">Export Cookies</a-menu-item>
-                  <a-menu-item key="delete" danger>Delete</a-menu-item>
-                </a-menu>
-              </template>
-            </a-dropdown>
-          </a-space>
-        </template>
-      </template>
-    </a-table>
 
     <ProfileModal v-model:open="modalOpen" :profile="editingProfile" @save="handleSave" />
     <CookieImportModal v-model:open="cookieImportOpen" :profile-id="cookieImportProfileId"
@@ -155,6 +159,7 @@ import { useBrowserStore } from '../stores/browser.js';
 import { useAppStore } from '../stores/app.js';
 import { useProxiesStore } from '../stores/proxies.js';
 import { useWebSocket } from '../composables/useWebSocket.js';
+import { useTableScroll } from '../composables/useTableScroll.js';
 import client from '../api/client.js';
 import ProfileModal from './ProfileModal.vue';
 import ProxyModal from './ProxyModal.vue';
@@ -188,6 +193,9 @@ const bulkDeleteOpen = ref(false);
 const bulkRunningProfiles = ref([]);
 const bulkDeleteCount = ref(0);
 const bulkDeleteLoading = ref(false);
+
+const tableContainer = ref(null);
+const { scrollY } = useTableScroll(tableContainer);
 
 const profilesPageSize = createPageSizeStore('multimanager.profiles.pageSize');
 const current = ref(1);
@@ -470,23 +478,7 @@ watch(runningProfiles, (profiles) => {
 </script>
 
 <style scoped>
-:deep(.ant-table-thead > tr > th) {
-  position: sticky !important;
-  top: 0;
-  z-index: 3;
-  background: #1e293b;
-}
-:deep(.ant-table-header) {
-  position: sticky;
-  top: 0;
-  z-index: 3;
-}
-:deep(.ant-table-ping-left .ant-table-container::before),
-:deep(.ant-table-ping-right .ant-table-container::after),
-:deep(.ant-table-cell-fix-left-first::after),
-:deep(.ant-table-cell-fix-left-last::after),
-:deep(.ant-table-cell-fix-right-first::after),
-:deep(.ant-table-cell-fix-right-last::after) {
-  box-shadow: none !important;
+.profiles-root :deep(.ant-table-body) {
+  overscroll-behavior-y: contain;
 }
 </style>

@@ -13,7 +13,7 @@
           <span>{{ record.days_of_week.map(d => t(`automation.days.${d}`)).join(', ') }}</span>
         </template>
         <template v-else-if="column.dataIndex === 'next'">
-          <span>{{ record.next_scheduled_run ? record.next_scheduled_run.planned_start_at : '-' }}</span>
+          <span>{{ formatNextRun(record) }}</span>
         </template>
         <template v-else-if="column.dataIndex === 'active'">
           <a-switch :checked="record.is_active" @change="toggleActive(record, $event)" />
@@ -58,6 +58,7 @@ import { useTranslation } from 'i18next-vue';
 import { message } from 'ant-design-vue';
 import { useAutomationStore } from '../stores/automation.js';
 import client from '../api/client.js';
+import { formatLocalDateTime } from '../utils/dateTime.js';
 
 const { t } = useTranslation();
 const store = useAutomationStore();
@@ -123,6 +124,11 @@ async function toggleActive(record, checked) {
   try {
     await store.updateSchedule(record.id, { is_active: checked });
   } catch (e) { message.error(e.message); }
+}
+
+function formatNextRun(record) {
+  const v = record.next_scheduled_run ? record.next_scheduled_run.planned_start_at : null;
+  return formatLocalDateTime(v, '-');
 }
 
 onMounted(load);

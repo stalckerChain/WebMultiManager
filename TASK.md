@@ -1,533 +1,589 @@
-# TASK — Синхронизация кликов и Ctrl+R, амплитуда курсора, ручной стенд
+# TASK — Локальное время во всём интерфейсе
 
 ## Статус
 
-Решение согласовано пользователем на гейте №1. Это план для разработчика.
-Архитектор не реализует задачу и не изменяет другие файлы проекта.
+Решение согласовано пользователем на гейте №1. Первая реализация выполнена, но
+ручная проверка выявила регрессию layout: в конце прокрутки внешний `<main>` всё
+ещё прокручивается и часть controls Profiles/Proxies уезжает под app header.
+Ниже добавлен обязательный корректирующий план для разработчика. Архитектор не
+реализует задачу и не изменяет другие файлы проекта.
 
-## Контекст
+## Постановка задачи
 
-На production запущены пять профилей: один master и четыре slave. После запуска
-Multi-Control новый tab синхронно открылся во всех профилях, URL и Enter
-передались, страница открылась везде, wheel/scroll работал во всех slave. Клик по
-кнопке сработал только в master и одном slave, а `Ctrl+R` — только в master.
-После ручной перезагрузки проблемных slave клики начали работать. Кроме того,
-синтетический курсор slave движется по слишком широким кривым Безье и заметно
-дёргается.
+Во всех местах GUI, где отображается конкретная дата или время, показывать
+локальное время компьютера, на котором открыт интерфейс. Запрещены фиксированные
+прибавки/вычитания часов и жёстко заданный часовой пояс.
 
-Нужен также автономный HTML-стенд в каталоге тестов для ручной проверки движения
-курсора, координат и попадания кликов.
+Охват: список текущих runs, история runs, ближайший запуск расписания, список
+пропущенных запусков, панель логов и будущие места, использующие общий formatter.
 
-## Подтверждённые причины
+В эту же задачу входит layout-правка экранов Profiles и Proxies: верхнее меню,
+заголовок страницы, поиск/основные действия, панель массовых действий и шапка
+таблицы должны оставаться видимыми. Вертикально прокручиваются только строки
+таблицы; пагинация остаётся доступной снизу.
 
-### 1. Mouse events теряют viewport coordinates
+## Подтверждённая причина
 
-`SYNC_EVENT_SCRIPT` в `src/multi-control/cdp-manager.js` уже отправляет для
-`mousemove`, `mousedown` и `mouseup` обе системы координат:
+Backend возвращает timestamps в смешанных форматах:
 
-- `x/y = event.pageX/pageY`;
-- `clientX/clientY = event.clientX/clientY`.
+- SQLite `CURRENT_TIMESTAMP` создаёт UTC без маркера зоны:
+  `2026-08-30 10:00:00`;
+- application code сохраняет ISO UTC: `2026-08-30T10:00:00.000Z`;
+- scheduler сохраняет `planned_start_at` как ISO UTC с `Z`.
 
-Но `src/os-input/input-capture.js` сохраняет только `x/y`. Затем
-`MultiController` передаёт page coordinates в `_toSlaveCoords()`, где из них
-вычитается `slaves.get(slaveId).scroll`.
-
-Это неверно: CDP `Input.dispatchMouseEvent` ожидает координаты относительно
-viewport главного frame в CSS pixels, то есть `clientX/clientY` без scroll и
-window offsets.
-
-Дополнительно `slaves.get(slaveId).scroll` хранится один раз на профиль, а не на
-mapped tab. Начальное значение читается из default session и после открытия или
-навигации другой вкладки может относиться к другому target. Поэтому разные slave
-получают разные конечные точки одного клика. Ручной reload может временно
-выровнять scroll/layout state и скрыть ошибку.
-
-Успешный scroll во всех slave подтверждает, что mapping активной вкладки в момент
-проверки существует. Wheel не имеет найденного coordinate-дефекта: `onWheel()`
-уже использует `clientX/clientY` напрямую и не применяет scroll/window offsets.
-
-### 2. Ctrl+R не реализован как mapped browser action
-
-Native keyboard hook отправляет boolean modifiers в
-`/api/multi-control/os-keyboard`. `MultiController.onKeyDown/onKeyUp` копирует их
-в `Input.dispatchKeyEvent`, но CDP ожидает integer bitmask `modifiers`:
-
-- Alt = `1`;
-- Ctrl = `2`;
-- Meta/Command = `4`;
-- Shift = `8`.
-
-Поля `ctrlKey`, `sourcePid` и `altGr` не являются CDP-параметрами. Без
-`modifiers: 2` renderer не видит Ctrl. При этом browser-level reload надёжнее
-синхронизировать прямым `Page.reload` в mapped session, а не эмуляцией клавиш.
-
-Обычный текст работает через `Input.insertText`, а Enter не требует modifier;
-это не опровергает дефект `Ctrl+R`.
-
-### 3. Ghost-cursor использует слишком большой standard spread
-
-`MouseSmoother.setTarget()` вызывает `ghost-cursor.path()` без
-`spreadOverride`. В `ghost-cursor@1.4.2` default spread равен расстоянию между
-точками, ограниченному диапазоном `2..200` CSS px. На длинном движении anchors
-могут иметь масштаб отклонения до 200 px. Частые `mousemove` пересчитывают путь
-со случайными anchors, поэтому широкая дуга выглядит как дёргание.
-
-Пользователь согласовал уменьшение spread примерно втрое. Кривые Безье,
-отдельная траектория каждого slave, скорость, backpressure, resampling и точный
-`flush()` перед кликом должны сохраниться.
+`new Date('2026-08-30 10:00:00')` воспринимает SQLite-строку как локальную, хотя
+она обозначает UTC. Поэтому одни значения получают локальное смещение, а другие
+нет. В GUI несколько независимых formatter-ов и два места выводят
+`planned_start_at` сырой строкой.
 
 ## Цели
 
-1. Mousemove, mouseDown и mouseUp попадают в одинаковую viewport-точку mapped
-   tab каждого slave независимо от scroll state других вкладок.
-2. Human-like движение через `MouseSmoother` и кубические кривые Безье
-   сохраняется, но боковая амплитуда уменьшается примерно в три раза.
-3. `Ctrl+R` перезагружает активную mapped вкладку каждого slave;
-   `Ctrl+Shift+R` выполняет hard reload без cache.
-4. Отказ или отсутствие mapping одного slave не блокирует остальные.
-5. Появляется локальная HTML-страница для ручной визуальной проверки.
+1. Все абсолютные моменты показываются в системном часовом поясе renderer.
+2. SQLite UTC без зоны и ISO UTC разбираются одинаково корректно.
+3. Нет ручного `+N/-N часов` и жёсткого `timeZone`.
+4. Duration runs корректна при смешанных входных форматах.
+5. Некорректные данные не выводят `Invalid Date`.
+6. На Profiles и Proxies при любом размере страницы верхние controls и шапка
+   таблицы не уходят при прокрутке строк.
+7. Высота таблицы автоматически учитывает header, StatusBar, Terminal и LogPanel,
+   включая раскрытие нижних панелей.
 
 ## Не входит в задачу
 
-- DOM/selector-based click mapping.
-- Масштабирование координат между разными responsive layouts.
-- Перемещение реального OS-курсора в окнах slave.
-- Изменение tab identity/reconciliation, Zerion lifecycle или scroll
-  architecture.
-- Новые REST endpoints, GUI-настройки, зависимости или DB migration.
-- Изменение версии, `package.json` или `CHANGELOG.md`.
+- Изменение БД, миграция timestamps, API или WebSocket-контрактов.
+- Изменение scheduler и семантики `time_of_day`.
+- Часовой пояс proxy/profile или настройка зоны в приложении.
+- Служебное время main-process лог-файлов и их имён.
+- Изменение версии, зависимостей или `CHANGELOG.md`.
+- Глобальное закрепление controls на Settings, Extensions и Automation.
+- Layout `AutomationMatrix.vue`: существующий table scroll
+  `calc(100vh - 300px)` не изменять в этой задаче.
+- Layout раскрытой task-матрицы внутри `AutomationRuns.vue`: существующий
+  `max-h-[calc(100vh-300px)]` не изменять. Сам файл затрагивается только ради
+  локального времени и общего timestamp parser.
 
 ## Согласованное решение
 
-### 1. Единые viewport coordinates для мыши
+### 1. Общий модуль дат renderer
 
-#### InputCapture
+Создать `gui/src/renderer/utils/dateTime.js` с API:
 
-В `src/os-input/input-capture.js` для `mouseMove`, `mouseDown` и `mouseUp`
-сохранять:
+- `parseTimestamp(value)` — валидный `Date` либо `null`;
+- `formatLocalDateTime(value, options?)` — локальная дата и время;
+- `formatLocalTime(value, options?)` — локальное время.
 
-- `clientX` и `clientY`;
-- существующие `x/y` только как диагностические page coordinates;
-- `button` и `clickCount`, если присутствуют.
+Допустим helper получения миллисекунд для duration.
 
-Не подменять отсутствующие `clientX/clientY` нулями: это создаст событие в левом
-верхнем углу. Production script всегда обязан присылать viewport coordinates.
-Событие без двух конечных чисел пропускать в controller с debug counter, но без
-fallback на `pageX/pageY`.
+Правила parsing:
 
-#### MultiController
+1. `null`, `undefined`, пустая строка и мусор → `null`.
+2. `Date` и number принимать только при конечном timestamp.
+3. Строку с `Z`, `+HH:mm` или `-HH:mm` разбирать штатно.
+4. SQLite UTC `YYYY-MM-DD HH:mm:ss` и вариант с долями секунды нормализовать:
+   заменить пробел на `T` и добавить `Z`.
+5. ISO-подобную `YYYY-MM-DDTHH:mm:ss` без зоны тоже считать UTC согласно
+   backend-контракту.
+6. Не применять фиксированный offset вручную.
 
-В `src/multi-control/index.js` заменить mouse-specific применение
-`_toSlaveCoords(pageX, pageY, slaveId)` на простой helper:
+Форматировать через `Intl.DateTimeFormat`, `toLocaleString` или
+`toLocaleTimeString` без свойства `timeZone`. Runtime сам использует системную
+зону компьютера. Locale не фиксировать. Не кэшировать обнаруженную timezone.
 
-```text
-x = max(0, round(clientX))
-y = max(0, round(clientY))
-```
+### 2. Runs и история
 
-Одинаковая пара используется для каждого slave. Не учитывать `masterScroll`,
-slave scroll, `windowPositions`, monitor coordinates и device pixel ratio.
+В `AutomationRuns.vue`:
 
-Применить helper во всех mouse paths:
+- заменить локальный `formatDate()` на общий formatter;
+- использовать общий parser для `started_at`/`completed_at` и duration;
+- сохранить обновление running duration раз в секунду и формат `HH:mm:ss`;
+- локальную генерацию имени `Run YYYY-MM-DD HH:mm` оставить: текущие
+  `getFullYear/getHours` уже используют время компьютера.
 
-- `onMouseMoved()` / `_processMove()`;
-- `onMousePressed()`;
-- `onMouseReleased()`;
-- `_broadcastMouse()`;
-- обновление target smoother непосредственно перед `flush()`.
+В `AutomationHistory.vue` заменить локальное форматирование и parsing duration
+общими helper-ами, сохранив текущий пользовательский формат длительности.
+Duration — разность instants, timezone к ней отдельно не применять.
 
-`slaves.get(slaveId).scroll` оставить только для absolute document scroll
-correction. Не использовать его для mouse hit testing.
+### 3. Scheduler и missed runs
 
-Сохранить lifecycle:
+В `AutomationScheduler.vue` форматировать
+`record.next_scheduled_run.planned_start_at` общим formatter-ом.
 
-```text
-master clientX/clientY
-  -> controller throttle/latest-event-wins
-  -> MouseSmoother.setTarget(clientX, clientY)
-  -> промежуточные Input.dispatchMouseEvent('mouseMoved')
-  -> flush() перед press/release
-  -> mousePressed/mouseReleased в точной конечной точке
-```
+В `App.vue` так же форматировать `item.planned_start_at` в missed modal.
 
-Не добавлять отдельный synthetic `click`: browser slave формирует click из пары
-`mousePressed + mouseReleased`, как сейчас.
+`record.time_of_day` не конвертировать: это локальное wall-clock правило
+расписания `HH:MM`, а `planned_start_at` — конкретный UTC instant.
 
-### 2. Уменьшить spread кривой Безье втрое
+### 4. Панель логов
 
-В `src/multi-control/mouse-smoothing.js` добавить option с default
-`spreadFactor = 1 / 3`. Не добавлять global config, GUI setting или новую
-архитектурную сущность.
+В `LogPanel.vue` заменить локальный `formatTime()` общим `formatLocalTime()`.
+Сохранить миллисекунды и 24-часовой вывод (`hour12: false`), но удалить
+фиксированную locale `en-US`. Logger уже выдаёт ISO UTC с `Z`.
 
-В `setTarget()` вычислять:
+### 5. Fallback
 
-```text
-distance = hypot(target.x - from.x, target.y - from.y)
-defaultSpread = clamp(distance, 2, 200)
-spreadOverride = defaultSpread * spreadFactor
-```
+Никогда не показывать `Invalid Date`:
 
-Передавать в существующий `path()`:
+- `''` для опционального скрываемого timestamp;
+- `'-'` для самостоятельной ячейки/заголовка.
 
-```text
-{ moveSpeed, useTimestamps, spreadOverride }
-```
+Fallback может задаваться formatter-у или caller-у, но parsing не дублировать.
 
-При factor `1/3` диапазон масштаба становится приблизительно `0.67..66.67`
-CSS px вместо `2..200`.
+### 6. Непрокручиваемая верхняя область Profiles и Proxies
 
-Не импортировать private files `ghost-cursor`; clamp реализовать локально.
-Не менять:
+Подтверждённая причина текущего поведения: `Layout.vue` содержит внешний
+`<main class="flex-1 overflow-auto">`, а таблицы дополнительно получают
+собственный scroll с высотой `calc(100vh - 260px)` в `Profiles.vue` и
+`calc(100vh - 200px)` в `Proxies.vue`. Эти viewport-формулы не учитывают
+фактическую высоту header, пагинации, StatusBar и раскрываемых Terminal/LogPanel.
+В результате появляется внешний scroll страницы, который уводит controls.
 
-- `moveSpeed = 5`;
-- `stepInterval` profiles `8/12/16`;
-- `maxPoints` profiles `60/40/30`;
-- timestamp scheduling;
-- backpressure `maxLagMs`;
-- `_resamplePoints()`;
-- `flush()` и точную final point.
-
-Меньшая дуга может немного сократить общее время конкретного движения, но
-скорость в CSS px и dispatch profiles остаются прежними. Дополнительную
-компенсацию времени не вводить.
-
-### 3. Корректные keyboard modifiers
-
-В `src/multi-control/index.js` добавить локальное преобразование boolean flags в
-CDP modifier bitmask и использовать его в `onKeyDown/onKeyUp`.
-
-Перед отправкой сформировать разрешённый CDP payload, не копировать весь API
-event. Сохранить необходимые поля:
-
-- `key`, `code`, `windowsVirtualKeyCode`;
-- `nativeVirtualKeyCode`, если задан;
-- очищенный `text` для управляющего keyDown;
-- `autoRepeat`, `isKeypad`, `isSystemKey`, `location`, если заданы;
-- рассчитанный `modifiers`.
-
-Не передавать `sourcePid`, boolean modifier fields и `altGr` в CDP. Printable
-text продолжает идти только через `Input.insertText`.
-
-### 4. Явный mapped reload для Ctrl+R
-
-#### CdpManager
-
-В `src/multi-control/cdp-manager.js` добавить:
+Требуемая структура обоих экранов:
 
 ```text
-reloadSession(profileId, sessionId, { ignoreCache })
+page: flex column, height: 100%, min-height: 0
+  controls: flex-none
+    title + primary actions/search
+    bulk actions + selected count
+  table region: flex: 1, min-height: 0
+    table header: always visible
+    table body: vertical scroll container
+    pagination: always visible at bottom
 ```
 
-Метод обязан:
+В `Profiles.vue` и `Proxies.vue`:
 
-1. Найти session только в `browserConnections.get(profileId).targetSessions`.
-2. Не использовать `sessions.get(profileId)` и default/info fallback.
-3. Вызвать `Page.reload` в найденной session.
-4. Вернуть status/result для applied, missing session и CDP error.
+- корневой элемент сделать `h-full min-h-0 flex flex-col`;
+- объединить верхние две строки в непрокручиваемую `flex-none` область;
+- таблицу поместить в `flex-1 min-h-0` region;
+- вертикальный overflow разрешить только body строк;
+- сохранить горизонтальный scroll таблицы, selection, sorting и pagination;
+- убрать viewport-зависимые `calc(100vh - ...)`;
+- удалить/заменить существующий ручной sticky CSS в `Profiles.vue`, чтобы
+  Ant Design table header не имел двух конкурирующих sticky-механизмов;
+- применить одну и ту же layout-схему к обоим экранам.
 
-Существующий `Page.frameNavigated` lifecycle должен переустановить binding после
-reload. Не вызывать `Page.navigate` и не создавать второй navigation.
+Предпочтительно использовать CSS flex sizing и существующий scroll API Ant
+Design Vue. Если Ant Table не может получить фактическую доступную высоту только
+через CSS, допустим локальный composable/helper с `ResizeObserver`, который
+измеряет table region и обновляет `scroll.y`. В этом fallback-варианте:
 
-#### MultiController
+- наблюдать container, а не `window.innerHeight`;
+- пересчитывать высоту при раскрытии/сворачивании Terminal и LogPanel;
+- отключать observer при unmount;
+- не добавлять polling, фиксированные offsets и глобальные window listeners без
+  cleanup;
+- ограничить высоту body значением `0` или техническим минимумом `1px`. Не
+  использовать положительный UX-минимум, который способен сделать таблицу выше
+  доступного region.
 
-Добавить метод наподобие `reloadActiveSlaves({ignoreCache})`:
+`Layout.vue` не переводить глобально в `overflow-hidden`: остальные страницы
+пока рассчитывают на внешний scroll. Единственное допустимое изменение height
+contract в `Layout.vue` — добавить `min-h-0` существующему flex-item `<main>`,
+если без этого дочерние `h-full/min-h-0` страницы не получают корректную
+доступную высоту. Не добавлять route checks, props, slots, новые wrappers,
+CSS-классы со специальным поведением для Profiles/Proxies и не менять
+`overflow-auto` существующего `<main>`. Если layout работает без этого, файл
+`Layout.vue` не изменять.
 
-1. Зафиксировать текущий `activeMasterTab`.
-2. Для каждого slave получить session через `_getSlaveSession(slaveId)`.
-3. При отсутствии mapping пропустить только этот slave.
-4. Вызвать `cdp.reloadSession()` для mapped session.
-5. Изолировать ошибки через `Promise.allSettled` или эквивалент.
-6. Не reload-ить master: master Chromium обрабатывает сочетание нативно.
+Термин «всегда видно» для этой задачи означает: при вертикальной прокрутке строк
+в видимой рабочей области остаются глобальный header приложения, controls
+текущей страницы, table header и pagination. Модальные окна по-прежнему могут
+перекрывать интерфейс штатным образом.
 
-#### OS keyboard route
+### 7. Коррекция первой реализации table scroll
 
-В `src/api/multi-control.js`, после проверки `sourcePid === masterPid`, отдельно
-распознать physical `R` по нормализованному `event.key`/`event.code`:
+#### Подтверждённый дефект
 
-- `Ctrl+R`, без Alt/Meta: `ignoreCache:false`;
-- `Ctrl+Shift+R`, без Alt/Meta: `ignoreCache:true`.
-
-На `keyDown` запустить mapped reload и не передавать `R keyDown` в обычный
-`controller.onKeyDown()`. Route не должен блокировать native-hook HTTP request
-длительным CDP timeout: запустить обработанный Promise и сразу вернуть
-`{ok:true, action:'reload'}`. Ошибки каждого slave логируются внутри операции.
-
-Не менять route-level special handling `Ctrl+T` и `Ctrl+W`. Сохранить также
-существующий controller-level block `Ctrl+N`: это browser-level сочетание не
-должно уходить в `Input.dispatchKeyEvent`. Предпочтительно не форвардить
-`R keyUp`, пока Ctrl ещё нажат, но не вводить сложное глобальное состояние клавиш
-ради редкого обратного порядка отпускания.
-
-### 5. Диагностика
-
-Расширить существующие debug stats в `MultiController`:
-
-- `mouseEventsSkippedInvalidViewport`;
-- `mouseDispatchApplied`;
-- `mouseDispatchSkippedNoMapping`;
-- `reloadRequests`;
-- `reloadApplied`;
-- `reloadSkippedNoMapping`;
-- `reloadFailed`.
-
-Счётчики должны отличать coordinate error от missing mapping. Не логировать
-каждый mousemove на info level, URL, page content или пользовательский ввод.
-
-### 6. Локальный HTML-стенд
-
-Создать автономный файл без CDN/network/build step:
+Первая реализация добавила `useTableScroll.js`, но вычисляет `scroll.y` неверно:
 
 ```text
-tests/manual/multi-control-input-grid.html
+available = container.clientHeight - paginationReserve - 8
+scrollY = max(100, available)
 ```
 
-Он должен открываться как `file:///...` во всех профилях.
+Ant Design Vue применяет `scroll.y` только к body строк. Header и pagination
+рендерятся сверх этой высоты. Текущий helper находит header, но не вычитает его;
+переменная `reserved` равна `0`. Поэтому итоговая высота table wrapper превышает
+table region примерно на высоту header. `<main class="overflow-auto">` получает
+ненулевой scroll range, а колесо после достижения конца body продолжает
+прокрутку уже во внешнем `<main>`. Это соответствует приложенным production
+скриншотам: app header остаётся на месте, а title/actions страницы частично
+уезжают вверх.
 
-#### Внешний вид
+Дополнительные причины:
 
-- Нейтральная, неяркая палитра.
-- Большая регулярная сетка с фиксированным размером клетки в CSS px.
-- Номера row/column и достаточный contrast.
-- Страница выше viewport для проверки после document scroll.
-- Небольшой sticky/fixed HUD, не перекрывающий основную область.
+- `MIN_BODY_HEIGHT = 100` гарантирует overflow при малой доступной высоте;
+- `ResizeObserver` наблюдает только внешний container и не реагирует надёжно на
+  появление/изменение header или pagination после загрузки данных;
+- существующий `gui-fixed-table-layout.test.js` проверяет регулярными
+  выражениями наличие классов и props, но не проверяет геометрию, scroll range и
+  результат формулы;
+- текущая проверка pagination доказывает только наличие prop, но не то, что
+  pagination помещается в region вне body scroll.
 
-#### Cursor visualization
+#### Обязательная геометрическая формула
 
-На `mousemove` показывать overlay marker/crosshair с `pointer-events:none` в
-`event.clientX/clientY`. В slave marker двигается от synthetic CDP mouseMoved и
-показывает промежуточные точки Безье.
+Высоту body вычислять из реально отрендеренной геометрии, а не из примерных
+констант:
 
-HUD показывает:
+```text
+containerHeight = tableRegion.clientHeight
+bodyTop = bodyRect.top - containerRect.top
+paginationReserve = paginationRect.height + marginTop + marginBottom
+bodyHeight = floor(max(0, containerHeight - bodyTop - paginationReserve))
+```
 
-- `clientX/clientY`;
-- `pageX/pageY`;
-- row/column клетки под курсором;
-- координаты последнего click;
-- число clicks после загрузки.
+`bodyTop` уже включает фактическую высоту Ant Table header и любой chrome над
+body. Если pagination отсутствует, `paginationReserve = 0`. Допустима
+эквивалентная формула через:
 
-#### Click visualization
+```text
+chromeHeight = tableWrapperHeight - currentBodyHeight
+bodyHeight = max(0, containerHeight - chromeHeight)
+```
 
-На `click`:
+только если тестом доказано, что `chromeHeight` включает header, pagination и её
+vertical margins. Ключевой invariant после каждого расчёта:
 
-1. Найти grid cell под фактической точкой.
-2. Добавить persistent highlight.
-3. Поставить небольшой marker в точной позиции click.
-4. Не снимать подсветку предыдущих cells.
-5. Очищать состояние только reload страницы; localStorage не использовать.
+```text
+tableWrapperRenderedHeight <= tableRegion.clientHeight (+ 1px rounding tolerance)
+```
 
-Overlay элементы обязаны иметь `pointer-events:none`, чтобы стенд не менял hit
-testing.
+Не оставлять приблизительные резервы `8`, `90` и подобные magic numbers. Не
+вычитать header дважды. Значение `scroll.y` обновлять только при реальном
+изменении целого pixel value, чтобы не создавать ResizeObserver feedback loop.
+
+#### Lifecycle измерений
+
+Первичное измерение выполнять после полного render через `nextTick`. Повторное
+измерение обязательно при:
+
+- resize table region, включая раскрытие/сворачивание Terminal и LogPanel;
+- появлении/исчезновении pagination после загрузки данных;
+- изменении высоты header или pagination;
+- смене page size и данных таблицы.
+
+Использовать `ResizeObserver` для stable table region и после появления — для
+фактических header/pagination элементов. Появление/замену внутренних узлов
+отслеживать `MutationObserver` на стабильном `.ant-table-wrapper` с options
+`{ childList: true, subtree: true }`. Нельзя пытаться наблюдать сам
+`.ant-pagination` через `MutationObserver`, потому что при initial render этого
+узла может ещё не быть. Callback обязан фильтровать mutations: запускать
+переизмерение/перепривязку `ResizeObserver` только если added/removed node сам
+matches либо содержит `.ant-pagination`, `.ant-table-header` или
+`.ant-table-body`. Обычное добавление строк tbody не должно инициировать лишний
+layout cycle. Если `.ant-table-wrapper` ещё не найден после первого `nextTick`,
+выполнить ещё одно реактивно обусловленное измерение после render данных; не
+наблюдать весь `document` и не вводить polling.
+
+Все причины измерения обязаны проходить через одну `scheduleMeasure()` с точным
+RAF lifecycle:
+
+```text
+let rafId = null
+
+scheduleMeasure():
+  if rafId != null: cancelAnimationFrame(rafId)
+  rafId = requestAnimationFrame(() => {
+    rafId = null
+    measureAndApply()
+  })
+
+unmount:
+  if rafId != null: cancelAnimationFrame(rafId)
+  rafId = null
+  resizeObserver.disconnect()
+  mutationObserver.disconnect()
+```
+
+Observer callbacks не вызывают `measureAndApply()` напрямую. Значение
+`scroll.y` менять только если новый целый pixel отличается от текущего. При
+перепривязке не создавать несколько активных observers одного типа. Polling
+запрещён.
+
+#### Зафиксированный подход к lifecycle-тестам
+
+Текущий root Vitest работает без `jsdom`, а `jsdom` не является зависимостью
+проекта. Не добавлять новую зависимость ради этой задачи. В
+`gui-fixed-table-layout.test.js` использовать node environment и:
+
+- `vi.stubGlobal('ResizeObserver', FakeResizeObserver)`;
+- `vi.stubGlobal('MutationObserver', FakeMutationObserver)`;
+- `vi.stubGlobal('requestAnimationFrame', fakeRaf)`;
+- `vi.stubGlobal('cancelAnimationFrame', fakeCancelRaf)`;
+- plain mock elements с управляемыми `clientHeight`, `getBoundingClientRect()`,
+  `querySelector()` и `matches()`;
+- `afterEach(() => vi.unstubAllGlobals())` и очистку всех очередей/spies.
+
+Fake observers должны сохранять callback, target и options, иметь явный
+`trigger(records?)` и spy-able `observe`/`disconnect`. Fake RAF хранит callbacks
+по числовому ID и позволяет тесту вручную выполнить очередь. Чтобы lifecycle
+можно было тестировать без mount настоящего Vue DOM, отделить observer/RAF
+controller от тонкой Vue-composable оболочки либо внедрять browser primitives
+в controller. Чистую geometry function тестировать отдельно. Regex-проверки
+исходников остаются только дополнительными contract tests.
+
+#### Изоляция scroll
+
+В корневых контейнерах только `Profiles.vue` и `Proxies.vue` добавить
+`overflow-hidden`, чтобы их содержимое не создавало второй scroll на внешнем
+`<main>`. Это локальная страховка, а не замена корректного измерения: header и
+pagination нельзя просто обрезать.
+
+На реальный `.ant-table-body` применить `overscroll-behavior-y: contain`, чтобы
+wheel/touchpad в начале или конце списка не передавал scroll внешнему `<main>`.
+Если необходим deep selector, ограничить его локальным root class обоих экранов.
+Глобальный `Layout.vue` по-прежнему сохраняет `overflow-auto` для других routes.
+
+До и после прокрутки table body должен выполняться runtime invariant:
+
+```text
+main.scrollTop === 0
+controls.getBoundingClientRect().top не изменился
+tableHeader.getBoundingClientRect().top не изменился
+```
 
 ## Затрагиваемые файлы
 
 ### Production
 
-- `src/os-input/input-capture.js` — client coordinates move/down/up.
-- `src/multi-control/index.js` — viewport mouse path, keyboard modifiers,
-  mapped reload orchestration и counters.
-- `src/multi-control/mouse-smoothing.js` — `spreadFactor=1/3` и
-  `spreadOverride`.
-- `src/multi-control/cdp-manager.js` — session-specific `Page.reload`.
-- `src/api/multi-control.js` — `Ctrl+R`/`Ctrl+Shift+R` handling.
+- новый `gui/src/renderer/utils/dateTime.js`;
+- `gui/src/renderer/views/AutomationRuns.vue`;
+- `gui/src/renderer/views/AutomationHistory.vue`;
+- `gui/src/renderer/views/AutomationScheduler.vue`;
+- `gui/src/renderer/App.vue`;
+- `gui/src/renderer/components/LogPanel.vue`;
+- `gui/src/renderer/views/Profiles.vue` — flex layout и внутренний table scroll;
+- `gui/src/renderer/views/Proxies.vue` — flex layout и внутренний table scroll;
+- при необходимости `gui/src/renderer/components/Layout.vue` — только
+  `min-h-0` на существующем `<main>`, без других изменений;
+- при необходимости новый общий renderer helper/composable для измерения
+  доступной высоты таблицы.
+- существующий новый `gui/src/renderer/composables/useTableScroll.js` — заменить
+  приблизительный reserve на измерение реального table chrome и исправить
+  lifecycle observers.
 
 ### Tests
 
-- `tests/unit/os-input.test.js`
-- `tests/unit/multi-control.test.js`
-- `tests/unit/mouse-smoothing.test.js`
-- `tests/unit/cdp-manager.test.js`
-- `tests/unit/multi-control-api.test.js`
-- новый `tests/manual/multi-control-input-grid.html`
+- новый `tests/unit/gui-date-time.test.js`;
+- новый `tests/unit/gui-fixed-table-layout.test.js` либо расширение существующего
+  GUI layout contract test.
 
-### Документация
-
-- `docs/MULTI-CONTROL.md` — mouse coordinate contract, mapped reload,
-  уменьшенный Bezier spread и manual stand.
-
-Не изменять GUI, native C++ hook, DB, public REST contract, `package.json`,
-версию и `CHANGELOG.md`.
+Если найдутся другие renderer-компоненты с прямым выводом абсолютных
+timestamps, перевести их на общий formatter и включить в изменения. Backend,
+DB и scheduler без отдельного согласования не менять.
 
 ## Порядок реализации
 
-1. Добавить падающие regression tests для client coordinates, stale scroll и
-   `Ctrl+R`.
-2. Исправить `InputCapture` contract.
-3. Перевести controller mouse pipeline на viewport coordinates и заменить
-   tests, закрепляющие page/scroll formula.
-4. Добавить уменьшенный `spreadOverride` и smoother tests.
-5. Нормализовать keyboard modifiers и sanitise CDP key payload.
-6. Добавить session-specific `Page.reload`, controller orchestration и route.
-7. Добавить counters.
-8. Создать manual HTML-стенд.
-9. Обновить `docs/MULTI-CONTROL.md`.
-10. Выполнить targeted и полные проверки.
+1. Добавить regression tests контракта parsing.
+2. Реализовать общий utility.
+3. Перевести runs/history и duration.
+4. Перевести scheduler next/missed timestamps.
+5. Перевести LogPanel с сохранением миллисекунд.
+6. Добавить layout regression test для Profiles/Proxies.
+7. Перевести оба экрана на общий flex/table-scroll contract и удалить
+   viewport `calc(...)`/дублирующий sticky CSS.
+8. Проверить resize и динамическую высоту нижних панелей; только при
+   необходимости добавить `ResizeObserver` helper.
+9. Выполнить корректирующую ревизию первой реализации: воспроизвести ненулевой
+   `main.scrollTop`, добавить падающие geometry tests, затем исправить
+   `useTableScroll`, локальный overflow и overscroll containment.
+10. Повторить поиск в `gui/src/renderer` по `*_at`, `new Date`,
+   `toLocaleString`, `toLocaleTimeString` и прямым template bindings.
+11. Выполнить targeted tests, полный suite, lint и GUI build.
 
-## Обязательные автоматические тесты
+## Обязательные тесты
 
-### InputCapture
+### Parser
 
-1. `mouseMove`, `mouseDown`, `mouseUp` сохраняют `clientX/clientY` и
-   диагностические `x/y`.
-2. Down/up сохраняют button/clickCount.
-3. Missing client coordinates не заменяются нулями.
-4. Wheel и scroll behavior не меняются.
-5. CDP keyboard events по-прежнему не проходят через `InputCapture`.
+1. `2026-08-30 10:00:00` равен instant
+   `2026-08-30T10:00:00.000Z`.
+2. SQLite timestamp с миллисекундами нормализуется в UTC.
+3. ISO с `Z` не получает повторный offset.
+4. ISO с `+HH:mm`/`-HH:mm` сохраняет указанный instant.
+5. ISO без зоны трактуется как UTC по backend-контракту.
+6. Валидные `Date` и number поддерживаются.
+7. `null`, `undefined`, `''`, `Invalid Date` и мусор дают `null`.
 
-### Mouse dispatch
+### Formatting
 
-1. Master + четыре mapped slave получают move/press/release в одинаковых
-   rounded client coordinates.
-2. У slave намеренно разные stale `slaves.get(id).scroll`; mouse result одинаков.
-3. Разные `windowPositions` не меняют coordinates.
-4. После scroll `pageY != clientY`; используется client coordinate.
-5. Invalid client coordinates не вызывают dispatch в `(0,0)`.
-6. Unmapped slave пропускается, остальные продолжают.
-7. Dispatch идёт в session active mapping, не first/default session.
-8. Press после pending move выполняет `setTarget(clientX, clientY)`, `flush()`,
-   затем press.
-9. Дополнительный synthetic click не появляется.
+1. Эквивалентные SQLite UTC и ISO UTC форматируются одинаково.
+2. Используется локальная timezone среды, не фиксированный offset.
+3. Тест timezone должен быть независим от машины CI. Зафиксированный подход:
+   запускать отдельный Node subprocess для каждой зоны с `TZ=UTC` и
+   `TZ=Asia/Bishkek`, задавая environment до старта процесса и импорта utility.
+   Использовать `spawnSync`/`execFileSync` с `process.execPath`, наследовать
+   остальной `process.env` и проверять exit status/stderr. Не использовать
+   `vi.stubEnv('TZ', ...)` как основной способ: `TZ` — глобальное состояние
+   Vitest worker, которое может конфликтовать с параллельными тестами. Если
+   сравнивается локализованная строка, отдельно стабилизировать locale в child
+   process либо проверять числовые parts, а не платформенную пунктуацию.
+4. В `Asia/Bishkek` UTC `10:00` отображается как `16:00` для даты без смены
+   суток — через runtime timezone, не ручной `+6`.
+5. В зоне с DST зимняя и летняя даты получают разные корректные offsets.
+6. Невалидное значение возвращает fallback.
+7. `formatLocalTime()` сохраняет миллисекунды.
 
-Переписать/удалить assertions, требующие `pageX - slaveScroll`: они закрепляют
-найденный дефект.
+### Duration
 
-### MouseSmoother
+1. SQLite `started_at` + ISO `completed_at` дают верную duration.
+2. Один instant в двух форматах даёт нулевую разность.
+3. Невалидный/отсутствующий endpoint скрывает duration.
+4. Running duration продолжает обновляться ежесекундно.
 
-1. `pathFn` получает `spreadOverride`.
-2. Distance `300`: spread `200` превращается примерно в `66.67`.
-3. Distance `90`: spread примерно `30`.
-4. Для короткого distance factor применяется к minimum spread.
-5. `moveSpeed` и `useTimestamps` не меняются.
-6. Final point path и `flush()` точно равны target.
-7. Retarget начинается с текущей промежуточной точки.
-8. Resampling, backpressure и profiles `stepInterval/maxPoints` не регрессируют.
+### Fixed table layout
 
-Не писать flaky statistical test поверх `Math.random`; проверять deterministic
-options через injected `pathFn`.
-
-### Keyboard modifiers
-
-1. Alt/Ctrl/Meta/Shift формируют `1/2/4/8` и combinations.
-2. Transport-only fields не попадают в CDP payload.
-3. Enter/Backspace/navigation keys продолжают dispatch-иться.
-4. Printable symbols идут только через `insertText`.
-5. Blocks `Ctrl+T/W/N` не регрессируют.
-
-### Page.reload и route
-
-1. `reloadSession` отправляет `Page.reload` с правильным `sessionId`.
-2. `ignoreCache:false` для `Ctrl+R` и `true` для `Ctrl+Shift+R`.
-3. Missing profile/session не использует default session.
-4. Event принимается только от foreground PID master.
-5. `Ctrl+R keyDown` не уходит в ordinary `onKeyDown`.
-6. Master + четыре mapped slave: каждый slave получает ровно один reload своей
-   mapped session.
-7. Один slave без mapping пропускается; остальные reload-ятся.
-8. Reject одного slave не отменяет остальные.
-9. Route отвечает быстро и не ждёт долгий CDP timeout.
-10. `Ctrl+T`, `Ctrl+W`, `Ctrl+N`, Enter и printable flow сохраняются.
+1. Profiles и Proxies имеют page flex column с `height: 100%` и `min-height: 0`.
+2. Controls находятся вне вертикального scroll body строк.
+3. У таблиц нет `calc(100vh - ...)` и других фиксированных viewport offsets.
+4. Table header остаётся частью закреплённой table structure.
+5. Pagination находится вне body scroll и остаётся доступной.
+6. Оба экрана используют одинаковый layout contract.
+7. Существующие page-size значения 10/20/50/100, row selection и table change
+   handlers сохраняются.
+8. Если используется `ResizeObserver`, тест проверяет initial measurement,
+   resize update, clamp малой высоты и `disconnect()` при unmount.
+9. `Layout.vue` сохраняет внешний scroll для остальных routes.
+10. Экспортировать чистую функцию расчёта body height либо отделить calculation
+    от Vue lifecycle так, чтобы unit test проверял реальные числа, а не regex.
+11. Геометрический тест: `container=600`, фактический `bodyTop=40`, pagination
+    `32px` с margins `16px + 16px` даёт body `496px`, а не `552px`.
+12. Вариант без pagination вычитает bodyTop/header и не переполняет region.
+13. При доступной высоте меньше chrome body clamp-ится к `0/1px`, не к `100px`.
+14. Для дробных размеров итоговый wrapper не превышает container более чем на
+    `1px` rounding tolerance.
+15. Тест helper выполняется в node environment без `jsdom`: browser primitives
+    устанавливаются через `vi.stubGlobal`, DOM-геометрия задаётся plain mock
+    elements, а observers/RAF управляются fake-классами из раздела выше. Тест
+    проверяет:
+    - initial `nextTick` планирует один RAF и применяет измерение после flush;
+    - `ResizeObserver` наблюдает stable table region и появившийся chrome;
+    - `MutationObserver.observe()` вызван на `.ant-table-wrapper` с
+      `{ childList:true, subtree:true }`;
+    - добавление `.ant-pagination` после initial render перепривязывает resize
+      observation и пересчитывает body;
+    - обычное добавление tbody row отфильтровывается;
+    - два быстрых события отменяют предыдущий `rafId` и оставляют один pending
+      measurement;
+    - resize header/container применяет новую геометрию;
+    - unmount отменяет pending RAF и вызывает `disconnect()` ровно один раз у
+      каждого активного observer;
+    - `afterEach` восстанавливает все globals и не загрязняет другие tests.
+16. Source-contract тесты сохранить только как дополнительные; они не заменяют
+    проверки формулы и lifecycle.
+17. Локальные roots содержат `overflow-hidden`, table body — scoped
+    `overscroll-behavior-y: contain`, а `Layout.vue <main>` остаётся
+    `overflow-auto`.
 
 ## Автоматическая проверка
 
+Из корня проекта:
+
 ```text
-npx vitest run tests/unit/os-input.test.js tests/unit/mouse-smoothing.test.js tests/unit/cdp-manager.test.js tests/unit/multi-control.test.js tests/unit/multi-control-api.test.js
+npx vitest run tests/unit/gui-date-time.test.js tests/unit/gui-fixed-table-layout.test.js tests/unit/gui-page-size.test.js tests/unit/gui-scheduler.test.js
 npm test
 npm run lint
 ```
 
-Baseline до реализации: эти пять unit files проходят, всего `404 passed`.
-Это не доказывает корректность: теста Ctrl+R нет, часть mouse tests фиксирует
-ошибочную page/scroll formula.
+Из `gui`:
+
+```text
+npm run build
+```
+
+Если Electron packaging слишком тяжёлый для итерации, допустим промежуточный
+`npx vite build`, но перед релизом требуется штатный GUI build.
 
 ## Ручная проверка
 
-Использовать один master и четыре slave с одинаковыми content viewport sizes.
-
-### Подготовка
-
-1. Запустить пять профилей и Multi-Control.
-2. Открыть новый tab в master.
-3. Открыть абсолютный `file:///` URL
-   `tests/manual/multi-control-input-grid.html`.
-4. Убедиться, что тот же target открылся во всех slave.
-
-### Движение
-
-1. Провести курсор по горизонтали и диагонали.
-2. Marker каждого slave должен идти плавно через промежуточные точки, без
-   телепортации.
-3. Ширина дуги должна быть визуально примерно втрое меньше production.
-4. Повторить быстрые движения с частой сменой направления; сильное виляние при
-   retarget не допускается.
-
-### Клики
-
-1. Кликнуть центр выбранной клетки.
-2. Сравнить client coordinates и row/column всех профилей.
-3. Та же клетка должна подсветиться во всех пяти профилях.
-4. Повторить на границах и углах клеток.
-5. Предыдущие клетки остаются подсвеченными до reload.
-6. Прокрутить страницу и повторить при `pageY != clientY`.
-7. Повторить после открытия второй вкладки и навигации.
-
-### Reload
-
-1. Нажать `Ctrl+R`: все четыре mapped slave перезагружают текущую вкладку, и
-   persistent highlights очищаются во всех пяти профилях.
-2. Default/info и неактивные tabs не reload-ятся.
-3. Нажать `Ctrl+Shift+R` и проверить тот же target set.
-4. Удалить mapping одного slave: остальные должны reload-иться.
-
-### Regression
-
-Проверить text input, Enter, `Ctrl+T`, `Ctrl+W`, `Ctrl+N`, tab activation,
-document и container wheel, click после reload, Zerion onboarding/tab/popup.
+1. Выбрать системную зону не UTC, например `Asia/Bishkek`, и перезапустить GUI.
+2. Создать run: карточка должна совпадать с системными часами.
+3. Запустить/завершить run; проверить список, историю и duration.
+4. Создать расписание на ближайшее локальное время.
+5. `time_of_day` остаётся введённым `HH:MM`, а next run показывает ожидаемый
+   локальный момент.
+6. Проверить planned time в missed modal.
+7. Проверить LogPanel: локальные часы, миллисекунды сохранены.
+8. Сменить timezone ОС и после перезапуска убедиться, что те же instants
+   отображаются в новой зоне без изменения БД.
+9. Проверить ru/en/zh: порядок частей даты может различаться, instant верный.
+10. Убедиться, что нигде нет `Invalid Date`.
+11. На Profiles выбрать 100 строк и прокрутить список до конца: menu, title,
+    search, action rows, table header и pagination остаются видимыми.
+12. Повторить на Proxies с 100 строками.
+13. Проверить маленькую высоту окна: controls не перекрывают header таблицы,
+    body получает собственный scroll и не выталкивает pagination.
+14. Раскрыть/свернуть Terminal и LogPanel: доступная высота body немедленно
+    адаптируется, controls не уезжают и не появляется внешний scroll страницы.
+15. Проверить горизонтальную прокрутку, selection, сортировку, смену 10/20/50/100
+    и переход страниц на обоих экранах.
+16. Перейти в Settings, Extensions и Automation и убедиться, что их обычная
+    внешняя прокрутка не сломана.
+17. В DevTools перед прокруткой сохранить `main.scrollTop` и top coordinates
+    title/actions/table header. Прокрутить body до самого конца и продолжить
+    wheel/touchpad ещё несколько раз: `main.scrollTop` остаётся `0`, координаты
+    не меняются.
+18. Повторить шаг 17 при прокрутке до самого начала и продолжении wheel вверх.
+19. Повторить шаги 17–18 на Profiles и Proxies при page size 100.
 
 ## Риски и trade-offs
 
-### Разные layouts
+### Исторические значения без зоны
 
-Одинаковые CSS viewport coordinates корректны при одинаковом расположении
-content. Разные viewport sizes, browser zoom, responsive breakpoints, A/B
-content или реклама могут дать разные DOM targets. Percentage scaling также не
-гарантирует semantic match, поэтому не входит в задачу. Manual grid отделяет
-этот риск от ошибки dispatch.
+Контракт проекта: SQLite `CURRENT_TIMESTAMP` — UTC. Если вручную были записаны
+локальные строки без зоны, они будут считаться UTC. Надёжно отличить их
+невозможно; эвристика или миграция опаснее и не входят в задачу.
 
-### Human-like randomness
+### Locale-dependent layout
 
-Каждый slave продолжает генерировать собственные случайные anchors. Траектории
-не обязаны пиксельно совпадать; совпадать обязана final viewport point. Общую
-траекторию для всех slave не вводить.
+Локальный formatter меняет порядок дня/месяца/года по системной locale. Это
+ожидаемо. Единый формат для всех языков — отдельное UX-решение.
 
-### Reload state
+### Scheduler
 
-`Page.reload` очищает несохранённое page state как native reload. Действие
-выполняется только по явному master shortcut и только для active mapping.
+`time_of_day` — локальное правило, `planned_start_at` — UTC instant. Их нельзя
+обрабатывать одним преобразованием.
 
-### Mapping race
+### Смена timezone во время работы
 
-Reload и mouse обязаны использовать session текущего `activeMasterTab` без
-default fallback. Если mapping исчез до dispatch, безопаснее пропустить slave и
-увеличить counter, чем затронуть неправильный tab.
+Реакция Chromium на смену timezone без перезапуска зависит от runtime.
+Гарантия — после старта/перезапуска; utility не должен кэшировать зону.
 
-### Производительность
+### Внутренняя структура Ant Table
 
-Уменьшение spread не увеличивает число точек или dispatch frequency. Не добавлять
-DOM inspection, screenshots или awaited CDP round trips в mousemove path.
+Deep CSS, завязанный на внутренние классы Ant Design, может сломаться после
+обновления библиотеки. Сначала использовать публичный `scroll` API и минимальные
+layout classes. Deep selectors допускаются только для недостающего flex-chain,
+должны быть одинаковыми на обоих экранах и закреплены layout contract test.
+
+### Очень маленькое окно
+
+При высоте меньше суммы controls и минимального body все элементы одновременно
+поместиться не смогут. Приоритет: header/controls/table header/pagination остаются
+доступными, а body уменьшается до `0/1px`. Положительный минимум вроде `100px`
+запрещён, потому что создаёт внешний overflow. Не допускать отрицательной высоты
+или второго scroll страницы.
 
 ## Критерии приёмки
 
-- Master и четыре slave получают mouse events в одинаковых `clientX/clientY`
-  mapped sessions.
-- Stale scroll другого tab/profile не влияет на hover/click.
-- Wheel/document scroll остаются работоспособными.
-- Движения продолжают идти через `MouseSmoother` и кривые Безье.
-- Боковой spread уменьшен приблизительно втрое.
-- `flush()` гарантирует точную final point перед click.
-- `Ctrl+R` reload-ит active mapped tab всех доступных slave ровно один раз.
-- `Ctrl+Shift+R` выполняет mapped hard reload.
-- Ошибка одного slave не блокирует остальные.
-- Default/info и inactive tabs не получают mouse, keyboard или reload.
-- Manual HTML показывает synthetic cursor, обе системы координат и persistent
-  click highlights до reload.
-- Targeted tests, полный `npm test` и `npm run lint` проходят.
-- Версия, DB, public API, GUI и dependencies не изменены.
+- Все абсолютные timestamps renderer проходят через общий parser/formatter.
+- Runs/history показывают локальное время компьютера.
+- Next/missed runs локализованы, `time_of_day` не меняется.
+- LogPanel показывает локальное время с миллисекундами.
+- SQLite UTC и эквивалентный ISO UTC отображаются одинаково.
+- Нет ручных прибавок часов и жёстко заданного `timeZone`.
+- Duration корректна для смешанных форматов.
+- Невалидные timestamps не выводят `Invalid Date`.
+- На Profiles и Proxies прокручиваются только строки таблицы.
+- Menu, page controls, table header и pagination остаются видимыми при scroll.
+- Раскрытие Terminal/LogPanel и resize окна корректируют доступную высоту без
+  viewport magic numbers и второго вертикального scrollbar.
+- После достижения начала/конца table body дальнейший wheel не изменяет
+  `main.scrollTop`; title, actions и table header сохраняют положение.
+- Rendered table wrapper помещается в table region с допуском округления `1px`.
+- Расчёт `scroll.y` учитывает фактический header, pagination и её margins; clamp
+  `100px` и приблизительные резервы удалены.
+- Горизонтальный scroll, selection, sorting и pagination не регрессируют.
+- Остальные routes сохраняют существующее поведение внешней прокрутки.
+- DB, scheduler, API/WebSocket и dependencies не изменены.
+- Targeted tests, полный `npm test`, lint и GUI build проходят.

@@ -56,6 +56,7 @@ import { ref, computed, nextTick, onUnmounted, watch } from 'vue';
 import { ReloadOutlined, DeleteOutlined } from '@ant-design/icons-vue';
 import client from '../api/client.js';
 import { useAppStore } from '../stores/app.js';
+import { formatLocalTime } from '../utils/dateTime.js';
 
 const ITEM_HEIGHT = 24;
 const BUFFER = 10;
@@ -92,9 +93,7 @@ const visibleLogs = computed(() => {
 const offsetY = computed(() => startIndex.value * ITEM_HEIGHT);
 
 function formatTime(ts) {
-  if (!ts) return '';
-  const d = new Date(ts);
-  return d.toLocaleTimeString('en-US', { hour12: false }) + '.' + String(d.getMilliseconds()).padStart(3, '0');
+  return formatLocalTime(ts, '');
 }
 
 function formatSize(bytes) {

@@ -178,6 +178,7 @@ import { useTranslation } from 'i18next-vue';
 import { message } from 'ant-design-vue';
 import { ReloadOutlined } from '@ant-design/icons-vue';
 import { useAutomationStore } from '../stores/automation.js';
+import { formatLocalDateTime, getTimestampMs } from '../utils/dateTime.js';
 
 const { t } = useTranslation();
 const store = useAutomationStore();
@@ -218,27 +219,19 @@ function progressColor(run) {
 }
 
 function formatDate(dateStr) {
-  if (!dateStr) return '';
-  const d = new Date(dateStr);
-  return d.toLocaleString();
+  return formatLocalDateTime(dateStr, '');
 }
 
 const nowMs = ref(Date.now());
 
-function parseTimestamp(value) {
-  if (!value) return null;
-  const t = new Date(value).getTime();
-  return Number.isFinite(t) ? t : null;
-}
-
 function runDurationMs(run) {
-  const start = parseTimestamp(run.started_at);
+  const start = getTimestampMs(run.started_at);
   if (start == null) return null;
   if (run.status === 'running') {
     return Math.max(0, nowMs.value - start);
   }
   if (run.status === 'completed' || run.status === 'partial' || run.status === 'cancelled') {
-    const end = parseTimestamp(run.completed_at);
+    const end = getTimestampMs(run.completed_at);
     if (end == null) return null;
     const d = end - start;
     return d >= 0 ? d : null;

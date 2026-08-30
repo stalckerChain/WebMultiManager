@@ -11,7 +11,7 @@
       <a-list :data-source="displayedMissed" bordered>
         <template #renderItem="{ item }">
           <a-list-item>
-            <a-list-item-meta :title="item.planned_start_at" :description="item.last_error || ''" />
+            <a-list-item-meta :title="formatMissedTime(item.planned_start_at)" :description="item.last_error || ''" />
             <template #actions>
               <a-button size="small" type="primary" @click="handleExecute(item)">{{ t('automation.executeNow') }}</a-button>
               <a-button size="small" @click="handleDismiss(item)">{{ t('automation.dismiss') }}</a-button>
@@ -40,6 +40,7 @@ import BrowserDownload from './components/BrowserDownload.vue';
 import { useAppStore } from './stores/app.js';
 import { useTheme } from './composables/useTheme.js';
 import { useAutomationStore } from './stores/automation.js';
+import { formatLocalDateTime } from './utils/dateTime.js';
 
 const { t } = useTranslation();
 const appStore = useAppStore();
@@ -59,6 +60,10 @@ const displayedMissed = computed(() => {
 });
 
 function onPageChange(p) { page.value = p; }
+
+function formatMissedTime(value) {
+  return formatLocalDateTime(value, '-');
+}
 
 async function handleExecute(item) {
   try {

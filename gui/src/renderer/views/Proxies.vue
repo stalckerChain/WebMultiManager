@@ -1,63 +1,67 @@
 <template>
-  <div>
-    <div class="flex items-center justify-between mb-4">
-      <h1 class="text-xl font-bold">{{ t('proxies.title') }}</h1>
-      <div class="flex items-center gap-2">
-        <a-button @click="handleDistributeUsed" :loading="distributionLoading">{{ t('proxies.distributeUsed') }}</a-button>
-        <a-button @click="handleDistributeAll" :loading="distributionLoading">{{ t('proxies.distributeAll') }}</a-button>
-        <a-button type="primary" @click="showAddModal">{{ t('proxies.add') }}</a-button>
-        <a-button @click="showImportModal">{{ t('proxies.bulkImport') }}</a-button>
-        <a-button danger @click="deleteUnused">{{ t('proxies.deleteUnused') }}</a-button>
+  <div class="proxies-root h-full min-h-0 flex flex-col overflow-hidden">
+    <div class="flex-none">
+      <div class="flex items-center justify-between mb-4">
+        <h1 class="text-xl font-bold">{{ t('proxies.title') }}</h1>
+        <div class="flex items-center gap-2">
+          <a-button @click="handleDistributeUsed" :loading="distributionLoading">{{ t('proxies.distributeUsed') }}</a-button>
+          <a-button @click="handleDistributeAll" :loading="distributionLoading">{{ t('proxies.distributeAll') }}</a-button>
+          <a-button type="primary" @click="showAddModal">{{ t('proxies.add') }}</a-button>
+          <a-button @click="showImportModal">{{ t('proxies.bulkImport') }}</a-button>
+          <a-button danger @click="deleteUnused">{{ t('proxies.deleteUnused') }}</a-button>
+        </div>
+      </div>
+
+      <div class="mb-3 flex items-center gap-2">
+        <a-space>
+          <a-button size="small" :loading="bulkCheckLoading" :disabled="selectedRowKeys.length === 0" @click="bulkCheckSelected">{{ t('proxies.checkSelected') }}</a-button>
+          <a-button size="small" danger :disabled="selectedRowKeys.length === 0" @click="openBulkDelete">{{ t('proxies.deleteSelected') }}</a-button>
+        </a-space>
+        <span class="text-xs text-slate-400">Selected: {{ selectedRowKeys.length }}</span>
       </div>
     </div>
 
-    <div class="mb-3 flex items-center gap-2">
-      <a-space>
-        <a-button size="small" :loading="bulkCheckLoading" :disabled="selectedRowKeys.length === 0" @click="bulkCheckSelected">{{ t('proxies.checkSelected') }}</a-button>
-        <a-button size="small" danger :disabled="selectedRowKeys.length === 0" @click="openBulkDelete">{{ t('proxies.deleteSelected') }}</a-button>
-      </a-space>
-      <span class="text-xs text-slate-400">Selected: {{ selectedRowKeys.length }}</span>
+    <div ref="tableContainer" class="flex-1 min-h-0 flex flex-col">
+      <a-table :columns="columns" :data-source="proxiesStore.proxies" :loading="proxiesStore.loading"
+        row-key="id" size="small" :scroll="{ x: 'max-content', y: scrollY }"
+        :pagination="pagination" @change="handleTableChange"
+        :row-class-name="rowClassName"
+        :row-selection="rowSelection">
+        <template #bodyCell="{ column, record, index }">
+          <template v-if="column.key === 'number'">
+            {{ (current - 1) * pageSize + index + 1 }}
+          </template>
+          <template v-if="column.key === 'status'">
+            <a-badge :status="record.is_active ? 'success' : 'error'"
+              :text="record.is_active ? 'Active' : 'Inactive'" />
+          </template>
+          <template v-if="column.key === 'type'">
+            <a-tag :color="typeColor(record.type)">{{ record.type.toUpperCase() }}</a-tag>
+          </template>
+          <template v-if="column.key === 'connection'">
+            <div class="text-xs font-mono">{{ record.host }}:{{ record.port }}</div>
+          </template>
+          <template v-if="column.key === 'accounts'">
+            <div class="text-xs">
+              <template v-if="getProfilesByProxyId(record.id).length">
+                <div v-for="profile in getProfilesByProxyId(record.id)" :key="profile.id"
+                  class="cursor-pointer text-blue-400 hover:text-blue-300" @click.stop="showProfileModal(profile)">
+                  {{ profile.name }}
+                </div>
+              </template>
+              <span v-else class="text-slate-500">—</span>
+            </div>
+          </template>
+          <template v-if="column.key === 'actions'">
+            <a-space>
+              <a-button size="small" :loading="checkLoading === record.id" @click="handleCheckProxy(record.id)">Check</a-button>
+              <a-button size="small" @click="showEditModal(record)">Edit</a-button>
+              <a-button size="small" danger @click="openSingleDelete(record)">Delete</a-button>
+            </a-space>
+          </template>
+        </template>
+      </a-table>
     </div>
-
-    <a-table :columns="columns" :data-source="proxiesStore.proxies" :loading="proxiesStore.loading"
-      row-key="id" size="small" :scroll="{ y: 'calc(100vh - 200px)' }"
-      :pagination="pagination" @change="handleTableChange"
-      :row-class-name="rowClassName"
-      :row-selection="rowSelection">
-      <template #bodyCell="{ column, record, index }">
-        <template v-if="column.key === 'number'">
-          {{ (current - 1) * pageSize + index + 1 }}
-        </template>
-        <template v-if="column.key === 'status'">
-          <a-badge :status="record.is_active ? 'success' : 'error'"
-            :text="record.is_active ? 'Active' : 'Inactive'" />
-        </template>
-        <template v-if="column.key === 'type'">
-          <a-tag :color="typeColor(record.type)">{{ record.type.toUpperCase() }}</a-tag>
-        </template>
-        <template v-if="column.key === 'connection'">
-          <div class="text-xs font-mono">{{ record.host }}:{{ record.port }}</div>
-        </template>
-        <template v-if="column.key === 'accounts'">
-          <div class="text-xs">
-            <template v-if="getProfilesByProxyId(record.id).length">
-              <div v-for="profile in getProfilesByProxyId(record.id)" :key="profile.id"
-                class="cursor-pointer text-blue-400 hover:text-blue-300" @click.stop="showProfileModal(profile)">
-                {{ profile.name }}
-              </div>
-            </template>
-            <span v-else class="text-slate-500">—</span>
-          </div>
-        </template>
-        <template v-if="column.key === 'actions'">
-          <a-space>
-            <a-button size="small" :loading="checkLoading === record.id" @click="handleCheckProxy(record.id)">Check</a-button>
-            <a-button size="small" @click="showEditModal(record)">Edit</a-button>
-            <a-button size="small" danger @click="openSingleDelete(record)">Delete</a-button>
-          </a-space>
-        </template>
-      </template>
-    </a-table>
 
     <a-modal v-model:open="addModal" title="Add Proxy" @ok="handleAddProxy" :confirm-loading="addLoading">
       <a-form layout="vertical">
@@ -123,6 +127,7 @@ import { useTranslation } from 'i18next-vue';
 import { useProxiesStore } from '../stores/proxies.js';
 import { useProfilesStore } from '../stores/profiles.js';
 import { useAppStore } from '../stores/app.js';
+import { useTableScroll } from '../composables/useTableScroll.js';
 import ProxyModal from './ProxyModal.vue';
 import ProfileModal from './ProfileModal.vue';
 import ConfirmDeleteModal from '../components/ConfirmDeleteModal.vue';
@@ -160,6 +165,9 @@ const distributionLoading = ref(false);
 const distributeConfirmLoading = ref(false);
 const distributionMode = ref(null);
 const distributionPreview = ref(null);
+
+const tableContainer = ref(null);
+const { scrollY } = useTableScroll(tableContainer);
 
 const proxiesPageSize = createPageSizeStore('multimanager.proxies.pageSize');
 const current = ref(1);
@@ -418,3 +426,9 @@ watch(() => appStore.initialized, (ready) => {
   }
 }, { immediate: true });
 </script>
+
+<style scoped>
+.proxies-root :deep(.ant-table-body) {
+  overscroll-behavior-y: contain;
+}
+</style>
