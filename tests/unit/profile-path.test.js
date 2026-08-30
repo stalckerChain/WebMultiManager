@@ -14,17 +14,13 @@ describe('profile-path', () => {
       expect(dir).toContain('test-id');
     });
 
-    it('fallback contains MultiManager when MULTIMANAGER_DATA_DIR not set', () => {
+    it('fails closed when MULTIMANAGER_DATA_DIR is removed in test runtime', () => {
       const savedDataDir = process.env.MULTIMANAGER_DATA_DIR;
       const savedAppData = process.env.APPDATA;
       delete process.env.MULTIMANAGER_DATA_DIR;
       process.env.APPDATA = 'C:\\Users\\test\\AppData\\Roaming';
       try {
-        const dir = getDefaultProfileDir('test-id');
-        expect(dir).toContain('MultiManager');
-        expect(dir).toContain('profiles');
-        expect(dir).toContain('test-id');
-        expect(dir).toBe(path.join('C:\\Users\\test\\AppData\\Roaming', 'MultiManager', 'profiles', 'test-id'));
+        expect(() => getDefaultProfileDir('test-id')).toThrow(/MULTIMANAGER_DATA_DIR/);
       } finally {
         if (savedDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
         else process.env.MULTIMANAGER_DATA_DIR = savedDataDir;

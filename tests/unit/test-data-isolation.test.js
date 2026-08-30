@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { spawn, spawnSync } from 'child_process';
+import { pathToFileURL } from 'node:url';
 import Database from 'better-sqlite3';
 
 import {
@@ -18,26 +19,55 @@ import { getDataDir, getFallbackDataDir } from '../../src/core/data-dir.js';
 
 function runChildVitest(testCode, envOverrides = {}, cwd = null) {
   const tmpTestDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-child-test-'));
-  const testFile = path.join(tmpTestDir, 'child.test.js');
-  fs.writeFileSync(testFile, testCode, 'utf8');
-  const setupAbs = path.resolve('tests/setup/test-data-isolation.setup.js');
-  const setupAbsPosix = setupAbs.replace(/\\/g, '/');
-  const configContent = `export default { test: { include: ['**/*.test.js'], setupFiles: ['${setupAbsPosix}'], globals: true, environment: 'node' } };`;
-  const configPath = path.join(tmpTestDir, 'vitest.config.js');
-  fs.writeFileSync(configPath, configContent, 'utf8');
-  const vitestBin = path.resolve('node_modules', 'vitest', 'vitest.mjs');
-  const env = { ...process.env, ...envOverrides };
-  if ('MULTIMANAGER_DATA_DIR' in envOverrides && envOverrides.MULTIMANAGER_DATA_DIR === undefined) delete env.MULTIMANAGER_DATA_DIR;
-  if ('MULTIMANAGER_TEST_ISOLATION' in envOverrides && envOverrides.MULTIMANAGER_TEST_ISOLATION === undefined) delete env.MULTIMANAGER_TEST_ISOLATION;
-  if ('VITEST' in envOverrides && envOverrides.VITEST === undefined) delete env.VITEST;
-  const result = spawnSync(process.execPath, [vitestBin, 'run', testFile, '--config', configPath, '--reporter', 'verbose'], {
-    env,
-    encoding: 'utf8',
-    timeout: 30000,
-    cwd: cwd ? path.resolve(cwd) : tmpTestDir,
+  try {
+    const testFile = path.join(tmpTestDir, 'child.test.js');
+    fs.writeFileSync(testFile, testCode, 'utf8');
+    const setupAbs = pathToFileURL(path.resolve('tests/setup/test-data-isolation.setup.js')).href;
+    const configContent = `export default { test: { include: ['**/*.test.js'], setupFiles: ['${setupAbs}'], globals: true, environment: 'node' } };`;
+    const configPath = path.join(tmpTestDir, 'vitest.config.js');
+    fs.writeFileSync(configPath, configContent, 'utf8');
+    const vitestBin = path.resolve('node_modules', 'vitest', 'vitest.mjs');
+    const env = { ...process.env, ...envOverrides };
+    if ('MULTIMANAGER_DATA_DIR' in envOverrides && envOverrides.MULTIMANAGER_DATA_DIR === undefined) delete env.MULTIMANAGER_DATA_DIR;
+    if ('MULTIMANAGER_TEST_ISOLATION' in envOverrides && envOverrides.MULTIMANAGER_TEST_ISOLATION === undefined) delete env.MULTIMANAGER_TEST_ISOLATION;
+    if ('VITEST' in envOverrides && envOverrides.VITEST === undefined) delete env.VITEST;
+    return spawnSync(process.execPath, [vitestBin, 'run', testFile, '--config', configPath, '--reporter', 'verbose'], {
+      env,
+      encoding: 'utf8',
+      timeout: 30000,
+      cwd: cwd ? path.resolve(cwd) : tmpTestDir,
+    });
+  } finally {
+    try { fs.rmSync(tmpTestDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
+function waitForChild(child, timeoutMs = 30000) {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill(); } catch {}
+      resolve({ code: null, stdout, stderr: `${stderr}\nchild watchdog timed out after ${timeoutMs}ms` });
+    }, timeoutMs);
+    child.stdout.on('data', (data) => { stdout += data; });
+    child.stderr.on('data', (data) => { stderr += data; });
+    child.once('error', (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code: null, stdout, stderr: `${stderr}\nchild spawn error: ${error.message}` });
+    });
+    child.once('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
   });
-  try { fs.rmSync(tmpTestDir, { recursive: true, force: true }); } catch {}
-  return result;
 }
 
 function computeFallbackForEnv(envRoot) {
@@ -428,6 +458,46 @@ describe('fail-safe early guard (before logger side effects)', () => {
     }
     try { fs.rmSync(fakeEnvRoot, { recursive: true, force: true }); } catch {}
   });
+
+  it('прямой импорт logger без override завершается до создания fallback root', () => {
+    const fakeEnvRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-logger-guard-'));
+    try {
+      const loggerAbs = path.resolve('src/logger/index.js').replace(/\\/g, '\\\\');
+      const script = `
+        process.env.VITEST = '1';
+        process.env.MULTIMANAGER_TEST_ISOLATION = '1';
+        delete process.env.MULTIMANAGER_DATA_DIR;
+        process.env.APPDATA = '${fakeEnvRoot.replace(/\\/g, '\\\\')}';
+        process.env.HOME = '${fakeEnvRoot.replace(/\\/g, '\\\\')}';
+        process.env.USERPROFILE = '${fakeEnvRoot.replace(/\\/g, '\\\\')}';
+        try { require('${loggerAbs}'); process.exit(1); }
+        catch (error) { if (!/MULTIMANAGER_DATA_DIR/.test(error.message)) process.exit(2); }
+      `;
+      const result = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 10000 });
+      expect(result.status).toBe(0);
+      expect(fs.existsSync(path.join(fakeEnvRoot, 'MultiManager'))).toBe(false);
+    } finally { fs.rmSync(fakeEnvRoot, { recursive: true, force: true }); }
+  });
+
+  it('импорт extensions без override завершается до создания fallback root', () => {
+    const fakeEnvRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-extensions-guard-'));
+    try {
+      const extensionsAbs = path.resolve('src/api/extensions.js').replace(/\\/g, '\\\\');
+      const script = `
+        process.env.VITEST = '1';
+        process.env.MULTIMANAGER_TEST_ISOLATION = '1';
+        delete process.env.MULTIMANAGER_DATA_DIR;
+        process.env.APPDATA = '${fakeEnvRoot.replace(/\\/g, '\\\\')}';
+        process.env.HOME = '${fakeEnvRoot.replace(/\\/g, '\\\\')}';
+        process.env.USERPROFILE = '${fakeEnvRoot.replace(/\\/g, '\\\\')}';
+        try { require('${extensionsAbs}'); process.exit(1); }
+        catch (error) { if (!/MULTIMANAGER_DATA_DIR/.test(error.message)) process.exit(2); }
+      `;
+      const result = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 10000 });
+      expect(result.status).toBe(0);
+      expect(fs.existsSync(path.join(fakeEnvRoot, 'MultiManager'))).toBe(false);
+    } finally { fs.rmSync(fakeEnvRoot, { recursive: true, force: true }); }
+  });
 });
 
 describe('fail-safe', () => {
@@ -577,6 +647,9 @@ describe('ownership: inherited temp dir not reused', () => {
           if (!fs.existsSync(path.join(inherited, 'parent-marker.txt'))) throw new Error('parent marker deleted');
           // Verify isSafe
           if (!helper.isSafeTestDir(dir)) throw new Error('not safe');
+          const cleanupResult = helper.cleanupTestDataDir(inherited);
+          if (cleanupResult.reason !== 'not owned') throw new Error('foreign cleanup was not refused');
+          if (!fs.existsSync(path.join(inherited, 'parent-marker.txt'))) throw new Error('foreign cleanup removed parent');
           console.log('CHILD_DIR:' + dir);
           console.log('PARENT_DIR:' + inherited);
         });
@@ -600,7 +673,7 @@ describe('ownership: inherited temp dir not reused', () => {
 
 describe('lifecycle: process handlers registered once per worker', () => {
   it('setupFiles не накапливает listeners при многократном вызове', async () => {
-    const setupAbs = path.resolve('tests/setup/test-data-isolation.setup.js').replace(/\\/g, '/');
+    const setupAbs = pathToFileURL(path.resolve('tests/setup/test-data-isolation.setup.js')).href;
     const helperAbs = path.resolve('tests/helpers/test-data-dir.js').replace(/\\/g, '/');
     const script = `
       (async () => {
@@ -608,10 +681,10 @@ describe('lifecycle: process handlers registered once per worker', () => {
         const beforeBeforeExit = process.listenerCount('beforeExit');
         const beforeSigInt = process.listenerCount('SIGINT');
         const beforeSigTerm = process.listenerCount('SIGTERM');
-        await import('file://${setupAbs}');
+        await import('${setupAbs}');
         const midExit = process.listenerCount('exit');
         const midBeforeExit = process.listenerCount('beforeExit');
-        await import('file://${setupAbs}?t=' + Date.now());
+        await import('${setupAbs}?t=' + Date.now());
         const afterExit = process.listenerCount('exit');
         const afterBeforeExit = process.listenerCount('beforeExit');
         const afterSigInt = process.listenerCount('SIGINT');
@@ -621,9 +694,7 @@ describe('lifecycle: process handlers registered once per worker', () => {
         if (afterSigInt !== beforeSigInt) { console.error('SIGINT should not be added', beforeSigInt, afterSigInt); process.exit(1); }
         if (afterSigTerm !== beforeSigTerm) { console.error('SIGTERM should not be added', beforeSigTerm, afterSigTerm); process.exit(1); }
         // Helper reuse should not add listeners
-        const helper = await import('file://${helperAbs}');
-        const h = helper.default || helper;
-        // For CJS helper, need to use createRequire
+        // For CJS helper, use createRequire.
         const { createRequire } = await import('module');
         const req = createRequire(import.meta.url);
         const hh = req('${helperAbs}');
@@ -701,38 +772,42 @@ describe('entry points and CWD', () => {
     const env = { ...process.env };
     delete env.MULTIMANAGER_DATA_DIR;
     // Spawn concurrently with explicit cwd and absolute config/test paths, no worktree files
-    const procA = spawn(process.execPath, [vitestBin, 'run', fileA, '--config', configA], { env, stdio: 'pipe', cwd: tmpRootA });
-    const procB = spawn(process.execPath, [vitestBin, 'run', fileB, '--config', configB], { env, stdio: 'pipe', cwd: tmpRootB });
-    const resultA = await new Promise(resolve => {
-      let stdout = '', stderr = '';
-      procA.stdout.on('data', d => stdout += d);
-      procA.stderr.on('data', d => stderr += d);
-      procA.on('close', code => resolve({ code, stdout, stderr }));
-    });
-    const resultB = await new Promise(resolve => {
-      let stdout = '', stderr = '';
-      procB.stdout.on('data', d => stdout += d);
-      procB.stderr.on('data', d => stderr += d);
-      procB.on('close', code => resolve({ code, stdout, stderr }));
-    });
-    try { fs.rmSync(tmpRootA, { recursive: true, force: true }); } catch {}
-    try { fs.rmSync(tmpRootB, { recursive: true, force: true }); } catch {}
-    try { fs.rmSync(readyBarrier, { recursive: true, force: true }); } catch {}
+    let resultA;
+    let resultB;
+    let procA;
+    let procB;
+    try {
+      // Start both children before awaiting either one; the barrier in each
+      // child proves they were alive at the same time.
+      procA = spawn(process.execPath, [vitestBin, 'run', fileA, '--config', configA], { env, stdio: 'pipe', cwd: tmpRootA });
+      procB = spawn(process.execPath, [vitestBin, 'run', fileB, '--config', configB], { env, stdio: 'pipe', cwd: tmpRootB });
+      [resultA, resultB] = await Promise.all([waitForChild(procA), waitForChild(procB)]);
+    } finally {
+      const livingChildren = [procA, procB].filter((child) => child && child.exitCode === null);
+      const exits = livingChildren.map((child) => new Promise((resolve) => child.once('close', resolve)));
+      for (const child of livingChildren) {
+        try { child.kill(); } catch {}
+      }
+      await Promise.race([Promise.all(exits), new Promise((resolve) => setTimeout(resolve, 5000))]);
+      try { fs.rmSync(tmpRootA, { recursive: true, force: true }); } catch {}
+      try { fs.rmSync(tmpRootB, { recursive: true, force: true }); } catch {}
+      try { fs.rmSync(readyBarrier, { recursive: true, force: true }); } catch {}
+    }
     if (resultA.code !== 0) { console.error('A stdout', resultA.stdout); console.error('A stderr', resultA.stderr); }
     if (resultB.code !== 0) { console.error('B stdout', resultB.stdout); console.error('B stderr', resultB.stderr); }
     expect(resultA.code).toBe(0);
     expect(resultB.code).toBe(0);
     const dirA = (resultA.stdout.match(/DIR_A:(.+)/) || [])[1]?.trim();
     const dirB = (resultB.stdout.match(/DIR_B:(.+)/) || [])[1]?.trim();
-    // Fallback to file barrier if stdout not captured
-    // Already verified inside child via barrier, but also check stdout
-    expect(resultA.code).toBe(0);
-    expect(resultB.code).toBe(0);
+    expect(dirA).toBeTruthy();
+    expect(dirB).toBeTruthy();
+    expect(dirA).not.toBe(dirB);
   }, 20000);
 
   it('путь не зависит от process.cwd() - реальный внешний cwd', async () => {
     const dataDirAbs3 = path.resolve('src/core/data-dir.js').replace(/\\/g, '\\\\');
     const externalCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-cwd-test-'));
+    try {
     const helperAbs = path.resolve('tests/helpers/test-data-dir.js').replace(/\\/g, '\\\\');
     const setupAbs = path.resolve('tests/setup/test-data-isolation.setup.js').replace(/\\/g, '\\\\');
     // Create a temporary vitest config inside externalCwd with absolute paths (plain object, no vitest/config import)
@@ -774,6 +849,7 @@ describe('entry points and CWD', () => {
     const result = spawnSync(process.execPath, [vitestBin, 'run', testFile, '--config', tempConfig, '--reporter', 'verbose'], {
       env: { ...process.env },
       encoding: 'utf8',
+      timeout: 30000,
       cwd: externalCwd,
     });
     if (result.status !== 0) {
@@ -782,6 +858,8 @@ describe('entry points and CWD', () => {
     }
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('CWD:' + externalCwd);
-    try { fs.rmSync(externalCwd, { recursive: true, force: true }); } catch {}
+    } finally {
+      try { fs.rmSync(externalCwd, { recursive: true, force: true }); } catch {}
+    }
   }, 15000);
 });

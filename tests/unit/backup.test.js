@@ -13,7 +13,8 @@ function createTestEnv() {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'backup-test-'));
   originalAppData = process.env.APPDATA;
   originalDataDir = process.env.MULTIMANAGER_DATA_DIR;
-  const dataDir = path.join(tmpDir, 'MultiManager');
+  // Keep the test override distinct from the APPDATA production fallback.
+  const dataDir = path.join(tmpDir, 'test-data');
   process.env.MULTIMANAGER_DATA_DIR = dataDir;
   process.env.APPDATA = tmpDir;
   appDir = dataDir;
@@ -40,7 +41,6 @@ describe('Backup Module', () => {
       try { db.close(); } catch {}
     }
     if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
-
     else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
     if (originalAppData === undefined) delete process.env.APPDATA;
     else process.env.APPDATA = originalAppData;

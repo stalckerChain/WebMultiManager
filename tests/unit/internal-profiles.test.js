@@ -289,13 +289,13 @@ describe('Internal Profiles - GET /profile-storage', () => {
     }
   });
 
-  it('returns <APPDATA>/MultiManager/profiles without MULTIMANAGER_DATA_DIR', async () => {
+  it('fails closed when test isolation marker has no data-dir override', async () => {
     delete process.env.MULTIMANAGER_DATA_DIR;
 
     const res = await request(app).get('/api/internal/profile-storage');
 
-    expect(res.status).toBe(200);
-    expect(res.body.profiles_dir).toBe(path.join(tmpDir, 'MultiManager', 'profiles'));
+    expect(res.status).toBe(500);
+    expect(res.body.error).toMatch(/MULTIMANAGER_DATA_DIR/);
   });
 
   it('returns <MULTIMANAGER_DATA_DIR>/profiles instead of the APPDATA path', async () => {
@@ -309,14 +309,14 @@ describe('Internal Profiles - GET /profile-storage', () => {
     expect(res.body.profiles_dir).not.toBe(path.join(tmpDir, 'MultiManager', 'profiles'));
   });
 
-  it('responds with only the agreed profiles_dir field and an absolute path', async () => {
+  it('keeps the fail-closed error free of stack traces', async () => {
     delete process.env.MULTIMANAGER_DATA_DIR;
 
     const res = await request(app).get('/api/internal/profile-storage');
 
-    expect(res.status).toBe(200);
-    expect(Object.keys(res.body)).toEqual(['profiles_dir']);
-    expect(path.isAbsolute(res.body.profiles_dir)).toBe(true);
+    expect(res.status).toBe(500);
+    expect(res.body.error).toMatch(/MULTIMANAGER_DATA_DIR/);
+    expect(res.body).not.toHaveProperty('stack');
   });
 
   it('returns a server error with a clear message for a relative MULTIMANAGER_DATA_DIR and no stack trace', async () => {

@@ -1,84 +1,95 @@
-import { describe, it, expect, afterEach } from 'vitest';
-import path from 'path';
-import { getDataDir } from '../../src/core/data-dir';
+import { describe, it, expect } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 
-const ENV = 'MULTIMANAGER_DATA_DIR';
+const dataDirModule = path.resolve('src/core/data-dir.js');
 
-let currentSaved = null;
-
-function getEnv() {
-  return {
-    [ENV]: process.env[ENV],
-    APPDATA: process.env.APPDATA,
-    HOME: process.env.HOME,
-    USERPROFILE: process.env.USERPROFILE,
-  };
-}
-
-function restoreEnv(saved) {
-  for (const [key, value] of Object.entries(saved)) {
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
+function runResolver(envOverrides = {}, cwd = process.cwd()) {
+  const env = { ...process.env, VITEST: undefined, MULTIMANAGER_TEST_ISOLATION: undefined, MULTIMANAGER_DATA_DIR: undefined, ...envOverrides };
+  for (const key of ['VITEST', 'MULTIMANAGER_TEST_ISOLATION', 'MULTIMANAGER_DATA_DIR', 'APPDATA', 'HOME', 'USERPROFILE']) {
+    if (env[key] === undefined) delete env[key];
   }
+  const script = `
+    try {
+      const resolver = require(${JSON.stringify(dataDirModule)});
+      process.stdout.write(JSON.stringify({ data: resolver.getDataDir(), fallback: resolver.getFallbackDataDir() }));
+    } catch (error) {
+      process.stdout.write(JSON.stringify({ error: error.message }));
+      process.exitCode = 1;
+    }
+  `;
+  return spawnSync(process.execPath, ['-e', script], { cwd, env, encoding: 'utf8', timeout: 10000 });
 }
+
+function readResult(result) { return JSON.parse(result.stdout || '{}'); }
 
 describe('data-dir resolver', () => {
-  afterEach(() => restoreEnv(currentSaved));
-
-  it('uses MULTIMANAGER_DATA_DIR when set', () => {
-    currentSaved = getEnv();
-    const expected = path.resolve('C:\\custom\\data');
-    process.env[ENV] = 'C:\\custom\\data';
-    expect(getDataDir()).toBe(expected);
+  it('uses an absolute override', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-resolver-'));
+    try {
+      const result = runResolver({ MULTIMANAGER_DATA_DIR: dir });
+      expect(result.status).toBe(0);
+      expect(readResult(result).data).toBe(path.resolve(dir));
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('accepts a nontrivial absolute path with separators', () => {
-    currentSaved = getEnv();
-    process.env[ENV] = 'D:\\some dir\\nested';
-    expect(getDataDir()).toBe(path.resolve('D:\\some dir\\nested'));
+  it('rejects a relative override', () => {
+    const result = runResolver({ MULTIMANAGER_DATA_DIR: 'relative/path' });
+    expect(result.status).not.toBe(0);
+    expect(readResult(result).error).toMatch(/absolute/i);
   });
 
-  it('rejects a relative MULTIMANAGER_DATA_DIR with an Error', () => {
-    currentSaved = getEnv();
-    process.env[ENV] = 'relative\\path';
-    expect(() => getDataDir()).toThrow(/absolute/i);
+  it('uses APPDATA first on Windows', () => {
+    const appData = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-appdata-'));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-home-'));
+    try {
+      const result = runResolver({ APPDATA: appData, HOME: home, USERPROFILE: home });
+      expect(result.status).toBe(0);
+      const resolved = readResult(result).fallback;
+      if (process.platform === 'win32') expect(resolved).toBe(path.join(appData, 'MultiManager'));
+      else expect(resolved).toBe(path.join(home, '.config', 'MultiManager'));
+    } finally { fs.rmSync(appData, { recursive: true, force: true }); fs.rmSync(home, { recursive: true, force: true }); }
   });
 
-  it('rejects an empty string MULTIMANAGER_DATA_DIR with an Error', () => {
-    currentSaved = getEnv();
-    process.env[ENV] = '';
-    expect(() => getDataDir()).toThrow(/absolute/i);
+  it('skips invalid HOME and uses valid USERPROFILE', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-userprofile-'));
+    try {
+      const result = runResolver({ APPDATA: undefined, HOME: 'relative-home', USERPROFILE: home });
+      expect(result.status).toBe(0);
+      const expected = process.platform === 'win32' ? path.join(home, 'AppData', 'Roaming', 'MultiManager') : path.join(home, '.config', 'MultiManager');
+      expect(readResult(result).fallback).toBe(expected);
+    } finally { fs.rmSync(home, { recursive: true, force: true }); }
   });
 
-  it('fallback contains MultiManager', () => {
-    currentSaved = getEnv();
-    delete process.env[ENV];
-    process.env.APPDATA = 'C:\\Users\\test\\AppData\\Roaming';
-    process.env.HOME = 'C:\\Users\\test';
-    process.env.USERPROFILE = 'C:\\Users\\test';
-    const dir = getDataDir();
-    expect(dir).toContain('MultiManager');
-    expect(dir).not.toContain('CloakManager');
+  it('uses valid HOME when USERPROFILE is invalid', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-home-'));
+    try {
+      const result = runResolver({ APPDATA: undefined, HOME: home, USERPROFILE: 'relative-userprofile' });
+      expect(result.status).toBe(0);
+      const expected = process.platform === 'win32' ? path.join(home, 'AppData', 'Roaming', 'MultiManager') : path.join(home, '.config', 'MultiManager');
+      expect(readResult(result).fallback).toBe(expected);
+    } finally { fs.rmSync(home, { recursive: true, force: true }); }
   });
 
-  it('fallback is deterministic on win32', () => {
-    currentSaved = getEnv();
-    delete process.env[ENV];
-    process.env.APPDATA = 'C:\\Users\\test\\AppData\\Roaming';
-    const a = getDataDir();
-    const b = getDataDir();
-    expect(a).toBe(b);
-    expect(a).toBe(path.join(process.env.APPDATA, 'MultiManager'));
+  it('throws when no absolute home candidate exists', () => {
+    const result = runResolver({ APPDATA: undefined, HOME: 'relative-home', USERPROFILE: 'relative-userprofile' });
+    expect(result.status).not.toBe(0);
+    expect(readResult(result).error).toMatch(/absolute/i);
   });
 
-  it('does not cache the result across env changes', () => {
-    currentSaved = getEnv();
-    process.env[ENV] = 'C:\\first\\dir';
-    const first = getDataDir();
-    process.env[ENV] = 'C:\\second\\dir';
-    const second = getDataDir();
-    expect(first).toBe(path.resolve('C:\\first\\dir'));
-    expect(second).toBe(path.resolve('C:\\second\\dir'));
-    expect(first).not.toBe(second);
+  it('does not depend on process.cwd()', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-cwd-home-'));
+    const cwdA = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-cwd-a-'));
+    const cwdB = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-cwd-b-'));
+    try {
+      const env = { APPDATA: undefined, HOME: home, USERPROFILE: undefined };
+      const a = runResolver(env, cwdA);
+      const b = runResolver(env, cwdB);
+      expect(readResult(a).fallback).toBe(readResult(b).fallback);
+      expect(readResult(a).fallback).not.toContain(cwdA);
+      expect(readResult(b).fallback).not.toContain(cwdB);
+    } finally { for (const dir of [home, cwdA, cwdB]) fs.rmSync(dir, { recursive: true, force: true }); }
   });
 });

@@ -6,6 +6,7 @@ const TEST_DATA_DIR_PREFIX = 'mm-test-';
 const ENV_KEY = 'MULTIMANAGER_DATA_DIR';
 const MARKER_KEY = 'MULTIMANAGER_TEST_ISOLATION';
 const GLOBAL_KEY = Symbol.for('__mm_test_data_dir_state__');
+const OWNED_KEY = Symbol.for('__mm_owned_test_data_dirs__');
 
 function getWorkerId() {
   return process.env.VITEST_WORKER_ID || process.env.VITEST_POOL_ID || 'main';
@@ -21,6 +22,11 @@ function setGlobalState(state) {
 
 function clearGlobalState() {
   delete globalThis[GLOBAL_KEY];
+}
+
+function getOwnedDirs() {
+  if (!globalThis[OWNED_KEY]) globalThis[OWNED_KEY] = new Set();
+  return globalThis[OWNED_KEY];
 }
 
 function isSafeTestDir(dir) {
@@ -72,6 +78,7 @@ function ensureTestDataDir() {
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), TEST_DATA_DIR_PREFIX));
   const canonical = path.resolve(tmp);
+  getOwnedDirs().add(canonical);
 
   // Save original env only once per worker/process lifecycle
   let savedEnv;
@@ -105,6 +112,7 @@ function ensureTestDataDir() {
 function createTestDataDir() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), TEST_DATA_DIR_PREFIX));
   const canonical = path.resolve(tmp);
+  getOwnedDirs().add(canonical);
   return canonical;
 }
 
@@ -145,14 +153,15 @@ function cleanupTestDataDir(targetDir) {
     return { cleaned: false, reason: 'unsafe' };
   }
 
-  // Only allow deletion of owned dir when called without explicit target
-  // If explicit target passed, isSafe check is enough (used by tests)
-  if (!targetDir) {
-    const state = getGlobalState();
-    if (!state || state.dir !== dir || state.pid !== process.pid || state.workerId !== getWorkerId()) {
-      // Not owned – do not delete inherited dir
-      return { cleaned: false, reason: 'not owned' };
-    }
+  if (!fs.existsSync(dir)) {
+    return { cleaned: false, reason: 'no dir' };
+  }
+
+  // A path inherited through the environment is never proof of ownership.
+  // The registry is process-local and is populated only when this process
+  // creates the directory.
+  if (!getOwnedDirs().has(dir)) {
+    return { cleaned: false, reason: 'not owned' };
   }
 
   try {
@@ -176,10 +185,6 @@ function cleanupTestDataDir(targetDir) {
     // ignore
   }
 
-  if (!fs.existsSync(dir)) {
-    return { cleaned: false, reason: 'no dir' };
-  }
-
   try {
     fs.rmSync(dir, { recursive: true, force: true });
   } catch (e) {
@@ -191,6 +196,7 @@ function cleanupTestDataDir(targetDir) {
   if (state && state.dir === dir) {
     clearGlobalState();
   }
+  getOwnedDirs().delete(dir);
 
   return { cleaned: true };
 }
