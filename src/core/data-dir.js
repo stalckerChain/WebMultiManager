@@ -5,15 +5,35 @@ const APP_NAME = 'MultiManager';
 
 function getFallbackDataDir() {
   const platform = process.platform;
-  const home = process.env.HOME || process.env.USERPROFILE || '';
 
   if (platform === 'win32') {
-    return path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), APP_NAME);
+    const appData = process.env.APPDATA;
+    if (appData !== undefined && appData !== '') {
+      if (!path.isAbsolute(appData)) {
+        throw new Error(`APPDATA must be an absolute path, received: "${appData}"`);
+      }
+      return path.join(appData, APP_NAME);
+    }
+    const home = process.env.HOME || process.env.USERPROFILE;
+    if (home !== undefined && home !== '' && path.isAbsolute(home)) {
+      return path.join(home, 'AppData', 'Roaming', APP_NAME);
+    }
+    throw new Error('Unable to determine user data directory: APPDATA and HOME/USERPROFILE are not set to absolute paths');
   }
+
   if (platform === 'darwin') {
-    return path.join(home, 'Library', 'Application Support', APP_NAME);
+    const home = process.env.HOME || process.env.USERPROFILE;
+    if (home !== undefined && home !== '' && path.isAbsolute(home)) {
+      return path.join(home, 'Library', 'Application Support', APP_NAME);
+    }
+    throw new Error('Unable to determine user data directory: HOME/USERPROFILE is not set to an absolute path');
   }
-  return path.join(home, '.config', APP_NAME);
+
+  const home = process.env.HOME || process.env.USERPROFILE;
+  if (home !== undefined && home !== '' && path.isAbsolute(home)) {
+    return path.join(home, '.config', APP_NAME);
+  }
+  throw new Error('Unable to determine user data directory: HOME/USERPROFILE is not set to an absolute path');
 }
 
 function getDataDir() {

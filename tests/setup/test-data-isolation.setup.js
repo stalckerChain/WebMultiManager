@@ -23,13 +23,11 @@ function doCleanup() {
 }
 
 // Register process lifecycle handlers exactly once per worker/process
+// Only exit/beforeExit – SIGINT/SIGTERM are not intercepted to preserve Node/Vitest signal semantics
 if (!globalThis[LIFECYCLE_KEY]) {
   globalThis[LIFECYCLE_KEY] = { registered: true, pid: process.pid, workerId: getWorkerId(), dir };
   process.once('exit', doCleanup);
   process.once('beforeExit', doCleanup);
-  // SIGINT/SIGTERM cleanup without breaking Vitest's own handlers or hanging on Ctrl+C
-  process.once('SIGINT', doCleanup);
-  process.once('SIGTERM', doCleanup);
 }
 
 // Vitest provides global afterAll in setupFiles context – per-file DB close, not dir delete

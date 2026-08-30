@@ -18,9 +18,13 @@ import { getDataDir, getFallbackDataDir } from '../../src/core/data-dir.js';
 
 function runChildVitest(testCode, envOverrides = {}, cwd = null) {
   const tmpTestDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-child-test-'));
-  const testFile = path.join(path.resolve('tests/unit'), `__child_${Date.now()}_${Math.random().toString(36).slice(2)}.test.js`);
+  const testFile = path.join(tmpTestDir, 'child.test.js');
   fs.writeFileSync(testFile, testCode, 'utf8');
-  const configPath = path.resolve('vitest.config.js');
+  const setupAbs = path.resolve('tests/setup/test-data-isolation.setup.js');
+  const setupAbsPosix = setupAbs.replace(/\\/g, '/');
+  const configContent = `export default { test: { include: ['**/*.test.js'], setupFiles: ['${setupAbsPosix}'], globals: true, environment: 'node' } };`;
+  const configPath = path.join(tmpTestDir, 'vitest.config.js');
+  fs.writeFileSync(configPath, configContent, 'utf8');
   const vitestBin = path.resolve('node_modules', 'vitest', 'vitest.mjs');
   const env = { ...process.env, ...envOverrides };
   if ('MULTIMANAGER_DATA_DIR' in envOverrides && envOverrides.MULTIMANAGER_DATA_DIR === undefined) delete env.MULTIMANAGER_DATA_DIR;
@@ -30,9 +34,8 @@ function runChildVitest(testCode, envOverrides = {}, cwd = null) {
     env,
     encoding: 'utf8',
     timeout: 30000,
-    cwd: cwd ? path.resolve(cwd) : path.resolve('.'),
+    cwd: cwd ? path.resolve(cwd) : tmpTestDir,
   });
-  try { fs.unlinkSync(testFile); } catch {}
   try { fs.rmSync(tmpTestDir, { recursive: true, force: true }); } catch {}
   return result;
 }
@@ -110,73 +113,85 @@ describe('test-data-dir helper', () => {
   });
 
   it('восстанавливает исходное значение env через restoreEnv() - заданное значение', () => {
-    const GLOBAL_KEY = Symbol.for('__mm_test_data_dir_state__');
-    const prevState = globalThis[GLOBAL_KEY];
-    const savedDataDir = process.env.MULTIMANAGER_DATA_DIR;
-    const savedMarker = process.env.MULTIMANAGER_TEST_ISOLATION;
-    delete globalThis[GLOBAL_KEY];
+    const helperAbs = path.resolve('tests/helpers/test-data-dir.js').replace(/\\/g, '/');
     const customDir = fs.mkdtempSync(path.join(os.tmpdir(), TEST_DATA_DIR_PREFIX));
     dirsToCleanup.push(customDir);
-    process.env.MULTIMANAGER_DATA_DIR = customDir;
-    process.env.MULTIMANAGER_TEST_ISOLATION = '1';
-    const newDir = ensureTestDataDir();
-    expect(newDir).not.toBe(customDir);
-    expect(process.env.MULTIMANAGER_DATA_DIR).toBe(newDir);
-    expect(isSafeTestDir(newDir)).toBe(true);
-    restoreEnv();
-    expect(process.env.MULTIMANAGER_DATA_DIR).toBe(customDir);
-    expect(process.env.MULTIMANAGER_TEST_ISOLATION).toBe('1');
-    // Restore suite state
-    if (prevState) globalThis[GLOBAL_KEY] = prevState;
-    else delete globalThis[GLOBAL_KEY];
-    if (savedDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR; else process.env.MULTIMANAGER_DATA_DIR = savedDataDir;
-    if (savedMarker === undefined) delete process.env.MULTIMANAGER_TEST_ISOLATION; else process.env.MULTIMANAGER_TEST_ISOLATION = savedMarker;
-    // Re-ensure bootstrap for next tests if needed
-    if (!globalThis[GLOBAL_KEY]) ensureTestDataDir();
-    // Cleanup customDir if still exists (was saved as original, not owned)
+    const script = `
+      const helper = require('${helperAbs}');
+      const fs = require('fs');
+      const customDir = '${customDir.replace(/\\/g, '\\\\')}';
+      process.env.MULTIMANAGER_DATA_DIR = customDir;
+      process.env.MULTIMANAGER_TEST_ISOLATION = '1';
+      const newDir = helper.ensureTestDataDir();
+      if (newDir === customDir) { console.error('should create new, not reuse custom'); process.exit(1); }
+      if (process.env.MULTIMANAGER_DATA_DIR !== newDir) { console.error('env not set to newDir'); process.exit(1); }
+      helper.restoreEnv();
+      if (process.env.MULTIMANAGER_DATA_DIR !== customDir) { console.error('restore failed', process.env.MULTIMANAGER_DATA_DIR, customDir); process.exit(1); }
+      if (process.env.MULTIMANAGER_TEST_ISOLATION !== '1') { console.error('marker restore failed'); process.exit(1); }
+      try { helper.cleanupTestDataDir(newDir); } catch {}
+      try { if (require('fs').existsSync(newDir)) require('fs').rmSync(newDir, {recursive:true,force:true}); } catch {}
+      if (!fs.existsSync(customDir)) { console.error('customDir should not be deleted'); process.exit(1); }
+      console.log('ok');
+    `;
+    const result = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', env: { ...process.env } });
+    if (result.status !== 0) { console.error(result.stdout); console.error(result.stderr); }
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('ok');
+    // Parent not affected
+    expect(process.env.MULTIMANAGER_DATA_DIR).not.toBe(customDir);
     try { if (fs.existsSync(customDir)) fs.rmSync(customDir, { recursive: true, force: true }); } catch {}
+    // Re-ensure bootstrap still intact
+    expect(isSafeTestDir(process.env.MULTIMANAGER_DATA_DIR)).toBe(true);
   });
 
   it('восстанавливает исходное отсутствие env через restoreEnv()', () => {
-    const savedDataDir = process.env.MULTIMANAGER_DATA_DIR;
-    const savedMarker = process.env.MULTIMANAGER_TEST_ISOLATION;
-    // Clear to simulate initially absent
-    delete process.env.MULTIMANAGER_DATA_DIR;
-    delete process.env.MULTIMANAGER_TEST_ISOLATION;
-    // Need to clear global state to allow ensure to save new absent state?
-    // Force clear global state
-    const GLOBAL_KEY = Symbol.for('__mm_test_data_dir_state__');
-    delete globalThis[GLOBAL_KEY];
-    const newDir = ensureTestDataDir();
-    expect(process.env.MULTIMANAGER_DATA_DIR).toBe(newDir);
-    expect(process.env.MULTIMANAGER_TEST_ISOLATION).toBe('1');
-    restoreEnv();
-    expect(process.env.MULTIMANAGER_DATA_DIR).toBeUndefined();
-    expect(process.env.MULTIMANAGER_TEST_ISOLATION).toBeUndefined();
-    // Restore original for suite
-    if (savedDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR; else process.env.MULTIMANAGER_DATA_DIR = savedDataDir;
-    if (savedMarker === undefined) delete process.env.MULTIMANAGER_TEST_ISOLATION; else process.env.MULTIMANAGER_TEST_ISOLATION = savedMarker;
-    // Re-ensure bootstrap
-    delete globalThis[GLOBAL_KEY];
-    ensureTestDataDir();
+    const helperAbs = path.resolve('tests/helpers/test-data-dir.js').replace(/\\/g, '/');
+    const script = `
+      const helper = require('${helperAbs}');
+      delete process.env.MULTIMANAGER_DATA_DIR;
+      delete process.env.MULTIMANAGER_TEST_ISOLATION;
+      const newDir = helper.ensureTestDataDir();
+      if (!process.env.MULTIMANAGER_DATA_DIR) { console.error('env not set'); process.exit(1); }
+      if (process.env.MULTIMANAGER_TEST_ISOLATION !== '1') { console.error('marker not set'); process.exit(1); }
+      helper.restoreEnv();
+      if (process.env.MULTIMANAGER_DATA_DIR !== undefined) { console.error('should be undefined after restore', process.env.MULTIMANAGER_DATA_DIR); process.exit(1); }
+      if (process.env.MULTIMANAGER_TEST_ISOLATION !== undefined) { console.error('marker should be undefined'); process.exit(1); }
+      try { helper.cleanupTestDataDir(newDir); } catch {}
+      try { if (require('fs').existsSync(newDir)) require('fs').rmSync(newDir, {recursive:true,force:true}); } catch {}
+      console.log('ok');
+    `;
+    const childEnv = { ...process.env };
+    delete childEnv.MULTIMANAGER_DATA_DIR;
+    delete childEnv.MULTIMANAGER_TEST_ISOLATION;
+    const result = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', env: childEnv });
+    if (result.status !== 0) { console.error(result.stdout); console.error(result.stderr); }
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('ok');
   });
 
   it('восстанавливает после ветки reuse текущего worker-owned directory', () => {
-    const first = ensureTestDataDir();
-    const second = ensureTestDataDir();
-    expect(first).toBe(second);
-    const before = process.env.MULTIMANAGER_DATA_DIR;
-    restoreEnv();
-    // After restore, should be back to saved before first ensure (bootstrap's saved)
-    // Since we are inside same worker, after restore we expect original before first run
-    // But we don't know original, just check that restore cleared to saved state (which is bootstrap's original)
-    // Re-ensure to keep suite isolated
-    const third = ensureTestDataDir();
-    expect(third).not.toBe(first); // new dir after restore
-    dirsToCleanup.push(third);
-    // Cleanup third and restore to first for suite continuity
-    restoreEnv();
-    ensureTestDataDir();
+    const helperAbs = path.resolve('tests/helpers/test-data-dir.js').replace(/\\/g, '/');
+    const script = `
+      const helper = require('${helperAbs}');
+      const first = helper.ensureTestDataDir();
+      const second = helper.ensureTestDataDir();
+      if (first !== second) { console.error('reuse failed', first, second); process.exit(1); }
+      helper.restoreEnv();
+      const third = helper.ensureTestDataDir();
+      if (third === first) { console.error('should create new after restore', third, first); process.exit(1); }
+      // Cleanup
+      try { helper.cleanupTestDataDir(third); } catch {}
+      try { if (require('fs').existsSync(third)) require('fs').rmSync(third, {recursive:true,force:true}); } catch {}
+      // Restore will be done by child exit, but we need to check that first was not leaked
+      // First was already cleaned by restore? Actually restore does not delete, just restores env, so first still exists but not owned? We need to clean first as well
+      try { helper.cleanupTestDataDir(first); } catch {}
+      try { if (require('fs').existsSync(first)) require('fs').rmSync(first, {recursive:true,force:true}); } catch {}
+      console.log('ok');
+    `;
+    const result = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8' });
+    if (result.status !== 0) { console.error(result.stdout); console.error(result.stderr); }
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('ok');
   });
 
   it('cleanup идемпотентен - точный результат', () => {
@@ -491,23 +506,22 @@ describe('fail-safe', () => {
   });
 
   it('test marker + безопасный абсолютный temp path -> БД создаётся', () => {
-    const dbAbs2 = path.resolve('src/db/index.js').replace(/\\/g, '\\\\');
-    const code = `
-      import { describe, it, expect } from 'vitest';
-      import { createRequire } from 'module';
-      const require = createRequire(import.meta.url);
-      describe('fail-safe safe', () => {
-        it('creates', () => {
-          const { initDatabase, closeDatabase, getDbPath } = require('${dbAbs2}');
-          const db = initDatabase();
-          expect(db).toBeTruthy();
-          expect(getDbPath()).toContain('mm-test-');
-          closeDatabase();
-        });
-      });
-    `;
     const safe = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-test-'));
-    const result = runChildVitest(code, { MULTIMANAGER_DATA_DIR: safe });
+    const script = `
+      process.env.VITEST = '1';
+      process.env.MULTIMANAGER_TEST_ISOLATION = '1';
+      process.env.MULTIMANAGER_DATA_DIR = '${safe.replace(/\\/g, '\\\\')}';
+      const { initDatabase, closeDatabase, getDbPath } = require('./src/db/index.js');
+      const db = initDatabase();
+      if (!db) { console.error('db not created'); process.exit(1); }
+      const dbPath = getDbPath();
+      if (!dbPath.includes('mm-test-')) { console.error('dbPath not in temp', dbPath); process.exit(1); }
+      if (dbPath !== '${path.join(safe, 'app.db').replace(/\\/g, '\\\\')}') { console.error('dbPath mismatch', dbPath); process.exit(1); }
+      if (!require('fs').existsSync(dbPath)) { console.error('db file not exists'); process.exit(1); }
+      closeDatabase();
+      console.log('ok');
+    `;
+    const result = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', env: { ...process.env, VITEST: '1', MULTIMANAGER_TEST_ISOLATION: '1', MULTIMANAGER_DATA_DIR: safe } });
     expect(result.status).toBe(0);
     try { fs.rmSync(safe, { recursive: true, force: true }); } catch {}
   }, 15000);
@@ -586,36 +600,45 @@ describe('ownership: inherited temp dir not reused', () => {
 
 describe('lifecycle: process handlers registered once per worker', () => {
   it('setupFiles не накапливает listeners при многократном вызове', async () => {
-    const beforeExit = process.listenerCount('exit');
-    const beforeBeforeExit = process.listenerCount('beforeExit');
-    const beforeSigInt = process.listenerCount('SIGINT');
-    const beforeSigTerm = process.listenerCount('SIGTERM');
-    // Simulate multiple setup executions by re-requiring helper and setup logic
-    // Instead, we test the helper's global Symbol invariant directly
-    const helper = require('../helpers/test-data-dir.js');
-    const setupKey = Symbol.for('__mm_test_lifecycle__');
-    const beforeState = globalThis[setupKey];
-    expect(beforeState).toBeDefined();
-    expect(beforeState.registered).toBe(true);
-    // Call ensure multiple times (simulating multiple test files in same worker)
-    const d1 = helper.ensureTestDataDir();
-    const d2 = helper.ensureTestDataDir();
-    const d3 = helper.ensureTestDataDir();
-    expect(d1).toBe(d2);
-    expect(d2).toBe(d3);
-    const afterExit = process.listenerCount('exit');
-    const afterBeforeExit = process.listenerCount('beforeExit');
-    const afterSigInt = process.listenerCount('SIGINT');
-    const afterSigTerm = process.listenerCount('SIGTERM');
-    // Should not have added more than 1 per event beyond initial
-    expect(afterExit).toBe(beforeExit);
-    expect(afterBeforeExit).toBe(beforeBeforeExit);
-    expect(afterSigInt).toBe(beforeSigInt);
-    expect(afterSigTerm).toBe(beforeSigTerm);
-    // Also verify at most one handler per event globally
-    expect(afterExit).toBeLessThanOrEqual(2); // allow Vitest's own + ours
-    // Ensure owned dir still exists
-    expect(fs.existsSync(d1)).toBe(true);
+    const setupAbs = path.resolve('tests/setup/test-data-isolation.setup.js').replace(/\\/g, '/');
+    const helperAbs = path.resolve('tests/helpers/test-data-dir.js').replace(/\\/g, '/');
+    const script = `
+      (async () => {
+        const beforeExit = process.listenerCount('exit');
+        const beforeBeforeExit = process.listenerCount('beforeExit');
+        const beforeSigInt = process.listenerCount('SIGINT');
+        const beforeSigTerm = process.listenerCount('SIGTERM');
+        await import('file://${setupAbs}');
+        const midExit = process.listenerCount('exit');
+        const midBeforeExit = process.listenerCount('beforeExit');
+        await import('file://${setupAbs}?t=' + Date.now());
+        const afterExit = process.listenerCount('exit');
+        const afterBeforeExit = process.listenerCount('beforeExit');
+        const afterSigInt = process.listenerCount('SIGINT');
+        const afterSigTerm = process.listenerCount('SIGTERM');
+        if (afterExit !== midExit) { console.error('exit should not increase on second import', midExit, afterExit); process.exit(1); }
+        if (afterBeforeExit !== midBeforeExit) { console.error('beforeExit should not increase', midBeforeExit, afterBeforeExit); process.exit(1); }
+        if (afterSigInt !== beforeSigInt) { console.error('SIGINT should not be added', beforeSigInt, afterSigInt); process.exit(1); }
+        if (afterSigTerm !== beforeSigTerm) { console.error('SIGTERM should not be added', beforeSigTerm, afterSigTerm); process.exit(1); }
+        // Helper reuse should not add listeners
+        const helper = await import('file://${helperAbs}');
+        const h = helper.default || helper;
+        // For CJS helper, need to use createRequire
+        const { createRequire } = await import('module');
+        const req = createRequire(import.meta.url);
+        const hh = req('${helperAbs}');
+        const d1 = hh.ensureTestDataDir();
+        const d2 = hh.ensureTestDataDir();
+        const d3 = hh.ensureTestDataDir();
+        if (d1 !== d2 || d2 !== d3) { console.error('reuse failed', d1, d2, d3); process.exit(1); }
+        if (process.listenerCount('exit') !== afterExit) { console.error('ensure should not add listeners'); process.exit(1); }
+        console.log('ok');
+      })();
+    `;
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
+    if (result.status !== 0) { console.error(result.stdout); console.error(result.stderr); }
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('ok');
   });
 });
 
@@ -662,17 +685,24 @@ describe('entry points and CWD', () => {
     `;
     const codeA = codeTemplate('A');
     const codeB = codeTemplate('B');
-    const fileA = path.join(path.resolve('tests/unit'), `__par_a_${Date.now()}_${Math.random().toString(36).slice(2)}.test.js`);
-    const fileB = path.join(path.resolve('tests/unit'), `__par_b_${Date.now()}_${Math.random().toString(36).slice(2)}.test.js`);
+    const tmpRootA = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-par-a-'));
+    const tmpRootB = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-par-b-'));
+    const fileA = path.join(tmpRootA, 'test.test.js');
+    const fileB = path.join(tmpRootB, 'test.test.js');
+    const setupAbsPar = path.resolve('tests/setup/test-data-isolation.setup.js').replace(/\\/g, '/');
+    const configContentPar = `export default { test: { include: ['**/*.test.js'], setupFiles: ['${setupAbsPar}'], globals: true, environment: 'node' } };`;
+    const configA = path.join(tmpRootA, 'vitest.config.js');
+    const configB = path.join(tmpRootB, 'vitest.config.js');
+    fs.writeFileSync(configA, configContentPar);
+    fs.writeFileSync(configB, configContentPar);
     fs.writeFileSync(fileA, codeA);
     fs.writeFileSync(fileB, codeB);
-    const configPath = path.resolve('vitest.config.js');
     const vitestBin = path.resolve('node_modules', 'vitest', 'vitest.mjs');
     const env = { ...process.env };
     delete env.MULTIMANAGER_DATA_DIR;
-    // Spawn concurrently
-    const procA = spawn(process.execPath, [vitestBin, 'run', fileA, '--config', configPath], { env, stdio: 'pipe' });
-    const procB = spawn(process.execPath, [vitestBin, 'run', fileB, '--config', configPath], { env, stdio: 'pipe' });
+    // Spawn concurrently with explicit cwd and absolute config/test paths, no worktree files
+    const procA = spawn(process.execPath, [vitestBin, 'run', fileA, '--config', configA], { env, stdio: 'pipe', cwd: tmpRootA });
+    const procB = spawn(process.execPath, [vitestBin, 'run', fileB, '--config', configB], { env, stdio: 'pipe', cwd: tmpRootB });
     const resultA = await new Promise(resolve => {
       let stdout = '', stderr = '';
       procA.stdout.on('data', d => stdout += d);
@@ -685,8 +715,8 @@ describe('entry points and CWD', () => {
       procB.stderr.on('data', d => stderr += d);
       procB.on('close', code => resolve({ code, stdout, stderr }));
     });
-    try { fs.unlinkSync(fileA); } catch {}
-    try { fs.unlinkSync(fileB); } catch {}
+    try { fs.rmSync(tmpRootA, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(tmpRootB, { recursive: true, force: true }); } catch {}
     try { fs.rmSync(readyBarrier, { recursive: true, force: true }); } catch {}
     if (resultA.code !== 0) { console.error('A stdout', resultA.stdout); console.error('A stderr', resultA.stderr); }
     if (resultB.code !== 0) { console.error('B stdout', resultB.stdout); console.error('B stderr', resultB.stderr); }
