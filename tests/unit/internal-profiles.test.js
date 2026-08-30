@@ -282,12 +282,8 @@ describe('Internal Profiles - GET /profile-storage', () => {
     dbMod.closeDatabase();
     if (originalAppData === undefined) delete process.env.APPDATA;
     else process.env.APPDATA = originalAppData;
-    if (originalDataDir === undefined) {
-      delete process.env.MULTIMANAGER_DATA_DIR;
-    } else {
-      if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
-      else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
-    }
+    if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
+    else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
     if (tmpDir) {
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
     }
