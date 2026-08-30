@@ -8,9 +8,29 @@ describe('profile-path', () => {
   describe('getDefaultProfileDir', () => {
     it('returns a path under MultiManager/profiles', () => {
       const dir = getDefaultProfileDir('test-id');
-      expect(dir).toContain('MultiManager');
+      // Under test isolation data dir is temp mm-test-.../profiles
+      expect(path.isAbsolute(dir)).toBe(true);
       expect(dir).toContain('profiles');
       expect(dir).toContain('test-id');
+    });
+
+    it('fallback contains MultiManager when MULTIMANAGER_DATA_DIR not set', () => {
+      const savedDataDir = process.env.MULTIMANAGER_DATA_DIR;
+      const savedAppData = process.env.APPDATA;
+      delete process.env.MULTIMANAGER_DATA_DIR;
+      process.env.APPDATA = 'C:\\Users\\test\\AppData\\Roaming';
+      try {
+        const dir = getDefaultProfileDir('test-id');
+        expect(dir).toContain('MultiManager');
+        expect(dir).toContain('profiles');
+        expect(dir).toContain('test-id');
+        expect(dir).toBe(path.join('C:\\Users\\test\\AppData\\Roaming', 'MultiManager', 'profiles', 'test-id'));
+      } finally {
+        if (savedDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
+        else process.env.MULTIMANAGER_DATA_DIR = savedDataDir;
+        if (savedAppData === undefined) delete process.env.APPDATA;
+        else process.env.APPDATA = savedAppData;
+      }
     });
 
     it('returns absolute path (after join with env var)', () => {

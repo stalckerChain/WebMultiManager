@@ -73,9 +73,10 @@ describe('Internal Profiles - GET /profiles/:id/zerion-extension', () => {
   let tmpDir;
   let app;
   let originalAppData;
+  let originalDataDir;
 
   function extensionsDir() {
-    return path.join(tmpDir, 'MultiManager', 'extensions');
+    return path.join(tmpDir, 'extensions');
   }
 
   function writeExtension(folderName, manifest) {
@@ -132,8 +133,10 @@ describe('Internal Profiles - GET /profiles/:id/zerion-extension', () => {
 
   beforeEach(() => {
     originalAppData = process.env.APPDATA;
-    tmpDir = path.join(os.tmpdir(), 'internal-profile-test-' + Date.now());
+    originalDataDir = process.env.MULTIMANAGER_DATA_DIR;
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'internal-profile-test-'));
     process.env.APPDATA = tmpDir;
+    process.env.MULTIMANAGER_DATA_DIR = tmpDir;
     fs.mkdirSync(extensionsDir(), { recursive: true });
 
     dbMod.initDatabase();
@@ -149,6 +152,8 @@ describe('Internal Profiles - GET /profiles/:id/zerion-extension', () => {
   afterEach(() => {
     dbMod.closeDatabase();
     process.env.APPDATA = originalAppData;
+    if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
+    else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
     if (tmpDir) {
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
     }
@@ -257,8 +262,9 @@ describe('Internal Profiles - GET /profile-storage', () => {
   beforeEach(() => {
     originalAppData = process.env.APPDATA;
     originalDataDir = process.env.MULTIMANAGER_DATA_DIR;
-    tmpDir = path.join(os.tmpdir(), 'internal-profile-storage-test-' + Date.now());
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'internal-profile-storage-test-'));
     process.env.APPDATA = tmpDir;
+    process.env.MULTIMANAGER_DATA_DIR = tmpDir;
     fs.mkdirSync(tmpDir, { recursive: true });
 
     dbMod.initDatabase();

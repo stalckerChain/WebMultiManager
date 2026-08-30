@@ -139,13 +139,14 @@ function getProxyById(id) {
   return dbMod.createProxyQueries(db).getById(id);
 }
 
+let origDataDir;
 beforeEach(() => {
   ipifyCalls = 0;
   rotationCalls = [];
   mockNetwork();
 
-  tmpDir = path.join(os.tmpdir(), 'proxy-distribution-test-' + Date.now());
-  fs.mkdirSync(tmpDir, { recursive: true });
+  origDataDir = process.env.MULTIMANAGER_DATA_DIR;
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'proxy-distribution-test-'));
   process.env.MULTIMANAGER_DATA_DIR = tmpDir;
   dbMod.initDatabase();
 
@@ -160,7 +161,8 @@ beforeEach(() => {
 
 afterEach(() => {
   dbMod.closeDatabase();
-  delete process.env.MULTIMANAGER_DATA_DIR;
+  if (origDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
+  else process.env.MULTIMANAGER_DATA_DIR = origDataDir;
   if (tmpDir) {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   }

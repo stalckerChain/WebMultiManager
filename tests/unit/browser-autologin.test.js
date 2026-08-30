@@ -294,15 +294,20 @@ describe('Browser — resetToSingleBlankTab контракт (profile-tabs)', ()
 describe('Browser — импорт без инициализации БД', () => {
   let tmpDir;
   let originalAppData;
+  let originalDataDir;
 
   beforeEach(() => {
     originalAppData = process.env.APPDATA;
-    tmpDir = path.join(os.tmpdir(), 'mm-autologin-' + Date.now() + '-' + Math.random().toString(36).slice(2));
+    originalDataDir = process.env.MULTIMANAGER_DATA_DIR;
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-autologin-'));
     process.env.APPDATA = tmpDir;
+    process.env.MULTIMANAGER_DATA_DIR = tmpDir;
   });
 
   afterEach(() => {
     process.env.APPDATA = originalAppData;
+    if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
+    else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
   });
 

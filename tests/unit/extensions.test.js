@@ -429,7 +429,7 @@ describe('resolveRuntimeId', () => {
 });
 
 describe('getLocale', () => {
-  const tmpDir = path.join(os.tmpdir(), 'ext-test-locale-' + Date.now());
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ext-test-locale-'));
 
   beforeEach(() => {
     fs.mkdirSync(tmpDir, { recursive: true });
@@ -455,7 +455,7 @@ describe('getLocale', () => {
 });
 
 describe('resolveMSG', () => {
-  const tmpDir = path.join(os.tmpdir(), 'ext-test-msg-' + Date.now());
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ext-test-msg-'));
 
   beforeEach(() => {
     fs.mkdirSync(tmpDir, { recursive: true });
@@ -506,7 +506,7 @@ describe('resolveMSG', () => {
 });
 
 describe('getManifest', () => {
-  const tmpDir = path.join(os.tmpdir(), 'ext-test-manifest-' + Date.now());
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ext-test-manifest-'));
 
   beforeEach(() => {
     fs.mkdirSync(tmpDir, { recursive: true });
@@ -602,13 +602,16 @@ describe('assign-all endpoint', () => {
   let port;
   let tmpDir;
   let originalAppData;
+  let originalDataDir;
 
   beforeEach(async () => {
     originalAppData = process.env.APPDATA;
-    tmpDir = path.join(os.tmpdir(), 'ext-test-assign-' + Date.now());
+    originalDataDir = process.env.MULTIMANAGER_DATA_DIR;
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ext-test-assign-'));
     process.env.APPDATA = tmpDir;
+    process.env.MULTIMANAGER_DATA_DIR = tmpDir;
 
-    const extDir = path.join(tmpDir, 'MultiManager', 'extensions');
+    const extDir = path.join(tmpDir, 'extensions');
     fs.mkdirSync(extDir, { recursive: true });
     fs.mkdirSync(path.join(extDir, 'test-ext-1'), { recursive: true });
     fs.writeFileSync(path.join(extDir, 'test-ext-1', 'manifest.json'), JSON.stringify({ name: 'Test Ext', version: '1.0.0' }));
@@ -644,6 +647,8 @@ describe('assign-all endpoint', () => {
     const db = require('../../src/db/index.js');
     db.closeDatabase();
     process.env.APPDATA = originalAppData;
+    if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
+    else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
     if (tmpDir) {
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
     }
@@ -677,21 +682,28 @@ describe('assign-all endpoint', () => {
 });
 
 describe('ZIP security attacks', () => {
-  const tmpDir = path.join(os.tmpdir(), 'ext-zip-attacks-' + Date.now());
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ext-zip-attacks-'));
   let extDir;
   let originalAppData;
+  let originalDataDir;
 
   beforeEach(() => {
     originalAppData = process.env.APPDATA;
+    originalDataDir = process.env.MULTIMANAGER_DATA_DIR;
     fs.mkdirSync(tmpDir, { recursive: true });
-    extDir = path.join(tmpDir, 'MultiManager', 'extensions');
+    extDir = path.join(tmpDir, 'extensions');
     fs.mkdirSync(extDir, { recursive: true });
     process.env.APPDATA = tmpDir;
+    process.env.MULTIMANAGER_DATA_DIR = tmpDir;
   });
 
   afterEach(() => {
     process.env.APPDATA = originalAppData;
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
+    else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    // recreate for next test's beforeEach mkdir
+    try { fs.mkdirSync(tmpDir, { recursive: true }); } catch {}
   });
 
   function createZip(entries) {

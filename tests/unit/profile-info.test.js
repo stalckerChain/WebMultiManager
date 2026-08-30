@@ -110,12 +110,15 @@ function insertProxy(overrides = {}) {
 describe('GET /profile-info/:profileId', () => {
   let tmpDir;
   let originalAppData;
+  let originalDataDir;
   let app;
 
   beforeEach(() => {
     originalAppData = process.env.APPDATA;
-    tmpDir = path.join(os.tmpdir(), 'profile-info-test-' + Date.now() + '-' + Math.random().toString(36).slice(2));
+    originalDataDir = process.env.MULTIMANAGER_DATA_DIR;
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'profile-info-test-'));
     process.env.APPDATA = tmpDir;
+    process.env.MULTIMANAGER_DATA_DIR = tmpDir;
 
     dbMod.initDatabase();
     dbMod.getDatabase().exec('DELETE FROM profiles');
@@ -128,6 +131,8 @@ describe('GET /profile-info/:profileId', () => {
   afterEach(() => {
     dbMod.closeDatabase();
     process.env.APPDATA = originalAppData;
+    if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
+    else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
     if (tmpDir) {
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
     }

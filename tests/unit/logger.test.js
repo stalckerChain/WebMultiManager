@@ -6,15 +6,25 @@ import { createRequire } from 'module';
 
 let logMod;
 let appDir;
+let origAppData;
+let origDataDir;
 
 beforeAll(() => {
+  origAppData = process.env.APPDATA;
+  origDataDir = process.env.MULTIMANAGER_DATA_DIR;
   appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-logtest-'));
   process.env.APPDATA = appDir;
+  process.env.MULTIMANAGER_DATA_DIR = appDir;
   const require = createRequire(import.meta.url);
   logMod = require('../../src/logger');
 });
 
 afterAll(() => {
+  // restore env before deleting own temp (don't delete worker shared dir)
+  if (origDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
+  else process.env.MULTIMANAGER_DATA_DIR = origDataDir;
+  if (origAppData === undefined) delete process.env.APPDATA;
+  else process.env.APPDATA = origAppData;
   try { fs.rmSync(appDir, { recursive: true, force: true }); } catch { /* ignore */ }
 });
 

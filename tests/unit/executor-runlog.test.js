@@ -9,16 +9,25 @@ let RunExecutor;
 let loggerDir;
 let appDir;
 let runSeq = 0;
+let origAppData;
+let origDataDir;
 
 beforeAll(() => {
+  origAppData = process.env.APPDATA;
+  origDataDir = process.env.MULTIMANAGER_DATA_DIR;
   appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-execrunlog-'));
   process.env.APPDATA = appDir;
+  process.env.MULTIMANAGER_DATA_DIR = appDir;
   const require = createRequire(import.meta.url);
   ({ RunExecutor } = require('../../src/executor'));
   loggerDir = require('../../src/logger').getRunLogsDir();
 });
 
 afterAll(() => {
+  if (origDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
+  else process.env.MULTIMANAGER_DATA_DIR = origDataDir;
+  if (origAppData === undefined) delete process.env.APPDATA;
+  else process.env.APPDATA = origAppData;
   try { fs.rmSync(appDir, { recursive: true, force: true }); } catch { /* ignore */ }
 });
 

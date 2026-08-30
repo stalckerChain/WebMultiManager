@@ -9,13 +9,16 @@ import { getDatabase, createProfileQueries } from '../../src/db';
 
 let tmpDir;
 let originalAppData;
+let originalDataDir;
 let app;
 let profileId;
 
 beforeEach(() => {
   originalAppData = process.env.APPDATA;
-  tmpDir = path.join(os.tmpdir(), 'profiles-fp-test-' + Date.now());
+  originalDataDir = process.env.MULTIMANAGER_DATA_DIR;
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'profiles-fp-test-'));
   process.env.APPDATA = tmpDir;
+  process.env.MULTIMANAGER_DATA_DIR = tmpDir;
   fs.mkdirSync(tmpDir, { recursive: true });
 
   const { initDatabase, closeDatabase } = require('../../src/db/index.js');
@@ -46,6 +49,8 @@ afterEach(() => {
   const { closeDatabase } = require('../../src/db/index.js');
   closeDatabase();
   process.env.APPDATA = originalAppData;
+  if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
+  else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
   if (tmpDir) {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   }

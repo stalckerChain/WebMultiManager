@@ -219,11 +219,14 @@ describe('Window Arranger', () => {
   describe('getRunningProfiles', () => {
     let tmpDir;
     let originalAppData;
+    let originalDataDir;
 
     beforeEach(() => {
       originalAppData = process.env.APPDATA;
-      tmpDir = path.join(os.tmpdir(), 'wa-test-' + Date.now() + '-' + Math.random().toString(36).slice(2));
+      originalDataDir = process.env.MULTIMANAGER_DATA_DIR;
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-test-'));
       process.env.APPDATA = tmpDir;
+      process.env.MULTIMANAGER_DATA_DIR = tmpDir;
       const db = require('../../src/db/index.js');
       db.initDatabase();
       db.getDatabase().exec('DELETE FROM profiles');
@@ -239,6 +242,8 @@ describe('Window Arranger', () => {
       const db = require('../../src/db/index.js');
       db.closeDatabase();
       process.env.APPDATA = originalAppData;
+      if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
+      else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
       if (tmpDir) {
         try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
       }
