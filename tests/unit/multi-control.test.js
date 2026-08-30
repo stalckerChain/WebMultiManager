@@ -55,6 +55,16 @@ describe('MultiController', () => {
     return sid;
   }
 
+  // Seed mapped session активного master tab: ввод идёт только в mapped session,
+  // default/first session не используется (даже при активном mapping отсутствии).
+  function seedMappedSlave(slaveId, sessionId, targetId, activeTab = 'active-tab') {
+    const sid = seedSlaveSession(slaveId, sessionId, targetId);
+    const tid = targetId || `${slaveId}-target`;
+    controller.mapTab(activeTab, slaveId, tid);
+    controller.activeMasterTab = activeTab;
+    return sid;
+  }
+
   describe('управление master/slave', () => {
     it('устанавливает master', () => {
       controller.setMaster('profile-1');
@@ -119,30 +129,40 @@ describe('MultiController', () => {
       controller.setWindowPosition('slave-2', 0, 1080, 1920, 1080);
       await controller.addSlave('slave-1');
       await controller.addSlave('slave-2');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
+      seedMappedSlave('slave-2', 's-2', 'slave-2-target');
 
       await controller.onMousePressed({ x: 100, y: 200, clientX: 100, clientY: 200, button: 0, clickCount: 1 });
       await controller.onMouseReleased({ x: 100, y: 200, clientX: 100, clientY: 200, button: 0 });
 
-      expect(mockCdp.dispatchMouseEvent).toHaveBeenCalledTimes(4);
+      const press = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[2] === 'mousePressed');
+      const release = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[2] === 'mouseReleased');
+      expect(press).toHaveLength(2);
+      expect(release).toHaveLength(2);
+      expect(mockCdp.dispatchMouseEvent).not.toHaveBeenCalled();
     });
 
     it('транслирует клавиатуру', async () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
 
       await controller.onKeyDown({ key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
       await controller.onKeyUp({ key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
 
-      expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledTimes(2);
+      expect(mockCdp.dispatchKeyEventToSession).toHaveBeenCalledTimes(2);
+      expect(mockCdp.dispatchKeyEvent).not.toHaveBeenCalled();
     });
 
     it('транслирует текст через insertText', async () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
 
       await controller.onCharInput({ text: 'a' });
 
-      expect(mockCdp.insertText).toHaveBeenCalledWith('slave-1', 'a');
+      expect(mockCdp.insertTextToSession).toHaveBeenCalledWith('slave-1', 's-1', 'a');
+      expect(mockCdp.insertText).not.toHaveBeenCalled();
     });
 
     it('не форвардит Ctrl+W/T/N в slave (browser-level сочетания)', async () => {
@@ -159,17 +179,18 @@ describe('MultiController', () => {
     it('форвардит Ctrl+1 в slave ровно один раз', async () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
 
       await controller.onKeyDown({ key: '1', code: 'Digit1', windowsVirtualKeyCode: 49, ctrlKey: true });
 
-      expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledTimes(1);
-      expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledWith('slave-1', 'keyDown', expect.objectContaining({ key: '1', modifiers: 2 }));
+      expect(mockCdp.dispatchKeyEventToSession).toHaveBeenCalledTimes(1);
+      expect(mockCdp.dispatchKeyEventToSession).toHaveBeenCalledWith('slave-1', 's-1', 'keyDown', expect.objectContaining({ key: '1', modifiers: 2 }));
     });
 
     it('транслирует scroll как authoritative document scroll (scrollToSession, без mouseWheel)', async () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
-      seedSlaveSession('slave-1', 's-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
 
       await controller.scrollTo({ clientX: 0, clientY: 0, scrollX: 0, scrollY: 200 });
       await new Promise(r => setTimeout(r, 40));
@@ -378,11 +399,13 @@ describe('MultiController', () => {
       controller.setWindowPosition('master-1', 0, 0, 1920, 1080);
       controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
       await controller.addSlave('slave-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
 
       await controller.onMousePressed({ x: 400, y: 500, clientX: 100, clientY: 150, button: 0, clickCount: 1, scrollX: 0, scrollY: 300 });
 
-      expect(mockCdp.dispatchMouseEvent).toHaveBeenCalledWith(
+      expect(mockCdp.dispatchMouseEventToSession).toHaveBeenCalledWith(
         'slave-1',
+        's-1',
         'mousePressed',
         expect.objectContaining({ x: 100, y: 150 })
       );
@@ -410,7 +433,7 @@ describe('MultiController', () => {
     it('slaveScroll синхронизируется реальным window.scrollY после серии scroll-событий (баг 2)', async () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
-      seedSlaveSession('slave-1', 's-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
       // Реальный scroll страницы slave может отличаться от запрошенного (clamp).
       mockCdp.getPageScrollForSession.mockResolvedValue({ scrollX: 0, scrollY: 512 });
 
@@ -450,6 +473,7 @@ describe('MultiController', () => {
         controller.setWindowPosition('master-1', 0, 0, 1920, 1080);
         controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
         await controller.addSlave('slave-1');
+        seedMappedSlave('slave-1', 's-1', 'slave-1-target');
 
         controller.onMouseMoved({ x: 100, y: 200, clientX: 100, clientY: 200 });
         await new Promise(r => setTimeout(r, 2));
@@ -630,6 +654,7 @@ describe('MultiController', () => {
       controller.setWindowPosition('master-1', 0, 0, 1920, 1080);
       controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
       await controller.addSlave('slave-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
 
       controller.onMouseMoved({ x: 10, y: 10, clientX: 10, clientY: 10 });
       const spy = vi.spyOn(controller.smoothers.get('slave-1'), 'setTarget');
@@ -641,34 +666,34 @@ describe('MultiController', () => {
       expect(controller._throttleTimer).toBeNull();
       expect(controller._pendingMove).toBeNull();
 
-      const moved = mockCdp.dispatchMouseEvent.mock.calls.filter(c => c[1] === 'mouseMoved');
-      const pressed = mockCdp.dispatchMouseEvent.mock.calls.filter(c => c[1] === 'mousePressed');
+      const moved = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[2] === 'mouseMoved');
+      const pressed = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[2] === 'mousePressed');
       expect(moved.length).toBeGreaterThan(0);
-      expect(moved[moved.length - 1][2]).toEqual(expect.objectContaining({ x: 200, y: 300 }));
-      expect(pressed[pressed.length - 1][2]).toEqual(expect.objectContaining({ x: 200, y: 300 }));
+      expect(moved[moved.length - 1][3]).toEqual(expect.objectContaining({ x: 200, y: 300 }));
+      expect(pressed[pressed.length - 1][3]).toEqual(expect.objectContaining({ x: 200, y: 300 }));
 
       // поздний pending mousemove не выполняет dispatch после клика
       vi.advanceTimersByTime(40);
-      const movedAfter = mockCdp.dispatchMouseEvent.mock.calls.filter(c => c[1] === 'mouseMoved');
+      const movedAfter = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[2] === 'mouseMoved');
       expect(movedAfter.length).toBe(moved.length);
     });
 
     it('scroll и keyboard проходят независимо от throttling мыши', async () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
-      mockCdp.dispatchMouseEvent.mockClear();
-      mockCdp.dispatchKeyEvent.mockClear();
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
+      mockCdp.dispatchMouseEventToSession.mockClear();
+      mockCdp.dispatchKeyEventToSession.mockClear();
 
       controller.onMouseMoved({ x: 10, y: 10, clientX: 10, clientY: 10 });
 
       await controller.onKeyDown({ key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
       await controller.scrollTo({ scrollX: 0, scrollY: 40 });
 
-      expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledTimes(1);
-      // Без сессии slave authoritative scroll безопасно пропускается (нет mouseWheel).
-      const wheel = mockCdp.dispatchMouseEvent.mock.calls.filter(c => c[1] === 'mouseWheel');
+      expect(mockCdp.dispatchKeyEventToSession).toHaveBeenCalledTimes(1);
+      const wheel = mockCdp.dispatchMouseEventToSession.mock.calls.filter(c => c[2] === 'mouseWheel');
       expect(wheel).toHaveLength(0);
-      expect(mockCdp.scrollToSession).not.toHaveBeenCalled();
+      expect(mockCdp.scrollToSession).toHaveBeenCalledWith('slave-1', 's-1', 0, 40);
       // pending mousemove ещё не обработан (интервал не истёк)
       expect(controller.smoothers.get('slave-1')._target).toBeNull();
     });
@@ -724,7 +749,7 @@ describe('MultiController', () => {
     it('scrollTo({scrollX, scrollY}) применяет document scroll через scrollToSession, mouseWheel не используется', async () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
-      seedSlaveSession('slave-1', 's-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
 
       await controller.scrollTo({ clientX: 300, clientY: 400, scrollX: 0, scrollY: 200 });
 
@@ -736,7 +761,7 @@ describe('MultiController', () => {
     it('document scroll не зависит от clientX/clientY: вызов scrollToSession несёт числовые scrollX/scrollY', async () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
-      seedSlaveSession('slave-1', 's-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
 
       // clientX/clientY отсутствуют — document scroll всё равно применяется.
       await controller.scrollTo({ scrollX: 10, scrollY: 140 });
@@ -757,7 +782,7 @@ describe('MultiController', () => {
     it('scrollTo без scrollX/scrollY (только delta) безопасно пропускается', async () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
-      seedSlaveSession('slave-1', 's-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
 
       await controller.scrollTo({ clientX: 0, clientY: 0, deltaY: 60 });
 
@@ -771,7 +796,7 @@ describe('MultiController', () => {
       controller.setWindowPosition('master-1', 0, 0, 1920, 1080);
       controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
       await controller.addSlave('slave-1');
-      seedSlaveSession('slave-1', 's-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
 
       // Фактический scroll slave после применения (с учётом clamp).
       mockCdp.getPageScrollForSession.mockResolvedValue({ scrollX: 0, scrollY: 160 });
@@ -806,7 +831,7 @@ describe('MultiController', () => {
     it('устаревший результат sync не перезаписывает новое состояние scroll', async () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
-      seedSlaveSession('slave-1', 's-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
 
       // Первый sync (старой серии) будет задержан и вернёт устаревший scroll.
       let resolveOldScroll;
@@ -835,7 +860,7 @@ describe('MultiController', () => {
     it('чтение scroll, начатое до нового scroll-события, не откатывает состояние внутри той же серии', async () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
-      seedSlaveSession('slave-1', 's-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
 
       let resolveFirstRead;
       mockCdp.getPageScrollForSession
@@ -863,7 +888,7 @@ describe('MultiController', () => {
       controller.setWindowPosition('master-1', 0, 0, 1920, 1080);
       controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
       await controller.addSlave('slave-1');
-      seedSlaveSession('slave-1', 's-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
 
       mockCdp.getPageScrollForSession.mockResolvedValue({ scrollX: 0, scrollY: 120 });
       await controller.scrollTo({ scrollX: 0, scrollY: 100 });
@@ -888,7 +913,7 @@ describe('MultiController', () => {
     it('регрессия порядка: первый scroll вниз сразу применяет новое абсолютное значение', async () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
-      seedSlaveSession('slave-1', 's-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
 
       await controller.scrollTo({ scrollX: 0, scrollY: 100 });
 
@@ -901,7 +926,7 @@ describe('MultiController', () => {
     it('регрессия порядка: второй scroll вниз не является первым моментом движения slave', async () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
-      seedSlaveSession('slave-1', 's-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
 
       const p1 = controller.scrollTo({ scrollX: 0, scrollY: 100 });
       const p2 = controller.scrollTo({ scrollX: 0, scrollY: 200 });
@@ -918,7 +943,7 @@ describe('MultiController', () => {
     it('регрессия порядка: первый scroll вверх после down сразу двигает slave вверх', async () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
-      seedSlaveSession('slave-1', 's-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
 
       const p1 = controller.scrollTo({ scrollX: 0, scrollY: 200 });
       const p2 = controller.scrollTo({ scrollX: 0, scrollY: 100 });
@@ -935,7 +960,7 @@ describe('MultiController', () => {
     it('регрессия порядка: второй scroll вверх не требуется для исправления позиции', async () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
-      seedSlaveSession('slave-1', 's-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
       mockCdp.getPageScrollForSession.mockResolvedValue({ scrollX: 0, scrollY: 100 });
 
       // down → up. После up slave уже на 100 (фактический read тоже 100).
@@ -956,7 +981,7 @@ describe('MultiController', () => {
     it('регрессия порядка: быстрые down/up/down оставляют slave на последнем абсолютном состоянии', async () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
-      seedSlaveSession('slave-1', 's-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
       mockCdp.getPageScrollForSession.mockResolvedValue({ scrollX: 0, scrollY: 150 });
 
       const p1 = controller.scrollTo({ scrollX: 0, scrollY: 100 });
@@ -974,7 +999,7 @@ describe('MultiController', () => {
     it('после применения scroll фактическое чтение идёт через getPageScrollForSession(profileId, sessionId), а не getPageScroll', async () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
-      seedSlaveSession('slave-1', 's-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
       mockCdp.getPageScroll.mockClear();
       mockCdp.getPageScrollForSession.mockResolvedValue({ scrollX: 0, scrollY: 130 });
 
@@ -992,14 +1017,16 @@ describe('MultiController', () => {
       controller.setWindowPosition('master-1', 0, 0, 1920, 1080);
       controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
       await controller.addSlave('slave-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
       const slaveData = controller.slaves.get('slave-1');
       slaveData.scroll = { scrollX: 0, scrollY: 300 };
 
       // master и slave одинаково прокручены на 300. mouse использует client (100, 500).
       await controller.onMousePressed({ x: 800, y: 800, clientX: 100, clientY: 500, button: 0, clickCount: 1, scrollX: 0, scrollY: 300 });
 
-      expect(mockCdp.dispatchMouseEvent).toHaveBeenCalledWith(
+      expect(mockCdp.dispatchMouseEventToSession).toHaveBeenCalledWith(
         'slave-1',
+        's-1',
         'mousePressed',
         expect.objectContaining({ x: 100, y: 500 })
       );
@@ -1010,7 +1037,7 @@ describe('MultiController', () => {
       controller.setWindowPosition('master-1', 0, 0, 1920, 1080);
       controller.setWindowPosition('slave-1', 0, 0, 1920, 1080);
       await controller.addSlave('slave-1');
-      seedSlaveSession('slave-1', 's-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
 
       mockCdp.getPageScrollForSession.mockResolvedValue({ scrollX: 0, scrollY: 120 });
       await controller.scrollTo({ scrollX: 0, scrollY: 100 });
@@ -1086,7 +1113,7 @@ describe('MultiController', () => {
     it('scrollTo и sync обновляют scroll-счётчики', async () => {
       controller.setMaster('master-1');
       await controller.addSlave('slave-1');
-      seedSlaveSession('slave-1', 's-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
       mockCdp.getPageScrollForSession.mockResolvedValue({ scrollX: 0, scrollY: 90 });
 
       await controller.scrollTo({ scrollX: 0, scrollY: 60 });
@@ -1474,9 +1501,10 @@ describe('MultiController', () => {
   });
 
   describe('keyboard: printable текст и управляющие клавиши', () => {
-    function setupSingleSlave() {
+    async function setupSingleSlave() {
       controller.setMaster('master-1');
-      return controller.addSlave('slave-1');
+      await controller.addSlave('slave-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
     }
 
     it('printable keyDown не dispatch-ится: символ идёт единственным текстовым каналом (insertText)', async () => {
@@ -1488,9 +1516,9 @@ describe('MultiController', () => {
       });
       await controller.onCharInput({ text: 'a' });
 
-      expect(mockCdp.dispatchKeyEvent).not.toHaveBeenCalled();
-      expect(mockCdp.insertText).toHaveBeenCalledTimes(1);
-      expect(mockCdp.insertText).toHaveBeenCalledWith('slave-1', 'a');
+      expect(mockCdp.dispatchKeyEventToSession).not.toHaveBeenCalled();
+      expect(mockCdp.insertTextToSession).toHaveBeenCalledTimes(1);
+      expect(mockCdp.insertTextToSession).toHaveBeenCalledWith('slave-1', 's-1', 'a');
     });
 
     it('printable keyDown с Shift не dispatch-ится, а символ вставляется один раз', async () => {
@@ -1502,9 +1530,9 @@ describe('MultiController', () => {
       });
       await controller.onCharInput({ text: 'A' });
 
-      expect(mockCdp.dispatchKeyEvent).not.toHaveBeenCalled();
-      expect(mockCdp.insertText).toHaveBeenCalledTimes(1);
-      expect(mockCdp.insertText).toHaveBeenCalledWith('slave-1', 'A');
+      expect(mockCdp.dispatchKeyEventToSession).not.toHaveBeenCalled();
+      expect(mockCdp.insertTextToSession).toHaveBeenCalledTimes(1);
+      expect(mockCdp.insertTextToSession).toHaveBeenCalledWith('slave-1', 's-1', 'A');
     });
 
     it('AltGr-символ остаётся текстовым вводом: keyDown не dispatch-ится, insertText один', async () => {
@@ -1516,9 +1544,9 @@ describe('MultiController', () => {
       });
       await controller.onCharInput({ text: '@' });
 
-      expect(mockCdp.dispatchKeyEvent).not.toHaveBeenCalled();
-      expect(mockCdp.insertText).toHaveBeenCalledTimes(1);
-      expect(mockCdp.insertText).toHaveBeenCalledWith('slave-1', '@');
+      expect(mockCdp.dispatchKeyEventToSession).not.toHaveBeenCalled();
+      expect(mockCdp.insertTextToSession).toHaveBeenCalledTimes(1);
+      expect(mockCdp.insertTextToSession).toHaveBeenCalledWith('slave-1', 's-1', '@');
     });
 
     it('Ctrl-сочетание с текстом (Ctrl+1) продолжает dispatch-иться, текст не вставляется повторно', async () => {
@@ -1529,9 +1557,9 @@ describe('MultiController', () => {
         text: '1', ctrlKey: true, shiftKey: false, altKey: false, metaKey: false, altGr: false,
       });
 
-      expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledTimes(1);
-      expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledWith('slave-1', 'keyDown', expect.objectContaining({ key: '1', modifiers: 2 }));
-      expect(mockCdp.insertText).not.toHaveBeenCalled();
+      expect(mockCdp.dispatchKeyEventToSession).toHaveBeenCalledTimes(1);
+      expect(mockCdp.dispatchKeyEventToSession).toHaveBeenCalledWith('slave-1', 's-1', 'keyDown', expect.objectContaining({ key: '1', modifiers: 2 }));
+      expect(mockCdp.insertTextToSession).not.toHaveBeenCalled();
     });
 
     it('Meta-сочетание с текстом dispatch-ится (не printable)', async () => {
@@ -1542,7 +1570,7 @@ describe('MultiController', () => {
         text: 'a', ctrlKey: false, shiftKey: false, altKey: false, metaKey: true, altGr: false,
       });
 
-      expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledTimes(1);
+      expect(mockCdp.dispatchKeyEventToSession).toHaveBeenCalledTimes(1);
     });
 
     it('обычный Alt-текст (не AltGr) dispatch-ится (не printable)', async () => {
@@ -1553,7 +1581,7 @@ describe('MultiController', () => {
         text: 'a', ctrlKey: false, shiftKey: false, altKey: true, metaKey: false, altGr: false,
       });
 
-      expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledTimes(1);
+      expect(mockCdp.dispatchKeyEventToSession).toHaveBeenCalledTimes(1);
     });
 
     it('Enter без text продолжает dispatch-иться как управляющая клавиша', async () => {
@@ -1561,7 +1589,7 @@ describe('MultiController', () => {
 
       await controller.onKeyDown({ key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '' });
 
-      expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledTimes(1);
+      expect(mockCdp.dispatchKeyEventToSession).toHaveBeenCalledTimes(1);
     });
 
     it('keyUp для printable-клавиши продолжает dispatch-иться (состояние клавиш синхронизируется)', async () => {
@@ -1576,8 +1604,8 @@ describe('MultiController', () => {
         text: '', ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, altGr: false,
       });
 
-      const downCalls = mockCdp.dispatchKeyEvent.mock.calls.filter(c => c[1] === 'keyDown');
-      const upCalls = mockCdp.dispatchKeyEvent.mock.calls.filter(c => c[1] === 'keyUp');
+      const downCalls = mockCdp.dispatchKeyEventToSession.mock.calls.filter(c => c[2] === 'keyDown');
+      const upCalls = mockCdp.dispatchKeyEventToSession.mock.calls.filter(c => c[2] === 'keyUp');
       expect(downCalls).toHaveLength(0);
       expect(upCalls).toHaveLength(1);
       expect(upCalls[0][0]).toBe('slave-1');
@@ -1588,7 +1616,7 @@ describe('MultiController', () => {
 
       await controller.onKeyDown({ key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 });
 
-      expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledTimes(1);
+      expect(mockCdp.dispatchKeyEventToSession).toHaveBeenCalledTimes(1);
     });
 
     it('Backspace (управляющий text \\b) не считает printable: dispatch c пустым text, insertText не вызывается', async () => {
@@ -1599,11 +1627,11 @@ describe('MultiController', () => {
         text: '\b', ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, altGr: false,
       });
 
-      expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledTimes(1);
-      expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledWith('slave-1', 'keyDown', expect.objectContaining({
+      expect(mockCdp.dispatchKeyEventToSession).toHaveBeenCalledTimes(1);
+      expect(mockCdp.dispatchKeyEventToSession).toHaveBeenCalledWith('slave-1', 's-1', 'keyDown', expect.objectContaining({
         key: 'Backspace', text: '',
       }));
-      expect(mockCdp.insertText).not.toHaveBeenCalled();
+      expect(mockCdp.insertTextToSession).not.toHaveBeenCalled();
     });
 
     it('Tab/Enter с управляющим text dispatch-ится, text очищен (CDP не вставит \\t/\\r)', async () => {
@@ -1612,19 +1640,20 @@ describe('MultiController', () => {
       await controller.onKeyDown({ key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, text: '\t' });
       await controller.onKeyDown({ key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
 
-      const downCalls = mockCdp.dispatchKeyEvent.mock.calls.filter(c => c[1] === 'keyDown');
+      const downCalls = mockCdp.dispatchKeyEventToSession.mock.calls.filter(c => c[2] === 'keyDown');
       expect(downCalls).toHaveLength(2);
-      for (const [, , params] of downCalls) {
+      for (const [, , , params] of downCalls) {
         expect(params.text).toBe('');
       }
-      expect(mockCdp.insertText).not.toHaveBeenCalled();
+      expect(mockCdp.insertTextToSession).not.toHaveBeenCalled();
     });
   });
 
   describe('keyboard modifiers (CDP bitmask) и sanitised payload', () => {
     async function setupSingleSlave() {
       controller.setMaster('master-1');
-      return controller.addSlave('slave-1');
+      await controller.addSlave('slave-1');
+      seedMappedSlave('slave-1', 's-1', 'slave-1-target');
     }
 
     it('Alt/Ctrl/Meta/Shift формируют 1/2/4/8 и комбинации', async () => {
@@ -1635,13 +1664,13 @@ describe('MultiController', () => {
       await controller.onKeyDown({ key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, shiftKey: true });
       await controller.onKeyDown({ key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, ctrlKey: true, shiftKey: true });
 
-      const downCalls = mockCdp.dispatchKeyEvent.mock.calls.filter(c => c[1] === 'keyDown');
+      const downCalls = mockCdp.dispatchKeyEventToSession.mock.calls.filter(c => c[2] === 'keyDown');
       expect(downCalls).toHaveLength(5);
-      expect(downCalls[0][2].modifiers).toBe(1);
-      expect(downCalls[1][2].modifiers).toBe(2);
-      expect(downCalls[2][2].modifiers).toBe(4);
-      expect(downCalls[3][2].modifiers).toBe(8);
-      expect(downCalls[4][2].modifiers).toBe(10);
+      expect(downCalls[0][3].modifiers).toBe(1);
+      expect(downCalls[1][3].modifiers).toBe(2);
+      expect(downCalls[2][3].modifiers).toBe(4);
+      expect(downCalls[3][3].modifiers).toBe(8);
+      expect(downCalls[4][3].modifiers).toBe(10);
     });
 
     it('transport-only поля не попадают в CDP payload', async () => {
@@ -1651,7 +1680,7 @@ describe('MultiController', () => {
         sourcePid: 1234, ctrlKey: true, altGr: true, altKey: false, shiftKey: false, metaKey: false,
       });
 
-      const down = mockCdp.dispatchKeyEvent.mock.calls[0][2];
+      const down = mockCdp.dispatchKeyEventToSession.mock.calls[0][3];
       expect(down.sourcePid).toBeUndefined();
       expect(down.ctrlKey).toBeUndefined();
       expect(down.altGr).toBeUndefined();
@@ -1664,22 +1693,22 @@ describe('MultiController', () => {
       await controller.onKeyDown({ key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '' });
       await controller.onKeyDown({ key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, text: '\b' });
       await controller.onKeyDown({ key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 });
-      expect(mockCdp.dispatchKeyEvent).toHaveBeenCalledTimes(3);
+      expect(mockCdp.dispatchKeyEventToSession).toHaveBeenCalledTimes(3);
     });
 
     it('printable symbols идут только через insertText', async () => {
       await setupSingleSlave();
       await controller.onKeyDown({ key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, text: 'a' });
       await controller.onCharInput({ text: 'a' });
-      expect(mockCdp.dispatchKeyEvent).not.toHaveBeenCalled();
-      expect(mockCdp.insertText).toHaveBeenCalledTimes(1);
+      expect(mockCdp.dispatchKeyEventToSession).not.toHaveBeenCalled();
+      expect(mockCdp.insertTextToSession).toHaveBeenCalledTimes(1);
     });
 
     it('keyUp payload также sanitised (modifiers вместо boolean-флагов)', async () => {
       await setupSingleSlave();
       await controller.onKeyUp({ key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, shiftKey: true, sourcePid: 9 });
 
-      const up = mockCdp.dispatchKeyEvent.mock.calls[0][2];
+      const up = mockCdp.dispatchKeyEventToSession.mock.calls[0][3];
       expect(up.modifiers).toBe(8);
       expect(up.sourcePid).toBeUndefined();
       expect(up.shiftKey).toBeUndefined();
@@ -1690,7 +1719,7 @@ describe('MultiController', () => {
       await controller.onKeyDown({ key: 't', code: 'KeyT', windowsVirtualKeyCode: 84, ctrlKey: true });
       await controller.onKeyDown({ key: 'w', code: 'KeyW', windowsVirtualKeyCode: 87, ctrlKey: true });
       await controller.onKeyDown({ key: 'n', code: 'KeyN', windowsVirtualKeyCode: 78, ctrlKey: true });
-      expect(mockCdp.dispatchKeyEvent).not.toHaveBeenCalled();
+      expect(mockCdp.dispatchKeyEventToSession).not.toHaveBeenCalled();
     });
   });
 
@@ -1813,15 +1842,16 @@ describe('MultiController', () => {
       expect(controller._getSlaveSession('slave-1')).toBeNull();
     });
 
-    it('legacy-fallback на первую session доступен только когда активный tab неизвестен', () => {
+    it('без activeMasterTab ввод не уходит в первую/default session (fallback запрещён)', () => {
       controller.setMaster('master-1');
       controller.addSlave('slave-1');
       seedSlaveSession('slave-1', 'first-sess', 'first-target');
 
-      // Активация ещё не происходила — активный tab null, допустим fallback.
-      expect(controller._getSlaveSession('slave-1').sessionId).toBe('first-sess');
+      // Активация ещё не происходила — active tab null. Input пропускается,
+      // default/info (первая) session НЕ используется.
+      expect(controller._getSlaveSession('slave-1')).toBeNull();
 
-      // Любой известный/unregistered target без mapping — fallback запрещён.
+      // Любой известный/unregistered target без mapping — также null.
       controller.activeMasterTab = 'unmapped-known-tab';
       expect(controller._getSlaveSession('slave-1')).toBeNull();
     });

@@ -47,8 +47,13 @@
   }
   .cell.highlight { background: var(--highlight); }
   .row-end { clear: both; }
-  .cursor-marker, .click-marker {
+  .cursor-marker {
     position: fixed; top: 0; left: 0;
+    pointer-events: none; z-index: 900;
+    transform: translate(-50%, -50%);
+  }
+  .click-marker {
+    position: absolute; top: 0; left: 0;
     pointer-events: none; z-index: 900;
     transform: translate(-50%, -50%);
   }
@@ -116,11 +121,25 @@
   const clickEl = document.getElementById('hud-click');
   let clickCount = 0;
 
+  // Клетка под точкой: координаты относительно content-box сетки
+  // (getBoundingClientRect включает padding; клетки начинаются после него),
+  // row из Y, column из X.
+  function cellFromClient(clientX, clientY) {
+    const rect = grid.getBoundingClientRect();
+    const style = getComputedStyle(grid);
+    const padLeft = parseFloat(style.paddingLeft) || 0;
+    const padTop = parseFloat(style.paddingTop) || 0;
+    const x = clientX - rect.left - padLeft;
+    const y = clientY - rect.top - padTop;
+    const c = Math.floor(x / CELL);
+    const r = Math.floor(y / CELL);
+    return { r, c };
+  }
+
   function updateHud(clientX, clientY) {
     const pageX = clientX + window.scrollX;
     const pageY = clientY + window.scrollY;
-    const r = Math.floor(pageY / CELL);
-    const c = Math.floor(pageX / CELL);
+    const { r, c } = cellFromClient(clientX, clientY);
     clientEl.textContent = Math.round(clientX) + ', ' + Math.round(clientY);
     pageEl.textContent = Math.round(pageX) + ', ' + Math.round(pageY);
     cellEl.textContent = (r >= 0 && c >= 0) ? r + ':' + c : '—';
@@ -136,13 +155,15 @@
     clickCount++;
     countEl.textContent = clickCount;
     clickEl.textContent = Math.round(e.clientX) + ', ' + Math.round(e.clientY);
-    const r = Math.floor((e.clientX + window.scrollX) / CELL);
-    const c = Math.floor((e.clientY + window.scrollY) / CELL);
-    const cell = grid.querySelector('.cell[data-row="' + r + '"][data-col="' + c + '"]');
+
+    // Клетка определяется по фактической DOM-цели (устойчиво к padding/офсетам).
+    const cell = e.target.closest ? e.target.closest('.cell') : null;
     if (cell) cell.classList.add('highlight');
+
+    // Метка клика закрепляется в документной точке (pageX/pageY), position:absolute.
     const cm = el('div', 'click-marker');
-    cm.style.left = e.clientX + 'px';
-    cm.style.top = e.clientY + 'px';
+    cm.style.left = e.pageX + 'px';
+    cm.style.top = e.pageY + 'px';
     document.body.appendChild(cm);
   }, true);
 })();

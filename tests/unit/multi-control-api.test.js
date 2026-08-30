@@ -1039,6 +1039,8 @@ describe('production-������� CDP event > InputCapture > controller
       const bc = cdpManager.browserConnections.get('slave-1') || { ws: {}, targetSessions: new Map(), cdpPort: 0 };
       bc.targetSessions.set('slave-current-tab', { ws: {}, sessionId: 's1', targetId: 'slave-current-tab', profileId: 'slave-1', executionContextId: 7 });
       cdpManager.browserConnections.set('slave-1', bc);
+      controller.mapTab('active-tab', 'slave-1', 'slave-current-tab');
+      controller.activeMasterTab = 'active-tab';
 
       mc.wireInputToController();
       inputCapture.start();

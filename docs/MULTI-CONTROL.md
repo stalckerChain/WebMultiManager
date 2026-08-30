@@ -66,7 +66,7 @@ newMasterTabs = Set<masterTargetId>                             // новые/di
 - `removeMasterTab(masterTargetId)` — атомарно удаляет все mappings, запись из `tabIndex` и признак нового таба; новый активный таб НЕ выбирает (это делает слой api: post-close fallback либо реальное activation событие).
 - `getSlaveTabForMaster(masterTargetId, slaveId)` — получить slave-вкладку.
 - `getTabIndex(masterTargetId)` / `getActiveTabIndex()` — индекс таба в реестре.
-- `_getSlaveSession(slaveId)` — найти CDP-сессию slave через `activeMasterTab` → `tabMapping`. Fallback на первую session допустим ТОЛЬКО когда `activeMasterTab === null`; любой известный target без mapping возвращает `null` (ввод не уходит в info/default session).
+- `_getSlaveSession(slaveId)` — найти CDP-сессию slave через `activeMasterTab` → `tabMapping`. Fallback на первую/default session запрещён ВСЕГДА: пока активный master-tab неизвестен (`activeMasterTab === null`) или mapping не восстановлен, возвращается `null` (ввод mouse/keyboard/char/scroll безопасно пропускается, увеличиваются счётчики skipped; info/default tab не затрагивается).
 
 **Инвариант:** закрытие slave-target не меняет master lifecycle (реестр, активный tab); master-target удаляется из реестра только при подтверждённом закрытии самого master либо при `stop()`.
 
@@ -308,6 +308,9 @@ spreadOverride = defaultSpread * spreadFactor   // spreadFactor default 1/3
 ### `_getSlaveSession(slaveId)`
 ```javascript
 _getSlaveSession(slaveId) {
+  // ТОЛЬКО mapped session текущего activeMasterTab. Fallback на первую/default
+  // session запрещён ВСЕГДА: пока активный master-tab не известен или mapping
+  // не восстановлен, возвращаем null — ввод безопасно пропускается.
   if (this.activeMasterTab) {
     const bySlave = this.tabMapping.get(this.activeMasterTab);
     if (bySlave) {
@@ -318,13 +321,13 @@ _getSlaveSession(slaveId) {
     // НЕ откатываемся на первую session (это разрушило бы info-tab вводом).
     return null;
   }
-  // activeMasterTab === null (активация ещё не происходила) → legacy fallback
-  const first = bc.targetSessions.values().next().value;
-  return first;
+  // activeMasterTab === null (активация ещё не происходила): ввод пропускается,
+  // default/info session не используется.
+  return null;
 }
 ```
 
-`_shouldUseLegacyFallbackSession()` возвращает `true` только при `activeMasterTab === null`. Для mouse/scroll/keyboard/charInput это означает: ввод в известный master-target без mapping безопасно пропускается (возвращается отсутствие сессии) до завершения восстановления mapping.
+Для mouse/scroll/keyboard/charInput это означает: пока активный master-tab не известен или mapping не восстановлен, ввод безопасно пропускается (возвращается отсутствие сессии; увеличиваются счётчики `mouseDispatchSkippedNoMapping`/`scrollSyncDiscarded`), info/default tab не затрагивается.
 
 **Сценарий "Enter в адресной строке Tab B (master)":**
 
@@ -514,7 +517,8 @@ if (event.type === 'keyDown' && event.key === 'Enter') {
 3. Mapped reload: `cdpManager.reloadSession(profileId, sessionId, {ignoreCache})` (Page.reload ровно в mapped session, без default/info fallback); `controller.reloadActiveSlaves({ignoreCache})` (по одному reload на slave, skip без mapping, `Promise.allSettled`, master не reload-ится); `/os-keyboard` распознаёт физическую R (key/code), fire-and-forget + `{ok:true, action:'reload'}`, `R keyUp` с Ctrl пропускается.
 4. `MouseSmoother`: `spreadFactor = 1/3` (default), `spreadOverride = clamp(distance, 2, 200) * spreadFactor` передаётся в `path({ moveSpeed, useTimestamps, spreadOverride })`. Profiles, timestamps, backpressure, resampling, flush не меняются.
 5. Debug-счётчики: `mouseEventsSkippedInvalidViewport`, `mouseDispatchApplied`, `mouseDispatchSkippedNoMapping`, `reloadRequests`, `reloadApplied`, `reloadSkippedNoMapping`, `reloadFailed`.
-6. Manual stand: `tests/manual/multi-control-input-grid.html` — автономная сетка для проверки движения курсора (overlay marker, промежуточные точки Безье), координат и persistent click highlights.
+6. **Удалён legacy-fallback ввода в первую/default session**: `_getSlaveSession` возвращает `null` при `activeMasterTab === null` и при любом отсутствии mapping; `_shouldUseLegacyFallbackSession` и ветки `dispatchKeyEvent`/`dispatchMouseEvent`/`insertText` (не-ToSession) удалены — mouse/keyboard/char/scroll идут только в mapped session активной вкладки, info/default tab не затрагивается.
+7. Manual stand: `tests/manual/multi-control-input-grid.html` — автономная сетка для проверки движения курсора (overlay marker, промежуточные точки Безье), координат и persistent click highlights.
 
 | Файл | Изменение |
 |------|-----------|

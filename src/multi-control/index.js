@@ -536,8 +536,6 @@ class MultiController {
         const session = this._getSlaveSession(id);
         if (session) {
           this.cdp.dispatchKeyEventToSession(id, session.sessionId, 'keyDown', keyParams);
-        } else if (this._shouldUseLegacyFallbackSession()) {
-          this.cdp.dispatchKeyEvent(id, 'keyDown', keyParams);
         }
       } catch (err) {
         logger.error(`Multi-control: keyboard error slave ${id}`, { error: err.message });
@@ -553,8 +551,6 @@ class MultiController {
         const session = this._getSlaveSession(id);
         if (session) {
           this.cdp.dispatchKeyEventToSession(id, session.sessionId, 'keyUp', keyParams);
-        } else if (this._shouldUseLegacyFallbackSession()) {
-          this.cdp.dispatchKeyEvent(id, 'keyUp', keyParams);
         }
       } catch (err) {
         logger.error(`Multi-control: keyboard error slave ${id}`, { error: err.message });
@@ -569,8 +565,6 @@ class MultiController {
         const session = this._getSlaveSession(id);
         if (session) {
           this.cdp.insertTextToSession(id, session.sessionId, params.text);
-        } else if (this._shouldUseLegacyFallbackSession()) {
-          this.cdp.insertText(id, params.text);
         }
       } catch (err) {
         logger.error(`Multi-control: charInput error slave ${id}`, { error: err.message });
@@ -883,9 +877,6 @@ class MultiController {
     if (session) {
       this.cdp.dispatchMouseEventToSession(slaveId, session.sessionId, 'mouseMoved', { x, y });
       this._debugStats.mouseDispatchApplied += 1;
-    } else if (this._shouldUseLegacyFallbackSession()) {
-      this.cdp.dispatchMouseEvent(slaveId, 'mouseMoved', { x, y });
-      this._debugStats.mouseDispatchApplied += 1;
     } else {
       this._debugStats.mouseDispatchSkippedNoMapping += 1;
     }
@@ -911,9 +902,6 @@ class MultiController {
         if (session) {
           this.cdp.dispatchMouseEventToSession(id, session.sessionId, type, payload);
           this._debugStats.mouseDispatchApplied += 1;
-        } else if (this._shouldUseLegacyFallbackSession()) {
-          this.cdp.dispatchMouseEvent(id, type, payload);
-          this._debugStats.mouseDispatchApplied += 1;
         } else {
           this._debugStats.mouseDispatchSkippedNoMapping += 1;
         }
@@ -924,6 +912,10 @@ class MultiController {
     this._logDebugStats();
   }
 
+  // CDP-сессия slave для ввода (mouse/keyboard/char/scroll) — ТОЛЬКО mapped
+  // session текущего activeMasterTab. Пока активный master-tab не известен или
+  // mapping не восстановлен, возвращаем null: ввод безопасно пропускается
+  // (увеличиваются счётчики skipped), default/info session не используется.
   _getSlaveSession(slaveId) {
     if (!this.cdp) return null;
     if (!this.cdp.browserConnections) return null;
@@ -938,23 +930,11 @@ class MultiController {
           if (mapped) return mapped;
         }
       }
-      // Известный master-target без готового mapping (включая новый/discovered
-      // и закрытый, ожидающий fallback) не откатывается на первую session —
-      // это разрушило бы info-tab вводом. Возвращаем null до восстановления.
-      return null;
     }
-    const first = bc.targetSessions.values().next().value;
-    return first || null;
-  }
-
-  /**
-   * Разрешён ли legacy-fallback на первую/default session для ввода.
-   * Fallback допустим только когда активный master-tab ещё не известен
-   * (активация не происходила). Любой известный/новый/закрытый target без
-   * готового mapping не должен писать в default/info session.
-   */
-  _shouldUseLegacyFallbackSession() {
-    return this.activeMasterTab === null;
+    // Известный/неизвестный target без готового mapping (включая новый,
+    // закрытый или ещё не активированный master tab) не откатывается на первую
+    // session — это разрушило бы info-tab вводом.
+    return null;
   }
 
   getStatus() {
