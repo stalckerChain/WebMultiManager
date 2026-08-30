@@ -305,7 +305,9 @@ describe('Browser — импорт без инициализации БД', () =
   });
 
   afterEach(() => {
-    process.env.APPDATA = originalAppData;
+    if (originalAppData === undefined) delete process.env.APPDATA;
+
+    else process.env.APPDATA = originalAppData;
     if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
     else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }

@@ -646,7 +646,9 @@ describe('assign-all endpoint', () => {
     if (server) server.close();
     const db = require('../../src/db/index.js');
     db.closeDatabase();
-    process.env.APPDATA = originalAppData;
+    if (originalAppData === undefined) delete process.env.APPDATA;
+
+    else process.env.APPDATA = originalAppData;
     if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
     else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
     if (tmpDir) {
@@ -698,7 +700,9 @@ describe('ZIP security attacks', () => {
   });
 
   afterEach(() => {
-    process.env.APPDATA = originalAppData;
+    if (originalAppData === undefined) delete process.env.APPDATA;
+
+    else process.env.APPDATA = originalAppData;
     if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
     else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}

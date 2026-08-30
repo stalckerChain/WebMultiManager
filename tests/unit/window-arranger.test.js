@@ -241,7 +241,9 @@ describe('Window Arranger', () => {
     afterEach(() => {
       const db = require('../../src/db/index.js');
       db.closeDatabase();
-      process.env.APPDATA = originalAppData;
+      if (originalAppData === undefined) delete process.env.APPDATA;
+
+      else process.env.APPDATA = originalAppData;
       if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
       else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
       if (tmpDir) {

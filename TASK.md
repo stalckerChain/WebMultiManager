@@ -2,8 +2,186 @@
 
 ## Статус
 
-Решение согласовано пользователем на гейте №1. Документ предназначен для
-разработчика. Архитектор не реализует задачу и не изменяет другие файлы проекта.
+Решение согласовано пользователем на гейте №1. Первая реализация выполнена в
+коммите `59e475f`, но статический review выявил обязательные исправления ниже.
+До их устранения задача не принята. Архитектор не реализует задачу и не изменяет
+другие файлы проекта.
+
+## Обязательная коррекция после review первой реализации
+
+Тесты во время review не запускались. Замечания получены чтением кода и должны
+быть устранены разработчиком до повторной приёмки.
+
+### 1. Sentinel должен находиться по реальному fallback-пути
+
+Текущий `tests/unit/test-data-isolation.test.js` создаёт sentinel как
+`fakeUserDir/app.db`, но приложение без override открыло бы:
+
+- Windows: `<APPDATA>/MultiManager/app.db`;
+- macOS: `<HOME>/Library/Application Support/MultiManager/app.db`;
+- Linux: `<HOME>/.config/MultiManager/app.db`.
+
+Из-за этого тест остаётся зелёным даже при полном отсутствии Vitest bootstrap:
+сломанный child process изменит другую БД, а sentinel останется нетронутым.
+
+Исправление:
+
+- создать отдельный fake environment root;
+- вычислить fallback data dir тем же platform-контрактом, что
+  `src/core/data-dir.js`, без копирования неверного сокращённого пути;
+- создать sentinel `app.db` именно внутри вычисленного fallback data dir;
+- перед child process закрыть DB и выполнить WAL checkpoint;
+- передать child соответствующие `APPDATA`, `HOME` и `USERPROFILE`, удалить
+  унаследованный `MULTIMANAGER_DATA_DIR` и test isolation marker;
+- после child process проверить sentinel profile, proxy binding,
+  `system_config`, отсутствие child rows/artifacts и согласованное состояние
+  SQLite/WAL.
+
+Тест обязан падать, если временно отключить `setupFiles` или если bootstrap не
+назначил новый data dir.
+
+### 2. Fail-safe должен выполняться до побочных эффектов logger
+
+В текущем `src/db/index.js` `require('../logger')` находится раньше
+`assertSafeTestDataDir()`. Импорт logger синхронно вызывает `getDataDir()`,
+создаёт `logs`, `logs/runs` и настраивает `core.log`. Поэтому test runtime без
+override уже пишет в fallback пользовательский каталог до защитной ошибки.
+
+Исправление:
+
+- вынести dependency-free проверку test data dir в отдельный небольшой модуль
+  либо выполнить её до импорта logger и других модулей с filesystem side
+  effects;
+- ранняя проверка должна использовать только `path`, `os` и env и падать до
+  создания любых каталогов/файлов;
+- `src/db/index.js` не должен дублировать platform fallback-логику отдельно от
+  `src/core/data-dir.js`; использовать общий side-effect-free resolver или
+  вынести общий контракт так, чтобы он не мог рассинхронизироваться;
+- production/dev runtime без test marker сохраняет прежнее поведение.
+
+Добавить child-process regression: test marker без override, fake fallback root
+с заранее снятым directory snapshot → require/init DB бросает ошибку, а внутри
+fallback root не появляются `MultiManager`, `logs`, `core.log`, `app.db`, WAL или
+SHM.
+
+### 3. Не переиспользовать унаследованный temp dir между процессами
+
+Текущий `ensureTestDataDir()` доверяет любому существующему
+`MULTIMANAGER_DATA_DIR` внутри temp с basename `mm-test-*`. Новый Vitest process
+может унаследовать каталог родителя и открыть ту же SQLite-БД. Это нарушает
+уникальность процессов и допускает взаимную очистку.
+
+Исправление:
+
+- новый worker/process всегда создаёт собственный `mkdtemp` directory;
+- повторное использование разрешено только если доказано, что каталог уже
+  принадлежит текущему process/worker;
+- хранить ownership state в process-global состоянии с PID и, если нужно,
+  Vitest worker/pool identifier;
+- одного совпадения prefix и существования каталога недостаточно;
+- inherited env без валидного ownership token считать внешним и заменить новым
+  каталогом, не удаляя inherited target.
+
+Регрессия должна запустить child с унаследованным существующим `mm-test-*` и
+доказать, что child выбрал другой каталог, а parent directory не изменил и не
+удалил.
+
+### 4. Регистрировать process lifecycle handlers один раз на worker
+
+Vitest `setupFiles` выполняется перед каждым test file. Текущие
+`process.once('exit'/'beforeExit'/'SIGINT'/'SIGTERM')` регистрируются при каждом
+выполнении setup и накапливаются в worker. Это создаёт MaxListeners warnings и
+многократный cleanup одного каталога.
+
+Исправление:
+
+- держать lifecycle state под process-global `Symbol.for(...)` или эквивалентным
+  уникальным ключом;
+- регистрацию process handlers и создание owned directory выполнять ровно один
+  раз на worker/process;
+- per-file hook может закрывать singleton DB, но не должен создавать новые
+  process listeners;
+- teardown один раз закрывает DB, удаляет только owned directory и снимает
+  handlers, если process продолжает жить;
+- обработчик SIGINT/SIGTERM не должен ломать штатное завершение Vitest или
+  превращать `Ctrl+C` в зависание.
+
+Тестировать счётчик listeners до/после нескольких имитаций setup либо вынести
+lifecycle controller в тестируемый модуль. Требуемый invariant: на один worker
+не более одного handler каждого используемого события.
+
+### 5. Реально проверить другой CWD и конкурентные процессы
+
+Текущий `runChildVitest()` всегда использует `cwd: path.resolve('.')`.
+Созданные `tmpTestDir` и `mm-cwd-test-*` не передаются в `spawnSync`, поэтому
+проверка «путь не зависит от process.cwd()» фактически запускается из корня
+проекта.
+
+Текущий тест «параллельные процессы» запускает A и B последовательными
+`spawnSync`, то есть конкурентность также не проверяется.
+
+Исправление:
+
+- `runChildVitest` должен принимать явный `cwd`;
+- Vitest binary, config и test target передавать абсолютными путями;
+- CWD test запускать из реально созданного внешнего temp directory и внутри
+  child явно проверять `process.cwd() === requestedCwd`;
+- test file не обязательно создавать внутри tracked `tests/unit`; предпочтителен
+  временный project/config либо абсолютный target, который Vitest может запустить
+  без записи в worktree;
+- для конкурентности использовать два одновременно живых child processes
+  (`spawn`, барьер/handshake и ожидание обоих), а не два `spawnSync`;
+- оба процесса должны одновременно открыть свои SQLite paths и сообщить разные
+  owned data dirs.
+
+При падении или timeout динамические test artifacts должны очищаться в `finally`.
+Аварийное прерывание не должно оставлять `__child_*.test.js` в worktree.
+
+### 6. Восстанавливать env точно, включая отсутствие APPDATA
+
+В ряде изменённых тестов остался шаблон
+`process.env.APPDATA = originalAppData`. Если исходное значение было
+`undefined`, Node может оставить строку `"undefined"`, а не удалить env.
+
+Исправление применить ко всем тестам, которые меняют env:
+
+```text
+if (saved === undefined) delete process.env.KEY
+else process.env.KEY = saved
+```
+
+Проверить как минимум:
+
+- `browser-autologin.test.js`;
+- `backup.test.js`;
+- `extensions.test.js`;
+- `internal-profiles.test.js`;
+- `profile-info.test.js`;
+- `multi-control-api.test.js`;
+- `profiles-fingerprint-update.test.js`;
+- `window-arranger.test.js`;
+- остальные совпадения поиска по `process.env.APPDATA = original*`.
+
+Создать общий test-only helper save/restore env либо последовательно применить
+одинаковый условный шаблон. Восстановление выполнять в `finally`/after hook до
+удаления локального temp dir. Regression должен покрыть исходно отсутствующие
+`APPDATA` и `MULTIMANAGER_DATA_DIR`.
+
+### 7. Исправить слабые helper tests
+
+Тест с названием «восстанавливает исходное значение env» сейчас вручную
+присваивает env обратно и не вызывает `restoreEnv()`. Он не проверяет заявленный
+контракт helper.
+
+Исправление:
+
+- непосредственно вызвать install/ensure, затем `restoreEnv()`;
+- проверить исходно заданное и исходно отсутствующее значения data-dir и marker;
+- проверить restore после ветки reuse текущего worker-owned directory;
+- для повторного cleanup проверять точный документированный результат, а не
+  условие `cleaned === false || cleaned === true`, которое принимает любой
+  boolean и ничего не фиксирует.
+
 
 ## Постановка задачи
 
@@ -222,6 +400,10 @@ bootstrap-каталогом worker, а assertions, построенные от 
 - новый setup/teardown файл внутри `tests/`, если lifecycle не следует держать
   в helper;
 - `src/db/index.js` — test-only fail-safe;
+- новый dependency-free guard рядом с `src/db/index.js` либо минимальное
+  расширение `src/core/data-dir.js` для общего side-effect-free fallback
+  resolver; допустимо только ради проверки до импорта logger и устранения
+  дублирования platform-логики;
 - `package.json` — зафиксированные Vitest scripts для `test`, `test:api` и
   `test:all`, без прямого `node` и двойного запуска API suite;
 - новый regression test изоляции, например
@@ -239,13 +421,19 @@ bootstrap-каталогом worker, а assertions, построенные от 
   выявит реальный lifecycle-конфликт; отдельный bootstrap в файл не добавлять.
 - `tests/unit/app-data-dir.test.js` и `tests/unit/core-manager.test.js` менять
   только при выявленной регрессии соответствующего path/env контракта.
+- все тесты с неточным восстановлением `APPDATA` из списка корректирующего
+  раздела — обязательное симметричное restore при `undefined`.
 
-Не изменять production modules вне `src/db/index.js`, если конкретная failing
-проверка не докажет необходимость. При обнаружении необходимости расширить
-production scope разработчик должен остановиться и согласовать её с
-пользователем.
+Не изменять прочие production modules. Допустимое расширение за пределы
+`src/db/index.js` ограничено общим side-effect-free resolver/guard из списка
+выше; бизнес-логика и production path contract не меняются.
 
 ## Порядок реализации
+
+Сначала исправить замечания раздела «Обязательная коррекция после review первой
+реализации» в порядке: реальный sentinel → ранний guard → ownership/lifecycle →
+CWD/concurrency tests → env restore → helper tests. Только после этого выполнять
+полную автоматическую и ручную проверку ниже.
 
 1. Зафиксировать исходный дефект scripts: `api-real.test.js` входит в
    `tests/**/*.test.js`, требует Vitest runner, но `test:api` запускает его через
@@ -419,10 +607,27 @@ Restore не гарантируется при crash, `Ctrl+C` или выклю
 - `test:all` выполняет полный suite ровно один раз и не дублирует
   `api-real.test.js`.
 - Test runtime без safe override падает до открытия SQLite.
+- Test runtime без safe override не создаёт в fallback user dir даже каталоги
+  логов или `core.log`: guard срабатывает до импорта модулей с filesystem side
+  effects.
+- Sentinel regression использует фактический platform fallback path и краснеет
+  при отключённом bootstrap.
 - Пути тестов абсолютные и не зависят от `process.cwd()`.
+- CWD regression действительно запускает child с внешним temp `cwd` и проверяет
+  его внутри дочернего процесса.
 - Параллельные test processes не делят один data directory.
+- Конкурентность проверяется одновременно живыми child processes, а не
+  последовательными `spawnSync`.
+- Унаследованный чужой `mm-test-*` не переиспользуется и не удаляется новым
+  process/worker.
+- На worker зарегистрирован максимум один lifecycle handler каждого события;
+  многократное выполнение `setupFiles` не накапливает listeners.
 - Тесты logger/executor/internal profiles используют собственные локальные
   `MULTIMANAGER_DATA_DIR`, восстанавливают env и не очищают общий каталог worker.
+- Все изменяемые env восстанавливаются точно: исходное отсутствие переменной
+  восстанавливается через `delete`, а не присваивание `undefined`.
+- Tests helper напрямую проверяют `restoreEnv()` и точный результат повторного
+  cleanup; tautological assertions отсутствуют.
 - Production/dev запуск без test marker по-прежнему использует штатный data dir.
 - Нет реальных аккаунтов, паролей, proxy credentials, wallets или cookies в
   test fixtures и логах.

@@ -1196,7 +1196,9 @@ describe('POST /os-keyboard ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½', () => {
     controller.stop();
     const { closeDatabase } = require('../../src/db/index.js');
     closeDatabase();
-    process.env.APPDATA = originalAppData;
+    if (originalAppData === undefined) delete process.env.APPDATA;
+
+    else process.env.APPDATA = originalAppData;
     if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
     else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
     if (tmpDir) {
@@ -1330,7 +1332,9 @@ describe('POST /os-keyboard: Ctrl+R mapped reload', () => {
     controller.stop();
     const { closeDatabase } = require('../../src/db/index.js');
     closeDatabase();
-    process.env.APPDATA = originalAppData;
+    if (originalAppData === undefined) delete process.env.APPDATA;
+
+    else process.env.APPDATA = originalAppData;
     if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
     else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
     if (tmpDir) {
@@ -1480,7 +1484,9 @@ describe('POST /os-keyboard ï¿½ï¿½ï¿½ ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ PI
     controller.stop();
     const { closeDatabase } = require('../../src/db/index.js');
     closeDatabase();
-    process.env.APPDATA = originalAppData;
+    if (originalAppData === undefined) delete process.env.APPDATA;
+
+    else process.env.APPDATA = originalAppData;
     if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
     else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
     if (tmpDir) {
@@ -1688,7 +1694,9 @@ describe('Zerion popup sync scenarios', () => {
     mc.pendingMasterTabClosures.clear();
     const { closeDatabase } = require('../../src/db/index.js');
     closeDatabase();
-    process.env.APPDATA = originalAppData;
+    if (originalAppData === undefined) delete process.env.APPDATA;
+
+    else process.env.APPDATA = originalAppData;
     if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
     else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
     if (tmpDir) try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
@@ -2006,7 +2014,8 @@ describe('os-keyboard Enter ï¿½ï¿½ ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ ï¿½ï¿½ï¿½ï¿
     controllerCb.stop();
     const { closeDatabase } = require('../../src/db/index.js');
     closeDatabase();
-    process.env.APPDATA = origAppData;
+    if (origAppData === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = origAppData;
     if (origDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
     else process.env.MULTIMANAGER_DATA_DIR = origDataDir;
     if (tmpDir2) try { fs.rmSync(tmpDir2, { recursive: true, force: true }); } catch {}
@@ -2133,7 +2142,9 @@ describe('multi-control lifecycle: Ctrl+W, onboarding, activation, reconciliatio
     mc.pendingMasterTabClosures.clear();
     const { closeDatabase } = require('../../src/db/index.js');
     closeDatabase();
-    process.env.APPDATA = originalAppData;
+    if (originalAppData === undefined) delete process.env.APPDATA;
+
+    else process.env.APPDATA = originalAppData;
     if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
     else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
     if (tmpDir) try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}

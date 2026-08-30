@@ -39,8 +39,11 @@ describe('Backup Module', () => {
     if (db) {
       try { db.close(); } catch {}
     }
-    process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
-    process.env.APPDATA = originalAppData;
+    if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
+
+    else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
+    if (originalAppData === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = originalAppData;
     if (tmpDir) {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

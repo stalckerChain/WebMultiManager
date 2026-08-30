@@ -151,7 +151,8 @@ describe('Internal Profiles - GET /profiles/:id/zerion-extension', () => {
 
   afterEach(() => {
     dbMod.closeDatabase();
-    process.env.APPDATA = originalAppData;
+    if (originalAppData === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = originalAppData;
     if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
     else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
     if (tmpDir) {
@@ -279,11 +280,13 @@ describe('Internal Profiles - GET /profile-storage', () => {
 
   afterEach(() => {
     dbMod.closeDatabase();
-    process.env.APPDATA = originalAppData;
+    if (originalAppData === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = originalAppData;
     if (originalDataDir === undefined) {
       delete process.env.MULTIMANAGER_DATA_DIR;
     } else {
-      process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
+      if (originalDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
+      else process.env.MULTIMANAGER_DATA_DIR = originalDataDir;
     }
     if (tmpDir) {
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}

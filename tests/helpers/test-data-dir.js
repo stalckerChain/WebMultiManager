@@ -5,11 +5,23 @@ const os = require('os');
 const TEST_DATA_DIR_PREFIX = 'mm-test-';
 const ENV_KEY = 'MULTIMANAGER_DATA_DIR';
 const MARKER_KEY = 'MULTIMANAGER_TEST_ISOLATION';
+const GLOBAL_KEY = Symbol.for('__mm_test_data_dir_state__');
 
-let installedDir = null;
-let savedEnv = undefined;
-let savedMarker = undefined;
-let hasSaved = false;
+function getWorkerId() {
+  return process.env.VITEST_WORKER_ID || process.env.VITEST_POOL_ID || 'main';
+}
+
+function getGlobalState() {
+  return globalThis[GLOBAL_KEY] || null;
+}
+
+function setGlobalState(state) {
+  globalThis[GLOBAL_KEY] = state;
+}
+
+function clearGlobalState() {
+  delete globalThis[GLOBAL_KEY];
+}
 
 function isSafeTestDir(dir) {
   if (!dir || typeof dir !== 'string') return false;
@@ -22,15 +34,9 @@ function isSafeTestDir(dir) {
   if (!path.isAbsolute(resolved)) return false;
   const tmp = path.resolve(os.tmpdir());
   const rel = path.relative(tmp, resolved);
-  // rel == '' means dir == tmp itself -> not safe (needs prefix)
   if (!rel) return false;
-  // outside tmp or absolute
   if (rel.startsWith('..' + path.sep) || rel === '..' || path.isAbsolute(rel)) return false;
-  // also handle Windows drive mismatch where relative returns absolute path
   if (!resolved.startsWith(tmp + path.sep) && resolved !== tmp) {
-    // fallback check via startsWith for safety
-    // if relative is absolute, already rejected; otherwise check prefix
-    // ensure resolved is inside tmp
     const normalizedTmp = tmp.endsWith(path.sep) ? tmp : tmp + path.sep;
     if (!resolved.startsWith(normalizedTmp)) return false;
   }
@@ -40,27 +46,42 @@ function isSafeTestDir(dir) {
 }
 
 function ensureTestDataDir() {
-  // If already installed and env still points to it, reuse
-  if (installedDir && process.env[ENV_KEY] === installedDir && fs.existsSync(installedDir)) {
-    return installedDir;
-  }
-  // If env already points to a safe existing temp dir (e.g., reused from previous file in same worker), reuse it
-  const existing = process.env[ENV_KEY];
-  if (existing && isSafeTestDir(existing)) {
+  const workerId = getWorkerId();
+  const pid = process.pid;
+  const state = getGlobalState();
+
+  // Reuse only if owned by current process/worker and env still points to it
+  if (
+    state &&
+    state.dir &&
+    state.pid === pid &&
+    state.workerId === workerId &&
+    process.env[ENV_KEY] === state.dir &&
+    isSafeTestDir(state.dir)
+  ) {
     try {
-      if (fs.existsSync(path.resolve(existing))) {
-        installedDir = path.resolve(existing);
-        // ensure marker
+      if (fs.existsSync(state.dir)) {
         if (!process.env[MARKER_KEY]) process.env[MARKER_KEY] = '1';
-        return installedDir;
+        return state.dir;
       }
     } catch {}
   }
 
+  // Do NOT reuse inherited env without valid ownership – create new
+  // Inherited safe dir (e.g., from parent process) is treated as external and left untouched.
+
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), TEST_DATA_DIR_PREFIX));
   const canonical = path.resolve(tmp);
 
-  if (!hasSaved) {
+  // Save original env only once per worker/process lifecycle
+  let savedEnv;
+  let savedMarker;
+  let hasSaved = false;
+  if (state && state.hasSaved) {
+    savedEnv = state.savedEnv;
+    savedMarker = state.savedMarker;
+    hasSaved = true;
+  } else {
     savedEnv = process.env[ENV_KEY];
     savedMarker = process.env[MARKER_KEY];
     hasSaved = true;
@@ -69,7 +90,15 @@ function ensureTestDataDir() {
   process.env[ENV_KEY] = canonical;
   process.env[MARKER_KEY] = '1';
 
-  installedDir = canonical;
+  setGlobalState({
+    dir: canonical,
+    pid,
+    workerId,
+    savedEnv,
+    savedMarker,
+    hasSaved,
+  });
+
   return canonical;
 }
 
@@ -80,27 +109,35 @@ function createTestDataDir() {
 }
 
 function getTestDataDir() {
-  return installedDir ? path.resolve(installedDir) : null;
+  const state = getGlobalState();
+  if (state && state.dir) return path.resolve(state.dir);
+  return null;
 }
 
 function restoreEnv() {
-  if (!hasSaved) return;
-  if (savedEnv === undefined) {
+  const state = getGlobalState();
+  if (!state || !state.hasSaved) return;
+  if (state.savedEnv === undefined) {
     delete process.env[ENV_KEY];
   } else {
-    process.env[ENV_KEY] = savedEnv;
+    process.env[ENV_KEY] = state.savedEnv;
   }
-  if (savedMarker === undefined) {
+  if (state.savedMarker === undefined) {
     delete process.env[MARKER_KEY];
   } else {
-    process.env[MARKER_KEY] = savedMarker;
+    process.env[MARKER_KEY] = state.savedMarker;
   }
-  installedDir = null;
-  hasSaved = false;
+  clearGlobalState();
 }
 
 function cleanupTestDataDir(targetDir) {
-  const dir = targetDir ? path.resolve(targetDir) : installedDir ? path.resolve(installedDir) : null;
+  let dir = null;
+  if (targetDir) {
+    dir = path.resolve(targetDir);
+  } else {
+    const state = getGlobalState();
+    if (state && state.dir) dir = path.resolve(state.dir);
+  }
   if (!dir) return { cleaned: false, reason: 'no dir' };
 
   if (!isSafeTestDir(dir)) {
@@ -108,9 +145,17 @@ function cleanupTestDataDir(targetDir) {
     return { cleaned: false, reason: 'unsafe' };
   }
 
-  // Try to close singleton DB before deleting (best-effort)
+  // Only allow deletion of owned dir when called without explicit target
+  // If explicit target passed, isSafe check is enough (used by tests)
+  if (!targetDir) {
+    const state = getGlobalState();
+    if (!state || state.dir !== dir || state.pid !== process.pid || state.workerId !== getWorkerId()) {
+      // Not owned – do not delete inherited dir
+      return { cleaned: false, reason: 'not owned' };
+    }
+  }
+
   try {
-    // Use require to avoid ESM issues; try both paths
     let dbMod = null;
     try {
       dbMod = require('../../src/db');
@@ -131,31 +176,34 @@ function cleanupTestDataDir(targetDir) {
     // ignore
   }
 
+  if (!fs.existsSync(dir)) {
+    return { cleaned: false, reason: 'no dir' };
+  }
+
   try {
-    if (fs.existsSync(dir)) {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
+    fs.rmSync(dir, { recursive: true, force: true });
   } catch (e) {
     console.error(`[test-data-dir] cleanup failed for ${dir}: ${e.message}`);
     return { cleaned: false, error: e };
   }
 
-  // If this was the installedDir, clear state
-  if (installedDir && path.resolve(installedDir) === dir) {
-    installedDir = null;
+  const state = getGlobalState();
+  if (state && state.dir === dir) {
+    clearGlobalState();
   }
 
   return { cleaned: true };
 }
 
 function cleanupInstalledDir() {
-  return cleanupTestDataDir(installedDir);
+  return cleanupTestDataDir(null);
 }
 
 module.exports = {
   TEST_DATA_DIR_PREFIX,
   ENV_KEY,
   MARKER_KEY,
+  GLOBAL_KEY,
   isSafeTestDir,
   ensureTestDataDir,
   createTestDataDir,
@@ -163,7 +211,6 @@ module.exports = {
   restoreEnv,
   cleanupTestDataDir,
   cleanupInstalledDir,
-  // aliases for convenience
   installTestDataDir: ensureTestDataDir,
   getInstalledDir: getTestDataDir,
 };
