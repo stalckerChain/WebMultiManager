@@ -30,7 +30,7 @@ if (!globalThis[LIFECYCLE_KEY]) {
   process.once('beforeExit', doCleanup);
 }
 
-// Vitest provides global afterAll in setupFiles context – per-file DB close, not dir delete
+// Vitest provides global afterAll in setupFiles context – close only the per-file DB.
 if (typeof afterAll === 'function') {
   afterAll(async () => {
     try {
@@ -39,7 +39,6 @@ if (typeof afterAll === 'function') {
         try { dbMod.closeDatabase(); } catch {}
       }
     } catch {}
-    doCleanup();
   });
 }
 

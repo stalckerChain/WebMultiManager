@@ -5,7 +5,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 const dataDirModule = path.resolve('src/core/data-dir.js');
-const CHILD_TIMEOUT_MS = 10000;
+const RESOLVER_CHILD_TIMEOUT_MS = 3000;
+const RESOLVER_TEST_TIMEOUT_MS = 8000;
 
 function expectedHomeFallback(home) {
   if (process.platform === 'win32') return path.join(home, 'AppData', 'Roaming', 'MultiManager');
@@ -27,7 +28,7 @@ function runResolver(envOverrides = {}, cwd = process.cwd()) {
       process.exitCode = 1;
     }
   `;
-  return spawnSync(process.execPath, ['-e', script], { cwd, env, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
+  return spawnSync(process.execPath, ['-e', script], { cwd, env, encoding: 'utf8', timeout: RESOLVER_CHILD_TIMEOUT_MS });
 }
 
 function readResult(result) { return JSON.parse(result.stdout || '{}'); }
@@ -40,13 +41,13 @@ describe('data-dir resolver', () => {
       expect(result.status).toBe(0);
       expect(readResult(result).data).toBe(path.resolve(dir));
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
-  });
+  }, RESOLVER_TEST_TIMEOUT_MS);
 
   it('rejects a relative override', () => {
     const result = runResolver({ MULTIMANAGER_DATA_DIR: 'relative/path' });
     expect(result.status).not.toBe(0);
     expect(readResult(result).error).toMatch(/absolute/i);
-  });
+  }, RESOLVER_TEST_TIMEOUT_MS);
 
   it('uses APPDATA first on Windows', () => {
     const appData = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-appdata-'));
@@ -58,7 +59,7 @@ describe('data-dir resolver', () => {
       if (process.platform === 'win32') expect(resolved).toBe(path.join(appData, 'MultiManager'));
       else expect(resolved).toBe(expectedHomeFallback(home));
     } finally { fs.rmSync(appData, { recursive: true, force: true }); fs.rmSync(home, { recursive: true, force: true }); }
-  });
+  }, RESOLVER_TEST_TIMEOUT_MS);
 
   it('skips invalid HOME and uses valid USERPROFILE', () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-userprofile-'));
@@ -68,7 +69,7 @@ describe('data-dir resolver', () => {
       const expected = expectedHomeFallback(home);
       expect(readResult(result).fallback).toBe(expected);
     } finally { fs.rmSync(home, { recursive: true, force: true }); }
-  });
+  }, RESOLVER_TEST_TIMEOUT_MS);
 
   it('uses valid HOME when USERPROFILE is invalid', () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-home-'));
@@ -78,13 +79,13 @@ describe('data-dir resolver', () => {
       const expected = expectedHomeFallback(home);
       expect(readResult(result).fallback).toBe(expected);
     } finally { fs.rmSync(home, { recursive: true, force: true }); }
-  });
+  }, RESOLVER_TEST_TIMEOUT_MS);
 
   it('throws when no absolute home candidate exists', () => {
     const result = runResolver({ APPDATA: undefined, HOME: 'relative-home', USERPROFILE: 'relative-userprofile' });
     expect(result.status).not.toBe(0);
     expect(readResult(result).error).toMatch(/absolute/i);
-  });
+  }, RESOLVER_TEST_TIMEOUT_MS);
 
   it('does not depend on process.cwd()', () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-cwd-home-'));
@@ -98,5 +99,5 @@ describe('data-dir resolver', () => {
       expect(readResult(a).fallback).not.toContain(cwdA);
       expect(readResult(b).fallback).not.toContain(cwdB);
     } finally { for (const dir of [home, cwdA, cwdB]) fs.rmSync(dir, { recursive: true, force: true }); }
-  });
+  }, RESOLVER_TEST_TIMEOUT_MS);
 });

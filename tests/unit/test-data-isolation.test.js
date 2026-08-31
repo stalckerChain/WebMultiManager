@@ -2,7 +2,9 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import { spawn, spawnSync } from 'child_process';
+import { spawn } from 'child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import Database from 'better-sqlite3';
 import treeKill from 'tree-kill';
@@ -18,81 +20,318 @@ import {
 } from '../helpers/test-data-dir.js';
 import { getDataDir, getFallbackDataDir } from '../../src/core/data-dir.js';
 
-const CHILD_TIMEOUT_MS = 10000;
+const NODE_CHILD_TIMEOUT_MS = 5000;
+const VITEST_CHILD_TIMEOUT_MS = 10000;
 const TEARDOWN_TIMEOUT_MS = 5000;
-
-function killProcessTree(child) {
-  return new Promise((resolve) => {
-    if (!child || child.exitCode !== null) {
-      resolve();
-      return;
-    }
-    treeKill(child.pid, 'SIGKILL', () => resolve());
-  });
+const KILL_CALLBACK_TIMEOUT_MS = 4000;
+const TIMEOUT_SAFETY_MARGIN_MS = 3000;
+const NODE_CHILD_TEST_TIMEOUT_MS = 15000;
+const VITEST_CHILD_TEST_TIMEOUT_MS = 20000;
+if (NODE_CHILD_TIMEOUT_MS + TEARDOWN_TIMEOUT_MS + TIMEOUT_SAFETY_MARGIN_MS >= NODE_CHILD_TEST_TIMEOUT_MS
+  || VITEST_CHILD_TIMEOUT_MS + TEARDOWN_TIMEOUT_MS + TIMEOUT_SAFETY_MARGIN_MS >= VITEST_CHILD_TEST_TIMEOUT_MS) {
+  throw new Error('Child test timeout budget is not safe');
 }
 
-function waitForChild(child, timeoutMs = CHILD_TIMEOUT_MS) {
+function killProcessTree(child, timeoutMs = KILL_CALLBACK_TIMEOUT_MS) {
+  const pid = child?.pid ?? null;
+  if (!child) {
+    return Promise.resolve({ pid, killError: new Error('Child process was not created'), alreadyClosed: false });
+  }
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return Promise.resolve({ pid, killError: new Error('Child has no valid PID'), alreadyClosed: false });
+  }
   return new Promise((resolve) => {
-    let stdout = '';
-    let stderr = '';
     let settled = false;
-    let timedOut = false;
-    const finish = (code, signal = null, error = null) => {
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve({ pid, killError: new Error(`tree-kill callback timed out after ${timeoutMs}ms`), alreadyClosed: false });
+    }, timeoutMs);
+    try {
+      treeKill(pid, 'SIGKILL', (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ pid, killError: error || null, alreadyClosed: false });
+      });
+    } catch (error) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ code, signal, stdout, stderr, error, timedOut });
-    };
-    const timer = setTimeout(async () => {
-      if (settled) return;
-      timedOut = true;
-      await killProcessTree(child);
-      if (child.exitCode !== null) finish(child.exitCode, child.signalCode);
-    }, timeoutMs);
-    child.stdout?.on('data', (data) => { stdout += data; });
-    child.stderr?.on('data', (data) => { stderr += data; });
-    child.once('error', (error) => finish(null, null, error));
-    child.once('exit', (code, signal) => { if (timedOut && code === null) return; });
-    child.once('close', (code, signal) => finish(code, signal));
+      resolve({ pid, killError: error, alreadyClosed: false });
+    }
   });
 }
 
+function waitForChild(child, options = {}) {
+  const runTimeoutMs = options.timeoutMs ?? NODE_CHILD_TIMEOUT_MS;
+  const teardownTimeoutMs = options.teardownTimeoutMs ?? TEARDOWN_TIMEOUT_MS;
+  const killFn = options.killFn ?? ((target) => killProcessTree(target));
+  const startedAt = Date.now();
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let spawnError = null;
+    let killError = null;
+    let timedOut = false;
+    let closed = false;
+    let state = 'running';
+    let settled = false;
+    let killSettled = false;
+    let closeCode = null;
+    let closeSignal = null;
+    let runTimer;
+    let teardownTimer;
+    const result = () => ({
+      pid: child?.pid ?? null,
+      code: closeCode,
+      signal: closeSignal,
+      spawnError,
+      killError,
+      timedOut,
+      closed,
+      stdout,
+      stderr,
+      durationMs: Date.now() - startedAt,
+      state,
+    });
+    const cleanup = () => {
+      clearTimeout(runTimer);
+      clearTimeout(teardownTimer);
+      child?.stdout?.removeListener('data', onStdout);
+      child?.stderr?.removeListener('data', onStderr);
+      child?.removeListener('close', onClose);
+    };
+    const finish = (nextState) => {
+      if (settled) return;
+      settled = true;
+      state = nextState;
+      cleanup();
+      resolve(result());
+    };
+    const onStdout = (data) => { stdout += data; };
+    const onStderr = (data) => { stderr += data; };
+    const onError = (error) => {
+      if (closed || settled) return;
+      spawnError = error;
+      if (state === 'running') state = 'failed';
+      // A created child can emit error before close; retain diagnostics and wait.
+    };
+    const onClose = (code, signal) => {
+      if (settled) return;
+      closed = true;
+      closeCode = code;
+      closeSignal = signal;
+      if (timedOut) finish('timed_out_closed');
+      else finish(spawnError ? 'failed' : 'completed');
+    };
+    child?.stdout?.on('data', onStdout);
+    child?.stderr?.on('data', onStderr);
+    child?.on('error', onError);
+    child?.once('close', onClose);
+    if (!child) {
+      spawnError = new Error('Child process was not created');
+      finish('failed');
+      return;
+    }
+    runTimer = setTimeout(async () => {
+      if (settled) return;
+      timedOut = true;
+      state = 'terminating';
+      teardownTimer = setTimeout(() => {
+        if (!killSettled && !killError) {
+          killError = new Error('tree-kill callback did not settle before teardown deadline');
+        }
+        finish('timed_out_unclosed');
+      }, teardownTimeoutMs);
+      try {
+        const killResult = await killFn(child);
+        if (settled) return;
+        killSettled = true;
+        if (killResult?.killError) killError = killResult.killError;
+      } catch (error) {
+        if (settled) return;
+        killSettled = true;
+        killError = error;
+      }
+    }, runTimeoutMs);
+  });
+}
+
+function formatChildFailure(result, context, extra = '') {
+  return [
+    context,
+    `pid=${result?.pid ?? 'unknown'} status=${result?.code ?? 'null'} signal=${result?.signal ?? 'null'}`,
+    `timedOut=${result?.timedOut ?? 'unknown'} closed=${result?.closed ?? 'unknown'} state=${result?.state ?? 'unknown'}`,
+    `spawnError=${result?.spawnError?.stack || result?.spawnError?.message || 'none'}`,
+    `killError=${result?.killError?.stack || result?.killError?.message || 'none'}`,
+    `cleanupError=${result?.cleanupError?.stack || result?.cleanupError?.message || 'none'}`,
+    `stdout=${result?.stdout || ''}`,
+    `stderr=${result?.stderr || ''}`,
+    `tempPath=${result?.tempPath || 'none'}`,
+    extra,
+  ].filter(Boolean).join('\n');
+}
+
+function cleanupChildProject(tmpTestDir, result, rmSync = fs.rmSync) {
+  const tempPath = path.resolve(tmpTestDir);
+  if (!result) {
+    try {
+      rmSync(tempPath, { recursive: true, force: true });
+      return { cleaned: true };
+    } catch (error) {
+      return { cleaned: false, cleanupError: error, tempPath };
+    }
+  }
+  if (result.closed === true) {
+    try {
+      rmSync(tempPath, { recursive: true, force: true });
+    } catch (error) {
+      result.cleanupError = error;
+    }
+  } else {
+    result.tempPath = tempPath;
+  }
+  return result;
+}
+
 async function runNodeChild(script, options = {}) {
-  const child = spawn(process.execPath, options.args || ['-e', script], {
+  const spawnFn = options.spawnFn ?? spawn;
+  const child = spawnFn(process.execPath, options.args || ['-e', script], {
     env: options.env || process.env,
     cwd: options.cwd,
     stdio: 'pipe',
   });
-  const result = await waitForChild(child, options.timeoutMs || CHILD_TIMEOUT_MS);
+  const result = await waitForChild(child, {
+    timeoutMs: options.timeoutMs ?? NODE_CHILD_TIMEOUT_MS,
+    teardownTimeoutMs: options.teardownTimeoutMs ?? TEARDOWN_TIMEOUT_MS,
+  });
   if (result.timedOut) {
-    result.stderr += `\nchild watchdog timed out after ${options.timeoutMs || CHILD_TIMEOUT_MS}ms`;
+    result.stderr += `\nchild watchdog timed out after ${options.timeoutMs ?? NODE_CHILD_TIMEOUT_MS}ms`;
   }
   return { ...result, status: result.code };
 }
 
-async function runChildVitest(testCode, envOverrides = {}, cwd = null) {
-  const tmpTestDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-child-test-'));
+async function runChildVitest(testCode, options = {}) {
+  const envOverrides = options.env || {};
+  const mkdtempSync = options.mkdtempSync ?? fs.mkdtempSync;
+  const writeFileSync = options.writeFileSync ?? fs.writeFileSync;
+  const rmSync = options.rmSync ?? fs.rmSync;
+  const tmpTestDir = mkdtempSync(path.join(os.tmpdir(), 'mm-child-test-'));
+  let result = null;
+  let primaryError = null;
+  let cleanupError = null;
   try {
     const testFile = path.join(tmpTestDir, 'child.test.js');
-    fs.writeFileSync(testFile, testCode, 'utf8');
+    writeFileSync(testFile, testCode, 'utf8');
     const setupAbs = path.resolve('tests/setup/test-data-isolation.setup.js').replace(/\\/g, '/');
     const configContent = `export default { test: { include: ['**/*.test.js'], setupFiles: [${JSON.stringify(setupAbs)}], globals: true, environment: 'node' } };`;
     const configPath = path.join(tmpTestDir, 'vitest.config.js');
-    fs.writeFileSync(configPath, configContent, 'utf8');
+    writeFileSync(configPath, configContent, 'utf8');
     const vitestBin = path.resolve('node_modules', 'vitest', 'vitest.mjs');
     const env = { ...process.env, ...envOverrides };
     if ('MULTIMANAGER_DATA_DIR' in envOverrides && envOverrides.MULTIMANAGER_DATA_DIR === undefined) delete env.MULTIMANAGER_DATA_DIR;
     if ('MULTIMANAGER_TEST_ISOLATION' in envOverrides && envOverrides.MULTIMANAGER_TEST_ISOLATION === undefined) delete env.MULTIMANAGER_TEST_ISOLATION;
     if ('VITEST' in envOverrides && envOverrides.VITEST === undefined) delete env.VITEST;
-    return await runNodeChild('', {
+    result = await runNodeChild('', {
       env,
-      cwd: cwd ? path.resolve(cwd) : tmpTestDir,
-      timeoutMs: CHILD_TIMEOUT_MS,
+      cwd: options.cwd ? path.resolve(options.cwd) : tmpTestDir,
+      timeoutMs: options.timeoutMs ?? VITEST_CHILD_TIMEOUT_MS,
+      teardownTimeoutMs: options.teardownTimeoutMs ?? TEARDOWN_TIMEOUT_MS,
+      spawnFn: options.spawnFn,
       args: [vitestBin, 'run', testFile, '--config', configPath, '--reporter', 'verbose'],
     });
+  } catch (error) {
+    primaryError = error;
   } finally {
-    try { fs.rmSync(tmpTestDir, { recursive: true, force: true }); } catch {}
+    const cleanupResult = cleanupChildProject(tmpTestDir, result, rmSync);
+    if (cleanupResult.cleanupError) {
+      if (result) result.cleanupError = cleanupResult.cleanupError;
+      cleanupError = cleanupResult.cleanupError;
+    }
   }
+  if (primaryError && cleanupError) {
+    throw new AggregateError(
+      [primaryError, cleanupError],
+      `Child Vitest preparation and cleanup failed\nprimaryError=${primaryError.stack || primaryError.message}\ncleanupError=${cleanupError.stack || cleanupError.message}\ntempPath=${path.resolve(tmpTestDir)}`,
+    );
+  }
+  if (primaryError) throw primaryError;
+  if (cleanupError && result?.code === 0) {
+    throw new Error(formatChildFailure(result, 'child project cleanup'));
+  }
+  return result;
+}
+
+async function finalizeConcurrentChildren(resources, readyBarrier, options = {}) {
+  const rmSync = options.rmSync ?? fs.rmSync;
+  const cleanupErrors = [];
+  await Promise.all(resources.map(async (resource) => {
+    if (!resource.supervisor || resource.result) return;
+    try {
+      resource.result = await resource.supervisor;
+    } catch (error) {
+      resource.result = {
+        pid: resource.child?.pid ?? null,
+        code: null,
+        signal: null,
+        closed: false,
+        timedOut: false,
+        state: 'failed',
+        spawnError: error,
+        killError: null,
+        stdout: '',
+        stderr: '',
+      };
+    }
+  }));
+
+  for (const resource of resources) {
+    if (!resource.root) continue;
+    if (!resource.child || resource.result?.closed === true) {
+      try {
+        rmSync(resource.root, { recursive: true, force: true });
+      } catch (error) {
+        cleanupErrors.push({ label: resource.label, error, path: path.resolve(resource.root) });
+        if (resource.result) resource.result.cleanupError = error;
+      }
+    } else {
+      resource.result.tempPath = path.resolve(resource.root);
+    }
+  }
+
+  const created = resources.filter(({ child }) => child);
+  const allCreatedChildrenClosed = created.every(({ result }) => result?.closed === true);
+  let barrierPath = null;
+  if (readyBarrier) {
+    if (allCreatedChildrenClosed) {
+      try {
+        rmSync(readyBarrier, { recursive: true, force: true });
+      } catch (error) {
+        cleanupErrors.push({ label: 'barrier', error, path: path.resolve(readyBarrier) });
+      }
+    } else {
+      barrierPath = path.resolve(readyBarrier);
+    }
+  }
+  return { cleanupErrors, barrierPath };
+}
+
+function formatConcurrentFailure(resources, primaryError, cleanupErrors, barrierPath) {
+  return [
+    'Concurrent child lifecycle failed',
+    primaryError && `primaryError=${primaryError.stack || primaryError.message}`,
+    ...resources.flatMap(({ label, result }) => {
+      const errors = [];
+      if (result && !result.closed) errors.push(`${label} did not confirm close`);
+      if (result?.killError) errors.push(`${label} killError=${result.killError.stack || result.killError.message}`);
+      if (result?.cleanupError) errors.push(`${label} cleanupError=${result.cleanupError.stack || result.cleanupError.message}`);
+      return errors;
+    }),
+    ...cleanupErrors.map(({ label, error, path: cleanupPath }) => `${label} cleanupError=${error.stack || error.message} path=${cleanupPath}`),
+    barrierPath && `barrier preserved=${barrierPath}`,
+    ...resources.map(({ label, result }) => formatChildFailure(result, `concurrent child ${label}`)),
+  ].filter(Boolean).join('\n');
 }
 
 function computeFallbackForEnv(envRoot) {
@@ -167,7 +406,7 @@ describe('test-data-dir helper', () => {
     expect(dbPath.startsWith(dir)).toBe(true);
   });
 
-  it('восстанавливает исходное значение env через restoreEnv() - заданное значение', () => {
+  it('восстанавливает исходное значение env через restoreEnv() - заданное значение', async () => {
     const helperAbs = path.resolve('tests/helpers/test-data-dir.js').replace(/\\/g, '/');
     const customDir = fs.mkdtempSync(path.join(os.tmpdir(), TEST_DATA_DIR_PREFIX));
     dirsToCleanup.push(customDir);
@@ -175,79 +414,114 @@ describe('test-data-dir helper', () => {
       const helper = require('${helperAbs}');
       const fs = require('fs');
       const customDir = '${customDir.replace(/\\/g, '\\\\')}';
-      process.env.MULTIMANAGER_DATA_DIR = customDir;
-      process.env.MULTIMANAGER_TEST_ISOLATION = '1';
-      const newDir = helper.ensureTestDataDir();
-      if (newDir === customDir) { console.error('should create new, not reuse custom'); process.exit(1); }
-      if (process.env.MULTIMANAGER_DATA_DIR !== newDir) { console.error('env not set to newDir'); process.exit(1); }
-      helper.restoreEnv();
-      if (process.env.MULTIMANAGER_DATA_DIR !== customDir) { console.error('restore failed', process.env.MULTIMANAGER_DATA_DIR, customDir); process.exit(1); }
-      if (process.env.MULTIMANAGER_TEST_ISOLATION !== '1') { console.error('marker restore failed'); process.exit(1); }
-      try { helper.cleanupTestDataDir(newDir); } catch {}
-      try { if (require('fs').existsSync(newDir)) require('fs').rmSync(newDir, {recursive:true,force:true}); } catch {}
-      if (!fs.existsSync(customDir)) { console.error('customDir should not be deleted'); process.exit(1); }
-      console.log('ok');
+      const createdDirs = [];
+      const cleanupFailures = [];
+      let primaryError;
+      try {
+        process.env.MULTIMANAGER_DATA_DIR = customDir;
+        process.env.MULTIMANAGER_TEST_ISOLATION = '1';
+        const newDir = helper.ensureTestDataDir();
+        createdDirs.push(newDir);
+        if (newDir === customDir) throw new Error('should create new, not reuse custom');
+        if (process.env.MULTIMANAGER_DATA_DIR !== newDir) throw new Error('env not set to newDir');
+        helper.restoreEnv();
+        if (process.env.MULTIMANAGER_DATA_DIR !== customDir) throw new Error('restore failed');
+        if (process.env.MULTIMANAGER_TEST_ISOLATION !== '1') throw new Error('marker restore failed');
+        if (!fs.existsSync(customDir)) throw new Error('customDir should not be deleted');
+      } catch (error) {
+        primaryError = error;
+      } finally {
+        for (const dir of createdDirs) {
+          const cleanup = helper.cleanupTestDataDir(dir);
+          if (cleanup.cleaned !== true) cleanupFailures.push({ dir, cleanup });
+        }
+      }
+      if (primaryError || cleanupFailures.length) {
+        console.error(JSON.stringify({ primaryError: primaryError && (primaryError.stack || primaryError.message), cleanupFailures: cleanupFailures.map(({ dir, cleanup }) => ({ dir, cleaned: cleanup.cleaned, reason: cleanup.reason, error: cleanup.error && (cleanup.error.stack || cleanup.error.message) })) }, null, 2));
+        process.exitCode = 1;
+      } else console.log('ok');
     `;
-    const result = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, env: { ...process.env } });
-    if (result.status !== 0) { console.error(result.stdout); console.error(result.stderr); }
-    expect(result.status).toBe(0);
+    const result = await runNodeChild(script, { env: { ...process.env }, timeoutMs: NODE_CHILD_TIMEOUT_MS });
+    expect(result.status, formatChildFailure(result, 'restore explicit env')).toBe(0);
     expect(result.stdout).toContain('ok');
     // Parent not affected
     expect(process.env.MULTIMANAGER_DATA_DIR).not.toBe(customDir);
     try { if (fs.existsSync(customDir)) fs.rmSync(customDir, { recursive: true, force: true }); } catch {}
     // Re-ensure bootstrap still intact
     expect(isSafeTestDir(process.env.MULTIMANAGER_DATA_DIR)).toBe(true);
-  });
+  }, NODE_CHILD_TEST_TIMEOUT_MS);
 
-  it('восстанавливает исходное отсутствие env через restoreEnv()', () => {
+  it('восстанавливает исходное отсутствие env через restoreEnv()', async () => {
     const helperAbs = path.resolve('tests/helpers/test-data-dir.js').replace(/\\/g, '/');
     const script = `
       const helper = require('${helperAbs}');
-      delete process.env.MULTIMANAGER_DATA_DIR;
-      delete process.env.MULTIMANAGER_TEST_ISOLATION;
-      const newDir = helper.ensureTestDataDir();
-      if (!process.env.MULTIMANAGER_DATA_DIR) { console.error('env not set'); process.exit(1); }
-      if (process.env.MULTIMANAGER_TEST_ISOLATION !== '1') { console.error('marker not set'); process.exit(1); }
-      helper.restoreEnv();
-      if (process.env.MULTIMANAGER_DATA_DIR !== undefined) { console.error('should be undefined after restore', process.env.MULTIMANAGER_DATA_DIR); process.exit(1); }
-      if (process.env.MULTIMANAGER_TEST_ISOLATION !== undefined) { console.error('marker should be undefined'); process.exit(1); }
-      try { helper.cleanupTestDataDir(newDir); } catch {}
-      try { if (require('fs').existsSync(newDir)) require('fs').rmSync(newDir, {recursive:true,force:true}); } catch {}
-      console.log('ok');
+      const createdDirs = [];
+      const cleanupFailures = [];
+      let primaryError;
+      try {
+        delete process.env.MULTIMANAGER_DATA_DIR;
+        delete process.env.MULTIMANAGER_TEST_ISOLATION;
+        const newDir = helper.ensureTestDataDir();
+        createdDirs.push(newDir);
+        if (!process.env.MULTIMANAGER_DATA_DIR) throw new Error('env not set');
+        if (process.env.MULTIMANAGER_TEST_ISOLATION !== '1') throw new Error('marker not set');
+        helper.restoreEnv();
+        if (process.env.MULTIMANAGER_DATA_DIR !== undefined) throw new Error('env should be undefined after restore');
+        if (process.env.MULTIMANAGER_TEST_ISOLATION !== undefined) throw new Error('marker should be undefined');
+      } catch (error) {
+        primaryError = error;
+      } finally {
+        for (const dir of createdDirs) {
+          const cleanup = helper.cleanupTestDataDir(dir);
+          if (cleanup.cleaned !== true) cleanupFailures.push({ dir, cleanup });
+        }
+      }
+      if (primaryError || cleanupFailures.length) {
+        console.error(JSON.stringify({ primaryError: primaryError && (primaryError.stack || primaryError.message), cleanupFailures: cleanupFailures.map(({ dir, cleanup }) => ({ dir, cleaned: cleanup.cleaned, reason: cleanup.reason, error: cleanup.error && (cleanup.error.stack || cleanup.error.message) })) }, null, 2));
+        process.exitCode = 1;
+      } else console.log('ok');
     `;
     const childEnv = { ...process.env };
     delete childEnv.MULTIMANAGER_DATA_DIR;
     delete childEnv.MULTIMANAGER_TEST_ISOLATION;
-    const result = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, env: childEnv });
-    if (result.status !== 0) { console.error(result.stdout); console.error(result.stderr); }
-    expect(result.status).toBe(0);
+    const result = await runNodeChild(script, { env: childEnv, timeoutMs: NODE_CHILD_TIMEOUT_MS });
+    expect(result.status, formatChildFailure(result, 'restore missing env')).toBe(0);
     expect(result.stdout).toContain('ok');
-  });
+  }, NODE_CHILD_TEST_TIMEOUT_MS);
 
-  it('восстанавливает после ветки reuse текущего worker-owned directory', () => {
+  it('восстанавливает после ветки reuse текущего worker-owned directory', async () => {
     const helperAbs = path.resolve('tests/helpers/test-data-dir.js').replace(/\\/g, '/');
     const script = `
       const helper = require('${helperAbs}');
-      const first = helper.ensureTestDataDir();
-      const second = helper.ensureTestDataDir();
-      if (first !== second) { console.error('reuse failed', first, second); process.exit(1); }
-      helper.restoreEnv();
-      const third = helper.ensureTestDataDir();
-      if (third === first) { console.error('should create new after restore', third, first); process.exit(1); }
-      // Cleanup
-      try { helper.cleanupTestDataDir(third); } catch {}
-      try { if (require('fs').existsSync(third)) require('fs').rmSync(third, {recursive:true,force:true}); } catch {}
-      // Restore will be done by child exit, but we need to check that first was not leaked
-      // First was already cleaned by restore? Actually restore does not delete, just restores env, so first still exists but not owned? We need to clean first as well
-      try { helper.cleanupTestDataDir(first); } catch {}
-      try { if (require('fs').existsSync(first)) require('fs').rmSync(first, {recursive:true,force:true}); } catch {}
-      console.log('ok');
+      const createdDirs = [];
+      const cleanupFailures = [];
+      let primaryError;
+      try {
+        const first = helper.ensureTestDataDir();
+        createdDirs.push(first);
+        const second = helper.ensureTestDataDir();
+        if (first !== second) throw new Error('reuse failed');
+        helper.restoreEnv();
+        const third = helper.ensureTestDataDir();
+        createdDirs.push(third);
+        if (third === first) throw new Error('should create new after restore');
+      } catch (error) {
+        primaryError = error;
+      } finally {
+        for (const dir of createdDirs) {
+          const cleanup = helper.cleanupTestDataDir(dir);
+          if (cleanup.cleaned !== true) cleanupFailures.push({ dir, cleanup });
+        }
+      }
+      if (primaryError || cleanupFailures.length) {
+        console.error(JSON.stringify({ primaryError: primaryError && (primaryError.stack || primaryError.message), cleanupFailures: cleanupFailures.map(({ dir, cleanup }) => ({ dir, cleaned: cleanup.cleaned, reason: cleanup.reason, error: cleanup.error && (cleanup.error.stack || cleanup.error.message) })) }, null, 2));
+        process.exitCode = 1;
+      } else console.log('ok');
     `;
-    const result = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
-    if (result.status !== 0) { console.error(result.stdout); console.error(result.stderr); }
-    expect(result.status).toBe(0);
+    const result = await runNodeChild(script, { timeoutMs: NODE_CHILD_TIMEOUT_MS });
+    expect(result.status, formatChildFailure(result, 'restore after reuse')).toBe(0);
     expect(result.stdout).toContain('ok');
-  });
+  }, NODE_CHILD_TEST_TIMEOUT_MS);
 
   it('cleanup идемпотентен - точный результат', () => {
     const dir = createTestDataDir();
@@ -283,6 +557,7 @@ describe('test-data-dir helper', () => {
 describe('isolation: sentinel DB remains unchanged after child test process', () => {
   it('fake user data dir с sentinel остаётся неизменным после дочернего vitest run', async () => {
     const fakeEnvRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-sentinel-env-'));
+    try {
     const fallbackDir = computeFallbackForEnv(fakeEnvRoot);
     fs.mkdirSync(fallbackDir, { recursive: true });
     const sentinelDbPath = path.join(fallbackDir, 'app.db');
@@ -293,6 +568,7 @@ describe('isolation: sentinel DB remains unchanged after child test process', ()
     let sentinelBeforeConfig;
     {
       const db = new Database(sentinelDbPath);
+      try {
       db.pragma('journal_mode = WAL');
       const { createTables } = require('../../src/db/schema.js');
       createTables(db);
@@ -317,7 +593,7 @@ describe('isolation: sentinel DB remains unchanged after child test process', ()
       sentinelBeforeProfile = JSON.stringify(db.prepare('SELECT * FROM profiles WHERE id = ?').get(sentinelProfileId));
       sentinelBeforeProxy = JSON.stringify(db.prepare('SELECT * FROM proxies WHERE id = ?').get(sentinelProxyId));
       sentinelBeforeConfig = db.prepare("SELECT value FROM system_config WHERE key = ?").get('sentinel_key').value;
-      db.close();
+      } finally { db.close(); }
     }
 
     const beforeContent = fs.readFileSync(sentinelDbPath);
@@ -382,16 +658,12 @@ describe('isolation: sentinel DB remains unchanged after child test process', ()
       MULTIMANAGER_DATA_DIR: undefined,
       MULTIMANAGER_TEST_ISOLATION: undefined,
     };
-    const result = await runChildVitest(childCode, envOverrides);
-
-    if (result.status !== 0) {
-      console.error('child stdout', result.stdout);
-      console.error('child stderr', result.stderr);
-    }
-    expect(result.status).toBe(0);
+    const result = await runChildVitest(childCode, { env: envOverrides });
+    expect(result.status, formatChildFailure(result, 'sentinel child')).toBe(0);
 
     {
       const db = new Database(sentinelDbPath);
+      try {
       const row = db.prepare('SELECT * FROM profiles WHERE id = ?').get(sentinelProfileId);
       expect(JSON.stringify(row)).toBe(sentinelBeforeProfile);
       const proxyRow = db.prepare('SELECT * FROM proxies WHERE id = ?').get(sentinelProxyId);
@@ -406,7 +678,7 @@ describe('isolation: sentinel DB remains unchanged after child test process', ()
       expect(childCfg).toBeUndefined();
       const childProfile = db.prepare("SELECT * FROM profiles WHERE name = ?").get('Child Profile');
       expect(childProfile).toBeUndefined();
-      db.close();
+      } finally { db.close(); }
     }
 
     const afterContent = fs.readFileSync(sentinelDbPath);
@@ -430,13 +702,16 @@ describe('isolation: sentinel DB remains unchanged after child test process', ()
     // Should not contain logs from child (child logs go to its own temp)
     expect(fallbackContents).not.toContain('logs');
 
-    try { fs.rmSync(fakeEnvRoot, { recursive: true, force: true }); } catch {}
-  }, 20000);
+    } finally {
+      try { fs.rmSync(fakeEnvRoot, { recursive: true, force: true }); } catch {}
+    }
+  }, VITEST_CHILD_TEST_TIMEOUT_MS);
 });
 
 describe('fail-safe early guard (before logger side effects)', () => {
   it('test marker без override не создаёт файлы в fallback root', async () => {
     const fakeEnvRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-fallback-guard-'));
+    try {
     let fallbackDir;
     {
       const saved = { APPDATA: process.env.APPDATA, HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
@@ -469,10 +744,8 @@ describe('fail-safe early guard (before logger side effects)', () => {
         process.exit(0);
       }
     `;
-    const res = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, env: { ...process.env, VITEST: '1', MULTIMANAGER_TEST_ISOLATION: '1', APPDATA: fakeEnvRoot, HOME: fakeEnvRoot, USERPROFILE: fakeEnvRoot } });
-    // Clean up env deletion for spawnSync env
-    delete res.env;
-    expect(res.status).toBe(0);
+    const res = await runNodeChild(script, { timeoutMs: NODE_CHILD_TIMEOUT_MS, env: { ...process.env, VITEST: '1', MULTIMANAGER_TEST_ISOLATION: '1', APPDATA: fakeEnvRoot, HOME: fakeEnvRoot, USERPROFILE: fakeEnvRoot } });
+    expect(res.status, formatChildFailure(res, 'early DB guard')).toBe(0);
     // Verify no files were created in fallback root
     const afterFiles = fs.existsSync(fakeEnvRoot) ? fs.readdirSync(fakeEnvRoot) : [];
     // No MultiManager dir should have been created, or if it existed, it should not contain logs/app.db
@@ -489,8 +762,8 @@ describe('fail-safe early guard (before logger side effects)', () => {
       // No fallback dir created at all – ideal
       expect(fs.existsSync(fallbackDir)).toBe(false);
     }
-    try { fs.rmSync(fakeEnvRoot, { recursive: true, force: true }); } catch {}
-  });
+    } finally { try { fs.rmSync(fakeEnvRoot, { recursive: true, force: true }); } catch {} }
+  }, NODE_CHILD_TEST_TIMEOUT_MS);
 
   it('прямой импорт logger без override завершается до создания fallback root', async () => {
     const fakeEnvRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-logger-guard-'));
@@ -506,11 +779,11 @@ describe('fail-safe early guard (before logger side effects)', () => {
         try { require('${loggerAbs}'); process.exit(1); }
         catch (error) { if (!/MULTIMANAGER_DATA_DIR/.test(error.message)) process.exit(2); }
       `;
-      const result = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
-      expect(result.status).toBe(0);
+      const result = await runNodeChild(script, { timeoutMs: NODE_CHILD_TIMEOUT_MS });
+      expect(result.status, formatChildFailure(result, 'logger guard')).toBe(0);
       expect(fs.existsSync(path.join(fakeEnvRoot, 'MultiManager'))).toBe(false);
     } finally { fs.rmSync(fakeEnvRoot, { recursive: true, force: true }); }
-  });
+  }, NODE_CHILD_TEST_TIMEOUT_MS);
 
   it('импорт extensions без override завершается до создания fallback root', async () => {
     const fakeEnvRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-extensions-guard-'));
@@ -526,15 +799,15 @@ describe('fail-safe early guard (before logger side effects)', () => {
         try { require('${extensionsAbs}').getExtensionsDir(); process.exit(1); }
         catch (error) { if (!/MULTIMANAGER_DATA_DIR/.test(error.message)) process.exit(2); }
       `;
-      const result = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
-      expect(result.status).toBe(0);
+      const result = await runNodeChild(script, { timeoutMs: NODE_CHILD_TIMEOUT_MS });
+      expect(result.status, formatChildFailure(result, 'extensions guard')).toBe(0);
       expect(fs.existsSync(path.join(fakeEnvRoot, 'MultiManager'))).toBe(false);
     } finally { fs.rmSync(fakeEnvRoot, { recursive: true, force: true }); }
-  });
+  }, NODE_CHILD_TEST_TIMEOUT_MS);
 });
 
 describe('fail-safe', () => {
-  it('test marker + отсутствующий MULTIMANAGER_DATA_DIR -> initDatabase бросает', () => {
+  it('test marker + отсутствующий MULTIMANAGER_DATA_DIR -> initDatabase бросает', async () => {
     const script = `
       process.env.VITEST = '1';
       process.env.MULTIMANAGER_TEST_ISOLATION = '1';
@@ -550,11 +823,11 @@ describe('fail-safe', () => {
         process.exit(0);
       }
     `;
-    const res = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, env: { ...process.env, VITEST: '1', MULTIMANAGER_TEST_ISOLATION: '1' } });
-    expect(res.status).toBe(0);
-  });
+    const res = await runNodeChild(script, { timeoutMs: NODE_CHILD_TIMEOUT_MS, env: { ...process.env, VITEST: '1', MULTIMANAGER_TEST_ISOLATION: '1' } });
+    expect(res.status, formatChildFailure(res, 'missing override guard')).toBe(0);
+  }, NODE_CHILD_TEST_TIMEOUT_MS);
 
-  it('test marker + относительный override -> ошибка', () => {
+  it('test marker + относительный override -> ошибка', async () => {
     const script = `
       process.env.VITEST = '1';
       process.env.MULTIMANAGER_TEST_ISOLATION = '1';
@@ -569,12 +842,13 @@ describe('fail-safe', () => {
         process.exit(0);
       }
     `;
-    const res = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, env: { ...process.env, VITEST: '1', MULTIMANAGER_TEST_ISOLATION: '1', MULTIMANAGER_DATA_DIR: 'relative/path' } });
-    expect(res.status).toBe(0);
-  });
+    const res = await runNodeChild(script, { timeoutMs: NODE_CHILD_TIMEOUT_MS, env: { ...process.env, VITEST: '1', MULTIMANAGER_TEST_ISOLATION: '1', MULTIMANAGER_DATA_DIR: 'relative/path' } });
+    expect(res.status, formatChildFailure(res, 'relative override guard')).toBe(0);
+  }, NODE_CHILD_TEST_TIMEOUT_MS);
 
-  it('test marker + override к fallback user path -> ошибка', () => {
+  it('test marker + override к fallback user path -> ошибка', async () => {
     const fakeEnvRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-fallback-'));
+    try {
     let fallbackDir;
     {
       const saved = { APPDATA: process.env.APPDATA, HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
@@ -603,34 +877,39 @@ describe('fail-safe', () => {
         process.exit(0);
       }
     `;
-    const res = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, env: { ...process.env, VITEST: '1', MULTIMANAGER_TEST_ISOLATION: '1', MULTIMANAGER_DATA_DIR: fallbackDir, APPDATA: fakeEnvRoot, HOME: fakeEnvRoot, USERPROFILE: fakeEnvRoot } });
-    expect(res.status).toBe(0);
-    try { fs.rmSync(fakeEnvRoot, { recursive: true, force: true }); } catch {}
-  });
+    const res = await runNodeChild(script, { timeoutMs: NODE_CHILD_TIMEOUT_MS, env: { ...process.env, VITEST: '1', MULTIMANAGER_TEST_ISOLATION: '1', MULTIMANAGER_DATA_DIR: fallbackDir, APPDATA: fakeEnvRoot, HOME: fakeEnvRoot, USERPROFILE: fakeEnvRoot } });
+    expect(res.status, formatChildFailure(res, 'fallback collision guard')).toBe(0);
+    } finally { try { fs.rmSync(fakeEnvRoot, { recursive: true, force: true }); } catch {} }
+  }, NODE_CHILD_TEST_TIMEOUT_MS);
 
-  it('test marker + безопасный абсолютный temp path -> БД создаётся', () => {
+  it('test marker + безопасный абсолютный temp path -> БД создаётся', async () => {
     const safe = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-test-'));
+    try {
     const script = `
       process.env.VITEST = '1';
       process.env.MULTIMANAGER_TEST_ISOLATION = '1';
       process.env.MULTIMANAGER_DATA_DIR = '${safe.replace(/\\/g, '\\\\')}';
       const { initDatabase, closeDatabase, getDbPath } = require('./src/db/index.js');
-      const db = initDatabase();
-      if (!db) { console.error('db not created'); process.exit(1); }
-      const dbPath = getDbPath();
-      if (!dbPath.includes('mm-test-')) { console.error('dbPath not in temp', dbPath); process.exit(1); }
-      if (dbPath !== '${path.join(safe, 'app.db').replace(/\\/g, '\\\\')}') { console.error('dbPath mismatch', dbPath); process.exit(1); }
-      if (!require('fs').existsSync(dbPath)) { console.error('db file not exists'); process.exit(1); }
-      closeDatabase();
-      console.log('ok');
+      try {
+        const db = initDatabase();
+        if (!db) throw new Error('db not created');
+        const dbPath = getDbPath();
+        if (!dbPath.includes('mm-test-')) throw new Error('dbPath not in temp: ' + dbPath);
+        if (dbPath !== '${path.join(safe, 'app.db').replace(/\\/g, '\\\\')}') throw new Error('dbPath mismatch: ' + dbPath);
+        if (!require('fs').existsSync(dbPath)) throw new Error('db file not exists');
+        console.log('ok');
+      } finally {
+        closeDatabase();
+      }
     `;
-    const result = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, env: { ...process.env, VITEST: '1', MULTIMANAGER_TEST_ISOLATION: '1', MULTIMANAGER_DATA_DIR: safe } });
-    expect(result.status).toBe(0);
-    try { fs.rmSync(safe, { recursive: true, force: true }); } catch {}
-  }, 15000);
+    const result = await runNodeChild(script, { timeoutMs: NODE_CHILD_TIMEOUT_MS, env: { ...process.env, VITEST: '1', MULTIMANAGER_TEST_ISOLATION: '1', MULTIMANAGER_DATA_DIR: safe } });
+    expect(result.status, formatChildFailure(result, 'safe override guard')).toBe(0);
+    } finally { try { fs.rmSync(safe, { recursive: true, force: true }); } catch {} }
+  }, NODE_CHILD_TEST_TIMEOUT_MS);
 
-  it('без test marker production fallback остаётся прежним', () => {
+  it('без test marker production fallback остаётся прежним', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-prod-fallback-'));
+    try {
     const script = `
       delete process.env.VITEST;
       delete process.env.MULTIMANAGER_TEST_ISOLATION;
@@ -641,11 +920,11 @@ describe('fail-safe', () => {
       if (!dir.includes('MultiManager')) process.exit(1);
       console.log(dir);
     `;
-    const res = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
-    expect(res.status).toBe(0);
+    const res = await runNodeChild(script, { timeoutMs: NODE_CHILD_TIMEOUT_MS });
+    expect(res.status, formatChildFailure(res, 'production fallback')).toBe(0);
     expect(res.stdout).toContain('MultiManager');
-    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
-  });
+    } finally { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} }
+  }, NODE_CHILD_TEST_TIMEOUT_MS);
 });
 
 describe('ownership: inherited temp dir not reused', () => {
@@ -688,25 +967,23 @@ describe('ownership: inherited temp dir not reused', () => {
         });
       });
     `;
-    const result = await runChildVitest(code, { MULTIMANAGER_DATA_DIR: inherited, INHERITED_DIR: inherited });
-    if (result.status !== 0) {
-      console.error(result.stdout);
-      console.error(result.stderr);
+    try {
+      const result = await runChildVitest(code, { env: { MULTIMANAGER_DATA_DIR: inherited, INHERITED_DIR: inherited } });
+      expect(result.status, formatChildFailure(result, 'ownership child')).toBe(0);
+      const childDir = (result.stdout.match(/CHILD_DIR:(.+)/) || [])[1]?.trim();
+      expect(childDir).toBeTruthy();
+      expect(childDir).not.toBe(inherited);
+      expect(fs.existsSync(parentDir)).toBe(true);
+      expect(fs.existsSync(parentMarker)).toBe(true);
+    } finally {
+      try { fs.unlinkSync(parentMarker); } catch {}
     }
-    expect(result.status).toBe(0);
-    const childDir = (result.stdout.match(/CHILD_DIR:(.+)/) || [])[1]?.trim();
-    expect(childDir).toBeTruthy();
-    expect(childDir).not.toBe(inherited);
-    expect(fs.existsSync(parentDir)).toBe(true);
-    expect(fs.existsSync(parentMarker)).toBe(true);
-    // Cleanup parent marker
-    try { fs.unlinkSync(parentMarker); } catch {}
-  }, 15000);
+  }, VITEST_CHILD_TEST_TIMEOUT_MS);
 });
 
 describe('lifecycle: process handlers registered once per worker', () => {
   it('setupFiles не накапливает listeners при многократном вызове', async () => {
-    const setupAbs = pathToFileURL(path.resolve('tests/setup/test-data-isolation.setup.js')).href;
+    const setupUrl = pathToFileURL(path.resolve('tests/setup/test-data-isolation.setup.js')).href;
     const helperAbs = path.resolve('tests/helpers/test-data-dir.js').replace(/\\/g, '/');
     const script = `
       (async () => {
@@ -714,10 +991,10 @@ describe('lifecycle: process handlers registered once per worker', () => {
         const beforeBeforeExit = process.listenerCount('beforeExit');
         const beforeSigInt = process.listenerCount('SIGINT');
         const beforeSigTerm = process.listenerCount('SIGTERM');
-        await import('${setupAbs}');
+        await import('${setupUrl}');
         const midExit = process.listenerCount('exit');
         const midBeforeExit = process.listenerCount('beforeExit');
-        await import('${setupAbs}?t=' + Date.now());
+        await import('${setupUrl}?t=' + Date.now());
         const afterExit = process.listenerCount('exit');
         const afterBeforeExit = process.listenerCount('beforeExit');
         const afterSigInt = process.listenerCount('SIGINT');
@@ -739,14 +1016,211 @@ describe('lifecycle: process handlers registered once per worker', () => {
         console.log('ok');
       })();
     `;
-    const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
-    if (result.status !== 0) { console.error(result.stdout); console.error(result.stderr); }
-    expect(result.status).toBe(0);
+    const result = await runNodeChild(script, { args: ['--input-type=module', '-e', script], timeoutMs: NODE_CHILD_TIMEOUT_MS });
+    expect(result.status, formatChildFailure(result, 'lifecycle listeners')).toBe(0);
     expect(result.stdout).toContain('ok');
+  }, NODE_CHILD_TEST_TIMEOUT_MS);
+});
+
+describe('child supervisor regression', () => {
+  it('supervisor завершается с diagnostic, когда kill callback не приходит', async () => {
+    const child = new EventEmitter();
+    child.pid = 424242;
+    child.exitCode = null;
+    child.signalCode = null;
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    const resultPromise = waitForChild(child, {
+      timeoutMs: 10,
+      teardownTimeoutMs: 30,
+      killFn: () => new Promise(() => {}),
+    });
+    child.stdout.write('fake stdout');
+    child.stderr.write('fake stderr');
+    const result = await resultPromise;
+    expect(result.state).toBe('timed_out_unclosed');
+    expect(result.timedOut).toBe(true);
+    expect(result.closed).toBe(false);
+    expect(result.pid).toBe(424242);
+    expect(result.killError?.message).toContain('did not settle');
+    expect(formatChildFailure(result, 'missing kill callback')).toContain('fake stdout');
+    expect(formatChildFailure(result, 'missing kill callback')).toContain('fake stderr');
+  }, NODE_CHILD_TEST_TIMEOUT_MS);
+
+  it('supervisor ожидает close после exit и не использует exitCode как подтверждение', async () => {
+    const child = new EventEmitter();
+    child.pid = 424243;
+    child.exitCode = null;
+    child.signalCode = null;
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    const resultPromise = waitForChild(child, { timeoutMs: 100, teardownTimeoutMs: 30 });
+    let settled = false;
+    resultPromise.then(() => { settled = true; });
+    child.exitCode = 0;
+    child.emit('exit', 0, null);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(settled).toBe(false);
+    child.emit('close', 0, null);
+    const result = await resultPromise;
+    expect(result.closed).toBe(true);
+    expect(result.code).toBe(0);
+    expect(result.state).toBe('completed');
+  }, NODE_CHILD_TEST_TIMEOUT_MS);
+
+  it('watchdog terminates a long-lived child and confirms close', async () => {
+    const result = await runNodeChild('setInterval(() => {}, 1000);', {
+      timeoutMs: 500,
+      teardownTimeoutMs: 3000,
+    });
+    expect(result.timedOut, formatChildFailure(result, 'watchdog')).toBe(true);
+    expect(result.closed, formatChildFailure(result, 'watchdog')).toBe(true);
+    expect(result.pid).toBeTruthy();
+    let alive = true;
+    try { process.kill(result.pid, 0); } catch { alive = false; }
+    expect(alive, formatChildFailure(result, 'watchdog process liveness')).toBe(false);
+  }, NODE_CHILD_TEST_TIMEOUT_MS);
+
+  it('удаляет owned data dir после подтверждённого close child process', async () => {
+    const helperAbs = path.resolve('tests/helpers/test-data-dir.js').replace(/\\/g, '\\\\');
+    const result = await runNodeChild(`
+      const helper = require('${helperAbs}');
+      const dir = helper.ensureTestDataDir();
+      try { console.log('OWNED_DIR:' + dir); }
+      finally {
+        const cleanup = helper.cleanupTestDataDir(dir);
+        if (cleanup.cleaned !== true) {
+          console.error(JSON.stringify({ dir, cleaned: cleanup.cleaned, reason: cleanup.reason, error: cleanup.error && (cleanup.error.stack || cleanup.error.message) }));
+          process.exitCode = 1;
+        }
+      }
+    `, { timeoutMs: NODE_CHILD_TIMEOUT_MS });
+    expect(result.closed, formatChildFailure(result, 'owned directory cleanup')).toBe(true);
+    const ownedDir = (result.stdout.match(/OWNED_DIR:(.+)/) || [])[1]?.trim();
+    expect(ownedDir).toBeTruthy();
+    expect(fs.existsSync(ownedDir), formatChildFailure(result, 'owned directory cleanup', `ownedDir=${ownedDir}`)).toBe(false);
+  }, NODE_CHILD_TEST_TIMEOUT_MS);
+
+  it('включает сохранённый temp path в диагностику unclosed child', () => {
+    const result = {
+      pid: 12345,
+      code: null,
+      signal: null,
+      timedOut: true,
+      closed: false,
+      state: 'timed_out_unclosed',
+      spawnError: null,
+      killError: new Error('termination failed'),
+      stdout: 'child output',
+      stderr: 'child error',
+      tempPath: path.join(os.tmpdir(), 'mm-child-test-preserved'),
+    };
+    const message = formatChildFailure(result, 'unclosed child');
+    expect(message).toContain(result.tempPath);
+    expect(message).toContain('timedOut=true');
+    expect(message).toContain('closed=false');
+  });
+
+  it('сохраняет temp project при unclosed child до диагностики', () => {
+    const tempProject = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-child-preserved-'));
+    const result = cleanupChildProject(tempProject, { closed: false });
+    try {
+      expect(fs.existsSync(tempProject)).toBe(true);
+      expect(result.tempPath).toBe(tempProject);
+      expect(formatChildFailure(result, 'unclosed project')).toContain(tempProject);
+    } finally {
+      fs.rmSync(tempProject, { recursive: true, force: true });
+    }
   });
 });
 
 describe('entry points and CWD', () => {
+  it('concurrent cleanup удаляет roots без child после preparation/spawn failure', async () => {
+    const rootA = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-concurrent-prep-a-'));
+    const rootB = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-concurrent-prep-b-'));
+    const barrier = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-concurrent-prep-barrier-'));
+    const resources = [
+      { label: 'A', root: rootA, child: null, supervisor: null, result: null },
+      { label: 'B', root: rootB, child: null, supervisor: null, result: null },
+    ];
+    const finalized = await finalizeConcurrentChildren(resources, barrier);
+    expect(finalized.cleanupErrors).toEqual([]);
+    expect(finalized.barrierPath).toBeNull();
+    expect(fs.existsSync(rootA)).toBe(false);
+    expect(fs.existsSync(rootB)).toBe(false);
+    expect(fs.existsSync(barrier)).toBe(false);
+  }, VITEST_CHILD_TEST_TIMEOUT_MS);
+
+  it('concurrent cleanup сохраняет root unclosed child и barrier, но удаляет closed peer', async () => {
+    const rootA = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-concurrent-closed-'));
+    const rootB = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-concurrent-unclosed-'));
+    const barrier = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-concurrent-barrier-'));
+    const resources = [
+      { label: 'A', root: rootA, child: { pid: 1 }, supervisor: null, result: { closed: true } },
+      { label: 'B', root: rootB, child: { pid: 2 }, supervisor: null, result: { closed: false, pid: 2 } },
+    ];
+    try {
+      const finalized = await finalizeConcurrentChildren(resources, barrier);
+      expect(fs.existsSync(rootA)).toBe(false);
+      expect(fs.existsSync(rootB)).toBe(true);
+      expect(resources[1].result.tempPath).toBe(path.resolve(rootB));
+      expect(finalized.barrierPath).toBe(path.resolve(barrier));
+      expect(formatConcurrentFailure(resources, null, finalized.cleanupErrors, finalized.barrierPath)).toContain(path.resolve(rootB));
+      expect(formatConcurrentFailure(resources, null, finalized.cleanupErrors, finalized.barrierPath)).toContain(path.resolve(barrier));
+    } finally {
+      fs.rmSync(rootB, { recursive: true, force: true });
+      fs.rmSync(barrier, { recursive: true, force: true });
+    }
+  }, VITEST_CHILD_TEST_TIMEOUT_MS);
+
+  it('concurrent cleanup пытается удалить все ресурсы после первой cleanup error', async () => {
+    const rootA = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-concurrent-cleanup-a-'));
+    const rootB = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-concurrent-cleanup-b-'));
+    const barrier = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-concurrent-cleanup-barrier-'));
+    const failingRm = (target, options) => {
+      if (path.resolve(target) === path.resolve(rootA)) throw new Error('root A cleanup failed');
+      fs.rmSync(target, options);
+    };
+    const resources = [
+      { label: 'A', root: rootA, child: { pid: 1 }, supervisor: null, result: { closed: true } },
+      { label: 'B', root: rootB, child: { pid: 2 }, supervisor: null, result: { closed: true } },
+    ];
+    try {
+      const finalized = await finalizeConcurrentChildren(resources, barrier, { rmSync: failingRm });
+      expect(finalized.cleanupErrors).toHaveLength(1);
+      expect(finalized.cleanupErrors[0].path).toBe(path.resolve(rootA));
+      expect(fs.existsSync(rootB)).toBe(false);
+      expect(fs.existsSync(barrier)).toBe(false);
+    } finally {
+      fs.rmSync(rootA, { recursive: true, force: true });
+    }
+  }, VITEST_CHILD_TEST_TIMEOUT_MS);
+
+  it('CWD preparation failure удаляет root без child', () => {
+    const externalCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-cwd-preparation-'));
+    const cleanupResult = cleanupChildProject(externalCwd, null);
+    expect(cleanupResult.cleaned).toBe(true);
+    expect(fs.existsSync(externalCwd)).toBe(false);
+  });
+
+  it('runChildVitest показывает preparation и cleanup failure вместе', async () => {
+    const tempProject = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-child-preparation-'));
+    try {
+      await expect(runChildVitest('ignored', {
+        mkdtempSync: () => tempProject,
+        writeFileSync: () => { throw new Error('preparation failed'); },
+        rmSync: () => { throw new Error('cleanup failed'); },
+      })).rejects.toThrow(/preparation and cleanup failed/);
+      await expect(runChildVitest('ignored', {
+        mkdtempSync: () => tempProject,
+        writeFileSync: () => { throw new Error('preparation failed'); },
+        rmSync: () => { throw new Error('cleanup failed'); },
+      })).rejects.toThrow(tempProject);
+    } finally {
+      fs.rmSync(tempProject, { recursive: true, force: true });
+    }
+  }, VITEST_CHILD_TEST_TIMEOUT_MS);
+
   it('параллельные процессы используют разные SQLite paths (concurrent spawn)', async () => {
     const dataDirAbs2 = path.resolve('src/core/data-dir.js').replace(/\\/g, '\\\\');
     const helperAbs = path.resolve('tests/helpers/test-data-dir.js').replace(/\\/g, '\\\\');
@@ -795,6 +1269,11 @@ describe('entry points and CWD', () => {
     let resultB;
     let procA;
     let procB;
+    let supervisorA;
+    let supervisorB;
+    let primaryError;
+    let cleanupErrors = [];
+    let barrierPath = null;
     try {
       tmpRootA = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-par-a-'));
       tmpRootB = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-par-b-'));
@@ -814,39 +1293,49 @@ describe('entry points and CWD', () => {
       // Start both children before awaiting either one; the barrier in each
       // child proves they were alive at the same time.
       procA = spawn(process.execPath, [vitestBin, 'run', fileA, '--config', configA], { env, stdio: 'pipe', cwd: tmpRootA });
+      supervisorA = waitForChild(procA, { timeoutMs: VITEST_CHILD_TIMEOUT_MS, teardownTimeoutMs: TEARDOWN_TIMEOUT_MS });
       procB = spawn(process.execPath, [vitestBin, 'run', fileB, '--config', configB], { env, stdio: 'pipe', cwd: tmpRootB });
-      [resultA, resultB] = await Promise.all([waitForChild(procA), waitForChild(procB)]);
+      supervisorB = waitForChild(procB, { timeoutMs: VITEST_CHILD_TIMEOUT_MS, teardownTimeoutMs: TEARDOWN_TIMEOUT_MS });
+      [resultA, resultB] = await Promise.all([
+        supervisorA,
+        supervisorB,
+      ]);
+    } catch (error) {
+      primaryError = error;
     } finally {
-      const livingChildren = [procA, procB].filter((child) => child && child.exitCode === null);
-      await Promise.all(livingChildren.map((child) => killProcessTree(child)));
-      const exits = livingChildren.map((child) => new Promise((resolve) => {
-        if (child.exitCode !== null) resolve();
-        else child.once('close', resolve);
-      }));
-      await Promise.race([Promise.all(exits), new Promise((_, reject) => setTimeout(
-        () => reject(new Error(`child teardown exceeded ${TEARDOWN_TIMEOUT_MS}ms`)),
-        TEARDOWN_TIMEOUT_MS
-      ))]);
-      if (tmpRootA) try { fs.rmSync(tmpRootA, { recursive: true, force: true }); } catch {}
-      if (tmpRootB) try { fs.rmSync(tmpRootB, { recursive: true, force: true }); } catch {}
-      try { fs.rmSync(readyBarrier, { recursive: true, force: true }); } catch {}
+      const resources = [
+        { child: procA, supervisor: supervisorA, result: resultA, label: 'A', root: tmpRootA },
+        { child: procB, supervisor: supervisorB, result: resultB, label: 'B', root: tmpRootB },
+      ];
+      const finalized = await finalizeConcurrentChildren(resources, readyBarrier);
+      [resultA, resultB] = resources.map(({ result }) => result);
+      cleanupErrors = finalized.cleanupErrors;
+      barrierPath = finalized.barrierPath;
     }
-    if (resultA.code !== 0) { console.error('A stdout', resultA.stdout); console.error('A stderr', resultA.stderr); }
-    if (resultB.code !== 0) { console.error('B stdout', resultB.stdout); console.error('B stderr', resultB.stderr); }
-    expect(resultA.code).toBe(0);
-    expect(resultB.code).toBe(0);
+    const resources = [
+      { label: 'A', result: resultA },
+      { label: 'B', result: resultB },
+    ];
+    const lifecycleFailed = resources.some(({ result }) => result && (!result.closed || result.killError || result.cleanupError));
+    if (primaryError || lifecycleFailed || cleanupErrors.length || barrierPath) {
+      throw new Error(formatConcurrentFailure(resources, primaryError, cleanupErrors, barrierPath));
+    }
+    expect(resultA?.code, formatChildFailure(resultA, 'concurrent child A')).toBe(0);
+    expect(resultB?.code, formatChildFailure(resultB, 'concurrent child B')).toBe(0);
     const dirA = (resultA.stdout.match(/DIR_A:(.+)/) || [])[1]?.trim();
     const dirB = (resultB.stdout.match(/DIR_B:(.+)/) || [])[1]?.trim();
     expect(dirA).toBeTruthy();
     expect(dirB).toBeTruthy();
     expect(dirA).not.toBe(dirB);
-  }, 20000);
+  }, VITEST_CHILD_TEST_TIMEOUT_MS);
 
   it('путь не зависит от process.cwd() - реальный внешний cwd', async () => {
     const dataDirAbs3 = path.resolve('src/core/data-dir.js').replace(/\\/g, '\\\\');
     const externalCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-cwd-test-'));
+    let result;
+    let primaryError;
+    let cleanupError;
     try {
-    const helperAbs = path.resolve('tests/helpers/test-data-dir.js').replace(/\\/g, '\\\\');
     const setupAbs = path.resolve('tests/setup/test-data-isolation.setup.js').replace(/\\/g, '\\\\');
     // Create a temporary vitest config inside externalCwd with absolute paths (plain object, no vitest/config import)
     const configContent = `
@@ -884,20 +1373,31 @@ describe('entry points and CWD', () => {
     const testFile = path.join(externalCwd, 'cwd.test.js');
     fs.writeFileSync(testFile, code, 'utf8');
     const vitestBin = path.resolve('node_modules', 'vitest', 'vitest.mjs');
-    const result = spawnSync(process.execPath, [vitestBin, 'run', testFile, '--config', tempConfig, '--reporter', 'verbose'], {
+    result = await runNodeChild('', {
+      args: [vitestBin, 'run', testFile, '--config', tempConfig, '--reporter', 'verbose'],
       env: { ...process.env },
-      encoding: 'utf8',
-      timeout: CHILD_TIMEOUT_MS,
+      timeoutMs: VITEST_CHILD_TIMEOUT_MS,
+      teardownTimeoutMs: TEARDOWN_TIMEOUT_MS,
       cwd: externalCwd,
     });
-    if (result.status !== 0) {
-      console.error('CWD child stdout', result.stdout);
-      console.error('CWD child stderr', result.stderr);
-    }
-    expect(result.status).toBe(0);
+    expect(result.status, formatChildFailure(result, 'external cwd Vitest')).toBe(0);
     expect(result.stdout).toContain('CWD:' + externalCwd);
+    } catch (error) {
+      primaryError = error;
     } finally {
-      try { fs.rmSync(externalCwd, { recursive: true, force: true }); } catch {}
+      const cleanupResult = cleanupChildProject(externalCwd, result);
+      cleanupError = cleanupResult.cleanupError || null;
+      if (result && cleanupError) result.cleanupError = cleanupError;
     }
-  }, 15000);
+    if (primaryError && cleanupError) {
+      throw new AggregateError(
+        [primaryError, cleanupError],
+        `External CWD primary and cleanup failures\nprimaryError=${primaryError.stack || primaryError.message}\n${formatChildFailure(result, 'external cwd cleanup')}`,
+      );
+    }
+    if (primaryError) throw primaryError;
+    if (cleanupError || !result?.closed) {
+      throw new Error(formatChildFailure(result, 'external cwd cleanup'));
+    }
+  }, VITEST_CHILD_TEST_TIMEOUT_MS);
 });
