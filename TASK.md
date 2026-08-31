@@ -2,11 +2,11 @@
 
 ## Статус
 
-Основная изоляция тестов реализована, но по результатам итогового статического
-review задача пока не принята. Штатные Vitest scripts используют временный
-`MULTIMANAGER_DATA_DIR`, однако защита распространяется не на все filesystem
-потребители, а несколько regression-тестов имеют дефекты lifecycle и Windows
-совместимости.
+Основная изоляция тестов реализована. Разработчик выполнил предыдущую коррекцию
+в коммите `d57704d`: общий guard, production fallback resolver и ownership
+cleanup исправлены. Полный статический review коммита подтвердил основную
+защиту, но обнаружил оставшиеся дефекты regression-инфраструктуры. Задача пока
+не принята до выполнения раздела «Коррекция после review `d57704d`» целиком.
 
 Review выполнялся только чтением кода: тесты архитектором не запускались.
 Разработчику необходимо устранить все пункты ниже одним проходом и выполнить
@@ -151,11 +151,170 @@ barrier, одновременно были живы и получили разн
 получает путь через env и explicit cleanup attempt; child выбирает собственный
 каталог, parent sentinel и каталог остаются на месте.
 
+## Коррекция после review `d57704d`
+
+Тесты во время review не запускались. Замечания ниже получены чтением кода и
+являются единым обязательным набором работ, а не независимыми пожеланиями.
+
+### 6. Не передавать `file:` URL в Vitest `setupFiles`
+
+В `runChildVitest()` значение `setupFiles` формируется через
+`pathToFileURL(...).href`. Vitest может принимать module specifiers в разных
+контекстах, однако установленный Vitest 3 нормализует `setupFiles` через свой
+filesystem resolver (`resolveModule(...) ?? path.resolve(root, value)`). Поэтому
+полагаться на интерпретацию `file:///C:/...` как URL в сгенерированном config
+нельзя: на Windows значение может быть обработано как filesystem path и
+bootstrap не будет найден.
+
+Исправление:
+
+- в сгенерированном Vitest config передавать абсолютный filesystem path:
+  `path.resolve(...).replace(/\\/g, '/')`;
+- вставлять путь в config через безопасную сериализацию, не собирать escaping
+  вручную;
+- `pathToFileURL()` оставить только для настоящего динамического `import()` в
+  lifecycle regression;
+- проверить, что sentinel, ownership и остальные сценарии через
+  `runChildVitest()` действительно выполняют setup, а не завершаются до теста из
+  ошибки загрузки config/setup.
+
+### 7. Дожидаться реального завершения child process tree
+
+Текущий `waitForChild()` при watchdog timeout вызывает `child.kill()` и сразу
+завершает Promise, не ожидая события `close`. Внешний `finally` ждёт не более
+пяти секунд, после чего удаляет temp roots даже если процесс ещё жив. На Windows
+Vitest может оставить собственные worker-процессы после завершения только
+родительского Node process.
+
+Исправление:
+
+- timeout должен инициировать завершение всего process tree, а не только
+  отправить сигнал верхнему процессу;
+- перед реализацией проверено: `npm ls tree-kill --depth=0` возвращает
+  `tree-kill@1.2.2`, пакет уже находится в `dependencies` и lockfile;
+- использовать существующий `tree-kill` как единый cross-platform механизм;
+  на Windows он завершает дерево через `taskkill /PID <pid> /T /F`, а прямой
+  shell command из строк не собирать;
+- не менять `package.json`/`package-lock.json` и не добавлять новую dependency;
+- Promise child helper завершается только после подтверждённого `close`;
+- после kill дождаться завершения всех созданных children/workers до удаления
+  config, test files, barrier и temp roots;
+- если дерево процессов не удалось завершить за teardown timeout, regression
+  должен падать с понятной диагностикой и не сообщать об успешном cleanup;
+- обработать `error`, `exit` и `close` без двойного resolve и гонок listeners;
+- stdout/stderr и причина timeout/kill должны сохраняться в assertion message.
+
+### 8. Согласовать внутренние и внешние timeout
+
+Сейчас concurrent child watchdog равен 30 секундам при timeout самого теста 20
+секунд. CWD `spawnSync` также допускает 30 секунд при timeout теста 15 секунд.
+Внешний Vitest timeout может сработать раньше, чем helper перейдёт в `finally` и
+закончит cleanup.
+
+Исправление:
+
+- timeout каждого child должен быть короче timeout содержащего его теста;
+- оставить явный запас на kill process tree, ожидание `close` и filesystem
+  cleanup;
+- не использовать синхронный child timeout, превышающий timeout теста;
+- значения вынести в понятные constants/helper contract, чтобы они не
+  рассинхронизировались снова.
+
+### 9. Применить timeout и `finally` ко всем child/temp сценариям
+
+В `tests/unit/test-data-isolation.test.js` часть `spawnSync` всё ещё запускается
+без timeout. В sentinel, раннем DB guard, fallback collision, safe override и
+production fallback сценариях некоторые `mkdtemp` каталоги удаляются только
+после assertions. При зависании или первой упавшей проверке cleanup не
+выполнится.
+
+Исправление:
+
+- провести полный аудит каждого `spawnSync()` и `spawn()` в файле;
+- каждый child обязан иметь конечный timeout;
+- каждый `mkdtempSync()` root должен удаляться в `finally`;
+- DB connection должен закрываться во вложенном `finally` до удаления root;
+- assertion failure, ошибка подготовки script/config и ошибка spawn не должны
+  оставлять child, barrier или temp project;
+- не создавать новый класс или отдельную подсистему: расширить существующий
+  `runChildVitest()` и добавить рядом небольшой `runNodeChild()` с обязательными
+  timeout, env normalization, stdout/stderr и cleanup;
+- убрать ручные fallback `fs.rmSync()` из child scripts, если они обходят
+  проверяемый ownership helper и маскируют его дефект.
+
+### 10. Проверять extensions независимо от раннего импорта logger
+
+Regression «импорт extensions без override» фактически повторяет logger test:
+`src/api/extensions.js` сначала импортирует `../logger`, и исключение возникает
+там до выполнения `getExtensionsDir()` или операции с extensions.
+
+Исправление — использовать один конкретный механизм:
+
+- выделить `getExtensionsDir()` в новый небольшой side-effect-free модуль
+  `src/core/extensions-path.js`;
+- модуль зависит только от `path` и `src/core/data-dir.js`, не импортирует
+  logger, DB, Express или сам `src/api/extensions.js`;
+- `src/api/extensions.js` импортирует этот helper и продолжает экспортировать
+  `getExtensionsDir()` для совместимости существующих callers/tests;
+- сохранить точный CommonJS-контракт:
+  `const { getExtensionsDir } = require('../core/extensions-path')` и
+  `module.exports.getExtensionsDir = getExtensionsDir`;
+- отрицательный child regression импортирует напрямую
+  `src/core/extensions-path.js` и вызывает `getExtensionsDir()`, поэтому ошибка
+  гарантированно относится к data-dir guard, а не к импорту logger;
+- не использовать module-cache mocking в child и не переводить весь logger в
+  lazy import: это сложнее и затрагивает больше production-кода без пользы для
+  данной гарантии;
+- test marker без override должен упасть до создания extension directory;
+- позитивный сценарий с safe temp override должен создать extension artifact
+  только внутри override;
+- отдельно подтвердить, что logger, extensions и DB не создают ничего в fake
+  production fallback root.
+
+### 11. Сделать resolver regressions корректными на macOS
+
+`tests/unit/data-dir.test.js` сейчас для любой платформы кроме Windows ожидает
+Linux path `.config/MultiManager`. На macOS production resolver возвращает
+`Library/Application Support/MultiManager`, поэтому тесты не переносимы.
+
+Исправление:
+
+- формировать ожидаемый fallback отдельно для `win32`, `darwin` и остальных
+  платформ;
+- использовать один test helper для platform expectation, чтобы ветки APPDATA,
+  HOME/USERPROFILE и CWD не расходились;
+- Windows APPDATA priority проверять только на Windows либо вынести platform
+  contract в чистую параметризуемую функцию и проверить все платформы;
+- targeted resolver suite должен проходить на Windows, Linux и macOS без
+  условно неверных ожиданий.
+
+### 12. Актуализировать README и CHANGELOG после переноса guard
+
+В обоих файлах нужно изменить конкретные устаревшие места:
+
+- `README.md`, блок Test Isolation: заменить «test-only fail-safe в
+  `src/db/index.js`» на «централизованный fail-safe в `src/core/data-dir.js` с
+  дополнительным DB guard в `src/db/test-data-guard.js`»;
+- там же обновить список файлов, добавив фактически участвующие
+  `src/core/data-dir.js` и `src/db/test-data-guard.js`;
+- `CHANGELOG.md`, подпункт `Fail-safe src/db/index.js`: описать общий первый
+  рубеж в `src/core/data-dir.js` и точную дополнительную проверку DB path;
+- удалить утверждение «14 тестов» полностью; не заменять его на `21+` или другой
+  счётчик, поскольку точное количество снова устареет;
+- в списке файлов CHANGELOG добавить общий resolver/guard и новый
+  `src/core/extensions-path.js`, если он создан по пункту 10.
+
+Не переписывать весь README/CHANGELOG и не добавлять новый раздел: требуется
+минимальная коррекция существующего блока без заявления о гарантиях, которые не
+покрыты прошедшими regression-тестами.
+
 ## Затрагиваемые файлы
 
 Обязательные либо ожидаемые:
 
 - `src/core/data-dir.js`;
+- новый `src/core/extensions-path.js` — side-effect-free resolver extension
+  directory по пункту 10;
 - `src/db/test-data-guard.js`;
 - `src/db/index.js` — только для устранения дублирования/сохранения второго
   рубежа защиты;
@@ -166,21 +325,26 @@ barrier, одновременно были живы и получили разн
 - `tests/unit/test-data-isolation.test.js`;
 - targeted tests logger/extensions, если regression логичнее разместить рядом с
   ними.
+- `README.md` и `CHANGELOG.md` — только актуализация расположения общего guard и
+  фактически проверяемых гарантий.
 
 Не менять бизнес-логику профилей, прокси, кошельков, расширений или production
 формат данных. Не добавлять реальные пользовательские данные в fixtures.
 
 ## Порядок реализации
 
-[x] Централизовать resolver/guard и устранить возможность filesystem side effect
-   без безопасного test override.
-[x] Исправить выбор валидного production home-кандидата.
-[x] Обновить ownership model cleanup helper.
-[x] Исправить Windows URL и lifecycle всех child-process regressions.
-[x] Добавить перечисленные regression-тесты.
-[x] Запустить targeted tests.
-[x] Запустить все поддерживаемые test scripts и lint.
-[x] Повторно проверить sentinel dev DB после каждого entry point.
+1. Исправить тип значения `setupFiles` в `runChildVitest()` и доказать, что
+   bootstrap действительно выполняется.
+2. Переработать child-process helper: process-tree termination, подтверждённый
+   `close`, единый timeout contract и диагностика.
+3. Перевести все child/temp сценарии на обязательные timeout и `finally`.
+4. Исправить независимый extensions regression и позитивный safe-override
+   сценарий для logger/extensions/DB.
+5. Исправить macOS expectations resolver suite.
+6. Актуализировать README/CHANGELOG.
+7. Запустить targeted tests.
+8. Запустить все поддерживаемые test scripts и lint.
+9. Повторно проверить sentinel dev DB после каждого entry point.
 
 ## Автоматическая проверка
 
@@ -214,13 +378,31 @@ worktree.
 - Валидный `USERPROFILE` используется, даже если `HOME` задан, но невалиден;
   эквивалентный контракт действует для остальных home-кандидатов.
 - Lifecycle regression работает на Windows через `pathToFileURL()`.
+- Vitest `setupFiles` получает абсолютный filesystem path, а не `file:` URL;
+  `pathToFileURL()` используется только для динамического `import()`.
 - Все child processes имеют timeout, гарантированно завершаются и очищаются в
   `finally`.
+- Child watchdog дожидается подтверждённого `close` всего запущенного process
+  tree; temp roots не удаляются под ещё работающим процессом.
+- На Windows дерево Vitest завершается через уже установленный `tree-kill`
+  (`taskkill /T /F` внутри библиотеки), без shell-built command и новой
+  dependency.
+- Внутренний child timeout всегда короче внешнего Vitest test timeout и оставляет
+  запас на teardown.
 - Два конкурентных процесса действительно живы одновременно и используют
   разные data dirs/SQLite paths.
 - Cleanup удаляет только каталоги текущего owner; чужой или унаследованный
   `mm-test-*` остаётся нетронутым.
 - Ни один regression test не пишет динамические файлы в repository worktree.
+- Все `spawn`/`spawnSync` в isolation regression имеют конечный timeout, а все
+  созданные temp roots удаляются из `finally`.
+- Extensions regression достигает extension path operation независимо от
+  раннего logger import и проверяет отрицательный и положительный сценарии.
+- `getExtensionsDir()` вынесен в `src/core/extensions-path.js`, а API-модуль
+  сохраняет прежний экспорт для обратной совместимости.
+- README/CHANGELOG не содержат точного либо приблизительного счётчика isolation
+  tests; описывают проверяемые сценарии, а не их количество.
+- Resolver expectations корректны отдельно для Windows, macOS и Linux.
 - После `npm test`, `npm run test:api` и `npm run test:all` пользовательские
   профили, proxy bindings, имена, кошельки, настройки и расширения остаются без
   изменений.

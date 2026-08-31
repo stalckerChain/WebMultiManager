@@ -8,7 +8,7 @@ const AdmZip = require('adm-zip');
 const os = require('os');
 const { getDatabase } = require('../db');
 const { logger } = require('../logger');
-const { getDataDir } = require('../core/data-dir');
+const { getExtensionsDir } = require('../core/extensions-path');
 
 const router = express.Router();
 
@@ -24,10 +24,6 @@ const LIMITS = Object.freeze({
 
 // eslint-disable-next-line no-control-regex
 const DANGEROUS_NAME_RE = /\.\.|[\\/:*?"<>|]|[\x00-\x1F]|^[A-Za-z]:/;
-
-function getExtensionsDir() {
-  return path.join(getDataDir(), 'extensions');
-}
 
 async function ensureDir(dir) {
   try {

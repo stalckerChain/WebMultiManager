@@ -5,6 +5,13 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 const dataDirModule = path.resolve('src/core/data-dir.js');
+const CHILD_TIMEOUT_MS = 10000;
+
+function expectedHomeFallback(home) {
+  if (process.platform === 'win32') return path.join(home, 'AppData', 'Roaming', 'MultiManager');
+  if (process.platform === 'darwin') return path.join(home, 'Library', 'Application Support', 'MultiManager');
+  return path.join(home, '.config', 'MultiManager');
+}
 
 function runResolver(envOverrides = {}, cwd = process.cwd()) {
   const env = { ...process.env, VITEST: undefined, MULTIMANAGER_TEST_ISOLATION: undefined, MULTIMANAGER_DATA_DIR: undefined, ...envOverrides };
@@ -20,7 +27,7 @@ function runResolver(envOverrides = {}, cwd = process.cwd()) {
       process.exitCode = 1;
     }
   `;
-  return spawnSync(process.execPath, ['-e', script], { cwd, env, encoding: 'utf8', timeout: 10000 });
+  return spawnSync(process.execPath, ['-e', script], { cwd, env, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
 }
 
 function readResult(result) { return JSON.parse(result.stdout || '{}'); }
@@ -49,7 +56,7 @@ describe('data-dir resolver', () => {
       expect(result.status).toBe(0);
       const resolved = readResult(result).fallback;
       if (process.platform === 'win32') expect(resolved).toBe(path.join(appData, 'MultiManager'));
-      else expect(resolved).toBe(path.join(home, '.config', 'MultiManager'));
+      else expect(resolved).toBe(expectedHomeFallback(home));
     } finally { fs.rmSync(appData, { recursive: true, force: true }); fs.rmSync(home, { recursive: true, force: true }); }
   });
 
@@ -58,7 +65,7 @@ describe('data-dir resolver', () => {
     try {
       const result = runResolver({ APPDATA: undefined, HOME: 'relative-home', USERPROFILE: home });
       expect(result.status).toBe(0);
-      const expected = process.platform === 'win32' ? path.join(home, 'AppData', 'Roaming', 'MultiManager') : path.join(home, '.config', 'MultiManager');
+      const expected = expectedHomeFallback(home);
       expect(readResult(result).fallback).toBe(expected);
     } finally { fs.rmSync(home, { recursive: true, force: true }); }
   });
@@ -68,7 +75,7 @@ describe('data-dir resolver', () => {
     try {
       const result = runResolver({ APPDATA: undefined, HOME: home, USERPROFILE: 'relative-userprofile' });
       expect(result.status).toBe(0);
-      const expected = process.platform === 'win32' ? path.join(home, 'AppData', 'Roaming', 'MultiManager') : path.join(home, '.config', 'MultiManager');
+      const expected = expectedHomeFallback(home);
       expect(readResult(result).fallback).toBe(expected);
     } finally { fs.rmSync(home, { recursive: true, force: true }); }
   });

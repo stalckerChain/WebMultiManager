@@ -39,6 +39,7 @@ if (typeof afterAll === 'function') {
         try { dbMod.closeDatabase(); } catch {}
       }
     } catch {}
+    doCleanup();
   });
 }
 
