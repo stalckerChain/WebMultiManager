@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -178,6 +178,9 @@ function cleanupChildProject(tmpTestDir, result, rmSync = fs.rmSync) {
   if (!result) {
     try {
       rmSync(tempPath, { recursive: true, force: true });
+      if (fs.existsSync(tempPath)) {
+        throw new Error(`Cleanup returned without deleting temp path: ${tempPath}`);
+      }
       return { cleaned: true };
     } catch (error) {
       return { cleaned: false, cleanupError: error, tempPath };
@@ -186,8 +189,12 @@ function cleanupChildProject(tmpTestDir, result, rmSync = fs.rmSync) {
   if (result.closed === true) {
     try {
       rmSync(tempPath, { recursive: true, force: true });
+      if (fs.existsSync(tempPath)) {
+        throw new Error(`Cleanup returned without deleting temp path: ${tempPath}`);
+      }
     } catch (error) {
       result.cleanupError = error;
+      result.tempPath = tempPath;
     }
   } else {
     result.tempPath = tempPath;
@@ -249,6 +256,7 @@ async function runChildVitest(testCode, options = {}) {
       if (result) result.cleanupError = cleanupResult.cleanupError;
       cleanupError = cleanupResult.cleanupError;
     }
+    if (result && cleanupResult.tempPath) result.tempPath = cleanupResult.tempPath;
   }
   if (primaryError && cleanupError) {
     throw new AggregateError(
@@ -266,6 +274,11 @@ async function runChildVitest(testCode, options = {}) {
 async function finalizeConcurrentChildren(resources, readyBarrier, options = {}) {
   const rmSync = options.rmSync ?? fs.rmSync;
   const cleanupErrors = [];
+  const preservedPaths = [];
+  const preserve = (target) => {
+    const absolute = path.resolve(target);
+    if (!preservedPaths.includes(absolute)) preservedPaths.push(absolute);
+  };
   await Promise.all(resources.map(async (resource) => {
     if (!resource.supervisor || resource.result) return;
     try {
@@ -288,15 +301,12 @@ async function finalizeConcurrentChildren(resources, readyBarrier, options = {})
 
   for (const resource of resources) {
     if (!resource.root) continue;
-    if (!resource.child || resource.result?.closed === true) {
-      try {
-        rmSync(resource.root, { recursive: true, force: true });
-      } catch (error) {
-        cleanupErrors.push({ label: resource.label, error, path: path.resolve(resource.root) });
-        if (resource.result) resource.result.cleanupError = error;
-      }
-    } else {
-      resource.result.tempPath = path.resolve(resource.root);
+    const cleanupResult = cleanupChildProject(resource.root, resource.result, rmSync);
+    if (cleanupResult.cleanupError) {
+      cleanupErrors.push({ label: resource.label, error: cleanupResult.cleanupError, path: path.resolve(resource.root) });
+    }
+    if (cleanupResult.tempPath) {
+      preserve(cleanupResult.tempPath);
     }
   }
 
@@ -307,17 +317,21 @@ async function finalizeConcurrentChildren(resources, readyBarrier, options = {})
     if (allCreatedChildrenClosed) {
       try {
         rmSync(readyBarrier, { recursive: true, force: true });
+        if (fs.existsSync(readyBarrier)) {
+          throw new Error(`Cleanup returned without deleting barrier path: ${path.resolve(readyBarrier)}`);
+        }
       } catch (error) {
         cleanupErrors.push({ label: 'barrier', error, path: path.resolve(readyBarrier) });
+        barrierPath = path.resolve(readyBarrier);
       }
     } else {
       barrierPath = path.resolve(readyBarrier);
     }
   }
-  return { cleanupErrors, barrierPath };
+  return { cleanupErrors, preservedPaths, barrierPath };
 }
 
-function formatConcurrentFailure(resources, primaryError, cleanupErrors, barrierPath) {
+function formatConcurrentFailure(resources, primaryError, cleanupErrors, barrierPath, preservedPaths = []) {
   return [
     'Concurrent child lifecycle failed',
     primaryError && `primaryError=${primaryError.stack || primaryError.message}`,
@@ -330,6 +344,7 @@ function formatConcurrentFailure(resources, primaryError, cleanupErrors, barrier
     }),
     ...cleanupErrors.map(({ label, error, path: cleanupPath }) => `${label} cleanupError=${error.stack || error.message} path=${cleanupPath}`),
     barrierPath && `barrier preserved=${barrierPath}`,
+    ...preservedPaths.map((preservedPath) => `preservedPath=${preservedPath}`),
     ...resources.map(({ label, result }) => formatChildFailure(result, `concurrent child ${label}`)),
   ].filter(Boolean).join('\n');
 }
@@ -432,12 +447,16 @@ describe('test-data-dir helper', () => {
         primaryError = error;
       } finally {
         for (const dir of createdDirs) {
-          const cleanup = helper.cleanupTestDataDir(dir);
-          if (cleanup.cleaned !== true) cleanupFailures.push({ dir, cleanup });
+          try {
+            const cleanup = helper.cleanupTestDataDir(dir);
+            if (cleanup.cleaned !== true) cleanupFailures.push({ dir, cleanup });
+          } catch (error) {
+            cleanupFailures.push({ dir, thrown: error });
+          }
         }
       }
       if (primaryError || cleanupFailures.length) {
-        console.error(JSON.stringify({ primaryError: primaryError && (primaryError.stack || primaryError.message), cleanupFailures: cleanupFailures.map(({ dir, cleanup }) => ({ dir, cleaned: cleanup.cleaned, reason: cleanup.reason, error: cleanup.error && (cleanup.error.stack || cleanup.error.message) })) }, null, 2));
+        console.error(JSON.stringify({ primaryError: primaryError && (primaryError.stack || primaryError.message), cleanupFailures: cleanupFailures.map(({ dir, cleanup, thrown }) => ({ dir, cleaned: cleanup?.cleaned, reason: cleanup?.reason, error: cleanup?.error && (cleanup.error.stack || cleanup.error.message), thrown: thrown && (thrown.stack || thrown.message) })) }, null, 2));
         process.exitCode = 1;
       } else console.log('ok');
     `;
@@ -472,12 +491,16 @@ describe('test-data-dir helper', () => {
         primaryError = error;
       } finally {
         for (const dir of createdDirs) {
-          const cleanup = helper.cleanupTestDataDir(dir);
-          if (cleanup.cleaned !== true) cleanupFailures.push({ dir, cleanup });
+          try {
+            const cleanup = helper.cleanupTestDataDir(dir);
+            if (cleanup.cleaned !== true) cleanupFailures.push({ dir, cleanup });
+          } catch (error) {
+            cleanupFailures.push({ dir, thrown: error });
+          }
         }
       }
       if (primaryError || cleanupFailures.length) {
-        console.error(JSON.stringify({ primaryError: primaryError && (primaryError.stack || primaryError.message), cleanupFailures: cleanupFailures.map(({ dir, cleanup }) => ({ dir, cleaned: cleanup.cleaned, reason: cleanup.reason, error: cleanup.error && (cleanup.error.stack || cleanup.error.message) })) }, null, 2));
+        console.error(JSON.stringify({ primaryError: primaryError && (primaryError.stack || primaryError.message), cleanupFailures: cleanupFailures.map(({ dir, cleanup, thrown }) => ({ dir, cleaned: cleanup?.cleaned, reason: cleanup?.reason, error: cleanup?.error && (cleanup.error.stack || cleanup.error.message), thrown: thrown && (thrown.stack || thrown.message) })) }, null, 2));
         process.exitCode = 1;
       } else console.log('ok');
     `;
@@ -509,12 +532,16 @@ describe('test-data-dir helper', () => {
         primaryError = error;
       } finally {
         for (const dir of createdDirs) {
-          const cleanup = helper.cleanupTestDataDir(dir);
-          if (cleanup.cleaned !== true) cleanupFailures.push({ dir, cleanup });
+          try {
+            const cleanup = helper.cleanupTestDataDir(dir);
+            if (cleanup.cleaned !== true) cleanupFailures.push({ dir, cleanup });
+          } catch (error) {
+            cleanupFailures.push({ dir, thrown: error });
+          }
         }
       }
       if (primaryError || cleanupFailures.length) {
-        console.error(JSON.stringify({ primaryError: primaryError && (primaryError.stack || primaryError.message), cleanupFailures: cleanupFailures.map(({ dir, cleanup }) => ({ dir, cleaned: cleanup.cleaned, reason: cleanup.reason, error: cleanup.error && (cleanup.error.stack || cleanup.error.message) })) }, null, 2));
+        console.error(JSON.stringify({ primaryError: primaryError && (primaryError.stack || primaryError.message), cleanupFailures: cleanupFailures.map(({ dir, cleanup, thrown }) => ({ dir, cleaned: cleanup?.cleaned, reason: cleanup?.reason, error: cleanup?.error && (cleanup.error.stack || cleanup.error.message), thrown: thrown && (thrown.stack || thrown.message) })) }, null, 2));
         process.exitCode = 1;
       } else console.log('ok');
     `;
@@ -808,13 +835,18 @@ describe('fail-safe early guard (before logger side effects)', () => {
 
 describe('fail-safe', () => {
   it('test marker + отсутствующий MULTIMANAGER_DATA_DIR -> initDatabase бросает', async () => {
+    const fakeEnvRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-missing-env-'));
+    const dbAbs = path.resolve('src/db/index.js').replace(/\\/g, '\\\\');
+    try {
     const script = `
       process.env.VITEST = '1';
       process.env.MULTIMANAGER_TEST_ISOLATION = '1';
       delete process.env.MULTIMANAGER_DATA_DIR;
-      process.env.APPDATA = '${os.tmpdir().replace(/\\/g, '\\\\')}';
+      process.env.APPDATA = '${fakeEnvRoot.replace(/\\/g, '\\\\')}';
+      process.env.HOME = '${fakeEnvRoot.replace(/\\/g, '\\\\')}';
+      process.env.USERPROFILE = '${fakeEnvRoot.replace(/\\/g, '\\\\')}';
       try {
-        const { initDatabase } = require('./src/db/index.js');
+        const { initDatabase } = require('${dbAbs}');
         initDatabase();
         console.error('should have thrown');
         process.exit(1);
@@ -823,17 +855,22 @@ describe('fail-safe', () => {
         process.exit(0);
       }
     `;
-    const res = await runNodeChild(script, { timeoutMs: NODE_CHILD_TIMEOUT_MS, env: { ...process.env, VITEST: '1', MULTIMANAGER_TEST_ISOLATION: '1' } });
+    const res = await runNodeChild(script, { timeoutMs: NODE_CHILD_TIMEOUT_MS, env: { ...process.env, VITEST: '1', MULTIMANAGER_TEST_ISOLATION: '1', APPDATA: fakeEnvRoot, HOME: fakeEnvRoot, USERPROFILE: fakeEnvRoot } });
     expect(res.status, formatChildFailure(res, 'missing override guard')).toBe(0);
+    } finally { fs.rmSync(fakeEnvRoot, { recursive: true, force: true }); }
   }, NODE_CHILD_TEST_TIMEOUT_MS);
 
   it('test marker + относительный override -> ошибка', async () => {
+    const fakeEnvRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-relative-env-'));
+    const fakeCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-relative-cwd-'));
+    const dbAbs = path.resolve('src/db/index.js').replace(/\\/g, '\\\\');
+    try {
     const script = `
       process.env.VITEST = '1';
       process.env.MULTIMANAGER_TEST_ISOLATION = '1';
       process.env.MULTIMANAGER_DATA_DIR = 'relative/path';
       try {
-        const { initDatabase } = require('./src/db/index.js');
+        const { initDatabase } = require('${dbAbs}');
         initDatabase();
         console.error('should have thrown');
         process.exit(1);
@@ -842,8 +879,12 @@ describe('fail-safe', () => {
         process.exit(0);
       }
     `;
-    const res = await runNodeChild(script, { timeoutMs: NODE_CHILD_TIMEOUT_MS, env: { ...process.env, VITEST: '1', MULTIMANAGER_TEST_ISOLATION: '1', MULTIMANAGER_DATA_DIR: 'relative/path' } });
+    const res = await runNodeChild(script, { timeoutMs: NODE_CHILD_TIMEOUT_MS, cwd: fakeCwd, env: { ...process.env, VITEST: '1', MULTIMANAGER_TEST_ISOLATION: '1', MULTIMANAGER_DATA_DIR: 'relative/path', APPDATA: fakeEnvRoot, HOME: fakeEnvRoot, USERPROFILE: fakeEnvRoot } });
     expect(res.status, formatChildFailure(res, 'relative override guard')).toBe(0);
+    } finally {
+      fs.rmSync(fakeCwd, { recursive: true, force: true });
+      fs.rmSync(fakeEnvRoot, { recursive: true, force: true });
+    }
   }, NODE_CHILD_TEST_TIMEOUT_MS);
 
   it('test marker + override к fallback user path -> ошибка', async () => {
@@ -1132,6 +1173,53 @@ describe('child supervisor regression', () => {
       fs.rmSync(tempProject, { recursive: true, force: true });
     }
   });
+
+  it('сохраняет error и absolute path при ошибке удаления closed child', () => {
+    const tempProject = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-child-delete-error-'));
+    const deleteError = new Error('delete failed');
+    try {
+      const result = cleanupChildProject(tempProject, { closed: true }, () => { throw deleteError; });
+      expect(result.cleanupError).toBe(deleteError);
+      expect(result.tempPath).toBe(path.resolve(tempProject));
+      expect(formatChildFailure(result, 'closed cleanup')).toContain(path.resolve(tempProject));
+    } finally {
+      fs.rmSync(tempProject, { recursive: true, force: true });
+    }
+  });
+
+  it('считает silent delete ошибкой и сохраняет path', () => {
+    const tempProject = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-child-silent-delete-'));
+    try {
+      const result = cleanupChildProject(tempProject, { closed: true }, () => {});
+      expect(result.cleanupError).toBeInstanceOf(Error);
+      expect(result.tempPath).toBe(path.resolve(tempProject));
+    } finally {
+      fs.rmSync(tempProject, { recursive: true, force: true });
+    }
+  });
+
+  it('возвращает error и path при ошибке удаления null result', () => {
+    const tempProject = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-child-null-delete-'));
+    const deleteError = new Error('null delete failed');
+    try {
+      const result = cleanupChildProject(tempProject, null, () => { throw deleteError; });
+      expect(result).toEqual({ cleaned: false, cleanupError: deleteError, tempPath: path.resolve(tempProject) });
+    } finally {
+      fs.rmSync(tempProject, { recursive: true, force: true });
+    }
+  });
+
+  it('не вызывает delete для unclosed child', () => {
+    const tempProject = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-child-no-delete-'));
+    const rmSync = vi.fn();
+    try {
+      const result = cleanupChildProject(tempProject, { closed: false }, rmSync);
+      expect(rmSync).not.toHaveBeenCalled();
+      expect(result.tempPath).toBe(path.resolve(tempProject));
+    } finally {
+      fs.rmSync(tempProject, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('entry points and CWD', () => {
@@ -1196,6 +1284,26 @@ describe('entry points and CWD', () => {
     }
   }, VITEST_CHILD_TEST_TIMEOUT_MS);
 
+  it('concurrent cleanup продолжает roots после silent delete и сохраняет diagnostics', async () => {
+    const rootA = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-concurrent-silent-a-'));
+    const rootB = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-concurrent-silent-b-'));
+    const barrier = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-concurrent-silent-barrier-'));
+    try {
+      const finalized = await finalizeConcurrentChildren([
+        { label: 'A', root: rootA, child: { pid: 1 }, result: { closed: true } },
+        { label: 'B', root: rootB, child: { pid: 2 }, result: { closed: true } },
+      ], barrier, { rmSync: (target, options) => { if (path.resolve(target) !== path.resolve(rootA)) fs.rmSync(target, options); } });
+      expect(finalized.cleanupErrors).toHaveLength(1);
+      expect(finalized.preservedPaths).toEqual([path.resolve(rootA)]);
+      expect(fs.existsSync(rootB)).toBe(false);
+      expect(fs.existsSync(barrier)).toBe(false);
+    } finally {
+      fs.rmSync(rootA, { recursive: true, force: true });
+      fs.rmSync(rootB, { recursive: true, force: true });
+      fs.rmSync(barrier, { recursive: true, force: true });
+    }
+  }, VITEST_CHILD_TEST_TIMEOUT_MS);
+
   it('CWD preparation failure удаляет root без child', () => {
     const externalCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-cwd-preparation-'));
     const cleanupResult = cleanupChildProject(externalCwd, null);
@@ -1223,10 +1331,24 @@ describe('entry points and CWD', () => {
 
   it('параллельные процессы используют разные SQLite paths (concurrent spawn)', async () => {
     const dataDirAbs2 = path.resolve('src/core/data-dir.js').replace(/\\/g, '\\\\');
-    const helperAbs = path.resolve('tests/helpers/test-data-dir.js').replace(/\\/g, '\\\\');
-    const readyBarrier = path.join(os.tmpdir(), `mm-barrier-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-    fs.mkdirSync(readyBarrier, { recursive: true });
-    const codeTemplate = (label) => `
+    let readyBarrier;
+    let codeA;
+    let codeB;
+    let preservedPaths = [];
+    let barrierPath = null;
+    let tmpRootA;
+    let tmpRootB;
+    let resultA;
+    let resultB;
+    let procA;
+    let procB;
+    let supervisorA;
+    let supervisorB;
+    let primaryError;
+    let cleanupErrors = [];
+    try {
+      readyBarrier = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-barrier-'));
+      const codeTemplate = (label) => `
       import { describe, it, expect } from 'vitest';
       import { createRequire } from 'module';
       const require = createRequire(import.meta.url);
@@ -1261,20 +1383,8 @@ describe('entry points and CWD', () => {
         });
       });
     `;
-    const codeA = codeTemplate('A');
-    const codeB = codeTemplate('B');
-    let tmpRootA;
-    let tmpRootB;
-    let resultA;
-    let resultB;
-    let procA;
-    let procB;
-    let supervisorA;
-    let supervisorB;
-    let primaryError;
-    let cleanupErrors = [];
-    let barrierPath = null;
-    try {
+      codeA = codeTemplate('A');
+      codeB = codeTemplate('B');
       tmpRootA = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-par-a-'));
       tmpRootB = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-par-b-'));
       const fileA = path.join(tmpRootA, 'test.test.js');
@@ -1310,15 +1420,16 @@ describe('entry points and CWD', () => {
       const finalized = await finalizeConcurrentChildren(resources, readyBarrier);
       [resultA, resultB] = resources.map(({ result }) => result);
       cleanupErrors = finalized.cleanupErrors;
+      preservedPaths = finalized.preservedPaths;
       barrierPath = finalized.barrierPath;
     }
     const resources = [
       { label: 'A', result: resultA },
       { label: 'B', result: resultB },
     ];
-    const lifecycleFailed = resources.some(({ result }) => result && (!result.closed || result.killError || result.cleanupError));
-    if (primaryError || lifecycleFailed || cleanupErrors.length || barrierPath) {
-      throw new Error(formatConcurrentFailure(resources, primaryError, cleanupErrors, barrierPath));
+    const lifecycleFailed = resources.some(({ result }) => !result || result.closed !== true || result.killError || result.cleanupError || result.code !== 0);
+    if (primaryError || lifecycleFailed || cleanupErrors.length || preservedPaths.length || barrierPath) {
+      throw new Error(formatConcurrentFailure(resources, primaryError, cleanupErrors, barrierPath, preservedPaths));
     }
     expect(resultA?.code, formatChildFailure(resultA, 'concurrent child A')).toBe(0);
     expect(resultB?.code, formatChildFailure(resultB, 'concurrent child B')).toBe(0);
@@ -1335,6 +1446,7 @@ describe('entry points and CWD', () => {
     let result;
     let primaryError;
     let cleanupError;
+    let cleanupPath = null;
     try {
     const setupAbs = path.resolve('tests/setup/test-data-isolation.setup.js').replace(/\\/g, '\\\\');
     // Create a temporary vitest config inside externalCwd with absolute paths (plain object, no vitest/config import)
@@ -1380,24 +1492,36 @@ describe('entry points and CWD', () => {
       teardownTimeoutMs: TEARDOWN_TIMEOUT_MS,
       cwd: externalCwd,
     });
-    expect(result.status, formatChildFailure(result, 'external cwd Vitest')).toBe(0);
-    expect(result.stdout).toContain('CWD:' + externalCwd);
     } catch (error) {
       primaryError = error;
     } finally {
       const cleanupResult = cleanupChildProject(externalCwd, result);
       cleanupError = cleanupResult.cleanupError || null;
-      if (result && cleanupError) result.cleanupError = cleanupError;
+      cleanupPath = cleanupResult.tempPath || null;
+      if (result) {
+        if (cleanupError) result.cleanupError = cleanupError;
+        if (cleanupResult.tempPath) result.tempPath = cleanupResult.tempPath;
+      }
     }
-    if (primaryError && cleanupError) {
+    if (primaryError || cleanupError || !result?.closed || result?.code !== 0) {
+      const childError = primaryError || (result?.code !== 0
+        ? new Error(`External CWD child exited with code ${result?.code ?? 'null'}`)
+        : null);
+      const errors = [childError, cleanupError].filter(Boolean);
+      const message = [
+        'External CWD lifecycle failed',
+        childError && `primaryError=${childError.stack || childError.message}`,
+        formatChildFailure(result, 'external cwd cleanup'),
+        cleanupError && `cleanupError=${cleanupError.stack || cleanupError.message}`,
+        cleanupPath && `tempPath=${cleanupPath}`,
+        result?.tempPath && `preservedPath=${result.tempPath}`,
+      ].filter(Boolean).join('\n');
       throw new AggregateError(
-        [primaryError, cleanupError],
-        `External CWD primary and cleanup failures\nprimaryError=${primaryError.stack || primaryError.message}\n${formatChildFailure(result, 'external cwd cleanup')}`,
+        errors,
+        message,
       );
     }
-    if (primaryError) throw primaryError;
-    if (cleanupError || !result?.closed) {
-      throw new Error(formatChildFailure(result, 'external cwd cleanup'));
-    }
+    expect(result.status, formatChildFailure(result, 'external cwd Vitest')).toBe(0);
+    expect(result.stdout).toContain('CWD:' + externalCwd);
   }, VITEST_CHILD_TEST_TIMEOUT_MS);
 });
