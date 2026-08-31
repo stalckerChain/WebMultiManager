@@ -2,6 +2,12 @@
 
 ## Test Isolation — полная изоляция тестовых данных от dev-базы (версия не менялась)
 
+### Windows test-data isolation follow-up
+
+- Добавлены единые test-only helpers для conditional cleanup parent resources, lifecycle post-processing, последовательного concurrent spawn/supervision и fault-safe cleanup owned directories.
+- `runNodeChild()` и `runChildVitest()` поддерживают injected `killFn`; добавлены регрессии для late kill/error, unclosed children, cleanup failures, External CWD, Vitest branches и concurrent orchestration.
+- Cleanup удаляет resources только после подтверждённого `close`, сохраняет все absolute paths при `timed_out_unclosed` и объединяет primary/spawn/kill/cleanup diagnostics в одной `AggregateError`.
+
 - **[SECURITY] Полная изоляция тестов от пользовательской БД.** Любой штатный запуск `npm test` / `npm run test:api` / `npm run test:all` теперь не открывает `%APPDATA%/MultiManager/app.db` и не выполняет `DELETE`/`UPDATE` в dev-базе, включая запущенное приложение параллельно. Тесты изначально работают в отдельном временном `data directory`.
   - **Helper `tests/helpers/test-data-dir.js`:** `fs.mkdtempSync(path.join(os.tmpdir(),'mm-test-'))` → абсолютный canonical path, устанавливает `MULTIMANAGER_DATA_DIR` до первого `require` (`src/db`, `logger`, `profile-path`, `app`), сохраняет исходное значение и восстанавливает, идемпотентный guarded cleanup с process-local ownership (только внутри `os.tmpdir()` с префиксом `mm-test-`, не вычисляет delete target из непроверенного env, не использует `process.cwd()`/`%APPDATA%`/repo).
   - **Vitest bootstrap `tests/setup/test-data-isolation.setup.js`:** подключён как `setupFiles` в `vitest.config.js`, назначает уникальный temp-data-dir до выполнения кода каждого test file. Учитывает Vitest 3 workers: отдельный каталог на worker/process, параллельные workers и два одновременных suite не делят каталог, cleanup после `closeDatabase()` (failure видим в diagnostics, не маскирует ошибку теста).

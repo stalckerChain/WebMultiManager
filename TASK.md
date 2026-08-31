@@ -1,329 +1,245 @@
-# TASK — Закрыть оставшиеся дефекты Windows test-data isolation
+# TASK — Завершить Windows test-data isolation после `439c4b1`
 
-## 1. Цель и границы
+## 1. Цель
 
-На Windows любой штатный test entry point должен работать только с временными
-данными и после завершения не менять данные разработчика:
+На Windows любой штатный test entry point MultiManager должен:
 
-- профили и их настройки;
-- proxy и привязки proxy к профилям;
-- имена;
-- кошельки;
-- fingerprints;
-- extensions;
-- путь к `stAuto`;
-- остальные значения конфигурации.
+1. Работать только с временными test data directories.
+2. Никогда не открывать и не изменять dev `%APPDATA%\MultiManager\app.db`.
+3. Не менять профили, proxy bindings, имена, кошельки, fingerprints,
+   extensions, путь `stAuto` и другие пользовательские настройки.
+4. Завершать все созданные Node/Vitest process trees.
+5. Удалять временные resources только после подтверждённого `close` child.
+6. При невозможности подтвердить `close` сохранять resources и показывать все
+   абсолютные пути в diagnostics.
+7. Показывать primary, spawn, kill и cleanup errors вместе, не маскируя одну
+   другой.
 
-Базовая реализация находится в коммите:
+Текущая база реализации:
 
 ```text
-b2bba30 fix: harden test child cleanup
+439c4b1 test: close Windows test-data isolation gaps
 ```
 
-Эта итерация выполняется **только для Windows**. Специальные macOS/Linux
-expectations, CI jobs и platform branches не добавлять. Существующий
-кроссплатформенный production-код не ломать, но проверять эту задачу только на
-Windows.
+Рабочая платформа этой задачи — только Windows. Не добавлять macOS/Linux tests,
+CI branches или platform-specific ожидания. Существующий production-код других
+платформ не менять.
 
-Изменения реализации разрешены только в:
+## 2. Разрешённый scope
+
+Разработчик меняет только:
 
 ```text
 tests/unit/test-data-isolation.test.js
 ```
 
-`TASK.md` изменён архитектором и не является implementation-файлом.
-Разработчик его не редактирует.
-
 Не менять:
 
-- `src/**`;
+- `TASK.md`;
+- `README.md`;
+- `CHANGELOG.md`;
+- `package.json` и lockfile;
+- `vitest.config.js`;
 - `tests/helpers/test-data-dir.js`;
 - `tests/setup/test-data-isolation.setup.js`;
-- `tests/unit/data-dir.test.js`;
-- `vitest.config.js`;
-- `package.json` и lockfile;
-- README и CHANGELOG;
+- любой production file в `src/`;
 - native build files;
-- production DB/schema/business logic.
+- DB schema и business logic.
 
-Новые зависимости не добавлять. Native addon и бинарник приложения не
-пересобирать: итоговые изменения этой итерации являются test-only.
+Новые зависимости не добавлять. Native addon и приложение не пересобирать.
+Итоговая реализация test-only и уходит только в Git.
 
-## 2. Статус выполнения
+`TASK.md` изменён архитектором до начала разработки. Разработчик не редактирует
+и не форматирует его.
 
-Чекбоксы `[x]` уже реализованы в `b2bba30`. Их не переписывать; после изменений
-только подтвердить, что они не сломались. Чекбоксы `[ ]` — работа этой итерации.
+## 3. Статус выполнения
 
-### Уже реализовано в `b2bba30`
+`[x]` — уже реализовано в `439c4b1`; сохранить и подтвердить regression tests.
+`[ ]` — обязательная работа этой итерации.
 
-- [x] `npm test`, `test:api`, `test:all` используют Vitest без прямого запуска
-  Vitest test file через `node`.
-- [x] Bootstrap назначает уникальный абсолютный `MULTIMANAGER_DATA_DIR` внутри
-  `os.tmpdir()` до application imports.
-- [x] Test marker не разрешает отсутствующий, относительный, небезопасный или
-  совпадающий с production fallback data dir.
-- [x] DB имеет дополнительный guard перед открытием SQLite.
-- [x] Ownership test directory принадлежит process/worker; inherited
-  `mm-test-*` не считается owned.
-- [x] Чужой test directory не переиспользуется и не удаляется.
+### Реализовано и принято статическим review
+
+- [x] Test entry points используют Vitest.
+- [x] Ранний bootstrap назначает уникальный `MULTIMANAGER_DATA_DIR` под `%TEMP%`.
+- [x] Test guard запрещает production fallback и небезопасные overrides.
+- [x] DB guard проверяет SQLite path до открытия.
+- [x] Test directory имеет process-local ownership.
+- [x] Inherited/foreign `mm-test-*` не переиспользуется и не удаляется.
 - [x] Per-file `afterAll` закрывает DB, но не удаляет worker directory.
-- [x] Worker directory удаляется process-level cleanup.
-- [x] `getExtensionsDir()` использует централизованный data dir.
-- [x] Resolver tests имеют внутренний timeout `3_000` и внешний `8_000`.
-- [x] Node child tests имеют внешний timeout `15_000`.
-- [x] Vitest child tests имеют внешний timeout `20_000`.
-- [x] Kill callback ограничен `4_000`, teardown — `5_000`.
-- [x] Только событие `close` устанавливает `closed: true`.
+- [x] Process-level cleanup удаляет worker-owned directory.
+- [x] Один child получает один supervisor.
+- [x] Supervisor назначается сразу после `spawn()`.
+- [x] Только `close` устанавливает `closed: true`.
 - [x] `exitCode`, `signalCode` и callback kill не подменяют `close`.
-- [x] Поздний kill result после settled игнорируется.
-- [x] `exit -> close` покрыт regression.
-- [x] Отсутствующий kill callback покрыт fake-child regression.
-- [x] Реальный watchdog regression завершает долгоживущий Node child.
-- [x] Concurrent child A получает supervisor до `spawn(B)`.
-- [x] Для каждого concurrent child создаётся только один supervisor.
-- [x] Повторного `waitForChild()` для того же child нет.
-- [x] Root unclosed child и barrier сохраняются.
-- [x] Root без child умеет удаляться helper-ом.
-- [x] Ошибка удаления одного concurrent root не блокирует обработку остальных
-  ресурсов в существующем helper.
-- [x] `runChildVitest()` объединяет preparation и cleanup failure через
-  `AggregateError`.
-- [x] Dynamic import использует `pathToFileURL(...).href`.
-- [x] Vitest `setupFiles` получает абсолютный filesystem path.
-- [x] `binding.sln` и другие native build artifacts отсутствуют в коммите
-  `b2bba30`.
+- [x] Kill callback имеет deadline `4_000` мс.
+- [x] Teardown deadline равен `5_000` мс.
+- [x] Node/Vitest outer timeout budgets равны `15_000/20_000` мс.
+- [x] Поздний kill callback не мутирует settled result в текущей реализации.
+- [x] Fake regression проверяет отсутствующий kill callback.
+- [x] Fake regression проверяет `exit -> close`.
+- [x] Real watchdog regression закрывает долгоживущий Node child.
+- [x] `cleanupChildProject()` сохраняет `cleanupError + tempPath` при thrown
+  delete.
+- [x] `cleanupChildProject()` обнаруживает silent/no-op delete через
+  `fs.existsSync`.
+- [x] `cleanupChildProject()` не вызывает delete для `closed === false`.
+- [x] `finalizeConcurrentChildren()` вызывает `cleanupChildProject()` для roots.
+- [x] `finalizeConcurrentChildren()` возвращает
+  `{ cleanupErrors, preservedPaths, barrierPath }`.
+- [x] Concurrent barrier создаётся внутри внешнего `try`.
+- [x] Concurrent A получает supervisor до `spawn(B)`.
+- [x] Owned-dir cleanup в inline scripts имеет individual `try/catch`.
+- [x] Missing/relative override tests используют fake Windows env/temp cwd.
+- [x] External CWD строит основную lifecycle error после cleanup.
+- [x] `binding.sln` и другие native artifacts отсутствуют в `439c4b1`.
 
-### Осталось реализовать
+### Осталось выполнить
 
-- [ ] При любой неудаче удаления сохранять одновременно `cleanupError` и
-  абсолютный `tempPath`.
-- [ ] Считать silent/no-op delete ошибкой, если каталог после `rmSync` остался.
-- [ ] В External CWD строить итоговую ошибку после cleanup, чтобы она содержала
-  свежий `tempPath`.
-- [ ] Перенести создание concurrent barrier и всю подготовку под внешний
-  `try/finally`.
-- [ ] Убрать дублирование root cleanup: `finalizeConcurrentChildren()` должен
-  вызывать `cleanupChildProject()` для каждого root.
-- [ ] Защитить каждый owned-dir cleanup отдельным `try/catch`, чтобы thrown error
-  не пропускал следующие каталоги.
-- [ ] Изолировать Windows negative regressions через fake env и temp cwd.
-- [ ] Добавить перечисленные ниже fault-injection regressions.
-- [ ] Выполнить targeted и полный test suite.
-- [ ] Выполнить ручную проверку сохранности dev-данных.
-- [ ] Подтвердить отсутствие посторонних/native файлов в итоговом diff.
+- [ ] Убрать безусловный raw cleanup всех parent resources, связанных с child.
+- [ ] Не удалять ни один такой resource при `closed !== true`.
+- [ ] Выводить все сохранённые paths, включая несколько paths одного child.
+- [ ] Переиспользовать единый conditional-cleanup helper во всех перечисленных
+  tests.
+- [ ] Добавить missing supervisor regressions: late kill и late error.
+- [ ] Добавить External CWD branch regressions.
+- [ ] Добавить `runChildVitest()` branch regressions.
+- [ ] Добавить настоящие concurrent orchestration fault injections.
+- [ ] Добавить owned cleanup fault regressions.
+- [ ] Исправить test preparation+cleanup error: один вызов — одна AggregateError
+  со всеми причинами.
+- [ ] Выполнить targeted/full tests и ручную проверку dev-данных.
 
-## 3. Неизменяемые инварианты
+## 4. Главный оставшийся дефект: безусловное удаление resources
 
-При выполнении оставшихся пунктов запрещено сломать уже реализованное:
+### 4.1. Почему текущий код неправильный
 
-1. Один child — один supervisor и один набор lifecycle listeners.
-2. Supervisor назначается сразу после успешного `spawn()`.
-3. Только `close` подтверждает завершение child.
-4. На timeout запускаются tree kill и отдельный teardown deadline.
-5. Supervisor всегда конечен: normal close либо `timed_out_unclosed`.
-6. После settled result не мутируется.
-7. Root unclosed child не удаляется.
-8. Root без созданного child удаляется.
-9. Никакой cleanup error не должен прерывать остальные cleanup attempts.
-10. Все ошибки и сохранённые paths должны попасть в одно итоговое сообщение.
-11. Test code не должен обращаться к реальной dev DB даже в отрицательном
-    сценарии.
-
-Разработчик в финальном отчёте явно подтверждает каждый из этих 11 инвариантов.
-
-## 4. Точные изменения реализации
-
-### 4.1. Исправить `cleanupChildProject()`
-
-#### Текущий дефект
-
-При `result.closed === true` и ошибке `rmSync()` функция записывает
-`cleanupError`, но не записывает `tempPath`. Каталог остаётся на диске, а
-diagnostics сообщает `tempPath=none`.
-
-#### Требуемый контракт
+`runNodeChild()` и `runChildVitest()` могут вернуть:
 
 ```text
-result отсутствует:
-  child не был создан;
-  попытаться удалить root;
-  success -> { cleaned: true };
-  failure -> { cleaned: false, cleanupError, tempPath }.
-
-result.closed === false:
-  rmSync не вызывать;
-  result.tempPath = absolute root;
-  вернуть result.
-
-result.closed === true:
-  вызвать rmSync;
-  если удаление прошло и root отсутствует -> вернуть result;
-  если rmSync бросил или root остался:
-    result.cleanupError = Error;
-    result.tempPath = absolute root;
-    вернуть result.
+closed: false
+state: timed_out_unclosed
 ```
 
-Обязательная ветка:
+Это означает, что process tree мог остаться жив. Тем не менее ряд tests делает
+в `finally` безусловный `fs.rmSync(...)`. На Windows это может:
+
+- удалить каталог под живым child;
+- скрыть файлы, нужные для диагностики;
+- получить `EPERM/EBUSY` из-за открытого handle;
+- заменить исходную child error ошибкой cleanup;
+- оставить часть ресурсов удалённой, а часть — нет;
+- нарушить инвариант «delete только после close».
+
+### 4.2. Полный список tests/resources для исправления
+
+Аудит обязателен для всех перечисленных сценариев:
+
+1. Sentinel DB regression:
+   - `fakeEnvRoot`;
+   - sentinel SQLite files внутри root.
+2. Early DB guard:
+   - `fakeEnvRoot`.
+3. Logger guard:
+   - `fakeEnvRoot`.
+4. Extensions guard:
+   - `fakeEnvRoot`.
+5. Missing override guard:
+   - `fakeEnvRoot`.
+6. Relative override guard:
+   - `fakeEnvRoot`;
+   - `fakeCwd`.
+7. Production-fallback collision guard:
+   - `fakeEnvRoot`.
+8. Safe absolute override:
+   - `safe` data directory, фактически используемый child DB.
+9. Production fallback regression:
+   - `tmp` fake environment root.
+10. Ownership/inherited-dir regression:
+    - `parentMarker`;
+    - parent worker directory не удалять этим test.
+11. External CWD:
+    - уже использует conditional cleanup; сохранить и покрыть regressions.
+12. Concurrent A/B:
+    - уже использует `finalizeConcurrentChildren()`; сохранить и покрыть
+      orchestration regressions.
+
+Дополнительно выполнить поиск всех `mkdtempSync`, `runNodeChild`,
+`runChildVitest` и `finally { fs.rmSync(...) }`. Если parent path передан child
+через `cwd`, env, config, test code или inheritance, он подчиняется тем же
+правилам, даже если отсутствует в списке выше.
+
+### 4.3. Запрещённый шаблон
 
 ```js
-try {
-  rmSync(tempPath, { recursive: true, force: true });
-  if (fs.existsSync(tempPath)) {
-    throw new Error(`Cleanup returned without deleting temp path: ${tempPath}`);
-  }
-} catch (error) {
-  result.cleanupError = error;
-  result.tempPath = tempPath;
+const result = await runNodeChild(...);
+expect(result.status).toBe(0);
+// ...
+finally {
+  fs.rmSync(fakeRoot, { recursive: true, force: true });
 }
 ```
 
-Функция не бросает из середины cleanup. Она возвращает структурированный result,
-после чего caller решает, какую итоговую ошибку сформировать.
+Проблемы:
 
-#### Обязательные unit cases
+- result недоступен в `finally`, если объявлен внутри `try`;
+- assertion бросает до безопасного cleanup decision;
+- root удаляется независимо от `closed`;
+- cleanup error маскирует assertion;
+- preserved path не попадает в diagnostics.
 
-- [ ] `result === null`, delete success: root удалён, `{ cleaned: true }`.
-- [ ] `result === null`, `rmSync` throws: возвращены `cleanupError` и
-  `tempPath`.
-- [ ] `closed === true`, `rmSync` throws: result содержит error и path.
-- [ ] `closed === false`: `rmSync` не вызван, root сохранён, path заполнен.
-- [ ] Injected `rmSync` ничего не удаляет и не бросает: существующий root
-  обнаружен, result содержит error и path.
-- [ ] `formatChildFailure()` выводит cleanup error и path.
+## 5. Минимальные общие test-only helpers
 
-Synthetic roots после проверки удалять настоящим `fs.rmSync` в test-level
-`finally`.
+Не создавать mini-framework. Разрешено добавить максимум 4 test-only helpers,
+суммарно не более 140 строк нового helper-кода. Новые файлы и зависимости
+запрещены.
 
-### 4.2. Не создавать новый большой `buildLifecycleError()`
+### 5.1. `cleanupTrackedPaths(entries, rmSync = fs.rmSync)`
 
-Отдельная error-подсистема не нужна. Использовать существующий
-`formatChildFailure()` и стандартный `AggregateError` напрямую.
+Добавить тонкий helper, который является единственным способом cleanup
+parent paths, связанных с child.
 
-Разрешённый шаблон:
+Вход:
 
 ```js
-const message = [
-  context,
-  primaryError && `primaryError=${primaryError.stack || primaryError.message}`,
-  formatChildFailure(result, context),
-  ...cleanupErrors.map(formatCleanupError),
-  ...preservedPaths.map((p) => `preservedPath=${p}`),
-].filter(Boolean).join('\n');
-
-throw new AggregateError(
-  [primaryError, ...cleanupErrors.map(({ error }) => error)].filter(Boolean),
-  message,
-);
+entries = [
+  {
+    label: 'missing-env-root',
+    path: fakeEnvRoot,
+    result: childResult,
+  },
+  // ...
+];
 ```
 
-Если разработчик всё же выделяет тонкую обёртку, она должна:
+`result` может быть:
 
-- только собрать `formatChildFailure()` + `AggregateError`;
-- занимать не более 30 строк;
-- не копировать поля result вручную;
-- не вводить новый класс, state machine или формат result.
+- normal child result;
+- `null/undefined`, если child не был создан;
+- один и тот же child result у нескольких paths.
 
-Главное правило: message создаётся после cleanup, когда `tempPath` и
-`cleanupError` уже записаны.
+Helper для каждой entry:
 
-### 4.3. Исправить External CWD
-
-#### Текущий дефект
-
-Сейчас failure assertion создаётся до cleanup. Затем cleanup записывает
-`tempPath`, но ветка `if (primaryError) throw primaryError` выбрасывает старое
-сообщение с `tempPath=none`.
-
-#### Требуемая последовательность
-
-```text
-create externalCwd
-declare result, primaryError, cleanupResult
-
-try:
-  create config/test file
-  result = await runNodeChild(...)
-catch error:
-  primaryError = error
-finally:
-  cleanupResult = cleanupChildProject(externalCwd, result)
-
-after finally:
-  copy cleanup fields into result when result exists
-  evaluate result.status / result.closed only now
-  when anything failed, build a fresh AggregateError/message now
-  only on full success perform final stdout expectations
-```
-
-Запрещено выполнять до cleanup assertion, который сразу бросает по
-`result.status`. Допустимо сохранить логическую ошибку в `primaryError`, но
-итоговое сообщение всё равно строится после cleanup.
-
-Матрица:
-
-```text
-result отсутствует:
-  child не был создан;
-  удалить externalCwd;
-  показать preparation error.
-
-result.closed === true:
-  удалить externalCwd;
-  при delete failure сохранить cleanupError + tempPath.
-
-result.closed !== true:
-  не удалять externalCwd;
-  сохранить tempPath;
-  итоговая ошибка показывает closed=false и path.
-```
-
-#### Обязательные External CWD cases
-
-- [ ] Preparation failure до spawn удаляет root.
-- [ ] Unclosed result сохраняет root и выводит path.
-- [ ] Closed result с non-zero code удаляет root и выводит code/stdout/stderr.
-- [ ] Primary failure + cleanup failure показывает обе ошибки и path.
-- [ ] Success удаляет root и проверяет ожидаемый CWD в stdout.
-
-### 4.4. Перенести concurrent barrier внутрь `try`
-
-До внешнего `try` оставить только `let` declarations. Внутрь `try` перенести:
-
-- вычисление `readyBarrier`;
-- `mkdirSync(readyBarrier)`;
-- создание `tmpRootA/tmpRootB`;
-- создание `codeTemplate`, `codeA`, `codeB`;
-- вычисление module paths;
-- запись configs/test files;
-- `spawn(A)` и немедленное создание `supervisorA`;
-- `spawn(B)` и немедленное создание `supervisorB`;
-- ожидание обоих results.
-
-Обязательный порядок:
+1. Пропускает отсутствующий path.
+2. Создаёт отдельное cleanup-state для конкретного path:
 
 ```js
-procA = spawnFn(...);
-supervisorA = waitForChild(procA, ...);
-
-procB = spawnFn(...);
-supervisorB = waitForChild(procB, ...);
+const pathResult = entry.result
+  ? { closed: entry.result.closed }
+  : null;
 ```
 
-В `finally` нельзя повторно вызывать `waitForChild()` или отдельно вызывать
-`killProcessTree()`. Нужно дождаться уже сохранённых supervisor promises через
-`finalizeConcurrentChildren()`.
+3. Вызывает существующий:
 
-Если `spawn(B)` бросил, `supervisorA` уже существует и является единственным
-supervisor процесса A.
+```js
+cleanupChildProject(entry.path, pathResult, rmSync)
+```
 
-### 4.5. Убрать дублирование root cleanup
+4. Никогда не реализует правила `closed/delete/tempPath` самостоятельно.
+5. Собирает каждую cleanup error с `label` и absolute path.
+6. Собирает каждый сохранённый path без дубликатов.
+7. Продолжает обработку после любой ошибки.
 
-`finalizeConcurrentChildren()` не должен повторно реализовывать правила
-`closed/root/tempPath`. Для каждого resource root он вызывает
-`cleanupChildProject(resource.root, resource.result, rmSync)`.
-
-Точный return contract helper:
+Return contract:
 
 ```js
 {
@@ -333,300 +249,472 @@ supervisor процесса A.
     path: string,
   }>,
   preservedPaths: string[],
-  barrierPath: string | null,
 }
 ```
 
-Требования к полям:
-
-- `cleanupErrors` содержит каждую ошибку удаления root или barrier; одна ошибка
-  не заменяет предыдущую;
-- `preservedPaths` содержит уникальные абсолютные пути всех roots, которые не
-  были удалены из-за `closed !== true` либо delete failure;
-- path, оставшийся после silent/no-op delete, также входит в
-  `preservedPaths`;
-- `barrierPath` содержит абсолютный путь сохранённого barrier либо `null`;
-- если barrier сохранён, его путь не нужно дублировать в `preservedPaths`;
-- helper всегда возвращает объект этой формы, включая полностью успешный
-  результат: `{ cleanupErrors: [], preservedPaths: [], barrierPath: null }`.
-
-Обработка результата:
-
-```text
-resource.result существует:
-  cleanupChildProject мутирует/возвращает этот result;
-  cleanupError добавляется в общий cleanupErrors;
-  любой оставшийся tempPath добавляется в preservedPaths ровно один раз.
-
-resource.result отсутствует и child отсутствует:
-  cleanupChildProject(root, null, rmSync);
-  success означает root удалён;
-  failure добавляется в cleanupErrors с absolute path;
-  оставшийся path добавляется в preservedPaths.
-
-child существует, но result отсутствует:
-  сначала дождаться уже существующего supervisor;
-  новый supervisor не создавать;
-  затем вызвать cleanupChildProject с final result.
-```
-
-Barrier не является child root, поэтому для него оставить небольшой отдельный
-delete block. Он также:
-
-- не бросает до обработки остальных ресурсов;
-- проверяет, исчез ли path после `rmSync`;
-- при failure сохраняет error и absolute barrier path.
-
-Caller не должен повторно вычислять сохранённые roots через обход resources.
-Для diagnostics и решения о failure использовать возвращённый
-`preservedPaths`. Это гарантирует один источник информации о фактически
-оставшихся каталогах.
-
-Barrier удаляется, когда закрыты все **фактически созданные** children:
-
-- children не созданы — удалить;
-- создан только A и A closed — удалить;
-- созданы A/B и оба closed — удалить;
-- любой созданный child unclosed — сохранить.
-
-Caller считает concurrent lifecycle неуспешным при любом из условий:
-
-- primary error;
-- отсутствующий ожидаемый result;
-- spawn error;
-- `closed !== true`;
-- `code !== 0`;
-- kill error;
-- cleanup error;
-- сохранённый root/barrier path.
-
-### 4.6. Защитить каждый owned-dir cleanup attempt
-
-В трёх restore/reuse inline scripts заменить простой вызов helper в цикле на:
+Успех:
 
 ```js
-for (const dir of createdDirs) {
-  try {
-    const cleanup = helper.cleanupTestDataDir(dir);
-    if (cleanup.cleaned !== true) {
-      cleanupFailures.push({ dir, cleanup });
-    }
-  } catch (error) {
-    cleanupFailures.push({ dir, thrown: error });
-  }
+{ cleanupErrors: [], preservedPaths: [] }
+```
+
+Если несколько paths используют один result, нельзя мутировать
+`result.tempPath` по очереди и терять предыдущие значения. Полный список хранит
+`preservedPaths`. В основной result допустимо записать первый path для
+совместимости formatter, но diagnostics обязана вывести весь массив.
+
+### 5.2. `finalizeChildLifecycle(options)`
+
+Добавить тонкий post-processing helper, который используют sentinel, guards,
+safe override, production fallback, ownership marker и External CWD.
+
+Вход:
+
+```js
+{
+  context,
+  result,
+  primaryError,
+  paths: [{ label, path }],
+  rmSync,
 }
 ```
 
-После цикла diagnostics содержит:
+Алгоритм:
 
-- absolute dir;
-- `cleaned`;
-- `reason`;
-- returned `error.stack/message`;
-- thrown `error.stack/message`;
-- primary error.
+1. Добавить `result` к каждой path entry.
+2. Вызвать `cleanupTrackedPaths()`.
+3. Определить failure, если:
+   - есть `primaryError`;
+   - result отсутствует, хотя child должен был быть запущен;
+   - `spawnError` существует;
+   - `closed !== true`;
+   - `code !== 0`;
+   - `killError` существует;
+   - cleanup errors не пусты;
+   - preserved paths не пусты.
+4. После cleanup создать message через существующий
+   `formatChildFailure(result, context)`.
+5. Добавить primary stack, все cleanup errors и все preserved paths.
+6. Создать `AggregateError` только после завершения cleanup.
+7. Вернуть structured object, а не бросать из `finally`:
 
-Только после обработки всех dirs установить `process.exitCode = 1`.
-
-Запрещено:
-
-- `process.exit()` до cleanup;
-- raw `rmSync` как fallback для owned dir;
-- прекращать цикл после первой ошибки;
-- удалять чужой `customDir`.
-
-Safe override script продолжает закрывать DB в `finally` и использует `throw`,
-а не `process.exit()` внутри resource-owning блока.
-
-### 4.7. Безопасные negative tests на Windows
-
-Каждый child, который проверяет missing/relative/invalid override, должен быть
-безопасен даже при поломке проверяемого guard.
-
-Для каждого такого test:
-
-- создать отдельный `fakeRoot` через `mkdtempSync`;
-- установить child environment:
-
-```text
-APPDATA=fakeRoot
-HOME=fakeRoot
-USERPROFILE=fakeRoot
+```js
+{
+  cleanupErrors,
+  preservedPaths,
+  error: AggregateError | null,
+}
 ```
 
-- для relative override создать отдельный `fakeCwd` под `%TEMP%` и передать его
-  в `runNodeChild({ cwd: fakeCwd })`;
-- fake paths обернуть в parent `try/finally`;
-- удалять path только после `result.closed === true`;
-- при unclosed result сохранить path и включить его в diagnostics;
-- не использовать реальный `%APPDATA%\MultiManager` и checkout как fallback для
-  отрицательного сценария.
+Это тонкая обёртка над `cleanupTrackedPaths`, `formatChildFailure` и
+`AggregateError`, не более 35 строк. Не копировать поля result вручную и не
+создавать новый class/error framework.
 
-Это Windows safety requirement; macOS/Linux-specific assertions не добавлять.
+### 5.3. `startConcurrentChildren(resources, spawnFn, superviseFn)`
 
-### 4.8. `runChildVitest()` — только точечное исправление
+Нужен для проверки реального порядка orchestration без глобального mock.
 
-Текущую структуру с `AggregateError` сохранить. Не писать новую subsystem.
+Алгоритм строго последовательный:
 
-Проверить и исправить только:
+```js
+resources[0].child = spawnFn(/* A */);
+resources[0].supervisor = superviseFn(resources[0].child, /* options A */);
 
-- delete failure закрытого child получает `cleanupError + tempPath` через
-  исправленный `cleanupChildProject()`;
-- preparation + cleanup failure показывает обе ошибки и path;
-- unclosed child возвращает result с path;
-- code `0` + cleanup failure бросает ошибку с formatter;
-- non-zero code + cleanup failure возвращает result, чтобы caller formatter
-  показал child и cleanup failure вместе;
-- final return/throw выполняется после cleanup block.
-
-## 5. Ограничение test infrastructure
-
-Не строить mini-framework на 300–500 строк.
-
-Разрешено добавить в `tests/unit/test-data-isolation.test.js`:
-
-- максимум 3 новых test-only helpers;
-- суммарно не более 150 строк helper-кода;
-- локальные injected arguments `spawnFn`, `rmSync`, `writeFileSync`;
-- `vi.fn()` для проверки порядка и количества вызовов;
-- локальный `vi.spyOn()` с обязательным restore в `finally`/`afterEach`.
-
-Не разрешено:
-
-- новые production abstractions;
-- новые файлы только ради fault injection;
-- новые зависимости;
-- глобальный `vi.mock('child_process')`, влияющий на real watchdog tests;
-- class hierarchy или собственный test runner;
-- копирование supervisor state machine в mock helper.
-
-Предпочтительная минимальная схема:
-
-1. Переиспользовать существующие `cleanupChildProject()` и
-   `finalizeConcurrentChildren()`.
-2. Для порядка `spawn A -> supervise A -> spawn B` использовать локальные
-   `vi.fn()`/event log.
-3. Для filesystem failures передавать локальный `rmSync`/`writeFileSync`.
-4. Для unclosed process использовать fake `EventEmitter`, а не реальный
-   неубиваемый process.
-
-## 6. Fault-injection regressions
-
-### Уже существуют — сохранить
-
-- [x] Kill callback не завершается.
-- [x] `exit -> delayed close`.
-- [x] Реальный watchdog закрывает процесс.
-- [x] Unclosed result сохраняет child project.
-- [x] Closed peer root удаляется, unclosed peer root сохраняется.
-- [x] Ошибка удаления одного concurrent root не блокирует остальные.
-- [x] `runChildVitest` preparation + cleanup failure.
-
-### Нужно добавить или усилить
-
-#### Cleanup project
-
-- [ ] Closed result + thrown delete сохраняет error и path.
-- [ ] Closed result + silent/no-op delete сохраняет error и path.
-- [ ] Null result + delete failure возвращает error и path.
-- [ ] Unclosed result вообще не вызывает delete.
-
-#### External CWD
-
-- [ ] Preparation failure до child удаляет root.
-- [ ] Unclosed result выдаёт свежий formatter с сохранённым path.
-- [ ] Primary failure + cleanup failure показывает обе причины и path.
-- [ ] Closed non-zero result удаляет root и показывает child diagnostics.
-
-#### Concurrent orchestration
-
-- [ ] Preparation failure после создания barrier, но до первого spawn: все
-  созданные paths удалены.
-- [ ] `spawn(A)` throws: children отсутствуют, roots/barrier удалены.
-- [ ] `spawn(B)` throws после успешного A:
-  - event log показывает `spawnA -> superviseA -> spawnB`;
-  - supervisor A создан ровно один раз;
-  - A получает final close result;
-  - root A удалён после close;
-  - root B удалён как root без child;
-  - barrier удалён;
-  - spawn B error сохранена.
-- [ ] A closed/B unclosed: A root удалён, B root/barrier сохранены и показаны.
-- [ ] Barrier delete throws: roots уже обработаны, barrier error/path показаны.
-- [ ] Closed child с non-zero code считается failure после успешного cleanup.
-
-#### Owned cleanup
-
-- [ ] Cleanup первого dir бросает, cleanup второго всё равно вызывается.
-- [ ] Returned `{ cleaned: false }` не блокирует следующие dirs.
-- [ ] Diagnostics содержит все paths и обе разновидности failure.
-
-#### Supervisor completeness
-
-- [ ] Late kill result после settled не меняет result.
-- [ ] Late `error` после `close` не бросает и не меняет result.
-
-Каждый test с synthetic root обязан удалить его настоящим `fs.rmSync` в
-test-level `finally`. Fake unclosed test не должен оставлять настоящий процесс.
-
-## 7. Явное действие для native build artifacts
-
-В `b2bba30` `binding.sln` уже отсутствует в diff. Это нужно проверить до и после
-работы.
-
-Перед реализацией:
-
-```text
-git status --short
-git diff -- src/os-input/native-hooks/build/binding.sln
+resources[1].child = spawnFn(/* B */);
+resources[1].supervisor = superviseFn(resources[1].child, /* options B */);
 ```
 
-После реализации повторить те же команды.
+Если `spawn(B)` бросает:
 
-Если `binding.sln`, `config.gypi`, `.vcxproj`, `.filters` или другой generated
-native файл появился из-за локального инструмента:
+- resource A уже содержит child и supervisor;
+- resource B не содержит child/supervisor;
+- ошибка уходит caller;
+- caller передаёт обе resources в `finalizeConcurrentChildren()`.
 
-- не включать его в implementation commit;
-- вернуть только случайное generated изменение к содержимому `HEAD`;
-- не запускать native rebuild ради этой задачи;
-- показать в отчёте, что native paths отсутствуют в финальном diff.
+Helper не ждёт results, не выполняет cleanup и не копирует supervisor logic.
+Максимум 25 строк.
 
-Не изменять содержимое native solution вручную.
+### 5.4. `cleanupOwnedDirs(dirs, cleanupFn)`
 
-## 8. Порядок реализации
+Чистый helper для inline scripts и unit fault tests.
 
-Выполнять строго по порядку:
+```js
+function cleanupOwnedDirs(dirs, cleanupFn) {
+  const failures = [];
+  for (const dir of dirs) {
+    try {
+      const cleanup = cleanupFn(dir);
+      if (cleanup.cleaned !== true) failures.push({ dir, cleanup });
+    } catch (error) {
+      failures.push({ dir, thrown: error });
+    }
+  }
+  return failures;
+}
+```
 
-1. Зафиксировать начальный `git status` и отсутствие native diff.
-2. Исправить `cleanupChildProject()`.
-3. Добавить unit cases матрицы cleanup.
-4. Перевести `finalizeConcurrentChildren()` на вызов
-   `cleanupChildProject()` для roots.
-5. Перенести barrier и concurrent preparation внутрь внешнего `try`.
-6. Исправить External CWD: решение об ошибке только после cleanup.
-7. Обернуть owned cleanup attempts в отдельные `try/catch`.
-8. Изолировать Windows negative tests через fake env/temp cwd.
-9. Добавить только недостающие fault-injection cases из раздела 6.
-10. Запустить targeted tests по каждой группе.
-11. Запустить весь `test-data-isolation.test.js`.
-12. Запустить связанные tests.
-13. Запустить полный suite/scripts/lint.
-14. Выполнить ручную проверку dev-данных.
-15. Проверить финальный diff и подготовить полный отчёт.
+Функция должна быть side-effect-free кроме вызовов injected `cleanupFn`. Чтобы
+использовать тот же код внутри generated child script, допустимо вставить
+`${cleanupOwnedDirs.toString()}` в script. Не дублировать цикл вручную в трёх
+scripts.
 
-Не писать «готово», пока не выполнены все unchecked пункты статуса и все
-команды проверки.
+## 6. Единый шаблон каждого child-backed test
 
-## 9. Команды проверки на Windows
+Каждый test из раздела 4.2 привести к следующей структуре:
 
-Из корня repository в PowerShell:
+```text
+declare resources/result/primaryError before try
+
+try:
+  create roots/files
+  result = await runNodeChild/runChildVitest
+
+  only when result.closed === true and result.code === 0:
+    perform domain assertions that read those resources
+catch error:
+  primaryError = error
+finally:
+  lifecycle = finalizeChildLifecycle({
+    context,
+    result,
+    primaryError,
+    paths,
+  })
+
+after finally:
+  if lifecycle.error:
+    throw lifecycle.error
+
+  perform remaining success assertions that do not require live resources
+```
+
+Требования:
+
+- `result` объявлен до `try`.
+- `primaryError` объявлен до `try`.
+- Никакой `expect(result.status).toBe(0)` не бросает до cleanup.
+- При unclosed child domain assertions не выполняются.
+- Cleanup decision принимает общий helper.
+- `finally` не бросает.
+- Итоговая error создаётся после cleanup.
+- Все paths из одного test передаются одновременно.
+
+### Sentinel DB
+
+Особый порядок:
+
+1. Создать sentinel DB и закрыть initial handle в `finally`.
+2. Запустить child.
+3. Только при child success/close открыть readback DB.
+4. Закрыть readback DB в `finally`.
+5. Выполнить sentinel assertions.
+6. В outer `finally` вызвать `finalizeChildLifecycle()` для `fakeEnvRoot`.
+7. При unclosed child sentinel root сохранить, а не удалять.
+
+### Safe override
+
+`safe` является реальным `MULTIMANAGER_DATA_DIR` child. При `closed !== true`
+удалять его категорически запрещено. Path должен быть первым в diagnostics.
+
+### Relative override
+
+Одному child принадлежат два parent resources:
+
+- `fakeEnvRoot`;
+- `fakeCwd`.
+
+Оба передать одним вызовом `finalizeChildLifecycle()`. При unclosed result
+`preservedPaths` обязан содержать оба абсолютных пути.
+
+### Ownership marker
+
+Hoist child result за пределы `try`. `parentMarker` удалять только если child
+подтвердил `close`. Parent worker directory не удалять этим test никогда.
+
+## 7. `runNodeChild()` и `runChildVitest()` injection contract
+
+Чтобы безопасно покрыть все ветки:
+
+### `runNodeChild()`
+
+Уже принимает `spawnFn`. Дополнительно передать в `waitForChild()`:
+
+```js
+killFn: options.killFn
+```
+
+Не менять default production-test behavior: без option используется настоящий
+`tree-kill`.
+
+### `runChildVitest()`
+
+Передавать в `runNodeChild()`:
+
+- `spawnFn`;
+- `killFn`;
+- `timeoutMs`;
+- `teardownTimeoutMs`.
+
+Это необходимо только для локальных fault injections. Новых production API нет.
+
+### Fake child factory в tests
+
+Допустимо создать локальную функцию в самом regression test, но не новый общий
+framework. Fake child:
+
+- наследует `EventEmitter`;
+- имеет numeric fake PID;
+- имеет `stdout/stderr` через `PassThrough`;
+- не вызывает реальные process APIs;
+- явно emit-ит `close` либо намеренно не emit-ит его;
+- synthetic PID никогда не передаётся реальному `tree-kill`, если тест не
+  inject-ит безопасный `killFn`.
+
+## 8. Обязательные missing regressions
+
+### 8.1. Supervisor
+
+#### Late kill result after settled
+
+1. Создать fake child без `close`.
+2. Передать controllable `killFn`, promise которого сохраняет resolver.
+3. Дождаться `timed_out_unclosed` по teardown deadline.
+4. Сохранить snapshot result.
+5. Поздно resolve/reject kill promise.
+6. Дождаться microtask tick.
+7. Проверить глубокое равенство result snapshot: поля не изменились.
+8. Проверить отсутствие второго resolve.
+
+#### Late error after close
+
+1. Создать fake child.
+2. Запустить supervisor.
+3. Emit `close(0, null)`.
+4. Дождаться result.
+5. Emit `error` после close.
+6. Проверить, что emit не бросил unhandled exception.
+7. Проверить, что result не изменился.
+
+### 8.2. `cleanupChildProject()`
+
+Существующие четыре новых tests сохранить. Добавить/подтвердить:
+
+- null result + normal delete success;
+- formatter одного result одновременно показывает cleanup error и path;
+- synthetic leftovers всегда удаляются настоящим `fs.rmSync` в test `finally`.
+
+### 8.3. External CWD через точный общий workflow
+
+Fault tests должны вызывать тот же `finalizeChildLifecycle()`, который использует
+реальный External CWD test.
+
+Cases:
+
+1. Preparation failure, result отсутствует:
+   - root удалён;
+   - primary error в AggregateError.
+2. Result `closed: false`, code `null`:
+   - root не удалён;
+   - preserved path присутствует;
+   - formatter показывает `closed=false`.
+3. Result `closed: true`, code `1`, stdout/stderr заполнены:
+   - root удалён;
+   - AggregateError содержит code/stdout/stderr.
+4. Result `closed: true`, code `0`, primary error + injected delete failure:
+   - root остаётся;
+   - одна AggregateError содержит primary error, cleanup error и path.
+5. Full success:
+   - root удалён;
+   - error равен `null`.
+
+### 8.4. `runChildVitest()` branch matrix
+
+Каждый case использует отдельный synthetic temp project и test-level final
+cleanup.
+
+1. Preparation error + cleanup error:
+   - вызвать `runChildVitest()` ровно один раз;
+   - перехватить одну AggregateError;
+   - в этом же error проверить preparation message;
+   - cleanup message;
+   - absolute path;
+   - `errors` содержит обе причины.
+2. Fake child close code `0` + injected delete failure:
+   - `runChildVitest()` бросает;
+   - message содержит cleanup error/path.
+3. Fake child close code `1` + injected delete failure:
+   - возвращён result с code `1`;
+   - result содержит cleanup error/path;
+   - caller formatter содержит child и cleanup diagnostics.
+4. Fake unclosed child:
+   - короткие internal timeouts;
+   - injected kill не трогает OS;
+   - temp project сохранён;
+   - result содержит `closed=false`, `tempPath`.
+5. Success + normal delete:
+   - result code `0`, closed true;
+   - temp project отсутствует.
+
+### 8.5. Concurrent orchestration
+
+Использовать реальные общие helpers `startConcurrentChildren()` и
+`finalizeConcurrentChildren()`, а не напрямую вызывать finalize с заранее
+готовыми objects во всех cases.
+
+#### Preparation failure after barrier
+
+1. Создать barrier и roots внутри test `try`.
+2. Inject `writeFileSync` failure до первого spawn.
+3. Сохранить primary error.
+4. В `finally` вызвать finalize с resources без children.
+5. Проверить удаление всех roots/barrier.
+6. Проверить наличие primary error.
+
+#### `spawn(A)` throws
+
+1. Inject `spawnFn`, бросающий на первом вызове.
+2. Проверить отсутствие supervisor A/B.
+3. Finalize удаляет roots/barrier.
+4. Error содержит spawn A failure.
+
+#### `spawn(B)` throws after A supervision
+
+1. Вести event log.
+2. Первый `spawnFn` возвращает fake A.
+3. `superviseFn(A)` записывает событие и возвращает final closed result.
+4. Второй `spawnFn` бросает.
+5. Ожидаемый log:
+
+```text
+spawn:A
+supervise:A
+spawn:B
+```
+
+6. Supervisor A создан ровно один раз.
+7. B supervisor не создан.
+8. Finalize дожидается supervisor A.
+9. Root A удалён после close result.
+10. Root B удалён как root без child.
+11. Barrier удалён, потому что все фактически созданные children closed.
+12. Primary error содержит spawn B failure.
+
+#### A closed / B unclosed
+
+- root A удалён;
+- root B сохранён;
+- barrier сохранён;
+- `preservedPaths` содержит root B;
+- diagnostics содержит root B и barrier.
+
+#### Barrier delete failure
+
+- A/B closed;
+- roots A/B обработаны до barrier;
+- injected barrier delete бросает или является no-op;
+- `cleanupErrors` содержит barrier failure;
+- `barrierPath` заполнен.
+
+#### Closed non-zero child
+
+- root удалён после confirmed close;
+- lifecycle всё равно failure из-за `code !== 0`;
+- diagnostics содержит code/stdout/stderr.
+
+### 8.6. Owned cleanup
+
+Unit-test общий `cleanupOwnedDirs()`:
+
+1. Первый cleanupFn бросает.
+2. Второй возвращает `{ cleaned: true }`.
+3. Третий возвращает `{ cleaned: false, reason: 'injected' }`.
+4. Проверить, что вызваны все три.
+5. Failures содержат thrown error первого и returned failure третьего.
+6. Paths всех failures присутствуют.
+
+Отдельно убедиться, что все три inline scripts используют этот helper/source, а
+не собственные циклы.
+
+## 9. Исправить существующий AggregateError regression
+
+Текущий test `runChildVitest показывает preparation и cleanup failure вместе`
+вызывает `runChildVitest()` дважды: один раз проверяет message, второй — path.
+Это не доказывает, что одна ошибка содержит обе причины.
+
+Заменить на один вызов:
+
+```js
+let caught;
+try {
+  await runChildVitest(/* one injected failing call */);
+} catch (error) {
+  caught = error;
+}
+
+expect(caught).toBeInstanceOf(AggregateError);
+expect(caught.message).toContain('preparation failed');
+expect(caught.message).toContain('cleanup failed');
+expect(caught.message).toContain(path.resolve(tempProject));
+expect(caught.errors).toHaveLength(2);
+expect(caught.errors[0].message).toContain('preparation failed');
+expect(caught.errors[1].message).toContain('cleanup failed');
+```
+
+Synthetic directory удалить в outer test `finally`.
+
+## 10. Ограничения test infrastructure
+
+- Максимум 4 новых общих test-only helpers из раздела 5.
+- Суммарно не более 140 строк helper-кода.
+- Новые helpers остаются в `tests/unit/test-data-isolation.test.js`.
+- Разрешены `vi.fn()` и локальные injected functions.
+- Разрешён локальный `vi.spyOn()` только с restore в `finally/afterEach`.
+- Запрещён глобальный `vi.mock('child_process')`: он может подменить real
+  watchdog regression.
+- Запрещены новые classes, files, dependencies и собственный runner.
+- Нельзя копировать `waitForChild()` state machine в fake infrastructure.
+- Fault tests не создают реальный неубиваемый process.
+
+## 11. Порядок реализации
+
+Выполнять строго последовательно:
+
+1. Сохранить начальный `git status --short`.
+2. Проверить отсутствие native diff.
+3. Добавить `cleanupTrackedPaths()` и unit-test его matrix.
+4. Добавить `finalizeChildLifecycle()` и unit-test его matrix.
+5. Перевести все tests из раздела 4.2 на единый lifecycle template.
+6. Добавить `startConcurrentChildren()` и использовать его в real concurrent
+   test.
+7. Добавить `cleanupOwnedDirs()` и использовать его в трёх inline scripts.
+8. Передать `killFn` через `runNodeChild()` и `runChildVitest()`.
+9. Исправить AggregateError regression на один вызов.
+10. Добавить supervisor late-event regressions.
+11. Добавить External CWD regressions.
+12. Добавить `runChildVitest()` branch matrix.
+13. Добавить concurrent orchestration fault matrix.
+14. Добавить owned cleanup fault test.
+15. Запустить targeted tests каждой группы.
+16. Запустить весь isolation file.
+17. Запустить связанные и полные suites.
+18. Выполнить ручную проверку dev-данных.
+19. Проверить финальный diff и подготовить отчёт.
+
+Не переходить к заявлению «готово», если любой пункт не выполнен.
+
+## 12. Автоматические проверки на Windows
+
+Запускать из корня repository в PowerShell:
 
 ```text
 npx vitest run tests/unit/test-data-isolation.test.js -t "cleanup"
 npx vitest run tests/unit/test-data-isolation.test.js -t "supervisor"
 npx vitest run tests/unit/test-data-isolation.test.js -t "watchdog"
+npx vitest run tests/unit/test-data-isolation.test.js -t "External CWD"
+npx vitest run tests/unit/test-data-isolation.test.js -t "runChildVitest"
 npx vitest run tests/unit/test-data-isolation.test.js -t "concurrent"
-npx vitest run tests/unit/test-data-isolation.test.js -t "CWD"
+npx vitest run tests/unit/test-data-isolation.test.js -t "owned"
 npx vitest run tests/unit/test-data-isolation.test.js
 npx vitest run tests/unit/data-dir.test.js tests/unit/app-data-dir.test.js tests/unit/core-manager.test.js
 npx vitest run tests/unit/logger.test.js tests/unit/extensions.test.js tests/unit/internal-profiles.test.js
@@ -639,21 +727,21 @@ git status --short
 git diff -- src/os-input/native-hooks/build/binding.sln
 ```
 
-`npm run lint` проверяет только `src/`. Поэтому дополнительно вручную проверить
-test file на unused imports/variables и повторяющиеся unreachable branches.
+`npm run lint` проверяет только `src/`, поэтому test file дополнительно проверить
+на unused imports, variables и недостижимые branches.
 
-## 10. Ручная проверка данных разработчика
+## 13. Ручная проверка dev-данных
 
-Перед запуском записать:
+Перед tests записать:
 
 - количество и имена профилей;
+- настройки профилей;
 - proxy bindings;
 - кошельки;
 - fingerprints;
 - extensions;
 - путь `stAuto`;
-- важные настройки профилей;
-- при возможности mtime/checksum dev `app.db`.
+- при возможности checksum/mtime dev `app.db`.
 
 Затем:
 
@@ -663,87 +751,121 @@ test file на unused imports/variables и повторяющиеся unreachabl
 4. Повторить после `npm run test:api`.
 5. Повторить после `npm run test:all`.
 6. Запустить targeted Vitest command из другой Windows working directory.
-7. Проверить, что test dirs находятся под `%TEMP%\mm-test-*`.
-8. Проверить, что `%APPDATA%\MultiManager` не использовался тестами.
-9. Проверить отсутствие оставшихся Node/Vitest workers этого suite.
+7. Убедиться, что test dirs находятся под `%TEMP%\mm-test-*`.
+8. Убедиться, что tests не использовали `%APPDATA%\MultiManager`.
+9. Проверить отсутствие оставшихся Node/Vitest workers suite.
 
-Любое изменение dev DB или профилей означает, что задача не выполнена.
+Любое изменение dev DB или пользовательских настроек означает failure задачи.
 
-## 11. Обязательный отчёт разработчика
+## 14. Native/generated files
+
+До и после работы выполнить:
+
+```text
+git diff -- src/os-input/native-hooks/build/binding.sln
+git status --short
+```
+
+Если появились `binding.sln`, `config.gypi`, `.vcxproj`, `.filters` или другие
+native/generated files:
+
+- не включать их в implementation commit;
+- вернуть только случайные generated изменения к `HEAD`;
+- не выполнять native rebuild;
+- указать это в отчёте.
+
+## 15. Обязательный отчёт разработчика
 
 Отчёт должен содержать:
 
-1. Список изменённых implementation-файлов.
-2. Для каждого unchecked пункта из раздела 2 — что конкретно сделано.
-3. Подтверждение каждого из 11 инвариантов раздела 3.
-4. Список добавленных/изменённых regressions.
-5. Размер добавленной test infrastructure:
-   - число новых helpers;
-   - суммарное количество строк helper-кода;
-   - подтверждение отсутствия новых зависимостей.
-6. Для каждой команды раздела 9:
+1. Список изменённых implementation files.
+2. Для каждого `[ ]` из раздела 3 — точное описание реализации.
+3. Список всех child-backed tests, переведённых с raw cleanup на общий helper.
+4. Список добавленных helpers и количество строк каждого.
+5. Список добавленных fault regressions по разделам 8.1–8.6.
+6. Для каждой команды раздела 12:
    - exit code;
    - passed/failed;
    - duration;
-   - первая полная ошибка, если команда не прошла.
-7. Вывод `git status --short`.
-8. Вывод `git diff --check`.
-9. Подтверждение отсутствия native/generated файлов.
-10. Результат ручной проверки данных раздела 10.
-11. Список сохранённых реальных temp paths, если был
-    `timed_out_unclosed`. Synthetic paths должны быть очищены самим test.
+   - первая полная ошибка при failure.
+7. Вывод `git diff --check`.
+8. Вывод `git status --short`.
+9. Подтверждение отсутствия native/generated files.
+10. Подтверждение отсутствия оставшихся child processes.
+11. Результат ручной проверки dev-данных.
+12. Список реальных preserved paths, если был `timed_out_unclosed`.
 
-## 12. Финальные критерии приёмки
+Synthetic fault-test paths должны быть удалены самим test и не включаются в
+этот список.
 
-### Реализация
+## 16. Финальный чек-лист приёмки
 
-- [ ] Из implementation-файлов изменён только
-  `tests/unit/test-data-isolation.test.js`.
-- [ ] `cleanupChildProject()` является единственным источником правил удаления
-  child roots.
-- [ ] `finalizeConcurrentChildren()` вызывает `cleanupChildProject()` и не
-  дублирует его state matrix.
-- [ ] Любой delete failure сохраняет error и absolute path.
-- [ ] Silent/no-op delete обнаруживается.
-- [ ] External CWD формирует error только после cleanup.
-- [ ] Старый primary error не скрывает новый temp path.
-- [ ] Barrier создан внутри защищённого `try`.
-- [ ] Каждый owned dir получает cleanup attempt даже после thrown failure.
-- [ ] Negative tests используют fake Windows env/temp cwd.
-- [ ] Test-only infrastructure укладывается в лимит раздела 5.
+### Parent resources
+
+- [ ] Ни один child-backed root не удаляется raw `fs.rmSync` без проверки
+  child result.
+- [ ] Все tests из раздела 4.2 используют единый lifecycle template.
+- [ ] Root без child удаляется.
+- [ ] Root closed child удаляется.
+- [ ] Root unclosed child сохраняется.
+- [ ] Все paths одного unclosed child выводятся без потери.
+- [ ] Delete failure сохраняет error и path.
+- [ ] Silent/no-op delete распознаётся.
+- [ ] Cleanup error не маскирует primary error.
 
 ### Supervisor
 
-- [ ] Один child — один supervisor.
+- [ ] Один child имеет один supervisor.
 - [ ] `close` — единственный источник `closed: true`.
-- [ ] Kill callback bounded.
+- [ ] Late kill не мутирует settled result.
+- [ ] Late error после close безопасен.
+- [ ] Real watchdog не оставляет process.
 - [ ] `timed_out_unclosed` конечен и диагностируем.
-- [ ] Result не мутируется после settled.
-- [ ] Реальный watchdog не оставляет процесс.
 
-### Cleanup
+### External CWD / Vitest project
 
-- [ ] Root без child удаляется.
-- [ ] Root closed child удаляется.
-- [ ] Root unclosed child сохраняется и показывается.
-- [ ] Barrier удаляется после закрытия всех фактически созданных children.
-- [ ] Barrier сохраняется при unclosed child.
-- [ ] Ошибка cleanup одного ресурса не блокирует остальные.
-- [ ] Primary/spawn/kill/cleanup failures видны одновременно.
+- [ ] External CWD использует общий lifecycle helper.
+- [ ] Все пять External CWD branches покрыты.
+- [ ] Все пять `runChildVitest()` branches покрыты.
+- [ ] Одна AggregateError одновременно содержит preparation, cleanup и path.
 
-### Проверки
+### Concurrent
 
-- [ ] Все новые fault-injection regressions проходят.
-- [ ] Весь `test-data-isolation.test.js` проходит.
-- [ ] Связанные unit tests проходят.
+- [ ] Barrier и roots создаются внутри защищённого `try`.
+- [ ] Real test использует `startConcurrentChildren()`.
+- [ ] Supervisor A создаётся до `spawn(B)`.
+- [ ] `spawn(A)` failure покрыт.
+- [ ] `spawn(B)` failure после A покрыт.
+- [ ] Preparation failure после barrier покрыт.
+- [ ] Barrier cleanup failure покрыт.
+- [ ] Closed non-zero child покрыт.
+- [ ] A closed/B unclosed покрыт.
+- [ ] `finalizeConcurrentChildren()` возвращает все preserved paths.
+
+### Owned dirs
+
+- [ ] Все inline scripts используют общий `cleanupOwnedDirs()`.
+- [ ] Thrown cleanup не блокирует следующие calls.
+- [ ] Returned failure не блокирует следующие calls.
+- [ ] Raw delete не маскирует ownership failure.
+- [ ] Foreign parent dir не удаляется.
+
+### Repository и данные
+
+- [ ] Из implementation files изменён только
+  `tests/unit/test-data-isolation.test.js`.
+- [ ] Нет новых dependencies.
+- [ ] Нет native/generated artifacts.
+- [ ] `git diff --check` проходит.
+- [ ] Targeted tests проходят.
+- [ ] Весь isolation file проходит.
+- [ ] Связанные tests проходят.
 - [ ] `npm test` проходит.
 - [ ] `npm run test:api` проходит.
 - [ ] `npm run test:all` проходит.
 - [ ] `npm run lint` проходит.
-- [ ] `git diff --check` проходит.
-- [ ] Native build artifacts отсутствуют в diff.
-- [ ] После suite нет оставшихся test workers.
+- [ ] После suite нет test workers.
 - [ ] Dev profiles/proxies/wallets/extensions/stAuto не изменились.
 
-Если хотя бы один unchecked пункт не реализован или не подтверждён, разработчик
-возвращает точный blocker и не сообщает о завершении задачи.
+Если хотя бы один чекбокс не подтверждён, разработчик не сообщает «готово», а
+указывает точный blocker и незавершённую часть.
