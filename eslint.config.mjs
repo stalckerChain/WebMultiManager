@@ -47,4 +47,14 @@ export default [
       },
     },
   },
+  {
+    files: ["tests/**/*.test.js"],
+    languageOptions: {
+      sourceType: "module",
+      globals: {
+        structuredClone: "readonly",
+        queueMicrotask: "readonly",
+      },
+    },
+  },
 ];

@@ -2,11 +2,11 @@
 
 ## Test Isolation — полная изоляция тестовых данных от dev-базы (версия не менялась)
 
-### Windows test-data isolation follow-up
+### Windows test-data isolation — финальная приёмка
 
-- Добавлены единые test-only helpers для conditional cleanup parent resources, lifecycle post-processing, последовательного concurrent spawn/supervision и fault-safe cleanup owned directories.
-- `runNodeChild()` и `runChildVitest()` поддерживают injected `killFn`; добавлены регрессии для late kill/error, unclosed children, cleanup failures, External CWD, Vitest branches и concurrent orchestration.
-- Cleanup удаляет resources только после подтверждённого `close`, сохраняет все absolute paths при `timed_out_unclosed` и объединяет primary/spawn/kill/cleanup diagnostics в одной `AggregateError`.
+- Parent resources переведены на единый conditional lifecycle cleanup: удаление выполняется только после подтверждённого `close`, unclosed children сохраняют все абсолютные paths, а primary/spawn/kill/cleanup failures входят в одну итоговую `AggregateError` без мутации causes после создания.
+- Supervisor, `runChildVitest`, External CWD и concurrent orchestration закрыты fault-regressions для preparation, spawn A/B, late kill/error, non-zero exit, unclosed child, thrown/no-op cleanup и продолжения очистки остальных resources. ESLint test override объявляет `*.test.js` ES modules и Node globals без ослабления правил.
+- Windows acceptance пройден: isolation `57/57`, полный suite `1649 passed` (`5` opt-in skipped), `test:api` `62/62`, `git diff --check` и lint успешны, новых test child processes нет. Read-only counts и SHA-256 dev profiles, proxies, stable settings, projects, project/profile mappings и 166 extension files полностью совпали до и после всех штатных entry points; пользовательские значения в отчёт не выводились.
 
 - **[SECURITY] Полная изоляция тестов от пользовательской БД.** Любой штатный запуск `npm test` / `npm run test:api` / `npm run test:all` теперь не открывает `%APPDATA%/MultiManager/app.db` и не выполняет `DELETE`/`UPDATE` в dev-базе, включая запущенное приложение параллельно. Тесты изначально работают в отдельном временном `data directory`.
   - **Helper `tests/helpers/test-data-dir.js`:** `fs.mkdtempSync(path.join(os.tmpdir(),'mm-test-'))` → абсолютный canonical path, устанавливает `MULTIMANAGER_DATA_DIR` до первого `require` (`src/db`, `logger`, `profile-path`, `app`), сохраняет исходное значение и восстанавливает, идемпотентный guarded cleanup с process-local ownership (только внутри `os.tmpdir()` с префиксом `mm-test-`, не вычисляет delete target из непроверенного env, не использует `process.cwd()`/`%APPDATA%`/repo).
