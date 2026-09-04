@@ -1,7 +1,7 @@
 -------------------------------
 ## SOFTWARE REQUIREMENTS SPECIFICATION (SRS) / ТЕХНИЧЕСКОЕ ЗАДАНИЕ
 ## AI-Driven Web Automation Platform на базе антидетект-браузера (MVP аналог AdsPower + ферма автоматизации)
-**Версия системы:** 1.6.2 | **Multi-Control:** 0.19.0 | **Дата ревизии:** 2026-08-30 | **Ф7 Automation Matrix:** ✅ **Scheduler:** ✅
+**Версия системы:** 1.6.3 | **Multi-Control:** 0.19.0 | **Дата ревизии:** 2026-08-30 | **Ф7 Automation Matrix:** ✅ **Scheduler:** ✅
 
 > **Принцип маркировки:** ✅ РЕАЛИЗОВАНО в коде | ⚠️ ЧАСТИЧНО | ❌ НЕ РЕАЛИЗОВАНО (в ТЗ, но в коде нет). Каждое утверждение о статусе подкреплено ссылкой на реальный файл аудита.
 > **Спутник-документ:** [TS_INTEGRATION.md](./TS_INTEGRATION.md) — миграция Python-фреймворка stAuto0 на интеграцию с MultiManager.
@@ -411,27 +411,11 @@ Python: `connect_over_cdp("http://127.0.0.1:9331")`.
 - Управление проектами: чекбоксы вкл/выкл (is_active), кнопка удаления, синхронизация проектов обновляет список. Удаление проекта — через модальное окно подтверждения; ошибка `409` при связанных задачах не скрывается. ✅ `gui/src/renderer/views/Settings.vue`, `src/api/projects.js` (DELETE /api/projects/:name)
 
 -------------------------------
-## 11. Roadmap реализации (MultiManager-сторона)
+## 11. Границы документа
 
-| Фаза | Задача | Файлы | Зависимости |
-|------|--------|-------|-------------|
-| **Ф1** | **✅ Расширение БД:** `timezone`, новые колонки `profiles`. Миграция `ALTER TABLE`. | `src/db/schema.js`, `src/db/queries.js` | — |
-| **Ф2** | **✅ Авто-логин Zerion по CDP. Crypto-модуль AES-256-GCM и гибрид мастер-ключа (Keyring/PBKDF2/recovery) удалены — секреты профилей и прокси хранятся plaintext.** | `src/api/browser.js`, `src/db/queries.js` | Ф1 |
-| **Ф3** | **✅ Backup Hot Backup + Rolling 7д.** | `src/backup/index.js`, `src/index.js`, `tests/unit/backup.test.js` | — |
-| **Ф4** | **✅ Все endpoints:** `/api/browser/:id/type`, `/api/profiles/batch`, `ws_endpoint`, `/api/internal/profiles`, `/api/browser/:id/zerion-login`. | `src/api/browser.js`, `src/api/profiles.js`, `src/api/internal.js` | Ф1, Ф2 |
-| **Ф5** | **✅ ProfileModal** вкладки (Аккаунты + Кошельки). **✅ Settings** automation. | `gui/src/renderer/views/ProfileModal.vue`, `gui/src/renderer/views/Settings.vue` | Ф1, Ф2, Ф4 |
-| **Ф6** | **✅ Терминал xterm.js + child_process.** | `gui/package.json`, `gui/src/main/pty.js`, `gui/src/renderer/components/Terminal.vue`, `tests/unit/pty.test.js` | Ф4 |
-| **Ф7** | **✅ Automation Matrix:** Проекты, Матрица, Runs, RunExecutor. Новые таблицы `projects`, `project_profile_config`, `runs`, `run_tasks`. Endpoints `/api/projects`, `/api/matrix`, `/api/runs`. GUI: 3 страницы (Матрица, Задачи, История). stAuto0: `run()` → bool, `--run-id`, callback статуса. Параллельный spawn с лимитом. Executor автоматически финализирует статус run после завершения всех процессов. Матрица читает проекты из БД (is_active флаг). | `src/db/schema.js`, `src/db/queries.js`, `src/api/projects.js`, `src/api/matrix.js`, `src/api/runs.js`, `src/api/internal-runs.js`, `src/executor/index.js`, `gui/.../AutomationMatrix.vue`, `gui/.../AutomationRuns.vue`, `gui/.../AutomationHistory.vue`, `gui/.../stores/automation.js` + stAuto0: `base.py`, `browser.py`, `multimanager.py`, `main.py` | Ф4, Ф5, Ф6 |
+Этот документ фиксирует действующие архитектурные решения, требования и контракты MultiManager. История завершённых изменений ведётся в [CHANGELOG.md](./CHANGELOG.md); будущие и отложенные возможности — в [ToDo.md](./ToDo.md); детальный план активной задачи — в [TASK.md](./TASK.md).
 
-> **Параллельный трек (TS_INTEGRATION.md):** миграция stAuto0 идёт фазами ФА–ФД и стыкуется с MultiManager Ф1–Ф4 (API-контракт).
-
-| **Ф8 (deferred)** | **Cookie Manager: drag-and-drop + пре-валидатор.** Добавить загрузку .json/.txt файлов с куки через drag-and-drop в GUI. Пре-валидатор: сводка по найденным куки (количество, домены, срок действия) перед импортом. | gui/src/renderer/views/CookieImportModal.vue | Ф4 |
-| **Ф9 (deferred)** | **Window Arranger: группировка по профилям + cross-platform.** Режим расстановки «Группировка по профилям» в GUI. Замена PowerShell-зависимости на кроссплатформенное решение (node-ffi-napi / CDP Browser.setWindowBounds). | src/api/window-arranger.js, gui/src/renderer/views/WindowArranger.vue | Ф4 |
-
-> **Статус Ф8/Ф9:** отложены (deferred). Задачи зафиксированы в ToDo.md §§1–4. Решение по включению в следующий итерации — после завершения текущего цикла безопасности.
-
--------------------------------
-## 12. Сводная таблица статусов (аудит 2026-07-20, Ф7 ✅)
+## Сводка действующих возможностей
 
 | # | Фича | В ТЗ | В коде | Приоритет |
 |---|------|------|--------|-----------|

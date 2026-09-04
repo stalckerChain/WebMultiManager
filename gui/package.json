@@ -1,6 +1,6 @@
 {
   "name": "multimanager-gui",
-  "version": "1.6.2",
+  "version": "1.6.3",
   "description": "GUI for MultiManager anti-detect browser",
   "main": "src/main/index.js",
   "scripts": {

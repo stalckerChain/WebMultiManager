@@ -1,13 +1,19 @@
 # Changelog
 
-## Синхронизация backend-зависимостей root и GUI (версия не менялась)
+## Unreleased
+
+Завершённые изменения, для которых отдельная версия не выпускалась.
+
+## v1.6.3
+
+### Синхронизация backend-зависимостей root и GUI
 
 - **[Chore] Выровнены production-зависимости backend между root и Electron-проектом.** `gui/package.json`: `express-rate-limit ^8.5.2`, `zod ^4.4.3`, `pino-pretty ^13.1.3`, `socks ^2.8.9` — те же диапазоны, что в root `package.json` (источник истины). `gui/package-lock.json` перегенерирован обычной npm-командой с сохранением GUI-only зависимостей и `overrides.tar`; зафиксированы те же версии, что в root lock (`express-rate-limit 8.6.2`, `zod 4.4.3`, `pino-pretty 13.1.3`, `socks 2.8.9`). Массового обновления транзитивных зависимостей нет, копирование `src/` в `resources/backend` и схема `NODE_PATH -> app.asar/node_modules` не менялись, код backend не менялся.
 - **[Test] `tests/unit/dependency-alignment.test.js`** — читает оба `package.json` и оба `package-lock.json`; для каждого production-пакета root требует наличие в GUI, совпадение semver-диапазона и exact-версии из lock. GUI-only зависимости не проверяются, `npm install` не выполняется.
 - Проверка: `dependency-alignment 3/3`, `copy-backend` + `core-manager 18/18`, полный `npm test 1664 passed` (`5` skipped), `git diff --check` чист, `npm ci --dry-run` в root и `gui/` — up to date, собраны `gui/release/MultiManager Setup 1.6.2.exe` и `gui/release/MultiManager 1.6.2.exe` + `win-unpacked`, упакованный backend стартует и отвечает `/health {"status":"ok"}`. Миграция БД не делалась, версия не менялась.
   ✅ `gui/package.json`, `gui/package-lock.json`, `tests/unit/dependency-alignment.test.js`, `README.md`, `TASK.md`
 
-## Обновление задач расписания из матрицы (версия не менялась)
+### Обновление задач расписания из матрицы
 
 - **[Feature] Замена набора задач существующего расписания из матрицы.** Кнопка «Обновить расписание» рядом с «Сохранить как расписание» (блокируется без выбранных пар): перечитывает актуальный список расписаний, показывает название и `total_tasks`, требует выбор одного расписания и вызывает `updateSchedule(id, { pairs })`; успех — существующее сообщение обновления, ошибки API (включая `409 PROCESSING`) показываются пользователю; `updateMatrix` не вызывается. Дни создания расписания по умолчанию — все семь `[0..6]`.
 - **[API] `PUT /api/schedules/:id` с `pairs`** — замена задач template-run одной транзакцией (удаление старых `run_tasks`, вставка новых со статусом `pending`, `runs.total_tasks` = числу пар), без смены имени/времени/дней/активности/лимита/`template_run_id` и без удаления/создания future-slot. Валидация пар переиспользуется с `POST` (непустой уникальный массив, активный проект, существующий профиль); при `processing` — `409 { code: 'PROCESSING' }`. Объекты `GET`/`POST`/`PUT` содержат числовое `total_tasks` (fallback `0`); после обновления рассылается `schedule_update`.
@@ -15,7 +21,7 @@
 - Тесты: `api-schedules` (`total_tasks`, замена/счётчик, неизменность параметров, невалидные пары, guard `processing`, слот, атомарность), `gui-scheduler` (`pairs` в `PUT`, сохранение `total_tasks`), `gui-matrix-selection` (7 дней по умолчанию, id + только выбранные пары, `updateMatrix` не вызывается). Проверка: целевые тесты `70/70`, `git diff --check` чист, собраны `gui/release/MultiManager Setup 1.6.2.exe` и `gui/release/MultiManager 1.6.2.exe` + `win-unpacked`. Миграция БД не делалась, версия не менялась.
   ✅ `src/db/queries.js`, `src/api/schedules.js`, `gui/src/renderer/stores/automation.js`, `gui/src/renderer/views/AutomationMatrix.vue`, `gui/src/renderer/views/AutomationScheduler.vue`, `gui/src/renderer/i18n/ru.json`, `gui/src/renderer/i18n/en.json`, `gui/src/renderer/i18n/zh.json`, `tests/integration/api-schedules.test.js`, `tests/unit/gui-scheduler.test.js`, `tests/unit/gui-matrix-selection.test.js`, `docs/API.md`, `docs/API.en.md`, `docs/API.zh.md`, `README.md`, `TASK.md`
 
-## Test Isolation — полная изоляция тестовых данных от dev-базы (версия не менялась)
+### Test Isolation — полная изоляция тестовых данных от dev-базы
 
 ### Windows test-data isolation — финальная приёмка
 
@@ -34,7 +40,7 @@
   - Ручная проверка: запуск приложения → `npm test`/`test:api`/`test:all` → данные профилей/proxy/кошельков/fingerprints неизменны, `Ctrl+C` не повреждает dev БД. Версия не менялась.
   ✅ `vitest.config.js`, `tests/helpers/test-data-dir.js`, `tests/setup/test-data-isolation.setup.js`, `src/core/data-dir.js`, `src/core/extensions-path.js`, `src/db/test-data-guard.js`, `src/db/index.js`, `package.json`, `tests/unit/test-data-isolation.test.js`, `tests/unit/logger.test.js`, `tests/unit/executor-runlog.test.js`, `tests/unit/internal-profiles.test.js`, `tests/unit/profile-path.test.js`, `tests/unit/proxy-normalization.test.js`, `tests/unit/proxy-distribution.test.js`, `tests/unit/profiles-fingerprint-update.test.js`, `tests/unit/profile-info.test.js`, `tests/unit/window-arranger.test.js`, `tests/unit/browser-autologin.test.js`, `tests/unit/extensions.test.js`, `tests/unit/multi-control-api.test.js`, `tests/unit/data-dir.test.js`, `tests/unit/app-data-dir.test.js`, `tests/unit/core-manager.test.js`
 
-## Multi-Control — синхронизация wheel и scroll в mapped вкладках (версия не менялась)
+### Multi-Control — синхронизация wheel и scroll в mapped вкладках
 
 - **[FEAT] Wheel — основной канал пользовательской прокрутки.** `SYNC_EVENT_SCRIPT` шлёт `{clientX, clientY, deltaX, deltaY, deltaMode, ctrlKey/altKey/shiftKey/metaKey, scrollX, scrollY}`; `InputCapture._normalizeWheel` нормализует delta ровно один раз (`deltaMode` 0/1/2 → ×1/×16/×800 CSS px, отсутствующий → 0, ненумерические delta/coordinates → 0, после нормализации `deltaMode: 0`) и эмитит `wheel`; `wireInputToController` регистрирует единственный listener `wheel → controller.onWheel` (start/stop/start без дубликатов). `controller.onWheel` диспатчит `Input.dispatchMouseEvent('mouseWheel')` в mapped session каждого slave: viewport-координаты `max(0, round(clientX/clientY))` (без `pageX/pageY`, scroll и позиций окон), normalized `deltaX/deltaY`, CDP modifiers bitmask (Alt=1, Ctrl=2, Meta=4, Shift=8), `pointerType:'mouse'`; один wheel → максимум один `mouseWheel` на slave; fallback на default/info session запрещён даже при `activeMasterTab === null`. Browser-native hit testing прокручивает document или контейнер под курсором (container/SPA scroll с неизменным `window.scrollY`).
 - **[FEAT] Absolute document scroll сохранён отдельным каналом коррекции.** `window.scroll` → абсолютные `scrollX/scrollY` → `Runtime.callFunctionOn('window.scrollTo(x, y)')` в mapped session для выравнивания после clamp/layout, программного scroll и PageUp/PageDown/Home/End. Wheel не создаёт synthetic `scroll`; после wheel absolute correction устанавливает итоговую позицию без двойного накопления.
@@ -47,7 +53,7 @@
 - API-контракт, схема БД, GUI, native keyboard hook и зависимости не менялись; версия не менялась.
   ✅ `src/multi-control/cdp-manager.js`, `src/os-input/input-capture.js`, `src/api/multi-control.js`, `src/multi-control/index.js`, `tests/unit/cdp-manager.test.js`, `tests/unit/multi-control.test.js`, `tests/unit/multi-control-api.test.js`, `docs/MULTI-CONTROL.md`, `README.md`, `TS.md`, `TASK.md`
 
-## Multi-Control — регрессии жизненного цикла вкладок (версия не менялась)
+### Multi-Control — регрессии жизненного цикла вкладок
 
 - **[FIX] `Ctrl+W` больше не сдвигает mapping и не переводит slave на первые вкладки.** Раннее `unmapTab()` в `/os-keyboard` удаляло master-target из `tabIndex` до нативного закрытия, и `_maybeSwitchToPrevTab()` выбирал первый tab. Теперь закрытие двухфазное и идемпотентное: `prepareMasterTabClosure(masterTargetId)` фиксирует `prevTabId`/`nextTabId` из `tabIndex` и копию mapped slave targets, закрывает только их и не трогает mapping/index/focus; `finalizeMasterTabClosure(masterTargetId)` при master `Target.targetDestroyed` атомарно удаляет master (`removeMasterTab`) и запускает один таймер `CLOSE_ACTIVATION_FALLBACK_MS=500`, выбирающий сохранённый `nextTabId || prevTabId || null`. Реальное activation-событие master (`_handleMasterActivation`) немедленно отменяет все post-close таймеры; запоздалая реальная activation корректирует focus. Повторные/переставленные destroy-callbacks безопасны (флаг `finalized`); master-таб без mapping не закрывает default/info target.
 - **[FIX] Потеря slave-target не меняет master lifecycle.** `_unmapBySlaveTargetId`/`unmapSlaveTab` удаляют только slave-связь, не трогая `tabIndex`, `activeMasterTab` и `newMasterTabs`. `tabIndex` стал реестром известных master-target IDs (`registerMasterTab` идемпотентно), `removeMasterTab` удаляет master только при подтверждённом закрытии; `mapTab` вызывает `registerMasterTab`. Методы `unmapTab`/`_maybeSwitchToPrevTab` удалены.
@@ -60,6 +66,11 @@
 - Тесты: `tests/unit/multi-control-api.test.js` (классификация, Ctrl+W двухфазное закрытие/fallback/идемпотентность, onboarding с заменой runtime ID, неоднозначные кандидаты, initial reconciliation `/profile-info`, активация/fallback-таймеры, startup race new-tab→onboarding), `tests/unit/multi-control.test.js` (реестр vs slave mappings, отсутствие изменения active/registry при закрытии slave-target, `_getSlaveSession` без fallback), `tests/unit/cdp-manager.test.js` (targetInfoChanged не вызывает onTabActivated).
 - API-контракт, схема БД и зависимости не менялись; версия не менялась.
   ✅ `src/api/multi-control.js`, `src/multi-control/index.js`, `src/multi-control/cdp-manager.js`, `tests/unit/multi-control-api.test.js`, `tests/unit/multi-control.test.js`, `tests/unit/cdp-manager.test.js`, `docs/MULTI-CONTROL.md`, `README.md`, `TS.md`, `TASK.md`
+
+### Multi-Control — клики, Ctrl+R и траектория курсора
+
+- **[Feature] Синхронизированы клики и перезагрузка mapped-вкладок.** Координаты мыши передаются в viewport; события без валидных `clientX/clientY` безопасно пропускаются. `Ctrl+R` и `Ctrl+Shift+R` перезагружают только mapped-вкладки slave, без fallback на информационные или default-сессии. Боковая амплитуда траектории курсора уменьшена; добавлен автономный ручной стенд для проверки ввода.
+- API-контракт, схема БД, GUI, native keyboard hook, зависимости и версия не менялись.
 
 ## v1.6.2 — Улучшения интерфейса профилей и автоматизации
 
