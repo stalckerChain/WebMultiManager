@@ -1,5 +1,12 @@
 # Changelog
 
+## Синхронизация backend-зависимостей root и GUI (версия не менялась)
+
+- **[Chore] Выровнены production-зависимости backend между root и Electron-проектом.** `gui/package.json`: `express-rate-limit ^8.5.2`, `zod ^4.4.3`, `pino-pretty ^13.1.3`, `socks ^2.8.9` — те же диапазоны, что в root `package.json` (источник истины). `gui/package-lock.json` перегенерирован обычной npm-командой с сохранением GUI-only зависимостей и `overrides.tar`; зафиксированы те же версии, что в root lock (`express-rate-limit 8.6.2`, `zod 4.4.3`, `pino-pretty 13.1.3`, `socks 2.8.9`). Массового обновления транзитивных зависимостей нет, копирование `src/` в `resources/backend` и схема `NODE_PATH -> app.asar/node_modules` не менялись, код backend не менялся.
+- **[Test] `tests/unit/dependency-alignment.test.js`** — читает оба `package.json` и оба `package-lock.json`; для каждого production-пакета root требует наличие в GUI, совпадение semver-диапазона и exact-версии из lock. GUI-only зависимости не проверяются, `npm install` не выполняется.
+- Проверка: `dependency-alignment 3/3`, `copy-backend` + `core-manager 18/18`, полный `npm test 1664 passed` (`5` skipped), `git diff --check` чист, `npm ci --dry-run` в root и `gui/` — up to date, собраны `gui/release/MultiManager Setup 1.6.2.exe` и `gui/release/MultiManager 1.6.2.exe` + `win-unpacked`, упакованный backend стартует и отвечает `/health {"status":"ok"}`. Миграция БД не делалась, версия не менялась.
+  ✅ `gui/package.json`, `gui/package-lock.json`, `tests/unit/dependency-alignment.test.js`, `README.md`, `TASK.md`
+
 ## Обновление задач расписания из матрицы (версия не менялась)
 
 - **[Feature] Замена набора задач существующего расписания из матрицы.** Кнопка «Обновить расписание» рядом с «Сохранить как расписание» (блокируется без выбранных пар): перечитывает актуальный список расписаний, показывает название и `total_tasks`, требует выбор одного расписания и вызывает `updateSchedule(id, { pairs })`; успех — существующее сообщение обновления, ошибки API (включая `409 PROCESSING`) показываются пользователю; `updateMatrix` не вызывается. Дни создания расписания по умолчанию — все семь `[0..6]`.
