@@ -682,6 +682,7 @@ function createScheduleQueries(db) {
     if (!schedule) return null;
     const run = db.prepare('SELECT * FROM runs WHERE id = ?').get(schedule.template_run_id);
     const parallel_limit = run ? run.parallel_limit : null;
+    const total_tasks = run ? (run.total_tasks ?? 0) : 0;
     const next = getNextRunStmt.get(schedule.id);
     let daysParsed = [];
     try { daysParsed = JSON.parse(schedule.days_of_week); } catch (_e) { /* ignore */ }
@@ -693,6 +694,7 @@ function createScheduleQueries(db) {
       days_of_week: daysParsed,
       is_active: !!schedule.is_active,
       parallel_limit,
+      total_tasks,
       next_scheduled_run: next ? {
         id: next.id,
         planned_start_at: next.planned_start_at,
@@ -782,6 +784,22 @@ function createScheduleQueries(db) {
       });
       tx();
       return schedule;
+    },
+
+    replaceTemplateTasks(id, pairs) {
+      const tx = db.transaction((scheduleId, taskPairs) => {
+        const sched = getByIdStmt.get(scheduleId);
+        if (!sched) throw new Error('Schedule not found');
+        db.prepare('DELETE FROM run_tasks WHERE run_id = ?').run(sched.template_run_id);
+        const ins = db.prepare(`INSERT INTO run_tasks (run_id, project_name, profile_id, status) VALUES (?, ?, ?, 'pending')`);
+        for (const pair of taskPairs) {
+          ins.run(sched.template_run_id, pair.project_name, pair.profile_id);
+        }
+        db.prepare('UPDATE runs SET total_tasks = ? WHERE id = ?').run(taskPairs.length, sched.template_run_id);
+      });
+      tx(id, pairs);
+      const row = getByIdStmt.get(id);
+      return row ? enrich(row) : null;
     },
 
     getAllRaw() {

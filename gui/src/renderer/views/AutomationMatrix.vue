@@ -23,6 +23,9 @@
         <a-button :disabled="selectedCount === 0" @click="openScheduleModal">
           {{ t('automation.saveAsSchedule') }}
         </a-button>
+        <a-button :disabled="selectedCount === 0" @click="openUpdateScheduleModal">
+          {{ t('automation.updateSchedule') }}
+        </a-button>
       </div>
     </div>
 
@@ -124,6 +127,29 @@
         </a-form-item>
       </a-form>
     </a-modal>
+
+    <a-modal
+      v-model:open="showUpdateScheduleModal"
+      :title="t('automation.updateScheduleTitle')"
+      @ok="handleUpdateSchedule"
+      :confirm-loading="updatingSchedule"
+      :ok-text="t('automation.confirmReplace')"
+      :cancel-text="t('automation.cancel')"
+      :ok-button-props="{ disabled: !selectedScheduleId }"
+    >
+      <a-form layout="vertical">
+        <a-form-item :label="t('automation.selectSchedule')">
+          <a-select v-model:value="selectedScheduleId" :placeholder="t('automation.selectSchedulePlaceholder')" class="w-full">
+            <a-select-option v-for="s in schedulesList" :key="s.id" :value="s.id">
+              {{ s.name }} ({{ s.total_tasks ?? 0 }})
+            </a-select-option>
+          </a-select>
+        </a-form-item>
+        <div v-if="selectedScheduleId" class="text-xs text-slate-400">
+          {{ t('automation.taskCount') }}: {{ selectedScheduleTasks }}
+        </div>
+      </a-form>
+    </a-modal>
   </div>
 </template>
 
@@ -150,8 +176,16 @@ const showScheduleModal = ref(false);
 const creatingSchedule = ref(false);
 const scheduleName = ref('');
 const scheduleTime = ref('09:00');
-const scheduleDays = ref([1, 2, 3, 4, 5]);
+const scheduleDays = ref([0, 1, 2, 3, 4, 5, 6]);
 const scheduleParallelLimit = ref(2);
+const showUpdateScheduleModal = ref(false);
+const updatingSchedule = ref(false);
+const selectedScheduleId = ref(null);
+const schedulesList = ref([]);
+const selectedScheduleTasks = computed(() => {
+  const s = schedulesList.value.find(item => item.id === selectedScheduleId.value);
+  return s ? (s.total_tasks ?? 0) : 0;
+});
 const daysOptions = computed(() => [0, 1, 2, 3, 4, 5, 6].map(d => ({ label: t(`automation.days.${d}`), value: d })));
 
 const columns = computed(() => {
@@ -455,7 +489,7 @@ async function openScheduleModal() {
   const pad = (n) => String(n).padStart(2, '0');
   scheduleName.value = `Schedule ${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
   scheduleTime.value = '09:00';
-  scheduleDays.value = [1, 2, 3, 4, 5];
+  scheduleDays.value = [0, 1, 2, 3, 4, 5, 6];
   scheduleParallelLimit.value = 2;
   try {
     const { data } = await client.get('/api/settings/automation');
@@ -490,6 +524,44 @@ async function handleCreateSchedule() {
     message.error(err.response?.data?.error || err.message);
   } finally {
     creatingSchedule.value = false;
+  }
+}
+
+async function openUpdateScheduleModal() {
+  if (selectedCount.value === 0) {
+    message.warning(t('automation.noCellsSelected'));
+    return;
+  }
+  try {
+    const items = await store.fetchSchedules();
+    schedulesList.value = items || [];
+  } catch (err) {
+    message.error(err.response?.data?.error || err.message);
+    return;
+  }
+  selectedScheduleId.value = null;
+  showUpdateScheduleModal.value = true;
+}
+
+async function handleUpdateSchedule() {
+  const pairs = getSelectedPairs();
+  if (pairs.length === 0) {
+    message.warning(t('automation.noCellsSelected'));
+    return;
+  }
+  if (!selectedScheduleId.value) {
+    message.warning(t('automation.selectSchedulePlaceholder'));
+    return;
+  }
+  updatingSchedule.value = true;
+  try {
+    await store.updateSchedule(selectedScheduleId.value, { pairs });
+    message.success(t('automation.scheduleUpdated'));
+    showUpdateScheduleModal.value = false;
+  } catch (err) {
+    message.error(err.response?.data?.error || err.message);
+  } finally {
+    updatingSchedule.value = false;
   }
 }
 

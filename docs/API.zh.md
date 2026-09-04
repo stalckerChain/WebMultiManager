@@ -1807,13 +1807,13 @@ stAuto0 回调端点。更新一个矩阵单元格的状态。仅限 localhost�
 All endpoints require Authorization: Bearer <token>.
 
 ### GET /api/schedules
-Returns { items: [...] } where each item: id, name, template_run_id, time_of_day (HH:MM), days_of_week (0..6), is_active, parallel_limit, next_scheduled_run {id, planned_start_at, status}.
+Returns { items: [...] } where each item: id, name, template_run_id, time_of_day (HH:MM), days_of_week (0..6), is_active, parallel_limit, total_tasks, next_scheduled_run {id, planned_start_at, status}.
 
 ### POST /api/schedules
 Body: { name, time_of_day, days_of_week, is_active?, parallel_limit?, pairs? | template_run_id? } exactly one of pairs/template_run_id. pairs: [{project_name, profile_id}] unique, projects active, profiles exist. Returns created schedule with next_scheduled_run. Validation 400, auth 401.
 
 ### PUT /api/schedules/:id
-Body: { name?, time_of_day?, days_of_week?, is_active?, parallel_limit? }. Updates template run's parallel_limit. If time/days changed for active schedule, old future scheduled_run deleted and new computed in one transaction.
+Body: { name?, time_of_day?, days_of_week?, is_active?, parallel_limit? }. Updates template run's parallel_limit. If time/days changed for active schedule, old future scheduled_run deleted and new computed in one transaction. Task replacement from matrix: if body contains `pairs`, the server replaces the template-run task set without changing name/time/days/active/limit/template_run_id (same pair validation as create; 400 on invalid, 409 with code PROCESSING when a processing scheduled run exists; single transaction; future slots untouched).
 
 ### DELETE /api/schedules/:id
 Deletes future scheduled, missed->dismissed, template run and tasks, keeps executed/dismissed/failed and ordinary runs. 409 if processing.

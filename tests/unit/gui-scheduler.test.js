@@ -38,6 +38,23 @@ describe('GUI scheduler store', () => {
     await store.createSchedule({ name: 'S', time_of_day: '09:00', days_of_week: [1], pairs: [{ project_name: 'p', profile_id: '1' }] });
     expect(client.post).toHaveBeenCalledWith('/api/schedules', expect.objectContaining({ name: 'S' }));
   });
+
+  it('updateSchedule sends pairs without transformation', async () => {
+    const store = useAutomationStore();
+    const client = (await import('../../gui/src/renderer/api/client.js')).default;
+    const pairs = [{ project_name: 'proj', profile_id: 'p1' }, { project_name: 'proj2', profile_id: 'p2' }];
+    await store.updateSchedule('s1', { pairs });
+    expect(client.put).toHaveBeenCalledWith('/api/schedules/s1', { pairs });
+  });
+
+  it('schedule list keeps total_tasks', async () => {
+    const store = useAutomationStore();
+    const client = (await import('../../gui/src/renderer/api/client.js')).default;
+    client.get.mockResolvedValueOnce({ data: { items: [{ id: 's1', name: 'S', total_tasks: 3 }] } });
+    const res = await store.fetchSchedules();
+    expect(res[0].total_tasks).toBe(3);
+    expect(store.schedules[0].total_tasks).toBe(3);
+  });
 });
 
 describe('GUI missed modal', () => {

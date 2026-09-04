@@ -15,6 +15,9 @@
         <template v-else-if="column.dataIndex === 'next'">
           <span>{{ formatNextRun(record) }}</span>
         </template>
+        <template v-else-if="column.dataIndex === 'tasks'">
+          <span>{{ record.total_tasks ?? 0 }}</span>
+        </template>
         <template v-else-if="column.dataIndex === 'active'">
           <a-switch :checked="record.is_active" @change="toggleActive(record, $event)" />
         </template>
@@ -47,6 +50,9 @@
         <a-form-item :label="t('automation.parallelLimit')">
           <a-input-number v-model:value="editLimit" :min="1" :max="20" class="w-full" />
         </a-form-item>
+        <a-form-item :label="t('automation.taskCount')">
+          <span>{{ editTotalTasks }}</span>
+        </a-form-item>
       </a-form>
     </a-modal>
   </div>
@@ -69,6 +75,7 @@ const editName = ref('');
 const editTime = ref('');
 const editDays = ref([]);
 const editLimit = ref(2);
+const editTotalTasks = ref(0);
 const globalDefaultLimit = ref(2);
 
 const daysOptions = computed(() => [0,1,2,3,4,5,6].map(d => ({ label: t(`automation.days.${d}`), value: d })));
@@ -77,6 +84,7 @@ const cols = computed(() => [
   { title: t('automation.scheduleName'), dataIndex: 'name' },
   { title: t('automation.timeOfDay'), dataIndex: 'time' },
   { title: t('automation.daysOfWeek'), dataIndex: 'days' },
+  { title: t('automation.taskCount'), dataIndex: 'tasks' },
   { title: t('automation.nextRun'), dataIndex: 'next' },
   { title: t('automation.isActive'), dataIndex: 'active' },
   { title: t('automation.columns.actions'), dataIndex: 'actions' },
@@ -97,6 +105,7 @@ async function openEdit(record) {
   editTime.value = record.time_of_day;
   editDays.value = [...record.days_of_week];
   editLimit.value = record.parallel_limit ?? globalDefaultLimit.value;
+  editTotalTasks.value = record.total_tasks ?? 0;
   showEdit.value = true;
 }
 

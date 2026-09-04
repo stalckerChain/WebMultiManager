@@ -1,5 +1,13 @@
 # Changelog
 
+## Обновление задач расписания из матрицы (версия не менялась)
+
+- **[Feature] Замена набора задач существующего расписания из матрицы.** Кнопка «Обновить расписание» рядом с «Сохранить как расписание» (блокируется без выбранных пар): перечитывает актуальный список расписаний, показывает название и `total_tasks`, требует выбор одного расписания и вызывает `updateSchedule(id, { pairs })`; успех — существующее сообщение обновления, ошибки API (включая `409 PROCESSING`) показываются пользователю; `updateMatrix` не вызывается. Дни создания расписания по умолчанию — все семь `[0..6]`.
+- **[API] `PUT /api/schedules/:id` с `pairs`** — замена задач template-run одной транзакцией (удаление старых `run_tasks`, вставка новых со статусом `pending`, `runs.total_tasks` = числу пар), без смены имени/времени/дней/активности/лимита/`template_run_id` и без удаления/создания future-slot. Валидация пар переиспользуется с `POST` (непустой уникальный массив, активный проект, существующий профиль); при `processing` — `409 { code: 'PROCESSING' }`. Объекты `GET`/`POST`/`PUT` содержат числовое `total_tasks` (fallback `0`); после обновления рассылается `schedule_update`.
+- **[GUI] Таблица расписаний** — столбец «Количество задач» (`record.total_tasks`), в форме редактирования — справочное read-only поле (в `handleEdit` не отправляется). Локализация `ru/en/zh`: `updateSchedule`, `updateScheduleTitle`, `selectSchedule`, `selectSchedulePlaceholder`, `confirmReplace`, `taskCount`.
+- Тесты: `api-schedules` (`total_tasks`, замена/счётчик, неизменность параметров, невалидные пары, guard `processing`, слот, атомарность), `gui-scheduler` (`pairs` в `PUT`, сохранение `total_tasks`), `gui-matrix-selection` (7 дней по умолчанию, id + только выбранные пары, `updateMatrix` не вызывается). Проверка: целевые тесты `70/70`, `git diff --check` чист, собраны `gui/release/MultiManager Setup 1.6.2.exe` и `gui/release/MultiManager 1.6.2.exe` + `win-unpacked`. Миграция БД не делалась, версия не менялась.
+  ✅ `src/db/queries.js`, `src/api/schedules.js`, `gui/src/renderer/stores/automation.js`, `gui/src/renderer/views/AutomationMatrix.vue`, `gui/src/renderer/views/AutomationScheduler.vue`, `gui/src/renderer/i18n/ru.json`, `gui/src/renderer/i18n/en.json`, `gui/src/renderer/i18n/zh.json`, `tests/integration/api-schedules.test.js`, `tests/unit/gui-scheduler.test.js`, `tests/unit/gui-matrix-selection.test.js`, `docs/API.md`, `docs/API.en.md`, `docs/API.zh.md`, `README.md`, `TASK.md`
+
 ## Test Isolation — полная изоляция тестовых данных от dev-базы (версия не менялась)
 
 ### Windows test-data isolation — финальная приёмка

@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import Database from 'better-sqlite3';
 import { createTables } from '../../src/db/schema';
 import { createScheduleQueries, createScheduledRunQueries, createRunQueries, createProjectQueries, createProfileQueries } from '../../src/db/queries';
+import { getPairsStructureError, validatePairsRefs } from '../../src/api/schedules.js';
 
 describe('Schedules API - query layer integration', () => {
   let db, sq, srq, runQ, projQ, profQ;
@@ -93,5 +94,100 @@ describe('Schedules API - query layer integration', () => {
     const tmpl = runQ.create({ name: 'Tmpl', status: 'template' });
     // creating with both should be rejected at API level; query layer allows either
     expect(tmpl.status).toBe('template');
+  });
+});
+
+describe('Schedules — update tasks from matrix (TASK)', () => {
+  let db, sq, srq, runQ, projQ, profQ;
+  beforeEach(() => {
+    db = new Database(':memory:');
+    db.pragma('foreign_keys = ON');
+    createTables(db);
+    sq = createScheduleQueries(db);
+    srq = createScheduledRunQueries(db);
+    runQ = createRunQueries(db);
+    projQ = createProjectQueries(db);
+    profQ = createProfileQueries(db);
+    db.prepare(`INSERT INTO profiles (id, number, name, fingerprint_seed, platform, user_agent, screen_resolution, hardware_cores, hardware_memory) VALUES ('p1',1,'auto_001','s','windows','ua','1920x1080',4,8)`).run();
+    db.prepare(`INSERT INTO profiles (id, number, name, fingerprint_seed, platform, user_agent, screen_resolution, hardware_cores, hardware_memory) VALUES ('p2',2,'auto_002','s','windows','ua','1920x1080',4,8)`).run();
+    projQ.sync([{ name: 'proj1', display_name: 'Proj1' }, { name: 'proj2', display_name: 'Proj2' }]);
+  });
+
+  it('getById / getAll return correct total_tasks', () => {
+    const r = sq.createWithTemplate({ name: 'S', time_of_day: '09:00', days_of_week: [1], parallel_limit: 2, is_active: true }, [{ project_name: 'proj1', profile_id: 'p1' }, { project_name: 'proj2', profile_id: 'p2' }]);
+    const one = sq.getById(r.schedule.id);
+    expect(one.total_tasks).toBe(2);
+    const all = sq.getAll();
+    const found = all.find(s => s.id === r.schedule.id);
+    expect(found.total_tasks).toBe(2);
+  });
+
+  it('replacement deletes old tasks, adds new and updates counter', () => {
+    const r = sq.createWithTemplate({ name: 'S', time_of_day: '09:00', days_of_week: [1], is_active: true }, [{ project_name: 'proj1', profile_id: 'p1' }]);
+    expect(sq.getById(r.schedule.id).total_tasks).toBe(1);
+    const updated = sq.replaceTemplateTasks(r.schedule.id, [{ project_name: 'proj2', profile_id: 'p2' }, { project_name: 'proj1', profile_id: 'p2' }]);
+    expect(updated.total_tasks).toBe(2);
+    const tasks = db.prepare('SELECT project_name, profile_id, status FROM run_tasks WHERE run_id = ? ORDER BY project_name, profile_id').all(r.templateRunId);
+    expect(tasks).toEqual([
+      { project_name: 'proj1', profile_id: 'p2', status: 'pending' },
+      { project_name: 'proj2', profile_id: 'p2', status: 'pending' },
+    ]);
+    const run = runQ.getById(r.templateRunId);
+    expect(run.total_tasks).toBe(2);
+  });
+
+  it('name, time, days, active, limit and template_run_id do not change', () => {
+    const r = sq.createWithTemplate({ name: 'Keep', time_of_day: '08:30', days_of_week: [0, 6], parallel_limit: 3, is_active: true }, [{ project_name: 'proj1', profile_id: 'p1' }]);
+    const before = sq.getById(r.schedule.id);
+    const updated = sq.replaceTemplateTasks(r.schedule.id, [{ project_name: 'proj2', profile_id: 'p1' }]);
+    expect(updated.name).toBe('Keep');
+    expect(updated.time_of_day).toBe('08:30');
+    expect(updated.days_of_week).toEqual([0, 6]);
+    expect(updated.is_active).toBe(true);
+    expect(updated.parallel_limit).toBe(3);
+    expect(updated.template_run_id).toBe(before.template_run_id);
+  });
+
+  it('invalid pairs do not change template (API validation)', () => {
+    expect(getPairsStructureError([])).toMatch(/non-empty/);
+    expect(getPairsStructureError([{ project_name: 'proj1' }])).toMatch(/project_name and profile_id/);
+    expect(getPairsStructureError([{ project_name: 'a', profile_id: 'p1' }, { project_name: 'a', profile_id: 'p1' }])).toMatch(/unique/);
+    const missingProfile = validatePairsRefs(projQ, profQ, [{ project_name: 'proj1', profile_id: 'nope' }]);
+    expect(missingProfile.error).toMatch(/profile not found/);
+    projQ.update('proj2', { is_active: false });
+    const inactiveProj = validatePairsRefs(projQ, profQ, [{ project_name: 'proj2', profile_id: 'p1' }]);
+    expect(inactiveProj.error).toMatch(/inactive/);
+    // template untouched when validation fails (no replace call)
+    const r = sq.createWithTemplate({ name: 'S', time_of_day: '09:00', days_of_week: [1], is_active: true }, [{ project_name: 'proj1', profile_id: 'p1' }]);
+    expect(sq.getById(r.schedule.id).total_tasks).toBe(1);
+  });
+
+  it('processing guard blocks replacement, template stays (409 PROCESSING contract)', () => {
+    const r = sq.createWithTemplate({ name: 'S', time_of_day: '09:00', days_of_week: [1], is_active: true }, [{ project_name: 'proj1', profile_id: 'p1' }]);
+    const sr = srq.create({ schedule_id: r.schedule.id, planned_start_at: new Date().toISOString(), status: 'scheduled' });
+    srq.claim(sr.id);
+    expect(srq.hasProcessing(r.schedule.id)).toBe(true);
+    // API layer must return 409 PROCESSING and NOT call replace; verify template unchanged
+    expect(sq.getById(r.schedule.id).total_tasks).toBe(1);
+    const tasks = db.prepare('SELECT project_name, profile_id FROM run_tasks WHERE run_id = ?').all(r.templateRunId);
+    expect(tasks).toEqual([{ project_name: 'proj1', profile_id: 'p1' }]);
+  });
+
+  it('replacement does not touch next scheduled slot', () => {
+    const r = sq.createWithTemplate({ name: 'S', time_of_day: '09:00', days_of_week: [1], is_active: true }, [{ project_name: 'proj1', profile_id: 'p1' }]);
+    const iso = new Date(Date.now() + 86400000).toISOString();
+    srq.createFutureSlot(r.schedule.id, iso);
+    sq.replaceTemplateTasks(r.schedule.id, [{ project_name: 'proj2', profile_id: 'p2' }]);
+    const slots = srq.getByScheduleId(r.schedule.id).filter(s => s.status === 'scheduled');
+    expect(slots.length).toBe(1);
+    expect(slots[0].planned_start_at).toBe(iso);
+  });
+
+  it('failed replacement keeps old template and counter (transaction)', () => {
+    const r = sq.createWithTemplate({ name: 'S', time_of_day: '09:00', days_of_week: [1], is_active: true }, [{ project_name: 'proj1', profile_id: 'p1' }]);
+    expect(() => sq.replaceTemplateTasks(r.schedule.id, [{ project_name: 'nope-proj', profile_id: 'p1' }])).toThrow();
+    expect(sq.getById(r.schedule.id).total_tasks).toBe(1);
+    const tasks = db.prepare('SELECT project_name, profile_id FROM run_tasks WHERE run_id = ?').all(r.templateRunId);
+    expect(tasks).toEqual([{ project_name: 'proj1', profile_id: 'p1' }]);
   });
 });

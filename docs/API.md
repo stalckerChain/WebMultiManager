@@ -2019,6 +2019,7 @@ Callback endpoint для stAuto0. Обновляет статус одной к�
       "days_of_week": [1,2,3,4,5],
       "is_active": true,
       "parallel_limit": 2,
+      "total_tasks": 2,
       "next_scheduled_run": { "id": "uuid", "planned_start_at": "2026-08-26T06:00:00.000Z", "status": "scheduled" },
       "created_at": "2026-08-25 12:00:00",
       "updated_at": "2026-08-25 12:00:00"
@@ -2056,7 +2057,9 @@ Callback endpoint для stAuto0. Обновляет статус одной к�
 
 Частичное обновление `{name?, time_of_day?, days_of_week?, is_active?, parallel_limit?}`. При изменении `time_of_day`/`days_of_week` у активного расписания старый будущий `scheduled` удаляется и новый вычисляется в одной транзакции; история не меняется. `parallel_limit` обновляет `runs.parallel_limit` шаблона. При `is_active: false` будущие `scheduled` удаляются; при `true` создаётся следующий слот.
 
-**Ответ (200):** обновлённое расписание.
+Замена задач из матрицы: если тело содержит `pairs`, сервер заменяет набор задач template-run (`project_name` + `profile_id`), не меняя имя, время, дни, активность, лимит и `template_run_id`. Пары валидируются по тем же правилам, что при создании (непустой массив, уникальность, проект существует и активен, профиль существует), иначе `400`. При наличии `scheduled_runs` со статусом `processing` — `409` с `code: 'PROCESSING'`. Замена выполняется одной транзакцией (удаление старых `run_tasks`, вставка новых со статусом `pending`, обновление `runs.total_tasks`); будущие слоты не удаляются и не создаются.
+
+**Ответ (200):** обновлённое расписание (включая `total_tasks`).
 
 ### DELETE /api/schedules/:id
 
@@ -2089,4 +2092,4 @@ Callback endpoint для stAuto0. Обновляет статус одной к�
 
 **Общие ошибки:** `400` валидация, `401` нет токена, `404` нет ресурса/несоответствие `schedule_id`, `409` недопустимый переход или `processing` при удалении. Тело ошибки `{error, code?, scheduled_run?}`. Все endpoint’ы за `authMiddleware`.
 
-**WebSocket `/ws?token=`:** события `scheduled_run_update` и `schedule_update` при каждом переходе state machine, создании/удалении слота, CRUD. GUI после connect/reconnect делает `GET /api/schedules` + `GET /api/schedules/missed` как full sync; отдельного polling нет. Форматы: `scheduled_run_update: {type, scheduled_run:{id,schedule_id,planned_start_at,status,actual_run_id,attempt_count,last_error,last_error_at,next_retry_at}}`, `schedule_update: {type, schedule:{id,name,template_run_id,time_of_day,days_of_week,is_active,parallel_limit,next_scheduled_run}}`.
+**WebSocket `/ws?token=`:** события `scheduled_run_update` и `schedule_update` при каждом переходе state machine, создании/удалении слота, CRUD. GUI после connect/reconnect делает `GET /api/schedules` + `GET /api/schedules/missed` как full sync; отдельного polling нет. Форматы: `scheduled_run_update: {type, scheduled_run:{id,schedule_id,planned_start_at,status,actual_run_id,attempt_count,last_error,last_error_at,next_retry_at}}`, `schedule_update: {type, schedule:{id,name,template_run_id,time_of_day,days_of_week,is_active,parallel_limit,total_tasks,next_scheduled_run}}`.

@@ -53,16 +53,34 @@ function validateScheduleCreate(body) {
   const hasTemplate = typeof template_run_id === 'string' && template_run_id.length > 0;
   if ((hasPairs && hasTemplate) || (!hasPairs && !hasTemplate)) return 'exactly one of pairs or template_run_id must be provided';
   if (hasPairs) {
-    // pairs validation: unique, projects exist active, profiles exist
-    const seen = new Set();
-    for (const p of pairs) {
-      if (!p.project_name || !p.profile_id) return 'pairs must contain project_name and profile_id';
-      const key = `${p.project_name}::${p.profile_id}`;
-      if (seen.has(key)) return 'pairs must be unique';
-      seen.add(key);
-    }
+    const pairsErr = getPairsStructureError(pairs);
+    if (pairsErr) return pairsErr;
   }
   return null;
+}
+
+function getPairsStructureError(pairs) {
+  if (!Array.isArray(pairs) || pairs.length === 0) return 'pairs must be non-empty array';
+  const seen = new Set();
+  for (const p of pairs) {
+    if (!p || !p.project_name || !p.profile_id) return 'pairs must contain project_name and profile_id';
+    const key = `${p.project_name}::${p.profile_id}`;
+    if (seen.has(key)) return 'pairs must be unique';
+    seen.add(key);
+  }
+  return null;
+}
+
+function validatePairsRefs(projQ, profQ, pairs) {
+  const validated = [];
+  for (const p of pairs) {
+    const proj = projQ.getByName(p.project_name);
+    if (!proj || !proj.is_active) return { error: `project not found or inactive: ${p.project_name}` };
+    const prof = profQ.getById(p.profile_id);
+    if (!prof) return { error: `profile not found: ${p.profile_id}` };
+    validated.push({ project_name: p.project_name, profile_id: p.profile_id });
+  }
+  return { validated };
 }
 
 function createRouter() {
@@ -96,17 +114,12 @@ function createRouter() {
     const projQ = createProjectQueries(db);
     const profQ = createProfileQueries(db);
 
-    // Validate pairs existence if provided
+    // Validate pairs existence if provided (same rules as PUT)
     let validatedPairs = null;
     if (pairs) {
-      validatedPairs = [];
-      for (const p of pairs) {
-        const proj = projQ.getByName(p.project_name);
-        if (!proj || !proj.is_active) return res.status(400).json({ error: `project not found or inactive: ${p.project_name}` });
-        const prof = profQ.getById(p.profile_id);
-        if (!prof) return res.status(400).json({ error: `profile not found: ${p.profile_id}` });
-        validatedPairs.push({ project_name: p.project_name, profile_id: p.profile_id });
-      }
+      const refs = validatePairsRefs(projQ, profQ, pairs);
+      if (refs.error) return res.status(400).json({ error: refs.error });
+      validatedPairs = refs.validated;
     } else if (template_run_id) {
       const tmpl = runQ.getById(template_run_id);
       if (!tmpl) return res.status(400).json({ error: 'template_run not found' });
@@ -160,6 +173,29 @@ function createRouter() {
     const srq = createScheduledRunQueries(db);
     const existing = sq.getByIdRaw(req.params.id);
     if (!existing) return res.status(404).json({ error: 'Schedule not found' });
+
+    // Replacement mode: body contains pairs — replace template-run tasks only.
+    // Does not change name/time/days/active/limit and does not touch future slots.
+    if (req.body.pairs !== undefined) {
+      const structErr = getPairsStructureError(req.body.pairs);
+      if (structErr) return res.status(400).json({ error: structErr });
+      const projQ = createProjectQueries(db);
+      const profQ = createProfileQueries(db);
+      const refs = validatePairsRefs(projQ, profQ, req.body.pairs);
+      if (refs.error) return res.status(400).json({ error: refs.error });
+      if (srq.hasProcessing(req.params.id)) {
+        return res.status(409).json({ error: 'Schedule has processing run', code: 'PROCESSING' });
+      }
+      try {
+        const updated = sq.replaceTemplateTasks(req.params.id, refs.validated);
+        broadcastSchedule(updated);
+        logger.info({ scheduleId: req.params.id }, 'Schedule tasks replaced');
+        return res.json(updated);
+      } catch (e) {
+        logger.error({ err: e.message }, 'Failed to replace schedule tasks');
+        return res.status(500).json({ error: 'Internal server error' });
+      }
+    }
 
     const { name, time_of_day, days_of_week, is_active, parallel_limit } = req.body;
     if (time_of_day !== undefined && !isValidTimeOfDay(time_of_day)) return res.status(400).json({ error: 'time_of_day must be HH:MM' });
@@ -290,4 +326,4 @@ function createRouter() {
   return router;
 }
 
-module.exports = { createSchedulesRouter: createRouter };
+module.exports = { createSchedulesRouter: createRouter, getPairsStructureError, validatePairsRefs, validateScheduleCreate, isValidTimeOfDay, isValidDays };

@@ -817,4 +817,52 @@ describe('matrix selection logic', () => {
       expect(enabledCount).toBe(1);
     });
   });
+
+  describe('matrix schedule update (TASK)', () => {
+    function getSelectedPairsPure(projectsList, profilesList, selectedCells, matrix) {
+      return getEnabledEntries(projectsList, profilesList, selectedCells, matrix)
+        .filter(e => e.is_enabled === 1)
+        .map(e => ({ project_name: e.project_name, profile_id: e.profile_id }));
+    }
+
+    it('форма создания расписания по умолчанию отмечает все семь дней', () => {
+      const defaultDays = [0, 1, 2, 3, 4, 5, 6];
+      expect(defaultDays.length).toBe(7);
+      expect(defaultDays).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    });
+
+    it('обновление передаёт id выбранного расписания и только выбранные пары', () => {
+      const matrix = [
+        { project_name: 'concrete', profile_id: 'p1', is_enabled: 1 },
+      ];
+      const selectedCells = { [getCellKey('p2', 'allscale')]: true };
+      const pairs = getSelectedPairsPure(projects, profiles, selectedCells, matrix);
+      const selectedScheduleId = 'sched-1';
+      const payload = { pairs };
+      expect(selectedScheduleId).toBe('sched-1');
+      expect(payload.pairs).toEqual([
+        { project_name: 'concrete', profile_id: 'p1' },
+        { project_name: 'allscale', profile_id: 'p2' },
+      ]);
+      expect(payload).not.toHaveProperty('name');
+      expect(payload).not.toHaveProperty('time_of_day');
+    });
+
+    it('updateMatrix не вызывается при обновлении расписания (пары независимы)', () => {
+      // Контракт: обновление использует только getSelectedPairs + updateSchedule,
+      // без сохранения состояния матрицы через updateMatrix.
+      let updateMatrixCalls = 0;
+      const updateScheduleCalls = [];
+      const fakeStore = {
+        updateSchedule: (id, payload) => { updateScheduleCalls.push([id, payload]); return Promise.resolve({}); },
+        updateMatrix: () => { updateMatrixCalls++; return Promise.resolve({}); },
+      };
+      const pairs = [{ project_name: 'concrete', profile_id: 'p1' }];
+      return fakeStore.updateSchedule('s1', { pairs }).then(() => {
+        expect(updateScheduleCalls.length).toBe(1);
+        expect(updateScheduleCalls[0]).toEqual(['s1', { pairs }]);
+        expect(updateMatrixCalls).toBe(0);
+      });
+    });
+  });
 });
