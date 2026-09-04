@@ -4,6 +4,14 @@
 
 Завершённые изменения, для которых отдельная версия не выпускалась.
 
+## v1.6.4
+
+- **[Fix] Стабилизация CloakBrowser при свёрнутом RDP.** При каждом запуске (`src/api/browser.js`) передаются четыре системных Chromium-флага: `--disable-background-timer-throttling`, `--disable-backgrounding-occluded-windows`, `--disable-renderer-backgrounding`, `--disable-features=CalculateNativeWinOcclusion`. Цель — снизить влияние фонового throttling и определения перекрытия окна Chromium на CDP-автоматизацию, когда клиентское окно RDP свёрнуто.
+- Явно исключены `--disable-ipc-flooding-protection` и `--no-sandbox`; `IntensiveWakeUpThrottling` не отключается.
+- **[Test] `tests/unit/browser-start-await.test.js`** — зафиксированы присутствие четырёх флагов, точное значение `--disable-features=CalculateNativeWinOcclusion` и отсутствие двух опасных флагов.
+- Проверка: целевой `browser-start-await` и полный unit-набор (`npm test`), `git diff --check`, согласованность версии `1.6.4` в root/GUI manifests/locks, `TS.md` и новом разделе `CHANGELOG.md`.
+  ✅ `src/api/browser.js`, `tests/unit/browser-start-await.test.js`, `package.json`, `package-lock.json`, `gui/package.json`, `gui/package-lock.json`, `TS.md`, `CHANGELOG.md`, `TASK.md`
+
 ## v1.6.3
 
 ### Синхронизация backend-зависимостей root и GUI

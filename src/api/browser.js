@@ -632,6 +632,10 @@ router.post('/:id/start', asyncHandler(async (req, res) => {
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-session-crashed-bubble',
+    '--disable-background-timer-throttling',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    '--disable-features=CalculateNativeWinOcclusion',
     `--fingerprint-timezone=${timezone}`,
     '--fingerprint-storage-quota=10240',
   ];

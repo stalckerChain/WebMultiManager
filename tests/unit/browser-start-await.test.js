@@ -100,6 +100,40 @@ describe('Browser — anti-detect args and retry logic', () => {
   });
 });
 
+// --- RDP stability flags (v1.6.4) ---
+
+describe('Browser — RDP stability flags (minimized RDP session)', () => {
+  const content = readFileSync(BROWSER_JS, 'utf-8');
+
+  it('--disable-background-timer-throttling is passed as browser arg', () => {
+    expect(content).toContain("'--disable-background-timer-throttling'");
+  });
+
+  it('--disable-backgrounding-occluded-windows is passed as browser arg', () => {
+    expect(content).toContain("'--disable-backgrounding-occluded-windows'");
+  });
+
+  it('--disable-renderer-backgrounding is passed as browser arg', () => {
+    expect(content).toContain("'--disable-renderer-backgrounding'");
+  });
+
+  it('--disable-features=CalculateNativeWinOcclusion is passed with exact value', () => {
+    expect(content).toContain("'--disable-features=CalculateNativeWinOcclusion'");
+  });
+
+  it('does not disable IntensiveWakeUpThrottling', () => {
+    expect(content).not.toContain('IntensiveWakeUpThrottling');
+  });
+
+  it('--disable-ipc-flooding-protection is not passed to the browser', () => {
+    expect(content).not.toContain('--disable-ipc-flooding-protection');
+  });
+
+  it('--no-sandbox is not passed to the browser', () => {
+    expect(content).not.toContain('--no-sandbox');
+  });
+});
+
 // --- Functional unit tests for getBrowserPath ---
 
 function createMockFs({ readdirEntries = [], missingDirs = [] } = {}) {
