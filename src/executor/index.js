@@ -106,9 +106,11 @@ function notifyQueueConfigChanged() {
 }
 
 function acquireProfileSlot(profileId, ownerId) {
-  return new Promise((resolve, reject) => {
+  let item;
+  let settled = false;
+  const promise = new Promise((resolve, reject) => {
     let releaseHold;
-    globalQueue.push({
+    item = {
       runId: `account-setup:${ownerId}`,
       profileId,
       tasks: [],
@@ -117,11 +119,23 @@ function acquireProfileSlot(profileId, ownerId) {
       reject,
       execute: () => new Promise(release => {
         releaseHold = release;
+        settled = true;
         resolve({ release: () => releaseHold && releaseHold() });
       }),
-    });
+    };
+    globalQueue.push(item);
     processQueue();
   });
+  promise.cancel = () => {
+    if (settled || !item) return false;
+    const index = globalQueue.indexOf(item);
+    if (index < 0) return false;
+    globalQueue.splice(index, 1);
+    item.cancelled = true;
+    item.reject(new Error('setup reservation cancelled'));
+    return true;
+  };
+  return promise;
 }
 
 function removeQueuedGroupsForRun(runId) {

@@ -88,6 +88,10 @@ function spawnOperation(operation, payload, paths) {
     if (operation.status === 'running') operation.status = code === 0 ? 'completed' : 'failed';
     operation.completed_at = new Date().toISOString();
     delete operation.child;
+    // A crashed Python process cannot send DELETE for a held setup slot.
+    // Release every slot owned by this operation and close only its browser.
+    require('./internal').releaseSetupReservationsForOwner(operation.id, true)
+      .catch(err => logger.error({ operationId: operation.id, error: err.message }, 'Failed to release setup reservations after process exit'));
     logger.info({ operationId: operation.id, status: operation.status, code }, 'Account setup process exited');
   });
 }

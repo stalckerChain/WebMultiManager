@@ -13,6 +13,19 @@ const { acquireProfileSlot } = require('../executor');
 const router = express.Router();
 const setupReservations = new Map();
 
+async function releaseSetupReservationsForOwner(ownerId, closeOwnedBrowsers = false) {
+  const reservations = [...setupReservations.entries()].filter(([, value]) => value.ownerId === ownerId);
+  for (const [token, reservation] of reservations) {
+    setupReservations.delete(token);
+    reservation.release();
+    if (closeOwnedBrowsers) {
+      try { await require('./browser').stopProfile(reservation.profileId); } catch (err) {
+        logger.warn({ profileId: reservation.profileId, error: err.message }, 'Failed to close abandoned setup browser');
+      }
+    }
+  }
+}
+
 function parseRange(rangeStr) {
   if (!rangeStr || typeof rangeStr !== 'string') return null;
   const parts = rangeStr.split('-');
@@ -130,9 +143,16 @@ router.post('/profiles/:id/setup-reservation', asyncHandler(async (req, res) => 
   const profile = createProfileQueries(getDatabase()).getById(req.params.id);
   if (!profile) throw notFound('Профиль');
   const ownerId = typeof req.body?.operation_id === 'string' ? req.body.operation_id : randomUUID();
-  const held = await acquireProfileSlot(req.params.id, ownerId);
+  let abandoned = false;
+  const pending = acquireProfileSlot(req.params.id, ownerId);
+  const abort = () => { abandoned = true; pending.cancel(); };
+  req.once('aborted', abort);
+  res.once('close', () => { if (!res.writableEnded) abort(); });
+  const held = await pending;
+  req.off('aborted', abort);
+  if (abandoned) { held.release(); return; }
   const token = randomUUID();
-  setupReservations.set(token, { profileId: req.params.id, release: held.release });
+  setupReservations.set(token, { profileId: req.params.id, ownerId, release: held.release });
   res.json({ token });
 }));
 
@@ -150,4 +170,4 @@ router.get('/profile-storage', (req, res) => {
   res.json({ profiles_dir: profilesDir });
 });
 
-module.exports = { router, parseRange };
+module.exports = { router, parseRange, releaseSetupReservationsForOwner };
