@@ -46,7 +46,7 @@ function assertEnabledExtension(extensionId) {
 
 function spawnOperation(operation, payload, paths) {
   const { stAuto0Path, pythonPath, scriptPath, apiToken, port } = paths;
-  const child = spawn(pythonPath, [scriptPath, '--mode', 'create'], {
+  const child = spawn(pythonPath, [scriptPath, '--mode', operation.mode], {
     cwd: stAuto0Path,
     // The token is inherited by Python only for its localhost API calls. It is
     // deliberately not put in stdin payload, operation state, journal or logs.
@@ -106,8 +106,8 @@ router.post('/', validate(accountSetupSchema), (req, res) => {
   const previous = operations.get(id);
   if (previous) return res.status(202).json(publicOperation(previous));
   const paths = runtimePaths();
-  assertEnabledExtension(req.body.extension_id);
   const operation = { id, mode: req.body.mode, status: 'running', stage: 'queued', accounts: [], skipped_emails: [], created_at: new Date().toISOString() };
+  if (req.body.mode === 'create') assertEnabledExtension(req.body.extension_id);
   spawnOperation(operation, { ...req.body, id }, paths);
   res.status(202).json(publicOperation(operation));
 });

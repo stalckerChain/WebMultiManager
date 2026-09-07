@@ -34,7 +34,7 @@
     "title": "Менеджер профилей",
     "create": "Создать профиль",
     "createOneClick": "Генерация в 1 клик",
-    "setup": {"open":"Создать пачку","title":"Пакетное создание профилей","count":"Количество","startNumber":"Начальный номер","timezone":"Часовой пояс","extension":"Включённый Zerion","extensionPlaceholder":"Выберите Zerion","password":"Единый пароль Zerion","assignEmails":"Назначить свободные почты","start":"Запустить","stage":"Этап","stop":"Остановить после текущего аккаунта"},
+    "setup": {"open":"Создать пачку","distributeOpen":"Распределить почты","title":"Пакетное создание профилей","distributeTitle":"Распределение почт","count":"Количество","startNumber":"Начальный номер","timezone":"Часовой пояс","extension":"Включённый Zerion","extensionPlaceholder":"Выберите Zerion","password":"Единый пароль Zerion","assignEmails":"Назначить свободные почты","start":"Запустить","stage":"Этап","stop":"Остановить после текущего аккаунта","results":"Результаты по аккаунтам","skippedEmails":"Пропущенные почты"},
     "search": "Поиск профилей...",
     "bulkStart": "Запустить выбранные",
     "bulkStop": "Остановить выбранные",

@@ -123,8 +123,11 @@ const assignEmailSchema = z.object({
   email: z.string().trim().email().max(320),
 });
 
-const accountSetupSchema = z.object({
+const accountSetupBaseSchema = z.object({
   id: z.string().uuid().optional(),
+});
+
+const accountSetupSchema = z.discriminatedUnion('mode', [accountSetupBaseSchema.extend({
   mode: z.literal('create'),
   count: z.number().int().min(1).max(500),
   start_number: z.number().int().min(1).optional(),
@@ -132,7 +135,10 @@ const accountSetupSchema = z.object({
   extension_id: z.string().min(1).max(200),
   assign_emails: z.boolean().optional().default(true),
   password: z.string().min(1).max(500),
-});
+}), accountSetupBaseSchema.extend({
+  mode: z.literal('distribute'),
+  profile_ids: z.array(z.string().uuid()).min(1).max(500).optional(),
+})]);
 
 // --- Proxies ---
 

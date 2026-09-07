@@ -11,7 +11,8 @@
           <a-button @click="handleOneClick">
             {{ t('profiles.createOneClick') }}
           </a-button>
-          <a-button @click="accountSetupOpen = true">{{ t('profiles.setup.open') }}</a-button>
+          <a-button @click="openAccountSetup('create')">{{ t('profiles.setup.open') }}</a-button>
+          <a-button @click="openAccountSetup('distribute')">{{ t('profiles.setup.distributeOpen') }}</a-button>
         </div>
       </div>
 
@@ -130,7 +131,7 @@
     </div>
 
     <ProfileModal v-model:open="modalOpen" :profile="editingProfile" @save="handleSave" />
-    <AccountSetupModal v-model:open="accountSetupOpen" @finished="profilesStore.fetchAll()" />
+    <AccountSetupModal v-model:open="accountSetupOpen" :mode="accountSetupMode" :profile-ids="accountSetupMode === 'distribute' ? selectedRowKeys : []" @finished="profilesStore.fetchAll()" />
     <CookieImportModal v-model:open="cookieImportOpen" :profile-id="cookieImportProfileId"
       @imported="profilesStore.fetchAll()" />
     <ProxyModal v-model:open="proxyModalOpen" :proxy="editingProxy" @save="profilesStore.fetchAll()" />
@@ -184,6 +185,7 @@ const editingProfile = ref(null);
 const cookieImportOpen = ref(false);
 const cookieImportProfileId = ref(null);
 const accountSetupOpen = ref(false);
+const accountSetupMode = ref('create');
 
 const proxyModalOpen = ref(false);
 const editingProxy = ref(null);
@@ -248,6 +250,11 @@ const rowSelection = {
   selectedRowKeys,
   onChange: (keys) => { selectedRowKeys.value = keys; },
 };
+
+function openAccountSetup(mode) {
+  accountSetupMode.value = mode;
+  accountSetupOpen.value = true;
+}
 
 function parseTags(tags) {
   if (!tags) return [];

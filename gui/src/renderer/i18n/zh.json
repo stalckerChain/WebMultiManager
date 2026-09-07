@@ -34,7 +34,7 @@
     "title": "配置文件管理器",
     "create": "创建配置文件",
     "createOneClick": "一键生成",
-    "setup": {"open":"创建批次","title":"批量创建配置文件","count":"数量","startNumber":"起始编号","timezone":"时区","extension":"已启用 Zerion","extensionPlaceholder":"选择 Zerion","password":"统一 Zerion 密码","assignEmails":"分配可用邮箱","start":"开始","stage":"阶段","stop":"当前账户完成后停止"},
+    "setup": {"open":"创建批次","distributeOpen":"分配邮箱","title":"批量创建配置文件","distributeTitle":"邮箱分配","count":"数量","startNumber":"起始编号","timezone":"时区","extension":"已启用 Zerion","extensionPlaceholder":"选择 Zerion","password":"统一 Zerion 密码","assignEmails":"分配可用邮箱","start":"开始","stage":"阶段","stop":"当前账户完成后停止","results":"账户结果","skippedEmails":"跳过的邮箱"},
     "search": "搜索配置文件...",
     "bulkStart": "启动选中",
     "bulkStop": "停止选中",
