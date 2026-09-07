@@ -119,6 +119,21 @@ const profileBatchSchema = z.object({
   })).min(1, 'accounts должен содержать хотя бы 1 элемент').max(500, 'максимум 500 профилей за раз'),
 });
 
+const assignEmailSchema = z.object({
+  email: z.string().trim().email().max(320),
+});
+
+const accountSetupSchema = z.object({
+  id: z.string().uuid().optional(),
+  mode: z.literal('create'),
+  count: z.number().int().min(1).max(500),
+  start_number: z.number().int().min(1).optional(),
+  timezone: z.string().min(1).max(100),
+  extension_id: z.string().min(1).max(200),
+  assign_emails: z.boolean().optional().default(true),
+  password: z.string().min(1).max(500),
+});
+
 // --- Proxies ---
 
 const proxyCreateSchema = z.object({
@@ -181,6 +196,8 @@ module.exports = {
   profileCreateSchema,
   profileUpdateSchema,
   profileBatchSchema,
+  assignEmailSchema,
+  accountSetupSchema,
   proxyCreateSchema,
   proxyUpdateSchema,
   proxyImportSchema,

@@ -20,7 +20,7 @@ stAuto0 — Playwright-based фреймворк Web3-автоматизации 
 | **BaseBrowser** | `Core/browser.py` | cloakbrowser (`launch_persistent_context_async`) + Playwright. Методы: `launch()`, `connect()`, `login_zerion()`, `run_project()`, `click_confirm()`, `_wallet_confirm()`, `_kill_chrome_for_profile()`, `_get_or_create_fingerprint_seed()`, `_parse_proxy()`, `_find_zerion_in_profile()`, `close()`. |
 | **ProxyChecker** | `Core/proxy.py` | aiohttp, тест через `api.ipify.org`. **Остаётся для legacy-fallback** (решение Q1, §3.2). |
 | **Аккаунты** | `config/accounts.py` | Статический tuple из 10 аккаунтов (статус, name, wallet_password, email, solana, evm, profile_directory, debugging_port, proxy, timezone). **Остаётся для legacy-fallback** (решение Q1); в MM-режиме заменяется на API-чтение. |
-| **Сиды** | `config/auto_sids.py` | Временный файл мнемоник (BIP39 24 слова). Создаётся `create_wallets.py`, уничтожается вручную после инициализации. |
+| **Сиды** | `config/auto_sids.py` | Файл мнемоник (BIP39 24 слова) в stAuto0. Создаётся `create_wallets.py`, сохраняется после инициализации; пользователь удаляет его только после ручного резервного копирования и проверки копии. |
 | **Проекты** | `projects/*.py` (15 шт.) | `BaseProject` subclasses: concrete, concrete_paragraph, allscale, cambrian, litvm, neuraverse, pumpcade, rabbithole, rax_finance, test, umbraprivacy, upshot, xstocks. Интерфейс: `_get_start_url()`, `_get_max_attempts()`, `_use_new_tab()`, `_check_success()`, `_login()`, `_process()`. |
 | **Wallet Factory** | `scripts/create_wallets.py`, `scripts/init_wallet4browser.py`, `scripts/fill_emails.py` | Генерация BIP39, деривация EVM/Solana, онбординг Zerion (24 слова). **Переписана** ✅ — использует MultiManager API (`POST /api/profiles/batch`, `PUT /api/profiles/:id`). |
 | **MCP сервер** | `mcp_server/server.py` | FastMCP, 14 tools: `browser_launch`, `browser_close`, `browser_navigate`, `browser_click`, `browser_fill`, `browser_screenshot`, `browser_get_content`, `browser_wait_for`, `browser_login_zerion`, `browser_list_sessions`, `browser_get_account_info`, `recorder_start`, `recorder_stop`, `generate_project_class`, `browser_vision_analyze`. MM-детект, кеш профилей, fallback на `config/accounts.py`. |
@@ -268,7 +268,7 @@ async def close(self):
 - `get_start_index()`: вместо exec `accounts.py` → `GET /api/profiles` → `max(number) + 1`.
 - Генерация остаётся (BIP39, EVM, Solana) — ✅ без изменений.
 - Запись через `POST /api/profiles/batch` (`src/api/profiles.js` новый endpoint, Roadmap Ф4 MultiManager): только публичные данные (`wallet_evm_address`, `wallet_sol_address`, `wallet_password`; для незаполненного пароля — NULL).
-- **Сиды ТОЛЬКО во временный `config/auto_sids.py`** — никогда в БД. Параноидальный инвариант. Расположение файла: `stAuto0/config/auto_sids.py` (решение Q4, без изменений).
+- **Сиды сохраняются в `stAuto0/config/auto_sids.py`** — никогда в БД, API, логах или памяти GUI MultiManager. После инициализации файл остаётся на месте до ручного удаления пользователем после резервного копирования.
 - Авто-распределение почт: читать `config/free_email.txt`, по одной почте на аккаунт через `PUT /api/profiles/:id {email}`. По завершении `free_email.txt` перезаписывается без использованных строк (логика `scripts/fill_emails.py`).
 
 ### 5.2. `scripts/init_wallet4browser.py` — переписано ✅
@@ -281,18 +281,19 @@ async def close(self):
 - Онбординг через CDP (Playwright поверх ws_endpoint) — без изменений.
 - `keep_open=true` для ручной инспекции одного аккаунта — без изменений.
 
-### 5.3. Уничтожение следов (без изменений ✅)
-После инициализации всей партии пользователь **вручную** удаляет `config/auto_sids.py`. В системе остаются чистые рабочие сессии Chromium без мнемоник на диске. **Этот шаг НЕ автоматизируется** — сознательное действие человека.
+### 5.3. Хранение и ручное удаление сидов
+
+`stAuto0/config/auto_sids.py` сохраняется после инициализации всей партии. Пользователь самостоятельно делает резервную копию и проверяет её, затем вручную удаляет исходный файл или скопированные записи. Завершение, ошибка, отмена операции и закрытие MultiManager не являются основанием для удаления сидов. **Удаление не автоматизируется.** Профили Chromium хранятся отдельно, в каталоге данных MultiManager; резервная копия БД MM не содержит сид-фраз.
 
 ### 5.4. Backup сидов — БЕЗ автоматизации (решение Q5, 2026-07-09) ✅
 
-**Контекст риска:** если `config/auto_sids.py` потерян ДО инициализации кошельков в браузере (Zerion), а сиды ещё не импортированы — средства **невосстановимы** (BIP39 без мнемоники = потеря навсегда).
+**Назначение копии:** обеспечить восстановление кошельков при утрате исходного файла сидов или данных браузера. База MultiManager содержит публичные адреса и пароль расширения, но не содержит сид-фразы и не заменяет их резервную копию.
 
-**Решение (Q5, 2026-07-09):** backup-стратегия для временного файла **НЕ автоматизируется**. Пользователь сам отвечает за сохранность `config/auto_sids.py`:
-- Ручной экспорт/копирование мнемоник в офлайн-хранилище (paper backup, hardware wallet) перед уничтожением.
-- MultiManager **не прикасается** к сидам (параноидальный инвариант, см. TS.md §3.2).
+**Решение:** резервное копирование **не автоматизируется**. Пользователь сам отвечает за сохранность `stAuto0/config/auto_sids.py`:
+- Вручную копирует сиды в выбранное резервное хранилище и проверяет копию до удаления исходных записей.
+- Python-скрипты читают и записывают исходный файл; Node.js и GUI MultiManager не читают его содержимое и не включают его в ответы API или журналы (см. TS.md §3.2).
 
-> Это сознательный выбор: автоматизация backup'а сидов создала бы точку компрометации (где сиды в открытом или зашифрованном виде хранятся дольше необходимого). Ответственность остаётся на операторе фермы.
+> Автоматические backup и удаление не входят в жизненный цикл операции. До ручного удаления исходный файл сохраняется независимо от результата инициализации кошельков.
 
 -------------------------------
 ## 6. CDP-порты и ws_endpoint (решение #12)

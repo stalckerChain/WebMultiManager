@@ -11,6 +11,7 @@
           <a-button @click="handleOneClick">
             {{ t('profiles.createOneClick') }}
           </a-button>
+          <a-button @click="accountSetupOpen = true">{{ t('profiles.setup.open') }}</a-button>
         </div>
       </div>
 
@@ -129,6 +130,7 @@
     </div>
 
     <ProfileModal v-model:open="modalOpen" :profile="editingProfile" @save="handleSave" />
+    <AccountSetupModal v-model:open="accountSetupOpen" @finished="profilesStore.fetchAll()" />
     <CookieImportModal v-model:open="cookieImportOpen" :profile-id="cookieImportProfileId"
       @imported="profilesStore.fetchAll()" />
     <ProxyModal v-model:open="proxyModalOpen" :proxy="editingProxy" @save="profilesStore.fetchAll()" />
@@ -165,6 +167,7 @@ import ProfileModal from './ProfileModal.vue';
 import ProxyModal from './ProxyModal.vue';
 import CookieImportModal from './CookieImportModal.vue';
 import ConfirmDeleteModal from '../components/ConfirmDeleteModal.vue';
+import AccountSetupModal from '../components/AccountSetupModal.vue';
 import { createPageSizeStore } from '../utils/page-size.js';
 
 const { t } = useTranslation();
@@ -180,6 +183,7 @@ const modalOpen = ref(false);
 const editingProfile = ref(null);
 const cookieImportOpen = ref(false);
 const cookieImportProfileId = ref(null);
+const accountSetupOpen = ref(false);
 
 const proxyModalOpen = ref(false);
 const editingProxy = ref(null);

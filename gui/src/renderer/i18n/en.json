@@ -34,6 +34,7 @@
     "title": "Profile Manager",
     "create": "Create Profile",
     "createOneClick": "1-Click Generate",
+    "setup": {"open":"Create batch","title":"Batch profile creation","count":"Count","startNumber":"Starting number","timezone":"Timezone","extension":"Enabled Zerion","extensionPlaceholder":"Select Zerion","password":"Shared Zerion password","assignEmails":"Assign available emails","start":"Start","stage":"Stage","stop":"Stop after current account"},
     "search": "Search profiles...",
     "bulkStart": "Start Selected",
     "bulkStop": "Stop Selected",

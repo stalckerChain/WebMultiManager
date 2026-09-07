@@ -1,6 +1,11 @@
 const { v4: uuidv4 } = require('uuid');
 
 function createProfileQueries(db) {
+  const normalizeEmail = (email) => {
+    if (typeof email !== 'string') return null;
+    const normalized = email.trim().toLowerCase();
+    return normalized || null;
+  };
   const insert = db.prepare(`
     INSERT INTO profiles (id, number, name, proxy_id, fingerprint_seed, platform, user_agent, screen_resolution, hardware_cores, hardware_memory, extensions, tags, notes, timezone, email, email_password, twitter_username, twitter_password, twitter_auth_token, twitter_email, discord_username, discord_password, discord_token, discord_email, wallet_evm_address, wallet_sol_address, wallet_password, profile_path)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -14,6 +19,12 @@ function createProfileQueries(db) {
   const updateProxyId = db.prepare('UPDATE profiles SET proxy_id = ? WHERE id = ?');
   const deleteById = db.prepare('DELETE FROM profiles WHERE id = ?');
   const count = db.prepare('SELECT COUNT(*) as count FROM profiles');
+  const findEmailOwner = db.prepare(`
+    SELECT id, name FROM profiles
+    WHERE email IS NOT NULL AND LOWER(TRIM(email)) = ?
+    ORDER BY number, id LIMIT 1
+  `);
+  const assignEmail = db.prepare('UPDATE profiles SET email = ? WHERE id = ? AND (email IS NULL OR TRIM(email) = \'\')');
 
   const update = db.prepare(`
     UPDATE profiles SET
@@ -48,6 +59,11 @@ function createProfileQueries(db) {
 
   return {
     create(data) {
+      const email = normalizeEmail(data.email);
+      if (email) {
+        const owner = findEmailOwner.get(email);
+        if (owner) throw emailConflict(email, owner);
+      }
       const id = uuidv4();
       const num = count.get().count + 1;
       insert.run(
@@ -65,7 +81,7 @@ function createProfileQueries(db) {
         JSON.stringify(data.tags || []),
         data.notes || '',
         data.timezone || null,
-        data.email || null,
+        email,
         data.email_password || null,
         data.twitter_username || null,
         data.twitter_password || null,
@@ -119,6 +135,11 @@ function createProfileQueries(db) {
     },
 
     update(id, data) {
+      const email = data.email === undefined ? undefined : normalizeEmail(data.email);
+      if (email) {
+        const owner = findEmailOwner.get(email);
+        if (owner && owner.id !== id) throw emailConflict(email, owner);
+      }
       update.run(
         data.name || null,
         data.proxy_id !== undefined ? data.proxy_id : null,
@@ -132,7 +153,7 @@ function createProfileQueries(db) {
         data.tags ? JSON.stringify(data.tags) : null,
         data.notes || null,
         data.timezone || null,
-        data.email !== undefined ? data.email : null,
+        email !== undefined ? email : null,
         data.email_password !== undefined ? data.email_password : null,
         data.twitter_username !== undefined ? data.twitter_username : null,
         data.twitter_password !== undefined ? data.twitter_password : null,
@@ -150,7 +171,39 @@ function createProfileQueries(db) {
       );
       return getById.get(id);
     },
+
+    assignEmail(id, value) {
+      const email = normalizeEmail(value);
+      if (!email) throw new Error('Email обязателен');
+      return db.transaction(() => {
+        const profile = getById.get(id);
+        if (!profile) return null;
+        const current = normalizeEmail(profile.email);
+        if (current === email) return profile;
+        if (current) {
+          const error = new Error('Email уже задан для профиля');
+          error.code = 'PROFILE_EMAIL_ALREADY_SET';
+          throw error;
+        }
+        const owner = findEmailOwner.get(email);
+        if (owner && owner.id !== id) throw emailConflict(email, owner);
+        assignEmail.run(email, id);
+        return getById.get(id);
+      })();
+    },
+
+    getEmailOwner(email) {
+      const normalized = normalizeEmail(email);
+      return normalized ? findEmailOwner.get(normalized) : null;
+    },
   };
+}
+
+function emailConflict(email, owner) {
+  const error = new Error('Email уже назначен другому профилю');
+  error.code = 'EMAIL_ALREADY_ASSIGNED';
+  error.details = { email, owner: { id: owner.id, name: owner.name } };
+  return error;
 }
 
 function createProxyQueries(db) {

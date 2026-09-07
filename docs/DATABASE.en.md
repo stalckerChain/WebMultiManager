@@ -54,6 +54,12 @@ On DB initialization, `migrateTables()` checks for new columns via `PRAGMA table
 
 **Secret storage:** Profile fields (`email_password`, `twitter_password`, `twitter_auth_token`, `discord_password`, `discord_token`, `wallet_password`) and proxy fields (`username`, `password`) are stored and read as plain `TEXT` values without encryption. Values previously stored in the `aes-256-gcm:...` format are not automatically migrated or converted — the query layer returns them as-is until external recovery.
 
+**Email invariant:** newly written non-empty `email` values are normalized with
+`trim().toLowerCase()` and checked for uniqueness in the query layer. Existing
+historical duplicates are not migrated or modified automatically; safe
+assignment is available only for an empty field through
+`POST /api/profiles/:id/assign-email`.
+
 ---
 
 ### proxies

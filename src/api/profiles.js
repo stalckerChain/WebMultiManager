@@ -13,6 +13,21 @@ function getChromeVersion(db) {
 
 const router = express.Router();
 
+function rethrowProfileError(err) {
+  if (err.code === 'EMAIL_ALREADY_ASSIGNED') {
+    const error = conflict('Email уже назначен другому профилю');
+    error.code = err.code;
+    error.details = err.details;
+    throw error;
+  }
+  if (err.code === 'PROFILE_EMAIL_ALREADY_SET') {
+    const error = conflict('Email уже задан для профиля');
+    error.code = err.code;
+    throw error;
+  }
+  throw err;
+}
+
 router.get('/', (req, res) => {
   const db = getDatabase();
   const profiles = createProfileQueries(db).getAll();
@@ -75,7 +90,7 @@ router.post('/batch', validate(profileBatchSchema), (req, res) => {
     const created = insertBatch(accounts);
     res.status(201).json(created);
   } catch (err) {
-    const { serverError } = require('./errors');
+    if (err.code === 'EMAIL_ALREADY_ASSIGNED') rethrowProfileError(err);
     throw serverError('Ошибка массового импорта', err.message);
   }
 });
@@ -89,7 +104,9 @@ router.post('/', validate(profileCreateSchema), (req, res) => {
 
   const fingerprint = generateFingerprint(platform, chromeVersion);
   
-  const profile = queries.create({
+  let profile;
+  try {
+    profile = queries.create({
     name,
     proxy_id,
     fingerprint_seed: fingerprint.fingerprint_seed,
@@ -116,7 +133,10 @@ router.post('/', validate(profileCreateSchema), (req, res) => {
     wallet_sol_address,
     wallet_password,
     profile_path,
-  });
+    });
+  } catch (err) {
+    rethrowProfileError(err);
+  }
 
   res.status(201).json(profile);
 });
@@ -155,7 +175,9 @@ router.put('/:id', validate(profileUpdateSchema), (req, res) => {
     fingerprint = generateFingerprint(platform, chromeVersion);
   }
 
-  const updated = queries.update(req.params.id, {
+  let updated;
+  try {
+    updated = queries.update(req.params.id, {
     name: toNull(name),
     proxy_id: proxy_id !== undefined ? proxy_id : profile.proxy_id,
     platform: toNull(platform),
@@ -182,9 +204,23 @@ router.put('/:id', validate(profileUpdateSchema), (req, res) => {
     wallet_sol_address: toNull(wallet_sol_address),
     wallet_password: toNull(wallet_password),
     profile_path: profile_path !== undefined ? toNull(profile_path) : profile.profile_path,
-  });
+    });
+  } catch (err) {
+    rethrowProfileError(err);
+  }
 
   res.json(updated);
+});
+
+router.post('/:id/assign-email', validate(require('./validate').assignEmailSchema), (req, res) => {
+  const queries = createProfileQueries(getDatabase());
+  try {
+    const profile = queries.assignEmail(req.params.id, req.body.email);
+    if (!profile) throw notFound('Профиль');
+    res.json(profile);
+  } catch (err) {
+    rethrowProfileError(err);
+  }
 });
 
 router.delete('/:id', (req, res) => {

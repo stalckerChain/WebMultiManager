@@ -754,6 +754,7 @@ router.post('/:id/start', asyncHandler(async (req, res) => {
   // При ручном запуске run_id = null — этапы CDP не дублируются в run-лог и
   // выполняется ручной preflight с автологином кошелька.
   const runId = req.body?.run_id || req.query?.run_id || null;
+  const walletSetup = req.body?.wallet_setup === true;
 
   // Применяем импортированные cookies через CDP (browser-level WebSocket без
   // sessionId) после готовности CDP и до загрузки расширений/автологина.
@@ -772,7 +773,9 @@ router.post('/:id/start', asyncHandler(async (req, res) => {
   // Ручной запуск (без run_id): автологин кошелька + приведение вкладок к
   // одной about:blank. Для automation-запросов с run_id не выполняется.
   if (!runId) {
-    await runManualAutologin(req.params.id, profile, cdpPort, profileLogger, logQueries);
+    if (!walletSetup) {
+      await runManualAutologin(req.params.id, profile, cdpPort, profileLogger, logQueries);
+    }
   }
 
   child.on('error', (err) => {
