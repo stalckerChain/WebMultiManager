@@ -7,8 +7,11 @@ const { getExtensionsDir, resolveRuntimeId } = require('./extensions');
 const { getBrowserDataDir } = require('../core/profile-path');
 const { asyncHandler, notFound, badRequest, serverError, ApiError } = require('./errors');
 const { getDataDir } = require('../core/data-dir');
+const { randomUUID } = require('crypto');
+const { acquireProfileSlot } = require('../executor');
 
 const router = express.Router();
+const setupReservations = new Map();
 
 function parseRange(rangeStr) {
   if (!rangeStr || typeof rangeStr !== 'string') return null;
@@ -122,6 +125,24 @@ router.get('/profiles/:id/zerion-extension', asyncHandler(async (req, res) => {
   logger.info({ profileId: req.params.id }, '[INTERNAL] /api/internal/profiles/:id/zerion-extension resolved');
   return res.json({ id: runtimeId });
 }));
+
+router.post('/profiles/:id/setup-reservation', asyncHandler(async (req, res) => {
+  const profile = createProfileQueries(getDatabase()).getById(req.params.id);
+  if (!profile) throw notFound('Профиль');
+  const ownerId = typeof req.body?.operation_id === 'string' ? req.body.operation_id : randomUUID();
+  const held = await acquireProfileSlot(req.params.id, ownerId);
+  const token = randomUUID();
+  setupReservations.set(token, { profileId: req.params.id, release: held.release });
+  res.json({ token });
+}));
+
+router.delete('/profiles/:id/setup-reservation/:token', (req, res) => {
+  const reservation = setupReservations.get(req.params.token);
+  if (!reservation || reservation.profileId !== req.params.id) throw notFound('Резервирование настройки');
+  setupReservations.delete(req.params.token);
+  reservation.release();
+  res.status(204).end();
+});
 
 router.get('/profile-storage', (req, res) => {
   const profilesDir = path.join(getDataDir(), 'profiles');

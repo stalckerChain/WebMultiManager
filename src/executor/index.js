@@ -43,7 +43,7 @@ function processQueue() {
       const item = globalQueue[i];
       if (item.cancelled) continue;
       const runActive = runActiveCounts.get(item.runId) || 0;
-      const runLimit = item.executor.run.parallel_limit || 2;
+      const runLimit = item.executor ? item.executor.run.parallel_limit || 2 : Infinity;
       if (activeProfiles.has(item.profileId)) continue;
       if (runActive >= runLimit) continue;
       candidates.push(i);
@@ -59,10 +59,14 @@ function processQueue() {
     // Start async execution
     (async () => {
       try {
-        await item.executor._executeProfile(item.profileId, item.tasks);
-        item.resolve();
+        if (item.execute) await item.execute();
+        else {
+          await item.executor._executeProfile(item.profileId, item.tasks);
+          item.resolve();
+        }
       } catch (err) {
         try {
+          if (!item.executor) throw err;
           const live = await item.executor.options.getRunTasks();
           for (const task of item.tasks) {
             const current = live.find(t => t.id === task.id);
@@ -79,7 +83,7 @@ function processQueue() {
             }
           }
         } catch (_e) { /* ignore */ }
-        if (item.executor.options.logger) {
+        if (item.executor?.options?.logger) {
           item.executor.options.logger.error({ err: err.message, profileId: item.profileId }, 'Profile execution failed');
         }
         item.reject(err);
@@ -91,7 +95,7 @@ function processQueue() {
         if (cur <= 1) runActiveCounts.delete(item.runId);
         else runActiveCounts.set(item.runId, cur - 1);
         processQueue();
-        if (item.executor._checkRunCompletion) item.executor._checkRunCompletion();
+        if (item.executor?._checkRunCompletion) item.executor._checkRunCompletion();
       }
     })();
   }
@@ -99,6 +103,25 @@ function processQueue() {
 
 function notifyQueueConfigChanged() {
   processQueue();
+}
+
+function acquireProfileSlot(profileId, ownerId) {
+  return new Promise((resolve, reject) => {
+    let releaseHold;
+    globalQueue.push({
+      runId: `account-setup:${ownerId}`,
+      profileId,
+      tasks: [],
+      cancelled: false,
+      resolve,
+      reject,
+      execute: () => new Promise(release => {
+        releaseHold = release;
+        resolve({ release: () => releaseHold && releaseHold() });
+      }),
+    });
+    processQueue();
+  });
 }
 
 function removeQueuedGroupsForRun(runId) {
@@ -507,4 +530,4 @@ class RunExecutor {
   }
 }
 
-module.exports = { RunExecutor, processQueue, notifyQueueConfigChanged, removeQueuedGroupsForProfile, resetGlobalQueueForTests, resetStaleTasks, getGlobalParallelLimit };
+module.exports = { RunExecutor, processQueue, notifyQueueConfigChanged, acquireProfileSlot, removeQueuedGroupsForProfile, resetGlobalQueueForTests, resetStaleTasks, getGlobalParallelLimit };
