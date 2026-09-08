@@ -105,7 +105,7 @@ cd src/os-input/native-hooks && npx node-gyp rebuild
 ### Интеграция stAuto0
 - **Директория:** `~/AI/stAuto0` (автоопределение) или настраивается в GUI → Settings → Automation
 - **Python:** `~/AI/stAuto0/venv/Scripts/python.exe` (Windows) или system Python
-- **Проекты:** `stAuto0/projects/*.py` + `stAuto0/config/projects.py` — синхронизация через `POST /api/projects/sync`
+- **Проекты:** синхронизация доступных проектов с БД MM через `POST /api/projects/sync`.
 
 ### First-run flow
 1. При первом запуске генерируется токен авторизации

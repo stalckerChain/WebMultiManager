@@ -148,7 +148,7 @@ SQLite 数据库，使用 WAL 日志和 ACID 事务。
 
 | 字段 | 类型 | 描述 |
 |------|------|------|
-| `name` | TEXT PK | 项目名称（concrete, allscale...） |
+| `name` | TEXT PK | 项目名称（example_project, another_project...） |
 | `display_name` | TEXT | 人类可读名称 |
 | `module_path` | TEXT | 模块导入路径 |
 | `class_name` | TEXT | Python 类名 |

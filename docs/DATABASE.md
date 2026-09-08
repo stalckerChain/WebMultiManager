@@ -159,7 +159,7 @@ SQLite база данных с WAL-журналированием и ACID-тр�
 
 | Поле | Тип | Описание |
 |------|-----|----------|
-| `name` | TEXT PK | Имя проекта (concrete, allscale...) |
+| `name` | TEXT PK | Имя проекта (example_project, another_project...) |
 | `display_name` | TEXT | Человеческое название |
 | `module_path` | TEXT | Путь модуля для импорта |
 | `class_name` | TEXT | Имя класса Python |

@@ -154,7 +154,7 @@ Stores automation projects/scripts from stAuto0.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `name` | TEXT PK | Project name (concrete, allscale...) |
+| `name` | TEXT PK | Project name (example_project, another_project...) |
 | `display_name` | TEXT | Human-readable name |
 | `module_path` | TEXT | Module path for import |
 | `class_name` | TEXT | Python class name |

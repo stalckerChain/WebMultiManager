@@ -903,7 +903,7 @@ Authorization: Bearer <token>
 
 ### GET /api/internal/profiles/:profileId/zerion-extension
 
-返回指定配置文件的 Zerion 扩展运行时 ID。客户端 `stAuto0` 在初始化钱包时使用：导入 URL 使用实际的扩展 ID 构建，而非过时常量。运行时 ID 通过 `resolveRuntimeId()` 计算（优先 `Default/Secure Preferences` 中的精确路径匹配，其次 `manifest.key`）；扩展目录名不是运行时 ID。
+返回指定配置文件的 Zerion 扩展运行时 ID。运行时 ID 通过 `resolveRuntimeId()` 计算（优先 `Default/Secure Preferences` 中的精确路径匹配，其次 `manifest.key`）；扩展目录名不是运行时 ID。
 
 **参数：** `:profileId` — 配置文件 UUID
 
@@ -920,7 +920,7 @@ Authorization: Bearer <token>
 
 ### GET /api/internal/profile-storage
 
-返回 MultiManager 存储标准配置文件的实际目录。`stAuto0` 迁移脚本（`migrate_profile_dirs.py`）用它来将配置文件数据复制到正确的目录。该路径会考虑 `MULTIMANAGER_DATA_DIR` 环境变量。
+返回 MultiManager 存储标准配置文件的实际目录。该路径会考虑 `MULTIMANAGER_DATA_DIR` 环境变量。
 
 需要 `Authorization: Bearer <token>` 请求头。
 
@@ -929,7 +929,7 @@ Authorization: Bearer <token>
 **响应 (200)：**
 ```json
 {
-  "profiles_dir": "C:\\Users\\stalcker\\AppData\\Roaming\\MultiManager\\profiles"
+  "profiles_dir": "C:\\Users\\user\\AppData\\Roaming\\MultiManager\\profiles"
 }
 ```
 
@@ -1368,10 +1368,10 @@ Authorization: Bearer <token>
 **响应 (200)：**
 ```json
 {
-  "stAuto0Path": "C:\\Users\\stalcker\\AI\\stAuto0",
-  "pythonPath": "C:\\Users\\stalcker\\AI\\stAuto0\\venv\\Scripts\\python.exe",
+  "stAuto0Path": "C:\\Automation",
+  "pythonPath": "C:\\Python\\python.exe",
   "parallelLimit": 2,
-  "availableProjects": ["concrete", "allscale", ...]
+  "availableProjects": ["example_project", "another_project", ...]
 }
 ```
 
@@ -1384,7 +1384,7 @@ Authorization: Bearer <token>
 **请求体：**
 ```json
 {
-  "stAuto0Path": "/path/to/stAuto0",
+  "stAuto0Path": "/path/to/automation",
   "pythonPath": "/path/to/python",
   "parallelLimit": 3
 }
@@ -1445,9 +1445,9 @@ Authorization: Bearer <token>
 ```json
 [
   {
-    "name": "concrete",
-    "display_name": "concrete",
-    "module_path": "projects.concrete",
+    "name": "example_project",
+    "display_name": "example_project",
+    "module_path": "projects.example_project",
     "class_name": "",
     "is_active": 1,
     "default_config": "{}",
@@ -1461,7 +1461,7 @@ Authorization: Bearer <token>
 
 ### POST /api/projects/sync
 
-扫描 `stAuto0/projects/*.py` + `stAuto0/config/projects.py`，添加新项目，停用已删除的项目。配置文件中的项目优先。忽略 `__init__.py`、`base.py`、`loader.py`。如果未配置 `stAuto0_path`，则使用默认路径 `~/AI/stAuto0`。
+同步可用的自动化项目：添加新项目，更新现有项目，并停用已删除的项目。使用 `stAuto0_path` 设置（默认 `~/AI/stAuto0`）。
 
 **响应 (200):**
 ```json
@@ -1481,11 +1481,11 @@ Authorization: Bearer <token>
 **响应 (200):**
 ```json
 {
-  "name": "concrete",
-  "display_name": "Concrete Points",
+  "name": "example_project",
+  "display_name": "Example Project",
   "is_active": 1,
   "profiles": [
-    { "project_name": "concrete", "profile_id": "uuid", "is_enabled": 1 }
+    { "project_name": "example_project", "profile_id": "uuid", "is_enabled": 1 }
   ]
 }
 ```
@@ -1501,7 +1501,7 @@ Authorization: Bearer <token>
 **请求体：**
 ```json
 {
-  "display_name": "Concrete Points",
+  "display_name": "Example Project",
   "is_active": 1,
   "default_config": "{\"referral_code\": \"ABC\"}"
 }
@@ -1533,8 +1533,8 @@ Authorization: Bearer <token>
 {
   "projects": [
     {
-      "name": "concrete",
-      "display_name": "Concrete",
+      "name": "example_project",
+      "display_name": "Example Project",
       "is_active": 1,
       "allowed_profile_ids": ["uuid1", "uuid2"]
     }
@@ -1544,12 +1544,12 @@ Authorization: Bearer <token>
   ],
   "matrix": [
     {
-      "project_name": "concrete",
+      "project_name": "example_project",
       "profile_id": "uuid",
       "is_enabled": 1,
       "config_override": "{}",
       "profile_name": "auto_001",
-      "project_display": "Concrete"
+      "project_display": "Example Project"
     }
   ]
 }
@@ -1563,8 +1563,8 @@ Authorization: Bearer <token>
 ```json
 {
   "entries": [
-    { "project_name": "concrete", "profile_id": "uuid", "is_enabled": 1 },
-    { "project_name": "allscale", "profile_id": "uuid", "is_enabled": 0 }
+    { "project_name": "example_project", "profile_id": "uuid", "is_enabled": 1 },
+    { "project_name": "another_project", "profile_id": "uuid", "is_enabled": 0 }
   ]
 }
 ```
@@ -1652,7 +1652,7 @@ Authorization: Bearer <token>
     {
       "id": 1,
       "run_id": "uuid",
-      "project_name": "concrete",
+      "project_name": "example_project",
       "profile_id": "uuid",
       "status": "success",
       "exit_code": 0,
@@ -1679,7 +1679,7 @@ Authorization: Bearer <token>
 
 ### POST /api/runs/:id/cancel
 
-取消运行执行。对于每个已启动 Python 进程的配置文件，首先通过 MultiManager 生命周期（`POST /api/browser/:id/stop` — CDP 优雅关闭）停止其浏览器，然后强制终止 Python 进程。对同一配置文件的重复停止（同时取消与 stAuto0 的常规 `close()`）不会创建第二个关闭流程 — 由 `stoppingProfiles` 保护。将所有运行中/待处理任务标记为 `failed`，并将运行状态设置为 `cancelled`。
+取消运行执行。对于每个已启动 Python 进程的配置文件，首先通过 MultiManager 生命周期（`POST /api/browser/:id/stop` — CDP 优雅关闭）停止其浏览器，然后强制终止 Python 进程。对同一配置文件的重复停止（并发停止请求）不会创建第二个关闭流程 — 由 `stoppingProfiles` 保护。将所有运行中/待处理任务标记为 `failed`，并将运行状态设置为 `cancelled`。
 
 **响应 (200)：**
 ```json
@@ -1761,7 +1761,7 @@ stAuto0 回调端点。更新一个矩阵单元格的状态。仅限 localhost�
 **请求体：**
 ```json
 {
-  "project_name": "concrete",
+  "project_name": "example_project",
   "profile_name": "auto_001",
   "status": "success",
   "attempts": 2
@@ -1828,3 +1828,43 @@ Missed->processing->executed via template copy, then launch via RunExecutor. Onl
 Missed->dismissed, returns { scheduled_run }.
 
 Error format: { error, code?, scheduled_run? } with 400/404/409 handling. WebSocket events: scheduled_run_update and schedule_update.
+
+## 批量账户设置
+
+所有路由均要求 `Authorization: Bearer <token>`。助记词和设置密码不得进入 MM 响应或日志。操作响应排除顶层 `password` 字段。
+
+### POST /api/account-setup
+
+启动异步操作，以 HTTP `202` 返回操作状态。可选的 `id` 必须为 UUID。在当前进程中，同一 ID 的有效重复请求返回已有操作，不会再次启动。
+
+| 字段 | create | distribute |
+|---|---|---|
+| `mode` | 必填：`"create"` | 必填：`"distribute"` |
+| `id` | 可选 UUID | 可选 UUID |
+| `count` | 整数，1–500 | — |
+| `start_number` | 可选整数 ≥ 1 | — |
+| `timezone` | 字符串，1–100 字符 | — |
+| `extension_id` | 字符串，1–200 字符；扩展必须存在且已启用 | — |
+| `password` | 字符串，1–500 字符 | — |
+| `assign_emails` | Boolean，默认 `true` | — |
+| `profile_ids` | — | 可选，含 1–500 个 UUID 的数组 |
+
+创建模式用于连续命名的 `auto_NNN` 配置文件，填写 `name`、`timezone`、`extensions`、`wallet_password`、公开的 `wallet_evm_address` 和 `wallet_sol_address`；启用邮件分配且有可用地址时填写 `email`。缺少可用邮件不代表配置文件未创建，应检查各账户结果。分配模式不创建配置文件，仅填写所选配置文件的空 `email`；省略 `profile_ids` 时处理 email 为空的配置文件。已有邮件不覆盖。MM 检查规范化地址的唯一性，向同一配置文件重复分配已有地址具有幂等性。邮件分配不修改 `email_password`、钱包或社交字段。
+
+初始状态包含 `id`、`mode`、`status: "running"`、`stage: "queued"`、空的 `accounts` 和 `skipped_emails`、`created_at`（ISO 时间戳）。完成时添加 `completed_at`。错误 `400`：请求无效、启动/Python 设置不可用、Core 令牌未初始化或扩展不存在/未启用。接受请求后的错误体现在操作状态中，不会改变已返回的 `202`。
+
+### GET /api/account-setup
+
+HTTP `200` 返回当前进程已知的操作数组，包括已完成的操作；没有操作时为 `[]`。
+
+### GET /api/account-setup/:id
+
+HTTP `200` 返回操作对象；`404` 表示未知操作。两个 GET 路由均读取进程内存；重启 MM 后无法通过这些路由获取旧操作。
+
+GUI 使用 `status`、`stage`、可选的 `error`、`accounts`（`name`、`stage`、可选的 `email` 或 `error`）和 `skipped_emails`（`email`、`reason`、可选的 `owner`）。GUI 处理的最终状态为 `completed`、`partial`、`failed`、`stopped`。HTTP `202` 不代表全部账户已成功完成。
+
+### POST /api/account-setup/:id/stop
+
+无需请求体。HTTP `200` 返回当前状态，含 `stop_requested: true` 和 `stage: "stop_requested"`。这仅确认停止请求，最终结果应通过 GET 获取。错误：`404` 未知操作；`409` 状态已不是 `running`；`400` 启动设置不可用或处理请求时标识符无效。
+
+通用认证错误：`401` 令牌缺失/无效；`503` API 令牌未初始化。错误格式：`{error, code?, details?}`。

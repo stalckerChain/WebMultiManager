@@ -545,7 +545,7 @@ Start browser. Automatically checks proxy if assigned. Browser launches with ant
 }
 ```
 
-`run_id` — automation run identifier. When provided, extension loading stages (`browser_connection`, `cdp_extension_loading`) and failures are written to the linked run log (`logs/runs/<run_id>/<profile>.log`). Omitting `run_id` (manual profile launch) keeps those stages out of a run log. Contains no secrets. The automation client (e.g. `stAuto0`, which receives `--run-id` from the executor) is expected to pass it in this body.
+`run_id` — automation run identifier. When provided, extension loading stages (`browser_connection`, `cdp_extension_loading`) and failures are written to the linked run log (`logs/runs/<run_id>/<profile>.log`). Omitting `run_id` (manual profile launch) keeps those stages out of a run log. Contains no secrets. The automation client must pass it in this body.
 
 **Wallet auto-login (manual launch, no `run_id`):** after the browser starts and extensions load, a wallet-field preflight is performed:
 
@@ -938,7 +938,7 @@ Get profiles by number range. Secret fields (passwords, auth tokens, proxy crede
 
 ### GET /api/internal/profiles/:id/zerion-extension
 
-Return the runtime ID of the Zerion extension for a specific profile. Used by the `stAuto0` client when initializing a wallet: the import URL is built with the actual extension ID instead of a stale constant. The runtime ID is computed via `resolveRuntimeId()` (priority: exact path match in `Default/Secure Preferences`, then `manifest.key`); the extension directory name is not the runtime ID.
+Return the runtime ID of the Zerion extension for a specific profile. The runtime ID is computed via `resolveRuntimeId()` (priority: exact path match in `Default/Secure Preferences`, then `manifest.key`); the extension directory name is not the runtime ID.
 
 **Parameters:** `:profileId` — profile UUID
 
@@ -955,7 +955,7 @@ Return the runtime ID of the Zerion extension for a specific profile. Used by th
 
 ### GET /api/internal/profile-storage
 
-Return the actual directory where MultiManager stores its standard profiles. Used by the `stAuto0` migration script (`migrate_profile_dirs.py`) to copy profile data into the correct directory. The path honors the `MULTIMANAGER_DATA_DIR` environment variable.
+Return the actual directory where MultiManager stores its standard profiles. The path honors the `MULTIMANAGER_DATA_DIR` environment variable.
 
 Requires the `Authorization: Bearer <token>` header.
 
@@ -964,7 +964,7 @@ Requires the `Authorization: Bearer <token>` header.
 **Response (200):**
 ```json
 {
-  "profiles_dir": "C:\\Users\\stalcker\\AppData\\Roaming\\MultiManager\\profiles"
+  "profiles_dir": "C:\\Users\\user\\AppData\\Roaming\\MultiManager\\profiles"
 }
 ```
 
@@ -1432,10 +1432,10 @@ If paths are not configured in the database, default values are used:
 **Response (200):**
 ```json
 {
-  "stAuto0Path": "C:\\Users\\stalcker\\AI\\stAuto0",
-  "pythonPath": "C:\\Users\\stalcker\\AI\\stAuto0\\venv\\Scripts\\python.exe",
+  "stAuto0Path": "C:\\Automation",
+  "pythonPath": "C:\\Python\\python.exe",
   "parallelLimit": 2,
-  "availableProjects": ["concrete", "allscale", ...]
+  "availableProjects": ["example_project", "another_project", ...]
 }
 ```
 
@@ -1448,7 +1448,7 @@ Update automation settings. If paths are not provided, default values are used (
 **Request Body:**
 ```json
 {
-  "stAuto0Path": "/path/to/stAuto0",
+  "stAuto0Path": "/path/to/automation",
   "pythonPath": "/path/to/python",
   "parallelLimit": 3
 }
@@ -1509,9 +1509,9 @@ List of all projects from database.
 ```json
 [
   {
-    "name": "concrete",
-    "display_name": "concrete",
-    "module_path": "projects.concrete",
+    "name": "example_project",
+    "display_name": "example_project",
+    "module_path": "projects.example_project",
     "class_name": "",
     "is_active": 1,
     "default_config": "{}",
@@ -1525,7 +1525,7 @@ List of all projects from database.
 
 ### POST /api/projects/sync
 
-Scan `stAuto0/projects/*.py` + `stAuto0/config/projects.py`, add new projects, deactivate removed ones. Config projects take precedence. Ignores `__init__.py`, `base.py`, `loader.py`. If `stAuto0_path` is not configured, default path `~/AI/stAuto0` is used.
+Synchronize available automation projects: add new projects, update existing ones and deactivate removed ones. Uses `stAuto0_path` (default: `~/AI/stAuto0`).
 
 **Response (200):**
 ```json
@@ -1545,11 +1545,11 @@ Get a single project with its profiles from the matrix.
 **Response (200):**
 ```json
 {
-  "name": "concrete",
-  "display_name": "Concrete Points",
+  "name": "example_project",
+  "display_name": "Example Project",
   "is_active": 1,
   "profiles": [
-    { "project_name": "concrete", "profile_id": "uuid", "is_enabled": 1 }
+    { "project_name": "example_project", "profile_id": "uuid", "is_enabled": 1 }
   ]
 }
 ```
@@ -1565,7 +1565,7 @@ Update project settings (display_name, is_active, default_config, module_path, c
 **Request Body:**
 ```json
 {
-  "display_name": "Concrete Points",
+  "display_name": "Example Project",
   "is_active": 1,
   "default_config": "{\"referral_code\": \"ABC\"}"
 }
@@ -1597,8 +1597,8 @@ Full matrix: Projects×Profiles. Projects from database (only `is_active=1`), pr
 {
   "projects": [
     {
-      "name": "concrete",
-      "display_name": "Concrete",
+      "name": "example_project",
+      "display_name": "Example Project",
       "is_active": 1,
       "allowed_profile_ids": ["uuid1", "uuid2"]
     }
@@ -1608,12 +1608,12 @@ Full matrix: Projects×Profiles. Projects from database (only `is_active=1`), pr
   ],
   "matrix": [
     {
-      "project_name": "concrete",
+      "project_name": "example_project",
       "profile_id": "uuid",
       "is_enabled": 1,
       "config_override": "{}",
       "profile_name": "auto_001",
-      "project_display": "Concrete"
+      "project_display": "Example Project"
     }
   ]
 }
@@ -1627,8 +1627,8 @@ Batch update matrix checkboxes. Atomic transaction.
 ```json
 {
   "entries": [
-    { "project_name": "concrete", "profile_id": "uuid", "is_enabled": 1 },
-    { "project_name": "allscale", "profile_id": "uuid", "is_enabled": 0 }
+    { "project_name": "example_project", "profile_id": "uuid", "is_enabled": 1 },
+    { "project_name": "another_project", "profile_id": "uuid", "is_enabled": 0 }
   ]
 }
 ```
@@ -1716,7 +1716,7 @@ Get run with all run_tasks.
     {
       "id": 1,
       "run_id": "uuid",
-      "project_name": "concrete",
+      "project_name": "example_project",
       "profile_id": "uuid",
       "status": "success",
       "exit_code": 0,
@@ -1743,7 +1743,7 @@ Start run execution. Only for `pending` status.
 
 ### POST /api/runs/:id/cancel
 
-Cancel run execution. For each profile with an already running Python process, the browser is first stopped through the MultiManager lifecycle (`POST /api/browser/:id/stop` — CDP graceful shutdown), then the Python process is forcibly terminated. A repeated stop of one profile (simultaneous cancel and regular `close()` from stAuto0) does not create a second shutdown flow — protected by `stoppingProfiles`. Marks all running/pending tasks as `failed` and sets the run status to `cancelled`.
+Cancel run execution. For each profile with an already running Python process, the browser is first stopped through the MultiManager lifecycle (`POST /api/browser/:id/stop` — CDP graceful shutdown), then the Python process is forcibly terminated. A repeated stop of one profile (concurrent stop requests) does not create a second shutdown flow — protected by `stoppingProfiles`. Marks all running/pending tasks as `failed` and sets the run status to `cancelled`.
 
 **Response (200):**
 ```json
@@ -1825,7 +1825,7 @@ Callback endpoint for stAuto0. Updates status of one matrix cell. Localhost only
 **Request Body:**
 ```json
 {
-  "project_name": "concrete",
+  "project_name": "example_project",
   "profile_name": "auto_001",
   "status": "success",
   "attempts": 2
@@ -1892,3 +1892,43 @@ Missed->processing->executed via template copy, then launch via RunExecutor. Onl
 Missed->dismissed, returns { scheduled_run }.
 
 Error format: { error, code?, scheduled_run? } with 400/404/409 handling. WebSocket events: scheduled_run_update and schedule_update.
+
+## Batch account setup
+
+All routes require `Authorization: Bearer <token>`. Seed phrases and setup passwords must not enter MM responses or logs. The top-level `password` field is omitted from operation responses.
+
+### POST /api/account-setup
+
+Starts an asynchronous operation and returns its state with HTTP `202`. Optional `id` is a UUID. A repeated valid request with the same ID returns the existing operation without starting another, while it remains in the current process.
+
+| Field | create | distribute |
+|---|---|---|
+| `mode` | Required: `"create"` | Required: `"distribute"` |
+| `id` | Optional UUID | Optional UUID |
+| `count` | Integer, 1–500 | — |
+| `start_number` | Optional integer ≥ 1 | — |
+| `timezone` | String, 1–100 characters | — |
+| `extension_id` | String, 1–200 characters; extension must exist and be enabled | — |
+| `password` | String, 1–500 characters | — |
+| `assign_emails` | Boolean, default `true` | — |
+| `profile_ids` | — | Optional array of 1–500 UUIDs |
+
+Create produces sequential `auto_NNN` profiles with `name`, `timezone`, `extensions`, `wallet_password`, public `wallet_evm_address` and `wallet_sol_address`; optional email assignment fills `email` when available. An unavailable email does not mean the profile was not created: inspect account results. Distribution creates no profiles and fills only empty `email` fields in selected profiles, or profiles with empty email when `profile_ids` is omitted. Existing email is preserved. MM enforces normalized email uniqueness; assigning the same address to its current profile is idempotent. Email assignment does not change `email_password`, wallets or social fields.
+
+Initial state: `id`, `mode`, `status: "running"`, `stage: "queued"`, empty `accounts` and `skipped_emails`, and `created_at` (ISO timestamp). `completed_at` is added on completion. Errors: `400` for invalid input, unavailable launch/Python settings, uninitialized Core token or a missing/disabled extension. Failures after acceptance appear in operation state and do not change the earlier `202` response.
+
+### GET /api/account-setup
+
+HTTP `200`: array of operations known to the current process, including completed operations; `[]` if none.
+
+### GET /api/account-setup/:id
+
+HTTP `200`: operation object; `404`: unknown operation. Both GET routes read process memory. Previous operations are unavailable through these routes after restarting MM.
+
+The GUI reads `status`, `stage`, optional `error`, `accounts` (`name`, `stage`, optional `email` or `error`) and `skipped_emails` (`email`, `reason`, optional `owner`). Final statuses handled by the GUI are `completed`, `partial`, `failed`, `stopped`. HTTP `202` does not mean all accounts completed successfully.
+
+### POST /api/account-setup/:id/stop
+
+No request body. HTTP `200` returns current state with `stop_requested: true` and `stage: "stop_requested"`. This acknowledges the stop request; obtain the final result through GET. Errors: `404` unknown operation; `409` status is no longer `running`; `400` unavailable launch settings or an invalid identifier while handling the request.
+
+Common authentication errors: `401` missing/invalid token; `503` API token not initialized. Error format: `{error, code?, details?}`.

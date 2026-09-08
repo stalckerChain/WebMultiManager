@@ -56,9 +56,9 @@ describe('profile-path', () => {
     });
 
     it('returns external path when profile_path is set', () => {
-      const profile = { id: 'p3', profile_path: 'C:\\Users\\test\\stAuto0\\config\\chrome_accounts\\auto_001' };
+      const profile = { id: 'p3', profile_path: 'C:\\BrowserProfiles\\profile_001' };
       const dir = getBrowserDataDir(profile);
-      expect(dir).toBe('C:\\Users\\test\\stAuto0\\config\\chrome_accounts\\auto_001');
+      expect(dir).toBe('C:\\BrowserProfiles\\profile_001');
     });
 
     it('rejects relative external path', () => {
@@ -107,9 +107,9 @@ describe('profile-path', () => {
     });
 
     it('returns path under Default/Cookies for external profile', () => {
-      const profile = { id: 'p2', profile_path: 'C:\\Users\\test\\stAuto0\\config\\chrome_accounts\\auto_001' };
+      const profile = { id: 'p2', profile_path: 'C:\\BrowserProfiles\\profile_001' };
       const file = getDefaultCookiesFile(profile);
-      expect(file).toBe('C:\\Users\\test\\stAuto0\\config\\chrome_accounts\\auto_001\\Default\\Cookies');
+      expect(file).toBe('C:\\BrowserProfiles\\profile_001\\Default\\Cookies');
     });
   });
 

@@ -2,7 +2,7 @@ const fs = require('fs');
 const path = require('path');
 
 /**
- * Parse account ranges from PROJECT_FLAGS accounts array.
+ * Parse the account ranges accepted by the MM matrix.
  * Input: ['001-050', '055', '060-065']
  * Output: ['auto_001', ..., 'auto_050', 'auto_055', 'auto_060', ..., 'auto_065']
  */

@@ -750,7 +750,7 @@ router.post('/:id/start', asyncHandler(async (req, res) => {
   }
 
   // run_id из тела запроса обязателен при запуске в рамках automation (POST /api/runs/:id/start):
-  // automation-клиент (stAuto0) передаёт его в body, т.к. получает --run-id от executor.
+  // automation-клиент передаёт идентификатор запуска в body.
   // При ручном запуске run_id = null — этапы CDP не дублируются в run-лог и
   // выполняется ручной preflight с автологином кошелька.
   const runId = req.body?.run_id || req.query?.run_id || null;

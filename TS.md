@@ -4,7 +4,6 @@
 **Версия системы:** 1.7.0 | **Multi-Control:** 0.19.0 | **Дата ревизии:** 2026-09-07 | **Ф7 Automation Matrix:** ✅ **Scheduler:** ✅
 
 > **Принцип маркировки:** ✅ РЕАЛИЗОВАНО в коде | ⚠️ ЧАСТИЧНО | ❌ НЕ РЕАЛИЗОВАНО (в ТЗ, но в коде нет). Каждое утверждение о статусе подкреплено ссылкой на реальный файл аудита.
-> **Спутник-документ:** [TS_INTEGRATION.md](./TS_INTEGRATION.md) — миграция Python-фреймворка stAuto0 на интеграцию с MultiManager.
 -------------------------------
 
 ## 1. Общие сведения и архитектура системы
@@ -45,7 +44,6 @@
   - **macOS:** `~/Library/Application Support/MultiManager/`
   - **Linux:** `~/.config/MultiManager/`
 - **Канонический путь профилей:** `%APPDATA%/MultiManager/profiles/{UUID}/BrowserData/` ✅ `src/core/profile-path.js`, используется в `src/api/browser.js:286,476`
-  > **Примечание:** документ TS_ADDON предлагал путь `profiles_data/{UUIDv4}`. Каноническим закреплён реально работающий путь `profiles/{UUID}` — переименование не требуется.
 
 ### 3.1. Существующая схема БД ✅ РЕАЛИЗОВАНО (`src/db/schema.js`)
 | Таблица | Назначение |
@@ -78,7 +76,7 @@
 | `wallet_sol_address` | TEXT | Solana-адрес (публичный) |
 | `wallet_password` | TEXT | Пароль расширения Zerion (может быть пустым/NULL) |
 
-> **Хранение сид-фраз:** приватных ключей (`wallet_evm_private`, `wallet_sol_private`) **В СХЕМЕ НЕТ**. Сид-фразы сохраняются в `stAuto0/config/auto_sids.py` и остаются там после инициализации кошельков. Пользователь самостоятельно делает и проверяет резервную копию, затем вручную удаляет исходный файл или сохранённые записи. Автоматического удаления и автоматического резервного копирования сидов нет (см. TS_INTEGRATION.md §5). Сиды не передаются в БД, API, логи или память GUI MultiManager. Резервная копия БД MM не заменяет резервную копию сидов.
+> **Сид-фразы:** полей `wallet_evm_private` и `wallet_sol_private` в схеме нет. Сид-фразы не должны попадать в БД, API, логи или память GUI MultiManager. Резервная копия БД MM не содержит сид-фраз.
 
 **Миграция:** через `ALTER TABLE ADD COLUMN` — реализована в `src/db/schema.js:migrateTables()`. При инициализации БД проверяет `PRAGMA table_info` и добавляет недостающие колонки.
 
@@ -87,15 +85,15 @@
 **`projects`** — проекты/скрипты из stAuto0:
 | Колонка | Тип | Назначение |
 |---------|-----|-----------|
-| `name` | TEXT PK | Имя файла без .py (concrete, allscale...) |
-| `display_name` | TEXT | Человеческое название (Concrete Points) |
+| `name` | TEXT PK | Имя файла без .py (example_project...) |
+| `display_name` | TEXT | Человеческое название (Example Project) |
 | `module_path` | TEXT | Путь модуля для динамического импорта |
 | `class_name` | TEXT | Имя класса Python |
 | `is_active` | INTEGER | 1/0 — возможность временно отключить проект |
 | `default_config` | TEXT JSON | Параметры по умолчанию (referral_codes и т.д.) |
 | `created_at`, `updated_at` | DATETIME | |
 
-Синхронизируются из `{stAuto0_path}/projects/*.py` + `{stAuto0_path}/config/projects.py` через `POST /api/projects/sync`. На GET `/api/matrix` проекты читаются из таблицы `projects` в БД (только `is_active = 1`), что гарантирует консистентность с настройками проектов. `default_config.accounts` определяет допустимые диапазоны профилей для каждого проекта.
+Синхронизируются через `POST /api/projects/sync`. На `GET /api/matrix` проекты читаются из таблицы `projects` в БД (только `is_active = 1`). `default_config.accounts` определяет допустимые диапазоны профилей для каждого проекта.
 
 **`project_profile_config`** — матрица отметок Проекты×Профили:
 | Колонка | Тип | Назначение |
@@ -195,7 +193,7 @@ GUI передаёт порт бэкенду через **env-переменну
 - PID сохраняется в БД при старте. Health-check каждые 5 сек (`process.kill(pid, 0)`). ✅ `src/api/browser.js:71-78,98-115`
 - Graceful shutdown через CDP: `Browser.close` (таймаут 2 сек) → ожидание exit 8 сек → graceful-сигнал (Unix `SIGTERM` / Windows `taskkill /T` без `/F`) → force kill (Unix `SIGKILL` / Windows `taskkill /T /F`). Ошибка/отсутствие CDP не блокирует fallback. Повторный shutdown профиля блокируется `stoppingProfiles`. ✅ `src/api/browser.js`
 - `POST /api/browser/shutdown` — массовая остановка. ✅ `src/api/browser.js`
-- **Автоматизация (stAuto0):** остановка профиля в MM-режиме выполняется только через `POST /api/browser/:id/stop` (CDP graceful shutdown) — глобальный `taskkill /F /IM chrome.exe|node.exe` из stAuto0 в MM-режиме не выполняется. `BaseBrowser.close()` идемпотентен (флаг `_closed`), сначала `stop_browser(profile_id)`, затем остановка Playwright CDP-сессии. Отмена run (`POST /api/runs/:id/cancel`) сначала инициирует остановку браузеров профилей через MM lifecycle (`stopProfile` → `gracefulCloseBrowser`), затем принудительно завершает Python-процессы. В legacy-режиме (без MM) аварийный cleanup `kill_chrome_processes()` сохраняется. ✅ `src/api/browser.js`, `src/api/runs.js`, `src/executor/index.js`, stAuto0 `main.py`, `Core/browser.py`
+- **Остановка автоматизации:** `POST /api/browser/:id/stop` использует жизненный цикл браузера MM. Отмена run (`POST /api/runs/:id/cancel`) сначала инициирует остановку браузеров профилей (`stopProfile` → `gracefulCloseBrowser`), затем завершает Python-процессы. ✅ `src/api/browser.js`, `src/api/runs.js`, `src/executor/index.js`
 - **Антидетект-аргументы:** `--fingerprint=<seed>` (документированный CloakBrowser master seed для WebGL/GPU/Audio/Canvas/fonts/hardware/screen, вместо несуществующего `--fingerprint-seed`), `--resolution`, `--cores`, `--memory`, `--fingerprint-timezone` (timezone из GeoIP прокси, фоллбэк — профиль), `--lang=en-US`, `--no-first-run`, `--no-default-browser-check`, `--disable-session-crashed-bubble` (скрывает стандартное уведомление `Restore pages?`). Ручной `--user-agent` не передаётся — UA формирует сам движок. Timezone передаётся через бинарный флаг движка CloakBrowser, а НЕ через CDP `Emulation.setTimezoneOverride` (обнаруживается детекторами). ✅ `src/api/browser.js:301-313`
 - **GeoIP timezone:** при запуске браузера с прокси — timezone определяется автоматически по `last_ip` через `ip-api.com`. Фоллбэк — timezone из профиля. ✅ `src/api/browser.js`
 - **Динамический User-Agent:** UA генерируется на основе реальной версии CloakBrowser. Приоритет: (1) ручная настройка в Settings, (2) авто-определение из `~/.cloakbrowser/`, (3) дефолт. Генерация — только Chrome-шаблоны для `windows`/`macos`/`linux` (Firefox/Safari исключены). ✅ `src/core/cloakbrowser-version.js`, `src/fingerprint/index.js`
@@ -217,21 +215,28 @@ GUI передаёт порт бэкенду через **env-переменну
 
 Значения, ранее сохранённые в формате `aes-256-gcm:<iv>:<ciphertext>:<tag>`, автоматически не мигрируются и не преобразуются — query-слой отдаёт их как есть. Восстановление таких значений выполняется отдельным внешним скриптом вне приложения.
 
-> **Сиды — никогда в БД и памяти GUI MultiManager.** Python-скрипты stAuto0 сохраняют их в `stAuto0/config/auto_sids.py` и используют для импорта кошельков. После инициализации файл сохраняется; его удаляет только пользователь после ручного резервного копирования и проверки копии (см. §3.2). Завершение, ошибка или отмена операции не должны удалять сиды.
+> **Сид-фразы не должны попадать в БД, API, логи и память GUI MultiManager.** Пароль пакетной настройки не должен возвращаться в статусах операции или записываться в логи MM.
+
+### 4.11.1. Пакетная настройка аккаунтов
+
+На странице профилей можно создать пакет последовательных `auto_NNN`: указать количество (1–500), начальный номер, часовой пояс, включённое расширение Zerion и общий пароль кошелька. Профили получают имя, часовой пояс, расширение, пароль и публичные EVM/Solana-адреса; при включённом назначении доступной почты заполняется `email`. Распределение почт заполняет только пустой `email` выбранных профилей, а без выбора — профилей с пустой почтой. Заполненные адреса не перезаписываются; пароль почты, кошельки и соцсети при распределении не изменяются.
+
+Окно операции показывает текущий этап, результаты по аккаунтам, ошибки и причины пропуска почт. Во время работы доступна остановка; её запрос не означает немедленного завершения. GUI обновляет статус каждые 1,5 секунды, а после итогового статуса обновляет список профилей и очищает пароль в форме. Повторное открытие окна находит активную операцию того же режима в текущем процессе MM. После перезапуска MM прежние статусы через API недоступны.
+
+Контракт `POST /api/account-setup`, списка, статуса и остановки: [API](./docs/API.md#пакетная-настройка-аккаунтов). Источники: `src/api/account-setup.js`, `src/api/validate.js`, `src/api/profiles.js`, `src/db/queries.js`, `gui/src/renderer/components/AccountSetupModal.vue`.
 
 ### 4.12. Endpoints для интеграции со stAuto0 ✅ РЕАЛИЗОВАНО (Roadmap Ф4)
 
 | Endpoint | Метод | Назначение | Статус |
 |----------|-------|-----------|--------|
-| `/api/internal/profiles` | GET | **Выборка аккаунтов для Python.** Query `?range=001-010` разворачивается в `auto_001..auto_010`. Возвращает массив JSON со всеми Web3-метриками, почтами, соцсетями, прокси (готовая строка `host:port:user:pass`). | ✅ `src/api/internal.js` |
+| `/api/internal/profiles` | GET | Выборка профилей по `?range=001-010` (`auto_001..auto_010`): публичные адреса, почты, соцсети и параметры прокси без секретов. | ✅ `src/api/internal.js` |
 | `/api/browser/:id/type` | POST | Human-like typing через CDP (обёртка над `humanType()`). Тело `{text}`. | ✅ `src/api/browser.js:587-630` |
-| `/api/browser/:id/zerion-login` | POST | Авто-логин Zerion (логика перенесена из `stAuto0/Core/browser.py::login_zerion`). | ✅ `src/api/browser.js` |
-| `/api/profiles/batch` | POST | Массовый импорт для Wallet Factory (1 транзакция вместо N запросов). Тело `{accounts: [...]}`. | ✅ `src/api/profiles.js:24-81` |
+| `/api/browser/:id/zerion-login` | POST | Авто-логин Zerion. | ✅ `src/api/browser.js` |
+| `/api/profiles/batch` | POST | Массовое создание профилей (1 транзакция вместо N запросов). Тело `{accounts: [...]}`. | ✅ `src/api/profiles.js:24-81` |
 
 > **`/api/internal/profiles` не возвращает секреты** (v1.4.0): секретные поля (`email_password`, `twitter_password`, `twitter_auth_token`, `discord_password`, `discord_token`, `wallet_password`) и proxy credentials удалены из ответа. Возвращается только `has_auth` (boolean) для прокси.
 
 ### 4.13. Авто-логин Zerion по CDP ✅ РЕАЛИЗОВАНО (Roadmap Ф2 + Ф4)
-> Логика перенесена из Python (`stAuto0/Core/browser.py:348 login_zerion`) в Node.js. Python получает уже залогиненный `ws_endpoint`.
 
 Zerion ID определяется через `computeRuntimeId(manifest.key)` (SHA-256 от DER-encoded public key → `a`–`p`) и `resolveRuntimeId(extPath, profilePath)` (приоритет `Secure Preferences` по точному совпадению пути, затем `manifest.key`) — не через имя папки расширения и не через поиск по имени в Secure Preferences.
 
@@ -258,7 +263,7 @@ Flow:
 | Endpoint | Метод | Назначение |
 |----------|-------|-----------|
 | `/api/projects` | GET | Список проектов из БД |
-| `/api/projects/sync` | POST | Сканировать `stAuto0/projects/*.py` + `config/projects.py`, обновить БД |
+| `/api/projects/sync` | POST | Синхронизировать доступные проекты автоматизации с БД MM |
 | `/api/projects/:name` | GET | Получить проект с профилями из матрицы |
 | `/api/projects/:name` | PUT | Обновить настройки проекта |
 | `/api/projects/:name` | DELETE | Удалить проект из БД |
@@ -390,7 +395,7 @@ Python: `connect_over_cdp("http://127.0.0.1:9331")`.
 - Коды ошибок бэкенда (`ERR_PROXY_REFUSED`) локализуются на фронтенде.
 
 ### 9.10. Automation Matrix ✅ (Roadmap Ф7)
-- **Матрица** (`AutomationMatrix.vue`): таблица Проекты (колонки) × Профили (строки) с чекбоксами на пересечениях. Проекты загружаются из БД через `GET /api/matrix` (только `is_active=1`). Чекбоксы ограничены `allowed_profile_ids` из `PROJECT_FLAGS.accounts`. Фильтр профилей. Кнопка «Создать задачу» → создаёт run.
+- **Матрица** (`AutomationMatrix.vue`): таблица Проекты (колонки) × Профили (строки) с чекбоксами на пересечениях. Проекты загружаются из БД через `GET /api/matrix` (только `is_active=1`). Чекбоксы ограничены `allowed_profile_ids`, вычисленными из `default_config.accounts` проекта в БД MM. Фильтр профилей. Кнопка «Создать задачу» → создаёт run.
 - **Задачи** (`AutomationRuns.vue`): список созданных runs со статусами. Раскрываемая цветная матрица: ⚪=pending, 🔵=running, 🟢=success, 🔴=failed. Кнопки «Выполнить» и «Отмена».
 - **История** (`AutomationHistory.vue`): выполненные runs с ленивой подгрузкой (infinite scroll/pagination).
 - Pinia store: `stores/automation.js` — fetchMatrix, updateMatrix, createRun, startRun, fetchRuns, fetchRun.
@@ -439,7 +444,6 @@ Python: `connect_over_cdp("http://127.0.0.1:9331")`.
 | 18 | `/api/internal/runs/:id/task-status` | ✅ | ✅ `src/api/internal-runs.js` | Ф7 ✅ |
 | 19 | RunExecutor (parallel spawn) | ✅ | ✅ `src/executor/index.js` | Ф7 ✅ |
 | 20 | GUI: Automation Matrix / Runs / History | ✅ | ✅ `gui/.../Automation*.vue`, `stores/automation.js` | Ф7 ✅ |
-| 21 | stAuto0: run()→bool, --run-id, callback | ✅ | ✅ внешний репо stAuto0 | Ф7 ✅ |
 | 22 | Cookie drag-and-drop + валидатор | ✅ | ⚠️ deferred | Ф8 (ToDo §2) |
 | 23 | Window Arranger cross-platform | ✅ | ⚠️ deferred | Ф9 (ToDo §4) |
 | 24 | Migration Wizard (AdsPower) | ❌ заморожено | ❌ | ToDo §5 |

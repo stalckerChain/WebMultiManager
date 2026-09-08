@@ -18,11 +18,11 @@ describe('Automation full cycle', () => {
     stAuto0MockDir = path.join(tmpDir, 'projects');
     fs.mkdirSync(stAuto0MockDir, { recursive: true });
 
-    fs.writeFileSync(path.join(stAuto0MockDir, 'concrete.py'), '# ConcreteProject');
-    fs.writeFileSync(path.join(stAuto0MockDir, 'allscale.py'), '# AllScaleProject');
+    fs.writeFileSync(path.join(stAuto0MockDir, 'example_project.py'), '# Example project');
+    fs.writeFileSync(path.join(stAuto0MockDir, 'another_project.py'), '# Another example project');
     fs.writeFileSync(path.join(stAuto0MockDir, '__init__.py'), '');
-    fs.writeFileSync(path.join(stAuto0MockDir, 'base.py'), '# BaseProject');
-    fs.writeFileSync(path.join(stAuto0MockDir, 'loader.py'), '# ActiveProjectsLoader');
+    fs.writeFileSync(path.join(stAuto0MockDir, 'base.py'), '# Excluded module');
+    fs.writeFileSync(path.join(stAuto0MockDir, 'loader.py'), '# Excluded module');
   });
 
   afterAll(() => {
@@ -42,8 +42,8 @@ describe('Automation full cycle', () => {
 
     const list = projects.getAll();
     expect(list.length).toBe(2);
-    expect(list.find(p => p.name === 'concrete')).toBeTruthy();
-    expect(list.find(p => p.name === 'allscale')).toBeTruthy();
+    expect(list.find(p => p.name === 'example_project')).toBeTruthy();
+    expect(list.find(p => p.name === 'another_project')).toBeTruthy();
   });
 
   it('2. matrix: добавляет профили, отмечает чекбоксы', () => {
@@ -61,9 +61,9 @@ describe('Automation full cycle', () => {
 
     const matrix = queries.createMatrixQueries(db);
     matrix.batchUpdate([
-      { project_name: 'concrete', profile_id: p1.id, is_enabled: 1 },
-      { project_name: 'allscale', profile_id: p1.id, is_enabled: 1 },
-      { project_name: 'concrete', profile_id: p2.id, is_enabled: 1 },
+      { project_name: 'example_project', profile_id: p1.id, is_enabled: 1 },
+      { project_name: 'another_project', profile_id: p1.id, is_enabled: 1 },
+      { project_name: 'example_project', profile_id: p2.id, is_enabled: 1 },
     ]);
 
     expect(matrix.getEnabledPairs().length).toBe(3);

@@ -313,6 +313,14 @@ npx vitest run --reporter=verbose
 
 ---
 
+## Batch account setup
+
+From Profiles, create 1–500 sequential `auto_NNN` profiles with a starting number, timezone, enabled Zerion extension and shared wallet password. Profiles receive `name`, `timezone`, `extensions`, `wallet_password`, public `wallet_evm_address` and `wallet_sol_address`; optional email assignment fills `email` when available. Email distribution fills only empty email fields in selected profiles, or profiles with empty email when none are selected. Existing email is preserved; email passwords, wallets and social accounts are unchanged by distribution.
+
+The dialog displays the current stage, account results, errors and skipped emails with reasons. Stop requests are asynchronous. Status is refreshed every 1.5 seconds; a final status refreshes the profiles list and clears the password field. Reopening the dialog finds a running operation of the same mode in the current MM process. Previous operation statuses are unavailable after restarting MM. Seed phrases must not enter MM database, API, logs or GUI memory; the MM database backup does not contain them.
+
+See [API](./docs/API.en.md#batch-account-setup) for requests and errors.
+
 ## License
 
 ISC

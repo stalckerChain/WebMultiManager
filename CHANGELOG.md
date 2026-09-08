@@ -4,12 +4,12 @@
 
 Завершённые изменения, для которых отдельная версия не выпускалась.
 
-- **[Docs] Хранение сид-фраз:** в `TS.md`, `TS_INTEGRATION.md` и `README.md` уточнено, что `stAuto0/config/auto_sids.py` сохраняется после инициализации кошельков. Пользователь вручную делает и проверяет резервную копию, затем удаляет исходные записи. Автоматические backup и удаление не предусмотрены; код приложения не изменён.
+- **[Docs] Очистка документации:** удалены устаревшие материалы интеграции и сведения о внутренней реализации закрытой зависимости; сохранены описание MM и его API-контракты. Уточнена доступность статусов пакетных операций в пределах текущего процесса. Опубликованная история этой правкой не очищается.
 
 ## v1.7.0
 
 - **[Feature] Пакетное создание профилей:** создание последовательных `auto_NNN` из списка профилей с единым заданным паролем, включённым Zerion, EVM/Solana-адресами и свободной почтой (если она есть) сохраняет поля до импорта кошелька.
-- **[Feature] Безопасный сценарий настройки:** операция исполняется последовательно, имеет межпроцессный lock, атомарный журнал, остановку и продолжение. В журнал, API-прогресс и логи не записываются сид-фразы и пароль; сиды сохраняются только в `stAuto0/config/auto_sids.py` до ручного резервного копирования/удаления.
+- **[Feature] Статус настройки:** MM показывает этап, результаты по аккаунтам и причины пропуска почт; доступен запрос остановки. Сид-фразы и пароль не должны попадать в API-прогресс и логи MM.
 - **[Feature] Почты:** добавлено атомарное назначение пустому профилю и проверка нормализованной уникальности при создании, batch-создании и изменении email. Повторное назначение того же адреса идемпотентно; уже заполненное поле не перезаписывается.
 
 ## v1.6.4
@@ -188,15 +188,13 @@
 ### Интеграция / Automation shutdown
 
 - **[FEAT] Корректное завершение браузера в MM-automation.**
-  Гарантировано, что браузер, запущенный через MultiManager для automation из `stAuto0`, корректно завершается во всех сценариях: штатное завершение проекта, ошибка проекта/другого участка выполнения, `KeyboardInterrupt`/остановка CLI, отмена automation-run, недоступность/ошибка MM API. Штатный shutdown использует существующую последовательность `POST /api/browser/:id/stop` → `Browser.close` через CDP → ожидание exit → graceful fallback → force fallback только при необходимости.
-  - stAuto0 `main.py`: введён `mm_mode_active` (фактически определённый MM-режим) и `run_main()`. В MM-режиме верхнеуровневые обработчики (`KeyboardInterrupt`, `SystemExit`, общее исключение) **не** вызывают глобальный `kill_chrome_processes()` (`taskkill /F /IM chrome.exe|node.exe`), который мог завершить сам MultiManager; legacy-режим сохраняет прежний аварийный cleanup. Основной flow `main()` обёрнут в `try/finally` — HTTP-сессия `mm_client` (`__aexit__`) закрывается и при исключении до штатного закрытия.
-  - stAuto0 `Core/browser.py`: `BaseBrowser.close()` в MM-режиме идемпотентен (флаг `_closed` ставится на входе, повторный вызов из `finally`/аварийного пути не вызывает `stop_browser()` повторно); порядок — сначала `stop_browser(profile_id)` (через MultiManager lifecycle), затем остановка Playwright CDP-сессии; при ошибке/таймауте MM API Playwright-сессия всё равно закрывается и не создаётся неконтролируемый orphan Chromium; `_kill_chrome_for_profile()` в MM-режиме не используется.
+  Остановка браузера в MM использует CDP `Browser.close`, ожидание завершения и принудительное завершение только при необходимости. При отмене запуска MM инициирует остановку браузеров профилей до завершения процессов автоматизации.
   - `src/api/browser.js`: остановка профиля вынесена в `stopProfile(profileId)` (та же последовательность graceful shutdown, что и `POST /:id/stop`); используется и REST-эндпоинтом, и отменой run. Публичный API-контракт endpoint-ов не изменён.
   - `src/executor/index.js`: `RunExecutor.cancel()` сначала инициирует остановку браузеров профилей с уже запущенными Python-процессами через MM lifecycle (`stopProfile`), затем принудительно завершает child и очищает `this.processes`. `child.kill()` на Windows может завершить Python без выполнения `finally`, поэтому остановка браузера инициируется до убийства child. Повторная остановка одного профиля (одновременный cancel и штатный `close()`) не создаёт второй shutdown-flow — защита `stoppingProfiles`. Статусы run/task и API-ответ `POST /api/runs/:id/cancel` сохранены.
   - `src/api/runs.js`: в опции executor'а передан callback `stopProfile`.
-  - Тесты: `tests/unit/executor.test.js` (+5 тестов cancel: stopProfile для каждого профиля, kill после инициирования остановки, очистка `processes`, статус `cancelled`, переживание ошибки stopProfile), `tests/unit/browser-cleanup.test.js` (обновлён на `stopProfile`); stAuto0 `tests/test_browser.py` (+5: идемпотентность, `_pw.stop()` при ошибке stop_browser, отсутствие глобального cleanup), `tests/test_main.py` (+17: `run_main` MM/legacy/undefined, закрытие `mm_client` при успехе/исключении).
+  - Тесты: `tests/unit/executor.test.js` (+5 тестов cancel: stopProfile для каждого профиля, kill после инициирования остановки, очистка `processes`, статус `cancelled`, переживание ошибки stopProfile), `tests/unit/browser-cleanup.test.js` (обновлён на `stopProfile`)
   - API-контракты, схема БД, зависимости и версия не менялись; secrets не логируются.
-  ✅ `src/api/browser.js`, `src/api/runs.js`, `src/executor/index.js`, `tests/unit/executor.test.js`, `tests/unit/browser-cleanup.test.js`, `docs/API.md`, `docs/API.en.md`, `docs/API.zh.md`, `TS.md`, `README.md`; stAuto0 `main.py`, `Core/browser.py`, `tests/test_browser.py`, `tests/test_main.py`, `docs/README.md`, `docs/browser.md`
+  ✅ `src/api/browser.js`, `src/api/runs.js`, `src/executor/index.js`, `tests/unit/executor.test.js`, `tests/unit/browser-cleanup.test.js`, `docs/API.md`, `docs/API.en.md`, `docs/API.zh.md`, `TS.md`, `README.md`
 
 ### GUI / Профили
 
@@ -278,16 +276,15 @@
 
 - **[SEC] Удалено шифрование секретов (master key / master password / keytar).**
   Секретные поля профилей (`email_password`, `twitter_password`, `twitter_auth_token`, `discord_password`, `discord_token`, `wallet_password`) и прокси (`username`, `password`) теперь хранятся и читаются как обычные `TEXT`-значения (plaintext) без runtime master key. Удалены: модуль `src/crypto/`, инициализация master key при старте (`initMasterKey`), runtime-gate `requireMasterKey` для mutating-запросов, crypto-эндпоинты (`/api/settings/crypto-status`, `set-master-password`, `change-master-password`, `recovery-key`), раздел «Безопасность» в Settings GUI и связанные i18n-ключи, зависимость `keytar` из `package.json`/lock-файлов. Перезапуск или переустановка приложения больше не блокируют редактирование профилей и прокси. Значения, ранее сохранённые в формате `aes-256-gcm:...`, автоматически не мигрируются и не преобразуются — их восстановление выполняется отдельным внешним скриптом. Легаси-default `asdfj*KK` для `wallet_password` удалён: незаполненное значение хранится как пустое/`NULL`. Версия приложения — **1.5.0**.
-  ✅ `src/crypto/index.js` (удалён), `src/index.js`, `src/core/app.js`, `src/api/settings.js`, `src/api/browser.js`, `src/db/queries.js`, `package.json`, `package-lock.json`, `gui/src/renderer/views/Settings.vue`, `gui/src/renderer/i18n/*.json`, `tests/unit/crypto.test.js` (удалён), `tests/unit/keytar-service.test.js` (удалён), `tests/integration/api-real.test.js`, `tests/unit/settings-token.test.js`, `docs/API.md`, `docs/API.en.md`, `docs/API.zh.md`, `docs/DATABASE.md`, `docs/DATABASE.en.md`, `docs/DATABASE.zh.md`, `docs/DEPLOY.md`, `docs/AGENTS_COMMON.md`, `TS.md`, `TS_INTEGRATION.md`, `README.md`, `README.en.md`, `README.zh.md`
+  ✅ `src/crypto/index.js` (удалён), `src/index.js`, `src/core/app.js`, `src/api/settings.js`, `src/api/browser.js`, `src/db/queries.js`, `package.json`, `package-lock.json`, `gui/src/renderer/views/Settings.vue`, `gui/src/renderer/i18n/*.json`, `tests/unit/crypto.test.js` (удалён), `tests/unit/keytar-service.test.js` (удалён), `tests/integration/api-real.test.js`, `tests/unit/settings-token.test.js`, `docs/API.md`, `docs/API.en.md`, `docs/API.zh.md`, `docs/DATABASE.md`, `docs/DATABASE.en.md`, `docs/DATABASE.zh.md`, `docs/DEPLOY.md`, `docs/AGENTS_COMMON.md`, `TS.md`, `README.md`, `README.en.md`, `README.zh.md`
 
 ## v1.4.2
 
 ### Интеграция / Automation
 
-- **[FEAT] Каталог профилей MultiManager через API для миграции stAuto0.**
+- **[FEAT] Каталог профилей MultiManager через API.**
   Добавлен внутренний endpoint `GET /api/internal/profile-storage`: возвращает фактический каталог профилей `{ "profiles_dir": "<abs>" }`, вычисляемый через `getDataDir()` (`path.join(getDataDir(), 'profiles')`). Учитывает `MULTIMANAGER_DATA_DIR`; не принимает параметры, не изменяет состояние и не обращается к БД; авторизация — через общий Bearer `authMiddleware` (401 при невалидном токене, 500 при некорректном `MULTIMANAGER_DATA_DIR` — без stack trace и без логирования токена).
-  - stAuto0: `Core/multimanager.py.get_profile_storage_dir()` (Bearer auth, `ClientTimeout(total=3)`, проверка статуса/JSON/поля/абсолютности пути, без токена в сообщениях) и `scripts/migrate_profile_dirs.py` — каталог назначения запрашивается у MM; fallback и путь `CloakManager/profiles` удалены, при недоступном MM миграция завершается с ошибкой до начала копирования; схема target `<profiles_dir>/<UUID>/BrowserData`, `Default/Extensions` по-прежнему исключается.
-  ✅ `src/api/internal.js`, `tests/unit/internal-profiles.test.js`, `docs/API.md`, `docs/API.en.md`, `docs/API.zh.md`; stAuto0: `Core/multimanager.py`, `scripts/migrate_profile_dirs.py`, `tests/test_migration.py`, `docs/scripts.md`
+  ✅ `src/api/internal.js`, `tests/unit/internal-profiles.test.js`, `docs/API.md`, `docs/API.en.md`, `docs/API.zh.md`
 
 ### UI
 
@@ -319,14 +316,11 @@
 
 ### Интеграция / Automation
 
-- **[FIX] Первый запуск `init_wallet4browser.py` для мигрированных профилей.** Runtime ID Zerion теперь запрашивается **после** запуска браузера (`POST /api/browser/:id/start`), когда запись о загруженном расширении появляется в `Default/Secure Preferences` по точному пути `MultiManager/extensions`, а не до запуска. Fallback `klghhnkeealcohjjanjjdaeeggmfmlpl` (имя каталога, не runtime ID) удалён: при недоступности ID скрипт завершается с понятной ошибкой и закрывает браузер. Retry: до 5 попыток, интервал 500 мс, общий deadline 3 с, timeout каждой попытки ограничен оставшимся временем. HTTP-сессии `MultiManagerClient` в `BaseBrowser` (`_launch_via_multimanager()`, `close()`, `login_zerion()`) закрываются через `async with` — устранены `Unclosed client session`/`Unclosed connector`.
-  ✅ stAuto0: `scripts/init_wallet4browser.py`, `Core/multimanager.py`, `Core/browser.py`, `tests/test_init_wallet4browser.py` (новый), `tests/test_multimanager.py`, `tests/test_browser.py`, `docs/init_browser.md`, `docs/scripts.md`, `docs/browser.md`
 
-- **[FEAT] Динамический runtime ID Zerion для `init_wallet4browser.py`.** Ручной скрипт инициализации кошелька строит URL импорта с актуальным runtime ID расширения Zerion, полученным из MultiManager для конкретного профиля, а не с устаревшей статической константой.
+- **[FEAT] API runtime ID Zerion.** MultiManager возвращает актуальный идентификатор расширения для конкретного профиля.
   - `src/api/internal.js` — новый endpoint `GET /api/internal/profiles/:id/zerion-extension`: берёт первое назначенное расширение (`profile.extensions[0]`), вызывает `resolveRuntimeId()` (приоритет `Secure Preferences` по точному пути, затем `manifest.key`) и возвращает `{ id }`; сервер валидирует `^[a-z]{32}$`. Ошибки: 404 (профиль не найден), 400 (невалидный список/нет расширения/не определён runtime ID/неверный формат), 500 (неожиданная fs-ошибка) без стектрейса и секретов.
   - Поведение `POST /api/browser/:id/zerion-login` и executor не изменено — оба продолжают использовать первое назначенное расширение.
-  - stAuto0: `Core/multimanager.py.get_zerion_extension_id(profile_id)` (Bearer auth, `ClientTimeout(total=3)`, проверка статуса/JSON/формата) и `scripts/init_wallet4browser.py` строит URL внутри `init_wallet()` с fallback `klghhnkeealcohjjanjjdaeeggmfmlpl` при недоступности MM или невалидном ответе.
-  ✅ `src/api/internal.js`, `tests/unit/internal-profiles.test.js`, docs/API*.md; stAuto0: `Core/multimanager.py`, `scripts/init_wallet4browser.py`, `tests/test_multimanager.py`
+  ✅ `src/api/internal.js`, `tests/unit/internal-profiles.test.js`, docs/API*.md
 
 ### Fingerprint / Anti-detect
 
@@ -416,7 +410,7 @@
   ID был захардкожен неправильно (`klghhnkeealcohjjanjjdaeeggmfmlpl`). Теперь читается из `profile.extensions` — правильный ID `kdlpoccbjdfjbmpiengmbhjdbkfkkkoj`. ✅ `src/api/browser.js`
 
 - **[FIX] Error message в run tasks.**
-  Добавлена колонка `error_message` в таблицу `run_tasks` (миграция). Python передаёт текст ошибки при `report_task_status()`. В интерфейсе отображается тултипом на красных ячейках. ✅ `src/db/schema.js`, `src/db/queries.js`, `src/api/internal-runs.js`
+  Добавлена колонка `error_message` в таблицу `run_tasks` (миграция). API callback принимает текст ошибки в `error_message`. В интерфейсе отображается тултипом на красных ячейках. ✅ `src/db/schema.js`, `src/db/queries.js`, `src/api/internal-runs.js`
 
 - **[FIX] Executor close-handler не перезаписывает success.**
   Перед пометкой задач как `failed` executor перечитывает статус из БД — если Python уже отчитался (`success`), задача не помечается как `failed`. ✅ `src/executor/index.js`
@@ -430,7 +424,7 @@
 ### Новые возможности
 
 - **[FEAT] Внешние пути к профилям браузера (`profile_path`).**
-  Добавлено поле `profile_path` в профили — абсолютный путь к user-data-dir внешнего браузерного профиля. Позволяет использовать профили из внешних проектов (например, stAuto0) без копирования файлов. MM запускает браузер с внешним `user-data-dir`, расширения подгружаются из профиля (как в stAuto0 standalone). Гибридный режим: если `profile_path` не задан — используется стандартный путь MM.
+  Добавлено поле `profile_path` в профили — абсолютный путь к user-data-dir внешнего браузерного профиля. Позволяет использовать профили из внешних проектов (например, stAuto0) без копирования файлов. MM запускает браузер с внешним `user-data-dir`, расширения подгружаются из профиля. Гибридный режим: если `profile_path` не задан — используется стандартный путь MM.
   ✅ `src/db/schema.js`, `src/core/profile-path.js`, `src/api/browser.js`, `src/api/validate.js`, `src/api/profiles.js`, `src/db/queries.js`, `gui/src/renderer/views/ProfileModal.vue`, `docs/API.md`, `docs/DATABASE.md`
 
 ### Улучшения

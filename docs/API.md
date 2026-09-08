@@ -110,7 +110,7 @@ Endpoint получает профиль и связанный прокси из
   "wallet_evm_address": "0x1234567890abcdef1234567890abcdef12345678",
   "wallet_sol_address": "AbCdEfGhIjKlMnOpQrStUvWxYz1234567890abcd",
   "wallet_password": "my_wallet_pass",
-  "profile_path": "C:\\Users\\user\\stAuto0\\config\\chrome_accounts\\auto_001"
+  "profile_path": "C:\\BrowserProfiles\\profile_001"
 }
 ```
 
@@ -146,7 +146,7 @@ Endpoint получает профиль и связанный прокси из
   "wallet_evm_address": "0x1234567890abcdef1234567890abcdef12345678",
   "wallet_sol_address": "AbCdEfGhIjKlMnOpQrStUvWxYz1234567890abcd",
   "wallet_password": "my_wallet_pass",
-  "profile_path": "C:\\Users\\user\\stAuto0\\config\\chrome_accounts\\auto_001",
+  "profile_path": "C:\\BrowserProfiles\\profile_001",
   "status": "stopped",
   "created_at": "2024-01-01T00:00:00.000Z",
   "updated_at": "2024-01-01T00:00:00.000Z"
@@ -191,7 +191,7 @@ Endpoint получает профиль и связанный прокси из
   "twitter_auth_token": "new_token",
   "discord_username": "new_discord",
   "wallet_evm_address": "0xabcdef1234567890abcdef1234567890abcdef12",
-  "profile_path": "C:\\Users\\user\\stAuto0\\config\\chrome_accounts\\auto_001"
+  "profile_path": "C:\\BrowserProfiles\\profile_001"
 }
 ```
 
@@ -571,7 +571,7 @@ Backend повторно валидирует, что все переданны�
 
 `run_id` — идентификатор automation-run. Если передан, этапы загрузки расширений через CDP (`browser_connection`, `cdp_extension_loading`) и отдельные ошибки записываются в связанный run-лог (`logs/runs/<run_id>/<profile>.log`). Без `run_id` те же этапы не дублируются в run-лог (ручной запуск профиля). Не содержит секретов.
 
-Передавать `run_id` должен automation-клиент (например `stAuto0`, который получает `--run-id` от executor).
+Передавать `run_id` должен automation-клиент.
 
 **Автологин кошелька (ручной запуск, без `run_id`):** после запуска браузера и загрузки расширений выполняется preflight по wallet-полям профиля:
 
@@ -1013,7 +1013,7 @@ ws://127.0.0.1:{PORT}/ws?token={API_TOKEN}
 
 ### GET /api/internal/profiles/:id/zerion-extension
 
-Вернуть runtime ID расширения Zerion для конкретного профиля. Используется клиентом `stAuto0` при инициализации кошелька: URL импорта строится с актуальным ID расширения, а не с устаревшей константой. Runtime ID вычисляется через `resolveRuntimeId()` (приоритет `Default/Secure Preferences` по точному пути, затем `manifest.key`); имя каталога расширения не является runtime ID.
+Вернуть runtime ID расширения Zerion для конкретного профиля. Runtime ID вычисляется через `resolveRuntimeId()` (приоритет `Default/Secure Preferences` по точному пути, затем `manifest.key`); имя каталога расширения не является runtime ID.
 
 **Параметры:** `:id` — UUID профиля
 
@@ -1030,7 +1030,7 @@ ws://127.0.0.1:{PORT}/ws?token={API_TOKEN}
 
 ### GET /api/internal/profile-storage
 
-Вернуть фактический каталог, в котором MultiManager хранит стандартные профили. Используется миграционным скриптом `stAuto0` (`migrate_profile_dirs.py`), чтобы копировать данные профилей в правильный каталог. Путь учитывает переменную окружения `MULTIMANAGER_DATA_DIR`.
+Вернуть фактический каталог, в котором MultiManager хранит стандартные профили. Путь учитывает переменную окружения `MULTIMANAGER_DATA_DIR`.
 
 Требуется заголовок `Authorization: Bearer <token>`.
 
@@ -1039,7 +1039,7 @@ ws://127.0.0.1:{PORT}/ws?token={API_TOKEN}
 **Ответ (200):**
 ```json
 {
-  "profiles_dir": "C:\\Users\\stalcker\\AppData\\Roaming\\MultiManager\\profiles"
+  "profiles_dir": "C:\\Users\\user\\AppData\\Roaming\\MultiManager\\profiles"
 }
 ```
 
@@ -1526,10 +1526,10 @@ an array of strings", "code": "BAD_REQUEST" }`.
 **Ответ (200):**
 ```json
 {
-  "stAuto0Path": "C:\\Users\\stalcker\\AI\\stAuto0",
-  "pythonPath": "C:\\Users\\stalcker\\AI\\stAuto0\\venv\\Scripts\\python.exe",
+  "stAuto0Path": "C:\\Automation",
+  "pythonPath": "C:\\Python\\python.exe",
   "parallelLimit": 2,
-  "availableProjects": ["concrete", "allscale", ...]
+  "availableProjects": ["example_project", "another_project", ...]
 }
 ```
 
@@ -1542,7 +1542,7 @@ an array of strings", "code": "BAD_REQUEST" }`.
 **Тело запроса:**
 ```json
 {
-  "stAuto0Path": "/path/to/stAuto0",
+  "stAuto0Path": "/path/to/automation",
   "pythonPath": "/path/to/python",
   "parallelLimit": 3
 }
@@ -1597,15 +1597,15 @@ an array of strings", "code": "BAD_REQUEST" }`.
 
 ### GET /api/projects
 
-Список всех проектов, синхронизированных из `stAuto0/projects/*.py`.
+Список всех проектов, синхронизированных с БД MM.
 
 **Ответ (200):**
 ```json
 [
   {
-    "name": "concrete",
-    "display_name": "concrete",
-    "module_path": "projects.concrete",
+    "name": "example_project",
+    "display_name": "example_project",
+    "module_path": "projects.example_project",
     "class_name": "",
     "is_active": 1,
     "default_config": "{}",
@@ -1619,7 +1619,7 @@ an array of strings", "code": "BAD_REQUEST" }`.
 
 ### POST /api/projects/sync
 
-Сканировать директорию `stAuto0/projects/*.py`, добавить новые проекты, деактивировать удалённые. Игнорирует `__init__.py`, `base.py`, `loader.py`. Если `stAuto0_path` не настроен, используется дефолтный путь `~/AI/stAuto0`.
+Синхронизировать доступные проекты автоматизации: добавить новые, обновить существующие и деактивировать удалённые. Используется путь из настройки `stAuto0_path` (по умолчанию `~/AI/stAuto0`).
 
 **Ответ (200):**
 ```json
@@ -1639,11 +1639,11 @@ an array of strings", "code": "BAD_REQUEST" }`.
 **Ответ (200):**
 ```json
 {
-  "name": "concrete",
-  "display_name": "Concrete Points",
+  "name": "example_project",
+  "display_name": "Example Project",
   "is_active": 1,
   "profiles": [
-    { "project_name": "concrete", "profile_id": "uuid", "is_enabled": 1 }
+    { "project_name": "example_project", "profile_id": "uuid", "is_enabled": 1 }
   ]
 }
 ```
@@ -1659,7 +1659,7 @@ an array of strings", "code": "BAD_REQUEST" }`.
 **Тело запроса:**
 ```json
 {
-  "display_name": "Concrete Points",
+  "display_name": "Example Project",
   "is_active": 1,
   "default_config": "{\"referral_code\": \"ABC\"}"
 }
@@ -1684,15 +1684,15 @@ an array of strings", "code": "BAD_REQUEST" }`.
 
 ### GET /api/matrix
 
-Вся матрица Проекты×Профили: проекты (из `stAuto0/config/projects.py`, только active), профили и отметки (чекбоксы). Проекты читаются напрямую из конфигурационного файла при каждом запросе — синхронизация не требуется.
+Вся матрица Проекты×Профили: активные проекты из БД MM, профили и отметки (чекбоксы). Для обновления каталога проектов используйте `POST /api/projects/sync`.
 
 **Ответ (200):**
 ```json
 {
   "projects": [
     {
-      "name": "concrete",
-      "display_name": "Concrete",
+      "name": "example_project",
+      "display_name": "Example Project",
       "is_active": true,
       "allowed_profile_ids": ["uuid1", "uuid2"]
     }
@@ -1702,18 +1702,18 @@ an array of strings", "code": "BAD_REQUEST" }`.
   ],
   "matrix": [
     {
-      "project_name": "concrete",
+      "project_name": "example_project",
       "profile_id": "uuid",
       "is_enabled": 1,
       "config_override": "{}",
       "profile_name": "auto_001",
-      "project_display": "Concrete"
+      "project_display": "Example Project"
     }
   ]
 }
 ```
 
-> `allowed_profile_ids` — список ID профилей, допустимых для проекта (на основе `PROJECT_FLAGS.accounts` в `config/projects.py`). Если `accounts` не указан — доступны все профили.
+> `allowed_profile_ids` — список ID профилей, допустимых для проекта (на основе `default_config.accounts` проекта в БД MM). Если `accounts` не указан — доступны все профили.
 
 ---
 
@@ -1725,8 +1725,8 @@ Batch-обновление отметок матрицы. Транзакция: 
 ```json
 {
   "entries": [
-    { "project_name": "concrete", "profile_id": "uuid", "is_enabled": 1 },
-    { "project_name": "allscale", "profile_id": "uuid", "is_enabled": 0 }
+    { "project_name": "example_project", "profile_id": "uuid", "is_enabled": 1 },
+    { "project_name": "another_project", "profile_id": "uuid", "is_enabled": 0 }
   ]
 }
 ```
@@ -1822,7 +1822,7 @@ Batch-обновление отметок матрицы. Транзакция: 
     {
       "id": 1,
       "run_id": "uuid",
-      "project_name": "concrete",
+      "project_name": "example_project",
       "profile_id": "uuid",
       "status": "success",
       "exit_code": 0,
@@ -1858,7 +1858,7 @@ Batch-обновление отметок матрицы. Транзакция: 
 
 ### POST /api/runs/:id/cancel
 
-Отменить выполнение run. Для каждого профиля с уже запущенным Python-процессом сначала инициируется остановка браузера через MultiManager lifecycle (`POST /api/browser/:id/stop` — CDP graceful shutdown), затем Python-процесс принудительно завершается. Повторная остановка одного профиля (одновременный cancel и штатный `close` из stAuto0) не создаёт второй shutdown-flow — защита `stoppingProfiles`. Помечает все running/pending задачи как `failed`, устанавливает статус run = `cancelled`.
+Отменить выполнение run. Для каждого профиля с уже запущенным Python-процессом сначала инициируется остановка браузера через MultiManager lifecycle (`POST /api/browser/:id/stop` — CDP graceful shutdown), затем Python-процесс принудительно завершается. Повторная остановка одного профиля (одновременные запросы остановки) не создаёт второй shutdown-flow — защита `stoppingProfiles`. Помечает все running/pending задачи как `failed`, устанавливает статус run = `cancelled`.
 
 **Ответ (200):**
 ```json
@@ -1944,7 +1944,7 @@ Callback endpoint для stAuto0. Обновляет статус одной к�
 **Тело запроса:**
 ```json
 {
-  "project_name": "concrete",
+  "project_name": "example_project",
   "profile_name": "auto_001",
   "status": "success",
   "attempts": 2
@@ -1972,33 +1972,51 @@ Callback endpoint для stAuto0. Обновляет статус одной к�
 
 ---
 
-## Статусы профиля
-
 ## Пакетная настройка аккаунтов
 
-Все маршруты требуют обычную авторизацию API. Пароль принимается только в теле
-`POST` и не возвращается в ответах, статусах или журнале.
+Все маршруты требуют `Authorization: Bearer <token>`. Сид-фразы и пароль настройки не должны попадать в ответы и логи MM. Пароль передаётся в теле запроса создания; поле `password` исключается из возвращаемого состояния.
 
 ### POST /api/account-setup
 
-Создаёт асинхронную операцию и возвращает `202`. Для `mode: "create"` тело
-содержит `count` (1..500), необязательный `start_number`, `timezone`,
-`extension_id`, `assign_emails` и `password`. Для `mode: "distribute"`
-можно передать `profile_ids` (1..500); без него почты назначаются всем
-профилям с пустым полем email. Повтор с тем же UUID `id` не создаёт новую
-операцию.
+Запускает асинхронную операцию. Ответ `202` содержит объект операции. Необязательный `id` — UUID; повторный валидный запрос с тем же ID возвращает прежнюю операцию, пока она присутствует в текущем процессе, без повторного запуска.
 
-### GET /api/account-setup и GET /api/account-setup/:id
+| Поле | create | distribute |
+|------|--------|------------|
+| `mode` | Обязательное: `"create"` | Обязательное: `"distribute"` |
+| `id` | Необязательный UUID | Необязательный UUID |
+| `count` | Целое, 1–500 | — |
+| `start_number` | Необязательное целое ≥ 1 | — |
+| `timezone` | Строка, 1–100 символов | — |
+| `extension_id` | Строка, 1–200 символов; расширение должно существовать и быть включено | — |
+| `password` | Строка, 1–500 символов | — |
+| `assign_emails` | Boolean, по умолчанию `true` | — |
+| `profile_ids` | — | Необязательный массив из 1–500 UUID |
 
-Возвращают безопасное состояние операции: этап, статус, публичные адреса,
-профили, почты и причины пропусков. После перезапуска состояние читается из
-журнала `stAuto0`; секретные данные в него не попадают.
+Создание предназначено для последовательных профилей `auto_NNN` с заданным часовым поясом, включённым Zerion, общим паролем кошелька и публичными EVM/Solana-адресами. В MM заполняются `name`, `timezone`, `extensions`, `wallet_password`, `wallet_evm_address`, `wallet_sol_address`; при включённом назначении доступной почты — `email`. Отсутствие доступной почты не означает, что профиль не создан: проверяйте результат по аккаунту.
+
+Распределение не создаёт профили: заполняется `email` выбранных профилей с пустой почтой; без `profile_ids` обрабатываются профили с пустым email. Заполненная почта не перезаписывается. MM проверяет уникальность адреса после нормализации; повторное назначение того же адреса тому же профилю идемпотентно. Назначение email не изменяет `email_password`, кошельки или соцсети.
+
+Начальное состояние содержит `id`, `mode`, `status: "running"`, `stage: "queued"`, пустые `accounts` и `skipped_emails`, `created_at` (ISO timestamp). При завершении добавляется `completed_at`.
+
+Ошибки: `400` — неверное тело, недоступные настройки запуска/Python, неинициализированный токен Core или отсутствующее/выключенное расширение. Ошибка после принятия операции отображается в её состоянии, а не меняет уже выданный `202`.
+
+### GET /api/account-setup
+
+Ответ `200` — массив известных текущему процессу операций (в том числе завершённых); при отсутствии операций — `[]`.
+
+### GET /api/account-setup/:id
+
+Ответ `200` — объект операции. `404` — операция неизвестна. Список и получение по ID читают память процесса MM; после перезапуска прежние операции через эти маршруты недоступны.
+
+GUI использует `status`, `stage`, необязательный `error`, список `accounts` (имя `name`, этап `stage`, при наличии `email` или `error`) и `skipped_emails` (`email`, `reason`, при наличии `owner`). Итоговые статусы, которые обрабатывает GUI: `completed`, `partial`, `failed`, `stopped`. Ответ `202` не означает успешного завершения всех аккаунтов.
 
 ### POST /api/account-setup/:id/stop
 
-`stop` ставит запрос на остановку после текущего аккаунта. Операция передаёт
-фактический итог (`completed`, `partial`, `stopped` или `failed`) вместе с
-результатами по аккаунтам и причинами пропуска почт.
+Тело не требуется. Ответ `200` — текущее состояние с `stop_requested: true` и `stage: "stop_requested"`. Это подтверждение запроса остановки; фактическое завершение нужно получить через GET. `404` — операция неизвестна; `409` — её статус уже не `running`; `400` — недоступные настройки запуска или некорректный идентификатор при обработке запроса.
+
+Общие ошибки авторизации: `401` — токен отсутствует/неверен, `503` — токен API не инициализирован. Ошибки возвращаются в формате `{error, code?, details?}`.
+
+## Статусы профиля
 
 | Статус | Описание |
 |--------|----------|
@@ -2066,7 +2084,7 @@ Callback endpoint для stAuto0. Обновляет статус одной к�
   "days_of_week": [1,2,3,4,5],
   "is_active": true,
   "parallel_limit": 2,
-  "pairs": [{ "project_name": "concrete", "profile_id": "uuid" }]
+  "pairs": [{ "project_name": "example_project", "profile_id": "uuid" }]
 }
 ```
 **Тело запроса (template):**
