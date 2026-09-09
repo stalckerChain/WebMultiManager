@@ -1,460 +1,1487 @@
--------------------------------
-## SOFTWARE REQUIREMENTS SPECIFICATION (SRS) / ТЕХНИЧЕСКОЕ ЗАДАНИЕ
-## AI-Driven Web Automation Platform на базе антидетект-браузера (MVP аналог AdsPower + ферма автоматизации)
-**Версия системы:** 1.7.0 | **Multi-Control:** 0.19.0 | **Дата ревизии:** 2026-09-07 | **Ф7 Automation Matrix:** ✅ **Scheduler:** ✅
-
-> **Принцип маркировки:** ✅ РЕАЛИЗОВАНО в коде | ⚠️ ЧАСТИЧНО | ❌ НЕ РЕАЛИЗОВАНО (в ТЗ, но в коде нет). Каждое утверждение о статусе подкреплено ссылкой на реальный файл аудита.
--------------------------------
-
-## 1. Общие сведения и архитектура системы
-
-Продукт — гибрид антидетект-браузера и платформы Web3-автоматизации. В v1.1.0 направление смещается от «чистого антидетекта» к **AI-Driven Web Automation Platform** (квесты, дроп-охота, мультиаккаунтинг с кошельками/соцсетями), при этом ядро антидетекта остаётся фундаментом.
-
-Архитектура жёстко разделена на два независимых слоя:
-
-1. **Core-движок (Бэкенд):** Консольное Node.js-приложение (Express + better-sqlite3), работающее в фоновом режиме ОС. Предоставляет локальный REST API + WebSocket для управления БД, жизненным циклом процессов браузера и задачами автоматизации. ✅ `src/index.js`, `src/core/app.js`
-2. **GUI (Фронтенд):** Графическая десктопная оболочка (Electron + Vue 3), выполняющая роль визуального интерфейса. GUI коммуницирует с Core исключительно через локальные HTTP-запросы и WebSocket. ✅ `gui/src/main/index.js`, `gui/src/renderer/`
-
-Система кроссплатформенная (Windows 11, macOS, Linux). Полный антидетект-стек реализован; модули автоматизации (Web3, планировщик) — к реализации (см. Roadmap, раздел 11).
-
-**Технологический стек Core:**
-- Node.js ≥ 20.x, Express 4.x, better-sqlite3 (WAL + ACID), pino (логирование), ws (WebSocket), socks (SOCKS5-proxy), adm-zip, ghost-cursor, tree-kill, koffi (FFI для нативных Windows-хуков)
-
-**Тестирование:** Vitest (unit + integration), 763 тестов (49 файлов). ✅ `tests/`, `vitest.config.js`
-
--------------------------------
-## 2. Безопасность и авторизация локального API ✅ РЕАЛИЗОВАНО
-
-- **Локальный хост:** Core открывает порт только на `127.0.0.1`. ✅ `src/index.js:27`
-- **Handshake:** GUI при fork Core передаёт порт через **env `PORT=N`**. API-токен резолвится самим backend по приоритету `--api-token=` → `API_TOKEN` → сохранённый `system_config.api_token` → новая генерация; Electron-запуск использует постоянный токен из БД. ✅ `gui/src/main/core-manager.js`, `src/index.js`
-- **Авторизация:** Все HTTP-запросы требуют `Authorization: Bearer SECRET`. Middleware возвращает 401 при отсутствии/несовпадении токена. Если токен не инициализирован — 503. ✅ `src/api/auth.js`
-- **WebSocket Authentication:** `/ws` требует `?token=` query parameter. Без валидного токена — `ws.close(4401)`. ✅ `src/core/websocket.js`
-- **Постоянный API-токен:** `system_config.api_token` генерируется один раз при первом запуске и переиспользуется при перезапусках. Ротация из Settings (`POST /api/settings/api-token/regenerate`) действует немедленно, закрывает WebSocket-соединения и инвалидирует старый токен. ✅ `src/index.js`, `src/api/settings.js`, `src/api/auth.js`, `gui/src/renderer/views/Settings.vue`
-- **Доступ для ИИ-агентов:** Токен доступен для копирования в Settings GUI. ✅ `gui/src/renderer/views/Settings.vue`
-- **Health:** `GET /health` — `{"status":"ok"}` (до middleware авторизации). ✅ `src/core/app.js:20`
-- **Публичный локальный endpoint (v1.5.1):** `GET /profile-info/:profileId` — HTML-страница с безопасной проекцией данных профиля (подключён до `authMiddleware`, без авторизации и rate limiter, только loopback). Показывает 8 полей: `name` (в `<title>` и `<h1>`), `email`, `wallet_evm_address`, `wallet_sol_address`, `twitter_username` как X username, `discord_username`, IP и локация прокси (`last_ip`, `location`); отсутствующие значения — placeholder «Не указано»; неизвестный `profileId` — 404. Секреты (`email_password`, `wallet_password`, `twitter_password`, `twitter_auth_token`, `twitter_email`, `discord_password`, `discord_token`, `discord_email`, proxy credentials, fingerprint seed) не попадают в HTML/JSON/логи; HTML escaping всех пользовательских значений. При старте профиля (`POST /api/browser/:id/start`) в конце запуска (после `loadExtensionsViaCDP` и `runManualAutologin`) открывается информационная вкладка `http://127.0.0.1:<port>/profile-info/<profileId>`: если осталась пустая `about:blank`-вкладка, страница открывается в ней (`Target.attachToTarget` + `Page.navigate`), иначе создаётся новый target (`Target.createTarget`); порт — из `req.socket.localPort` start-запроса (работает при нестандартном порте MultiManager); сбой CDP не ломает запуск (warning, лог только `profileId` + категория, URL не логируется). ✅ `src/api/profile-info.js`, `src/core/app.js`, `src/api/browser.js`
-
--------------------------------
-## 3. Хранение данных (База данных и локальные файлы) ⚠️ РАСШИРЯЕТСЯ
-
-- **Тип БД:** SQLite через нативную `better-sqlite3`. ✅ `src/db/index.js`
-- **Режим:** WAL + ACID (pragma `journal_mode=WAL`, `foreign_keys=ON`). ✅ `src/db/index.js:35-36`
-- **Директория приложения:**
-  - **Windows:** `%APPDATA%/MultiManager/` ✅ `src/core/data-dir.js`
-  - **macOS:** `~/Library/Application Support/MultiManager/`
-  - **Linux:** `~/.config/MultiManager/`
-- **Канонический путь профилей:** `%APPDATA%/MultiManager/profiles/{UUID}/BrowserData/` ✅ `src/core/profile-path.js`, используется в `src/api/browser.js:286,476`
-
-### 3.1. Существующая схема БД ✅ РЕАЛИЗОВАНО (`src/db/schema.js`)
-| Таблица | Назначение |
-|---------|-----------|
-| `profiles` | Профили браузера (16 колонок — см. ниже) |
-| `proxies` | Прокси (тип, хост, порт, авторизация, rotation_url, last_ip, is_active) |
-| `cookies` | Куки профилей |
-| `profile_logs` | Логи профилей |
-| `system_config` | Системные настройки (key-value) |
-
-**`profiles` (30 колонок, всё ✅):** `id` (UUIDv4 PK), `number`, `name`, `proxy_id` FK, `fingerprint_seed`, `platform`, `user_agent`, `screen_resolution`, `hardware_cores`, `hardware_memory`, `extensions` (JSON), `tags` (JSON), `notes`, `status` (stopped|starting|running), `pid`, `timezone`, `email`, `email_password`, `twitter_username`, `twitter_password`, `twitter_auth_token`, `twitter_email`, `discord_username`, `discord_password`, `discord_token`, `discord_email`, `wallet_evm_address`, `wallet_sol_address`, `wallet_password`, `created_at`, `updated_at`.
-
-### 3.2. Расширение схемы v1.1.0 ✅ РЕАЛИЗОВАНО (Roadmap Ф1)
-
-**Новые колонки таблицы `profiles`:**
-| Колонка | Тип | Назначение |
-|---------|-----|-----------|
-| `timezone` | TEXT (обязателен при создании) | Прокидывается через CDP `Emulation.setTimezoneOverride` при старте. Определяется автоматически по IP прокси или задаётся вручную. |
-| `email` | TEXT | Email аккаунта |
-| `email_password` | TEXT | Пароль почты |
-| `twitter_username` | TEXT | Логин X/Twitter |
-| `twitter_password` | TEXT | Пароль X |
-| `twitter_auth_token` | TEXT | Auth token X |
-| `twitter_email` | TEXT | Email X |
-| `discord_username` | TEXT | Логин Discord |
-| `discord_password` | TEXT | Пароль Discord |
-| `discord_token` | TEXT | Token Discord |
-| `discord_email` | TEXT | Email Discord |
-| `wallet_evm_address` | TEXT | EVM-адрес (публичный) |
-| `wallet_sol_address` | TEXT | Solana-адрес (публичный) |
-| `wallet_password` | TEXT | Пароль расширения Zerion (может быть пустым/NULL) |
-
-> **Сид-фразы:** полей `wallet_evm_private` и `wallet_sol_private` в схеме нет. Сид-фразы не должны попадать в БД, API, логи или память GUI MultiManager. Резервная копия БД MM не содержит сид-фраз.
-
-**Миграция:** через `ALTER TABLE ADD COLUMN` — реализована в `src/db/schema.js:migrateTables()`. При инициализации БД проверяет `PRAGMA table_info` и добавляет недостающие колонки.
-
-### 3.3. Новые таблицы Automation Matrix ✅ (Roadmap Ф7)
-
-**`projects`** — проекты/скрипты из stAuto0:
-| Колонка | Тип | Назначение |
-|---------|-----|-----------|
-| `name` | TEXT PK | Имя файла без .py (example_project...) |
-| `display_name` | TEXT | Человеческое название (Example Project) |
-| `module_path` | TEXT | Путь модуля для динамического импорта |
-| `class_name` | TEXT | Имя класса Python |
-| `is_active` | INTEGER | 1/0 — возможность временно отключить проект |
-| `default_config` | TEXT JSON | Параметры по умолчанию (referral_codes и т.д.) |
-| `created_at`, `updated_at` | DATETIME | |
-
-Синхронизируются через `POST /api/projects/sync`. На `GET /api/matrix` проекты читаются из таблицы `projects` в БД (только `is_active = 1`). `default_config.accounts` определяет допустимые диапазоны профилей для каждого проекта.
-
-**`project_profile_config`** — матрица отметок Проекты×Профили:
-| Колонка | Тип | Назначение |
-|---------|-----|-----------|
-| `project_name` | TEXT FK → projects(name) | |
-| `profile_id` | TEXT FK → profiles(id) | |
-| `is_enabled` | INTEGER | 0/1 — чекбокс в матрице |
-| `config_override` | TEXT JSON | Переопределение параметров для конкретной пары |
-
-**`runs`** — групповая задача (batch запуск):
-| Колонка | Тип | Назначение |
-|---------|-----|-----------|
-| `id` | TEXT UUIDv4 PK | |
-| `name` | TEXT | Имя запуска |
-| `status` | TEXT | pending \| running \| completed \| partial \| cancelled |
-| `parallel_limit` | INTEGER | Максимум одновременных аккаунтов |
-| `total_tasks` | INTEGER | Всего клеток в этом run |
-| `completed_tasks` | INTEGER | Выполнено |
-| `success_tasks` / `failed_tasks` | INTEGER | Успешно / с ошибками |
-| `started_at`, `completed_at`, `created_at` | DATETIME | |
-
-**`run_tasks`** — каждая клетка матрицы в рамках конкретного run:
-| Колонка | Тип | Назначение |
-|---------|-----|-----------|
-| `id` | INTEGER PK AUTOINCREMENT | |
-| `run_id` | TEXT FK → runs(id) | |
-| `project_name` | TEXT FK → projects(name) | |
-| `profile_id` | TEXT FK → profiles(id) | |
-| `status` | TEXT | pending \| running \| success \| failed |
-| `exit_code` | INTEGER | Код выхода Python |
-| `log_file_path` | TEXT | Путь к логу |
-| `attempts` | INTEGER | Сколько попыток заняло |
-| `error_message` | TEXT | Текст ошибки от Python (zerion login, etc.) |
-| `started_at`, `completed_at` | DATETIME | |
-
-### 3.4. Порт и токен Core (согласование порта и API-токена)
-GUI передаёт порт бэкенду через **env-переменную `PORT=N`** ✅ `gui/src/main/core-manager.js`. API-токен для Electron не передаётся через env: backend резолвит постоянный токен из `system_config.api_token` (или генерирует и сохраняет при первом запуске) и сообщает его main process через IPC `process.send({ type: 'api-token', token })`. CLI-аргумент `--api-token=` и env `API_TOKEN` остаются приоритетными для ручного запуска и не перезаписываются в БД.
-
--------------------------------
-## 4. Функциональные модули системы
-
-### 4.1. Генератор случайных отпечатков (Fingerprint Generator) ✅ РЕАЛИЗОВАНО
-- `POST /api/fingerprint/generate` — генерация под платформу (windows|macos|linux). ✅ `src/fingerprint/index.js`, `src/api/fingerprint.js`
-- Случайный подбор UA, разрешения, ядер CPU, ОЗУ, WebGL-renderer, fingerprint_seed. Логические проверки исключают невалидные комбинации (например, Safari UA на Windows).
-
-### 4.2. Менеджер прокси и ротация (Proxy Manager) ✅ РЕАЛИЗОВАНО
-- CRUD `CRUD /api/proxies`, `POST /api/proxies/import`, `POST /api/proxies/:id/check`. ✅ `src/api/proxies.js`
-- Протоколы HTTP/HTTPS/SOCKS5. Четыре формата парсинга. ✅ `src/proxy/index.js:7-39`
-- **Дедупликация:** при добавлении одиночного или массового импорта прокси проверяется уникальность по нормализованной паре `host:port`: `host` приводится через `trim()` + `toLowerCase()` перед сравнением и записью, в БД хранится нормализованный `host`. Дубликаты отбрасываются с сообщением в ответе (`duplicate_count`, `duplicates`). `PUT /api/proxies/:id` перед обновлением проверяет конфликт по нормализованной паре и при занятом `host:port` другой записью возвращает 409 без изменения записи; обновление записи на её собственный нормализованный `host:port` допустимо. Поиск выполняется через `LOWER(TRIM(host)) = ? AND port = ?`, поэтому находит и старые ненормализованные записи без миграции. ✅ `src/api/proxies.js`, `src/db/queries.js`
-- Ротация мобильных прокси: GET к `proxy_rotation_url`, пауза 3 сек. ✅ `src/proxy/index.js:180`
-- Proxy Checker: тестовый запрос к `api.ipify.org`; при недоступности — 412 Precondition Failed. ✅ `src/api/browser.js:263-276`
-- Автоопределение типа (HTTP→SOCKS5 fallback). ✅ `src/proxy/index.js:163-175`
-- Флаг браузера `--proxy-server={type}://{user}:{pass}@{host}:{port}`. ✅ `src/api/browser.js:307`
-- **GUI (v1.4.1):** единый `ProxyModal.vue` для создания/редактирования прокси. Столбец Connection (host:port одной строкой). Столбец Accounts (имена привязанных профилей, кликабельны → редактирование). Кнопка Check доступна в 3 местах (главная, страница прокси, модал). Чекбоксы для множественного выбора + кнопки "Check Selected" / "Delete Selected". Пагинация с dropdown размера страницы (10/20/50/100).
-- **GUI:** колонка `#` на странице прокси — последовательная нумерация строк в порядке отображения (UI-индекс, продолжается между страницами с учётом `pageSize`, не хранится в БД и не передаётся в API).
-- **Распределение прокси по аккаунтам (v1.5.1):** две операции на вкладке «Прокси» — «Распределить используемые прокси» (источник — уникальные `proxy_id` профилей) и «Распределить все прокси» (источник — все записи `proxies`). Двухфазный поток: `POST /api/proxies/distribute/preview` последовательно проверяет кандидатов существующей логикой `checkProxy`/`rotateProxy` (rotation → ожидание 3 c → check) и обновляет технические поля (`is_active`, `last_ip`, location); GUI показывает подтверждающее окно со статистикой (проверено/рабочих/нерабочих прокси, число аккаунтов); после подтверждения `POST /api/proxies/distribute` назначает случайные рабочие прокси всем профилям (включая аккаунты без прокси и `running`) в стабильном порядке `profiles.number`, одной SQLite-транзакцией, с циклическим повторным использованием списка (внутри цикла прокси не повторяются). При пустом рабочем наборе текущие назначения сохраняются. Финальная фаза повторно валидирует `working_proxy_ids` относительно источника режима. Credentials прокси не возвращаются и не логируются. ✅ `src/api/proxies.js`, `src/api/validate.js`, `src/db/queries.js`, `gui/src/renderer/views/Proxies.vue`
-
-### 4.3. Управление куки (Cookie Import/Export) ✅ РЕАЛИЗОВАНО (частично — GUI)
-- `GET|POST|DELETE /api/cookies/:profileId`, экспорт в JSON/Netscape. ✅ `src/api/cookies.js`, `src/cookie/inject.js`
-- Таблица `cookies` — очередь одноразового импорта. Применение после запуска профиля через CDP `Network.setCookies` на browser-level WebSocket (без `sessionId`); подтверждение через `Network.getAllCookies` по ключу `(domain, path, name)` без сравнения `value`; удаляются только подтверждённые записи по snapshot DB `id`; при ошибке записи сохраняются для повтора. Файл `Default/Cookies` не читается и не перезаписывается. ✅ `src/cookie/inject.js`, `src/api/browser.js:651-654`
-- Экспорт запущенного профиля — актуальные cookies через CDP `Network.getAllCookies`; остановленного — только оставшиеся в очереди записи. ✅ `src/api/cookies.js:63-108`
-
-### 4.4. Логика синхронизатора (Multi-Control) v0.19.0 ✅ РЕАЛИЗОВАНО
-- CDP-синтез мыши/скролла + Native OS hooks (WH_KEYBOARD_LL) как единственный источник клавиатуры (v0.16.0: CDP-клавиатура удалена, double dispatch устранён). ✅ `src/multi-control/`, `src/os-input/native-hooks/`
-- Текст в slave через `Input.insertText` — `charInput` вычисляется addon'ом через `ToUnicodeEx` (раскладка, Shift, CapsLock, AltGr, dead keys). ✅ `src/os-input/native-hooks/hooks.cc`, `gui/src/main/keyboard-hooks-payload.js`
-- **Источник ввода по PID (v0.18.0):** каждое событие клавиатуры несёт `sourcePid` (PID foreground-окна из `KeyboardProc`); `/os-keyboard` рассылает в slave только события из master-профиля (`pq.getById(masterId)?.pid`), ввод из slave/других окон игнорируется. ✅ `src/os-input/native-hooks/hooks.cc`, `src/os-input/native-hooks/index.js`, `gui/src/main/keyboard-hooks-payload.js`, `gui/src/main/keyboard-hooks.js`, `src/api/multi-control.js`
-- **Единый текстовый канал (v0.18.0):** printable `keyDown` не dispatch-ится — символ идёт только `charInput → Input.insertText`; управляющие символы C0/DEL (`\b`, `\t`, `\r`, `\x7f` из `ToUnicodeEx` для Backspace/Tab/Enter/Delete) текстом не считаются, управляющие клавиши форвардятся с `text: ''`. ✅ `src/multi-control/index.js`, `src/os-input/native-hooks/index.js`, `gui/src/main/keyboard-hooks-payload.js`
-- Browser-сочетания: Ctrl+T/W/N обрабатывает нативный hook (Ctrl+T — нативный таб + `/json` polling). ✅ `src/api/multi-control.js`
-- MouseSmoother (ghost-cursor path(), Безье + Fitts + overshoot), `flush()` перед кликом; параметры адаптируются к числу slave, устаревшие точки пропускаются. ✅ `src/multi-control/mouse-smoothing.js`
-- Входящие `mousemove` троттлятся (16 мс, `latest-event-wins`); координаты slave без двойного вычитания scroll. ✅ `src/multi-control/index.js`
-- **Синхронизация wheel и scroll в mapped вкладках (2026-08-30, v0.20.0):** wheel — основной канал пользовательской прокрутки: `SYNC_EVENT_SCRIPT` шлёт `{clientX, clientY, deltaX, deltaY, deltaMode, ctrlKey/altKey/shiftKey/metaKey, scrollX, scrollY}`; `InputCapture` нормализует delta ровно один раз (deltaMode 0/1/2 → ×1/×16/×800, ненумерические → 0) и эмитит `wheel` → `controller.onWheel` → CDP `Input.dispatchMouseEvent('mouseWheel')` в mapped session каждого slave (viewport-координаты `max(0, round(clientX/clientY))`, modifiers bitmask Alt=1/Ctrl=2/Meta=4/Shift=8, `pointerType:'mouse'`; один wheel → один dispatch на slave; fallback на default/info session запрещён даже при `activeMasterTab === null`). Container/SPA scroll не меняет `window.scrollY` — его обеспечивает только native wheel hit testing. Authoritative document scroll (`window.scroll` → абсолютные `scrollX/scrollY` → `Runtime.callFunctionOn('window.scrollTo(x, y)')`) сохранён отдельным каналом коррекции для clamp/layout-выравнивания, программного scroll и PageUp/Home и т.п.; wheel не порождает synthetic scroll. Готовность default execution context: `executionContextId`/`executionContextRevision`/`contextWaiters` в каждой сессии, обработка `executionContextCreated/Destroyed/Cleared` и main-frame `frameNavigated` (ID сбрасывается, waiters НЕ разрешаются до нового context), `waitForDefaultExecutionContext(profileId, sessionId, {timeoutMs, afterRevision})` (немедленный возврат готового context / ожидание нового по revision / null по timeout / null при disconnect/destruction/stop). `_applyDocumentScroll` ждёт context (1000 мс), после await повторно проверяет активность controller/существование slave/актуальность mapped session/generation; timeout + актуальная generation → pending возвращается и планируется повтор через 50 мс (макс. 20 попыток на generation, затем `scrollSyncDiscarded`); `scrollToSession` при context-lost очищает только совпавший `executionContextId` и возвращает `{applied:false, reason:'context-lost'}` → те же retry-правила. `navigateToSession` асинхронный: `Page.navigate` → сброс ID → ожидание нового context (revision выше прежнего) → `{navigated:true, contextReady}`. Pair-sync не навигирует повторно: identity candidate и target, созданный с expected URL, получают только attach/map; существующий mapping сравнивает текущий URL через HTTP `/json` (совпал — не навигировать, иначе ровно одна `navigateToSession`); new-tab blank при смене на реальный URL навигируется один раз; `contextReady:false` → pair outcome `retry`. Console fallback `Runtime.consoleAPICalled` передаёт фактический `sessionId` в `onEvent` (как `bindingCalled`) — unknown session безопасно пропускается. Диагностика: `wheelEventsReceived`, `wheelDispatchApplied`, `wheelDispatchSkippedNoMapping`, `scrollContextWaits`, `scrollContextTimeouts`, `scrollContextRetries`. ✅ `src/api/multi-control.js`, `src/multi-control/index.js`, `src/multi-control/cdp-manager.js`, `src/os-input/input-capture.js`
-- **Надёжная синхронизация Zerion popup (v0.19.0):** распознавание только `chrome-extension://` через `getChromeExtensionInfo` + `getZerionRuntimeIdForProfile` (`resolveRuntimeId` из `profile.extensions` конкретного профиля, `getBrowserDataDir`, кэш 5с) + `classifyMasterUrl` (`zerion-popup`/`unknown-extension`/`http`); `_findNativeSlaveTab(slaveId, expectedUrl)` — для Zerion polling 2–3с шаг 200мс через `getHttpTabs`, исключает `tabMapping` для slave, принимает только `page` с совпадающим Zerion ID конкретного slave и `pathname` master-popup (query/hash игнорируются), для `http(s)` 2×150мс; `syncNewMasterTab` — трёхветочная классификация (Zerion без `createTab`, unknown-extension warning без `createTab`, `http(s)` `createTab`→`attach`→`map`), параллельное `Promise.all` для slave, `discoverActiveTab` для Zerion fire-and-forget не блокирует `/os-keyboard` Enter; reconciliation через `pendingPopupReconciliations` (проверка на `discoverActiveTab` 300мс + 5.5с после таймаута, `attach` + in-place `tabMapping.get().set()` без `tabIndex` сдвига, cleanup только ошибочного fallback через `closeTarget`, идемпотентно, очистка в `/stop`/`/slave/remove` + `runtimeIdCache`), `onNewTab`/`onTabAttached` для slave не маппят `chrome-extension://` по `tabIndex`. ✅ `src/api/multi-control.js`
-- **Регрессии жизненного цикла вкладок (2026-08-30):** разделены master registry и slave mappings — `tabIndex` стал реестром известных master-target IDs (`registerMasterTab` идемпотентно), `unmapSlaveTab` удаляет только одну slave-связь (не трогает реестр/active/`newMasterTabs`), `removeMasterTab` атомарно удаляет master при подтверждённом закрытии; `unmapTab`/`_maybeSwitchToPrevTab` удалены, потеря slave-target не меняет master lifecycle. `Ctrl+W` — двухфазное идемпотентное закрытие: `prepareMasterTabClosure` фиксирует соседей (`nextTabId || prevTabId`) и копию slave targets, `finalizeMasterTabClosure` запускает один 500-мс fallback-таймер, отменяемый реальным activation. Активация — только по реальному focus (`tabActivated`/вводу), `Target.targetInfoChanged` не считается активацией. Позиционный mapping (`targetSessions.size - 1`/`tabIndex[slaveIdx]`) удалён — slave-табы сопоставляются по identity (тип + нормализованный URL) в операциях с известным `masterTargetId`. Семантическая классификация extension: `new-tab`/`http`/`zerion-tab` (`windowType=tab`, `appMode=onboarding`, `#/onboarding/`)/`zerion-popup`/`other-extension`; имя `popup.*.html` не переопределяет `windowType=tab`. Zerion tab синхронизируется pair-sync'ом с заменой runtime ID slave. Pair-sync: `masterTabStates` (url/type/revision) + `pendingTabSyncs` (один Promise на пару) + `createdSyncTargets`; переход `new-tab → onboarding` не создаёт второй target; HTTP discovery/attach — макс. 3 попытки по 200мс. Fallback на первую session запрещён для известного/unmapped target (`_getSlaveSession`/`_shouldUseLegacyFallbackSession`), legacy-fallback только при `activeMasterTab === null`. ✅ `src/api/multi-control.js`, `src/multi-control/index.js`, `src/multi-control/cdp-manager.js`
-- Tab Mapping 1:N (`Map<masterTargetId, Map<slaveId, slaveTargetId>>`) + реестр `tabIndex`. ✅ `src/multi-control/cdp-manager.js`
-- Активация фокуса: `Target.activateTarget` → `Page.bringToFront` → `DOM.focus` + `body.focus()`.
-- Endpoints `/api/multi-control/*`, `/api/window-arranger/*`. ✅ `src/core/app.js:28-29`
-
-### 4.5. Human-like Typing (для ИИ-агента) ✅ РЕАЛИЗОВАНО
-- Функция `humanType(cdp, text)` есть: задержки 50–150 мс, 3% опечаток с Backspace. ✅ `src/typing/index.js`
-- **HTTP endpoint:** `POST /api/browser/:id/type {text}` — обёртка, открывающая CDP-сессию и вызывающая `humanType()`. ✅ `src/api/browser.js:587-630
-
-### 4.6. Менеджер расширений (Extensions Manager) ✅ РЕАЛИЗОВАНО
-- `CRUD /api/extensions`, `POST /api/extensions/:id/toggle`, `POST /api/extensions/:id/assign-all`. ✅ `src/api/extensions.js`
-- Установка из папки, Chrome Web Store, ZIP/CRX (v2+v3). i18n `__MSG_*__`. Загрузка через `--load-extension` + CDP `chrome.developerPrivate.loadUnpacked`. ✅ `src/api/browser.js:180-222`
-- **Валидация manifest** (v1.4.0): проверяется `manifest.json` с полями `name`, `version`, `manifest_version` (2 или 3). `.enabled` не создаётся автоматически — включать через toggle. CRX парсер отвергает невалидные magic bytes и неизвестные версии.
-
-### 4.7. Управление окнами (Window Arranger) ⚠️ ЧАСТИЧНО
-- `GET /api/window-arranger/windows`, `/grid`, `/cascade`, `/focus/:windowId`. ✅ `src/api/window-arranger.js`
-- В `Window Preview` / `Detected Windows` отображается имя профиля: для Windows lookup `PID -> name` по запущенным профилям (`profiles.name`, fallback — `profiles.id`), ответ окна содержит `name` (имя профиля, fallback — `windowTitle`) и `windowTitle` (исходный Win32-заголовок); `id` остаётся HWND. ✅ `src/api/window-arranger.js`
-- PowerShell-зависимость (только Windows). ❌ Cross-platform замена (ToDo.md §4).
-- Группировка по профилям в GUI. ❌ (ToDo.md §3)
-
-### 4.8. Очистка диска ✅ РЕАЛИЗОВАНО
-- `POST /api/browser/:id/clean`. Mutex при starting/running → 409 Conflict. Очистка `Cache`, `Code Cache`, `GPUCache`. ✅ `src/api/browser.js:463-487`
-
-### 4.9. Anti-Zombie контроль процессов ✅ РЕАЛИЗОВАНО
-- PID сохраняется в БД при старте. Health-check каждые 5 сек (`process.kill(pid, 0)`). ✅ `src/api/browser.js:71-78,98-115`
-- Graceful shutdown через CDP: `Browser.close` (таймаут 2 сек) → ожидание exit 8 сек → graceful-сигнал (Unix `SIGTERM` / Windows `taskkill /T` без `/F`) → force kill (Unix `SIGKILL` / Windows `taskkill /T /F`). Ошибка/отсутствие CDP не блокирует fallback. Повторный shutdown профиля блокируется `stoppingProfiles`. ✅ `src/api/browser.js`
-- `POST /api/browser/shutdown` — массовая остановка. ✅ `src/api/browser.js`
-- **Остановка автоматизации:** `POST /api/browser/:id/stop` использует жизненный цикл браузера MM. Отмена run (`POST /api/runs/:id/cancel`) сначала инициирует остановку браузеров профилей (`stopProfile` → `gracefulCloseBrowser`), затем завершает Python-процессы. ✅ `src/api/browser.js`, `src/api/runs.js`, `src/executor/index.js`
-- **Антидетект-аргументы:** `--fingerprint=<seed>` (документированный CloakBrowser master seed для WebGL/GPU/Audio/Canvas/fonts/hardware/screen, вместо несуществующего `--fingerprint-seed`), `--resolution`, `--cores`, `--memory`, `--fingerprint-timezone` (timezone из GeoIP прокси, фоллбэк — профиль), `--lang=en-US`, `--no-first-run`, `--no-default-browser-check`, `--disable-session-crashed-bubble` (скрывает стандартное уведомление `Restore pages?`). Ручной `--user-agent` не передаётся — UA формирует сам движок. Timezone передаётся через бинарный флаг движка CloakBrowser, а НЕ через CDP `Emulation.setTimezoneOverride` (обнаруживается детекторами). ✅ `src/api/browser.js:301-313`
-- **GeoIP timezone:** при запуске браузера с прокси — timezone определяется автоматически по `last_ip` через `ip-api.com`. Фоллбэк — timezone из профиля. ✅ `src/api/browser.js`
-- **Динамический User-Agent:** UA генерируется на основе реальной версии CloakBrowser. Приоритет: (1) ручная настройка в Settings, (2) авто-определение из `~/.cloakbrowser/`, (3) дефолт. Генерация — только Chrome-шаблоны для `windows`/`macos`/`linux` (Firefox/Safari исключены). ✅ `src/core/cloakbrowser-version.js`, `src/fingerprint/index.js`
-- **Retry-логика:** при `ERR_ADDRESS_IN_USE` — 3 попытки с задержкой 2 сек. ✅ `src/api/browser.js:356-388`
-
-### 4.10. Hot Backup + Rolling Window ✅ РЕАЛИЗОВАНО (Roadmap Ф3)
-
-**Реализация:**
-- `src/backup/index.js`: метод `db.backup()` библиотеки better-sqlite3 (асинхронный, копирование на лету, исключает повреждение WAL). ✅ `src/backup/index.js`
-- Триггер: холодный старт приложения, сразу после `initDatabase()` в `src/index.js:20`. ✅ `src/index.js:20`
-- Бэкапится **только** `app.db`. Папки кэша браузеров полностью игнорируются.
-- Ротация Rolling Window: дампы в `backups/app_YYYYMMDD_HHmmss.db` старше 7 дней (168 ч) удаляются по `mtime`.
-- Папка `backups/` создаётся в директории приложения (рядом с `app.db`).
-- 8 unit-тестов: проверка создания, валидности SQLite, ротации, игнорирования посторонних файлов. ✅ `tests/unit/backup.test.js`
-
-### 4.11. Хранение секретов профилей и прокси ✅ РЕАЛИЗОВАНО
-
-Секретные поля профилей (`email_password`, `twitter_password`, `twitter_auth_token`, `discord_password`, `discord_token`, `wallet_password`) и прокси (`username`, `password`) хранятся и читаются как обычные `TEXT`-значения без шифрования. Приложение не требует master key, master password, keytar или recovery key: перезапуск или переустановка не блокируют редактирование профилей и прокси.
-
-Значения, ранее сохранённые в формате `aes-256-gcm:<iv>:<ciphertext>:<tag>`, автоматически не мигрируются и не преобразуются — query-слой отдаёт их как есть. Восстановление таких значений выполняется отдельным внешним скриптом вне приложения.
-
-> **Сид-фразы не должны попадать в БД, API, логи и память GUI MultiManager.** Пароль пакетной настройки не должен возвращаться в статусах операции или записываться в логи MM.
-
-### 4.11.1. Пакетная настройка аккаунтов
-
-На странице профилей можно создать пакет последовательных `auto_NNN`: указать количество (1–500), начальный номер, часовой пояс, включённое расширение Zerion и общий пароль кошелька. Профили получают имя, часовой пояс, расширение, пароль и публичные EVM/Solana-адреса; при включённом назначении доступной почты заполняется `email`. Распределение почт заполняет только пустой `email` выбранных профилей, а без выбора — профилей с пустой почтой. Заполненные адреса не перезаписываются; пароль почты, кошельки и соцсети при распределении не изменяются.
-
-Окно операции показывает текущий этап, результаты по аккаунтам, ошибки и причины пропуска почт. Во время работы доступна остановка; её запрос не означает немедленного завершения. GUI обновляет статус каждые 1,5 секунды, а после итогового статуса обновляет список профилей и очищает пароль в форме. Повторное открытие окна находит активную операцию того же режима в текущем процессе MM. После перезапуска MM прежние статусы через API недоступны.
-
-Контракт `POST /api/account-setup`, списка, статуса и остановки: [API](./docs/API.md#пакетная-настройка-аккаунтов). Источники: `src/api/account-setup.js`, `src/api/validate.js`, `src/api/profiles.js`, `src/db/queries.js`, `gui/src/renderer/components/AccountSetupModal.vue`.
-
-### 4.12. Endpoints для интеграции со stAuto0 ✅ РЕАЛИЗОВАНО (Roadmap Ф4)
-
-| Endpoint | Метод | Назначение | Статус |
-|----------|-------|-----------|--------|
-| `/api/internal/profiles` | GET | Выборка профилей по `?range=001-010` (`auto_001..auto_010`): публичные адреса, почты, соцсети и параметры прокси без секретов. | ✅ `src/api/internal.js` |
-| `/api/browser/:id/type` | POST | Human-like typing через CDP (обёртка над `humanType()`). Тело `{text}`. | ✅ `src/api/browser.js:587-630` |
-| `/api/browser/:id/zerion-login` | POST | Авто-логин Zerion. | ✅ `src/api/browser.js` |
-| `/api/profiles/batch` | POST | Массовое создание профилей (1 транзакция вместо N запросов). Тело `{accounts: [...]}`. | ✅ `src/api/profiles.js:24-81` |
-
-> **`/api/internal/profiles` не возвращает секреты** (v1.4.0): секретные поля (`email_password`, `twitter_password`, `twitter_auth_token`, `discord_password`, `discord_token`, `wallet_password`) и proxy credentials удалены из ответа. Возвращается только `has_auth` (boolean) для прокси.
-
-### 4.13. Авто-логин Zerion по CDP ✅ РЕАЛИЗОВАНО (Roadmap Ф2 + Ф4)
-
-Zerion ID определяется через `computeRuntimeId(manifest.key)` (SHA-256 от DER-encoded public key → `a`–`p`) и `resolveRuntimeId(extPath, profilePath)` (приоритет `Secure Preferences` по точному совпадению пути, затем `manifest.key`) — не через имя папки расширения и не через поиск по имени в Secure Preferences.
-
-Flow:
-1. Подключение к CDP через `discoverWsUrl()` (полный URL с UUID).
-2. Поиск существующего Zerion таба (только `#/login` в URL), или создание нового.
-3. Удаление overlay `dialog._3ANLXG_dialog` (до 3 раз, рекурсивно).
-4. Клик по input `input[type='password']` (фокус), установка значения через `Runtime.evaluate`.
-5. Клик по кнопке Unlock (`button[form]`).
-6. Ожидание скрытия `input[type='password']` (overlay удаляется на каждой итерации).
-
-Реализован как `POST /api/browser/:id/zerion-login` ✅ `src/api/browser.js`.
-
-> **Автологин при ручном запуске (v1.5.1):** при `POST /api/browser/:id/start` без `run_id` (ручной запуск с главной страницы) та же Zerion-логика выполняется автоматически, если у профиля непустые `wallet_evm_address` и `wallet_password`. Перед логином и после него (включая ошибку) вкладки нормализуются к одной `about:blank` через `resetToSingleBlankTab(profileId)` в `src/cdp/profile-tabs.js` (один CDP-сеанс, `devtools://`-вкладки не закрываются, WebSocket закрывается в `finally`, URL не логируются; после закрытия вкладок операция дожидается их фактического удаления через `waitUntilSinglePageTarget` — опрос `Target.getTargets` до таймаута, т.к. `Target.closeTarget` подтверждает только приём команды, а уничтожение таргета асинхронно; это исключает навигацию ещё «живой» старой `about:blank`, которая могла закрыться, оставив пустую страницу). Ошибка автологина не останавливает браузер и пишется в профильный лог без секретов. Запуски с `run_id` (automation/stAuto0) ручной автологин не вызывают.
-
-### 4.14. Migration Wizard (AdsPower/Dolphin{anty}) ❌ ЗАМОРОЖЕНО
-Подробности в [ToDo.md](./ToDo.md) §5.
-
-### 4.15. Cloud Sync ❌ ЗАМОРОЖЕНО
-Подробности в [ToDo.md](./ToDo.md) §6.
-
-### 4.16. Endpoints Automation Matrix ✅ (Roadmap Ф7)
-
-| Endpoint | Метод | Назначение |
-|----------|-------|-----------|
-| `/api/projects` | GET | Список проектов из БД |
-| `/api/projects/sync` | POST | Синхронизировать доступные проекты автоматизации с БД MM |
-| `/api/projects/:name` | GET | Получить проект с профилями из матрицы |
-| `/api/projects/:name` | PUT | Обновить настройки проекта |
-| `/api/projects/:name` | DELETE | Удалить проект из БД |
-| `/api/matrix` | GET | Вся матрица: проекты читаются из таблицы `projects` в БД (только `is_active=1`), профили из БД, отметки из `project_profile_config` |
-| `/api/matrix` | PUT | Batch-обновление чекбоксов |
-| `/api/runs` | GET | Список запусков (пагинация) |
-| `/api/runs` | POST | Создать новый run из текущих отметок |
-| `/api/runs/:id` | GET | Run + run_tasks (цветная матрица) |
-| `/api/runs/:id/start` | POST | Запустить выполнение |
-| `/api/runs/:id/cancel` | POST | Отменить выполнение |
-| `/api/runs/:id/retry` | POST | Создать retry-run из невыполненных задач (`status != 'success'`), атомарно, `400` при пустом наборе, `404` если нет исходного |
-| `/api/runs/:id/duplicate` | POST | Создать полный дубликат run (все задачи), атомарно, `400` при пустом, `404` если нет исходного |
-| `/api/internal/runs/:id/task-status` | POST | Callback от stAuto0 — обновить статус клетки + error_message |
-
--------------------------------
-## 5. Стратегия логирования ✅ РЕАЛИЗОВАНО
-- **Системный лог `logs/core.log`:** запуск API, ошибки SQLite, генерация токенов, общие сбои. Dev → pino-pretty. ✅ `src/logger/index.js`
-- **Лог профиля `logs/profile_[ID].log`:** изолированный файл (ротация прокси, Proxy Checker, ошибки запуска, сессии автоматизации). Запись синхронная (`pino.destination({ sync: true })`) — гарантированный сброс на диск без задержек. ✅ `src/api/browser.js:10` (`createProfileLogger`)
-- **Лог run** (✅ Roadmap Ф7): `logs/runs/{run_id}/{profile_name}.log` — stdout/stderr spawn'нутого Python для Automation Matrix. Путь пишется в `run_tasks.log_file_path`.
-
--------------------------------
-## 6. Стратегия тестирования ✅ РЕАЛИЗОВАНО
-Фреймворк **Vitest v3.x**, 747 тестов (48 файлов). Запуск: `npm test`, `npm run test:watch`.
-
-**Unit (24 файла):** парсеры прокси/куки, fingerprint, auth middleware, расширения, CDP Manager, Multi-Control, Window Arranger, Human-like Typing, backup.
-
-**Integration (5 файлов):** SQLite WAL (параллельная запись), API endpoints, lifecycle профиля, Proxy Checker, extensions.
-
-**К новым тестам:** backup (rolling cleanup) — ✅, `/api/internal/profiles` range-parsing — ✅, `zerion-login` с моком CDP — в работе.
-
--------------------------------
-## 7. Формат ответа API для ИИ/Python ✅ ИСПРАВЛЕНО (Roadmap Ф4)
-
-**Код** возвращает реальный CDP-порт, захваченный из stderr в `cdpPorts` Map (`src/api/browser.js:344-348`). Ответ содержит discovery-URL:
+# MultiManager Server — техническое задание и целевая архитектура
+
+**Статус документа:** базовая спецификация нового проекта
+
+**Платформа:** Linux server
+
+**Дата ревизии:** 2026-09-09
+
+**Статус концепта:** Phase 0 завершена, `PASS / GO`
+
+## 1. Назначение документа
+
+Этот документ определяет целевое поведение, архитектурные границы, обязательные инварианты и критерии готовности MultiManager Server.
+
+Документ не утверждает, что описанное поведение уже реализовано. Текущий репозиторий создан из desktop MultiManager и временно содержит старые Electron-, Windows/macOS- и desktop-компоненты. Фактическое состояние реализации определяется кодом, тестами, `README.md`, `docs/API.md`, `docs/DATABASE.md` и `docs/DEPLOY.md`.
+
+Обозначения:
+
+- **MUST** — обязательное требование;
+- **SHOULD** — требование, от которого можно отступить только с зафиксированной причиной;
+- **MAY** — допустимое необязательное поведение;
+- **MVP** — первый целостный серверный продукт;
+- **Future** — направление развития, не входящее в MVP.
+
+## 2. Цель продукта
+
+MultiManager Server — Linux-only система для удалённого управления антидетект-браузерами CloakBrowser и выполнения доверенной автоматизации.
+
+Пользователь должен иметь возможность через web-интерфейс:
+
+1. войти в систему;
+2. создавать и настраивать browser profiles;
+3. управлять прокси, cookies, fingerprint и расширениями;
+4. запускать несколько независимых browser sessions;
+5. открывать интерактивный доступ к выбранному браузеру;
+6. закрывать web-интерфейс без остановки browser session или automation;
+7. регистрировать доверенные automation projects;
+8. запускать проекты на выбранных профилях с ограничением concurrency;
+9. видеть очередь, текущие статусы, историю и логи;
+10. создавать расписания;
+11. перезапускать server/runtime без потери persistent profiles и БД.
+
+## 3. Исходная база и подтверждённые предпосылки
+
+### 3.1. Исходный код
+
+Репозиторий клонирован из desktop MultiManager. Для нового продукта допускается выборочное переиспользование:
+
+- profile, proxy, cookie, fingerprint и extension domain logic;
+- Express routes и validation;
+- SQLite schema/query layer;
+- WebSocket events;
+- projects, runs, run tasks, executor и scheduler;
+- logging и backup;
+- Vue components, stores и utilities, не зависящие от Electron;
+- релевантные unit/integration tests.
+
+Не требуется сохранять совместимость с desktop MultiManager или возможность обратного слияния веток.
+
+### 3.2. Подтверждённый Phase 0
+
+Экспериментально подтверждено:
+
+- CloakBrowser запускается на Linux/Xvfb в headful-режиме;
+- браузер доступен через x11vnc/noVNC;
+- удалённое управление с другой машины работает;
+- CDP доступен одновременно с интерактивной сессией;
+- Playwright подключается к уже запущенному браузеру;
+- расширения работают;
+- proxy работает;
+- profile state переживает browser/container restart и container recreation при сохранении volume;
+- два профиля могут работать одновременно с отдельными displays, data directories и CDP endpoints;
+- состояние двух профилей не смешивается.
+
+Эти результаты разрешают переход к разработке. Spike-конфигурация с открытыми VNC/noVNC/CDP ports, root-процессами, wildcard origins или отсутствием TLS/auth не является допустимой production-конфигурацией.
+
+### 3.3. Ограничение достоверности capacity
+
+Spike доказал параллельную работу двух экземпляров, но не установил гарантированное количество браузеров на сервер. Любая capacity estimate должна подтверждаться отдельным нагрузочным тестом на реальном workload.
+
+## 4. Scope MVP
+
+### 4.1. Входит в MVP
+
+- Linux deployment;
+- single-tenant installation;
+- один логический server/worker deployment;
+- web authentication;
+- Profiles;
+- Proxies;
+- Cookies;
+- Fingerprints;
+- Extensions;
+- browser start, stop, status и crash recovery;
+- persistent browser profile;
+- отдельный интерактивный noVNC stream для каждого активного профиля;
+- несколько одновременно активных профилей;
+- единый profile lease для manual и automation;
+- trusted automation projects;
+- Runs и Run Tasks;
+- configurable concurrency;
+- cancellation и timeout;
+- scheduler;
+- realtime statuses;
+- history и logs;
+- health/readiness;
+- backup SQLite и persistent configuration;
+- graceful shutdown;
+- базовые resource limits и observability.
+
+### 4.2. Не входит в MVP
+
+- Electron и desktop shell;
+- Windows/macOS server runtime;
+- Multi-Control;
+- синхронизация мыши и клавиатуры между браузерами;
+- native OS input hooks;
+- window arranger физических окон;
+- system tray, portable executable и desktop installer;
+- WebRTC;
+- Kubernetes;
+- PostgreSQL;
+- горизонтально масштабируемый control plane;
+- autoscaling;
+- billing;
+- публичный marketplace automation scripts;
+- выполнение недоверенного пользовательского кода;
+- mobile application;
+- автоматический импорт desktop DB без отдельной задачи миграции.
+
+## 5. Модель развёртывания MVP
+
+### 5.1. Логическая схема
+
+```text
+User Browser
+  |
+  | HTTPS / WSS
+  v
+Reverse Proxy / TLS termination
+  |
+  +--> Web UI
+  |
+  +--> Server API + WebSocket
+          |
+          +--> SQLite / persistent data
+          +--> Executor / Scheduler
+          +--> BrowserRuntime
+                   |
+                   +--> Browser instance A
+                   |      Xvfb + CloakBrowser + x11vnc/websockify
+                   |
+                   +--> Browser instance B
+                          Xvfb + CloakBrowser + x11vnc/websockify
+```
+
+### 5.2. Начальная deployment boundary
+
+MVP использует один Linux server/worker deployment и SQLite. Внутри него допускается несколько browser instances.
+
+Каждый browser instance MUST иметь:
+
+- отдельный `browserInstanceId`;
+- отдельный `user-data-dir`;
+- отдельный X display;
+- отдельный CDP endpoint;
+- отдельный VNC/stream target;
+- отдельный process group;
+- отдельные runtime logs;
+- независимый lifecycle.
+
+Container-per-user, container-per-browser и remote workers не фиксируются как обязательные для MVP. Domain и API слои не должны зависеть от выбранной container topology.
+
+### 5.3. Persistent mounts
+
+Целевая файловая схема:
+
+```text
+/config                         read-only deployment configuration
+/data/db                        SQLite и DB-related state
+/data/profiles/<profileId>      browser user-data-dir
+/data/extensions               управляемое persistent extension storage
+/data/runtime                   только восстанавливаемые runtime metadata
+/automation                    доверенные automation projects, read-only
+/logs/application              application logs
+/logs/browser/<instanceId>      browser/runtime logs
+/logs/runs/<runId>/<profileId>  automation logs
+```
+
+Правила:
+
+- `/data` и `/logs` MUST переживать recreation disposable runtime;
+- `/config` не используется для настроек, изменяемых через UI;
+- automation process MUST NOT изменять `/automation`;
+- временные файлы создаются только в выделенном runtime/temp root;
+- profile path вычисляется сервером из `profileId`, а не принимается от клиента;
+- один профиль не может ссылаться на directory другого профиля.
+
+## 6. Архитектурные компоненты
+
+### 6.1. Web UI
+
+Vue SPA отвечает за пользовательские сценарии, отображение состояния и отправку команд. UI не содержит Electron IPC, Node.js filesystem access или lifecycle logic.
+
+### 6.2. HTTP API
+
+API:
+
+- аутентифицирует пользователя;
+- валидирует input;
+- применяет authorization и rate limits;
+- вызывает application services;
+- возвращает стабильные DTO и error codes;
+- не запускает Xvfb/CloakBrowser напрямую из router.
+
+### 6.3. WebSocket
+
+WebSocket передаёт realtime events. REST остаётся источником snapshot state после reconnect.
+
+### 6.4. Application services
+
+Application layer координирует profiles, leases, browser runtime, runs, scheduler и storage. Он не зависит от Express request/response объектов и конкретных Xvfb/process commands.
+
+### 6.5. BrowserRuntime
+
+`BrowserRuntime` — обязательная граница между domain/application logic и способом размещения браузера.
+
+Первая реализация — `LocalXvfbRuntime`.
+
+### 6.6. Stream gateway
+
+Stream gateway связывает авторизованную browser session пользователя с внутренним noVNC/websockify target. Он не раскрывает пользователю прямой VNC или CDP endpoint.
+
+### 6.7. Executor
+
+Executor создаёт run tasks, получает lease, запускает browser при необходимости, запускает доверенный Python process, собирает status/logs и освобождает ресурсы.
+
+### 6.8. Scheduler
+
+Scheduler вычисляет due occurrences и создаёт обычные Runs. После создания Run ручной и scheduled запуск проходят через один executor.
+
+## 7. BrowserRuntime
+
+### 7.1. Концептуальный контракт
+
+```text
+start(profileSnapshot, runtimeOptions) -> BrowserInstance
+stop(browserInstanceId, stopOptions) -> StopResult
+getStatus(browserInstanceId) -> RuntimeStatus
+getCdpEndpoint(browserInstanceId) -> InternalEndpoint
+getStreamTarget(browserInstanceId) -> InternalStreamTarget
+cleanup(browserInstanceId) -> CleanupResult
+reconcile(persistedInstances) -> ReconcileResult
+```
+
+Названия методов концептуальны; точная сигнатура определяется задачей реализации без изменения семантики.
+
+### 7.2. Вход start
+
+Runtime получает immutable snapshot:
+
+- `profileId`;
+- server-resolved profile directory;
+- fingerprint/browser launch configuration;
+- proxy configuration через безопасный internal representation;
+- список проверенных extension paths;
+- viewport/screen resolution;
+- locale/timezone;
+- launch timeout;
+- причина запуска и owner metadata.
+
+Runtime не читает произвольные project или user paths.
+
+### 7.3. Результат start
+
+Browser instance содержит:
+
+- уникальный `browserInstanceId`;
+- `profileId`;
+- runtime type;
+- state;
+- timestamps;
+- internal process identity;
+- display identity;
+- internal CDP endpoint;
+- internal stream target;
+- диагностические данные без секретов.
+
+HTTP API не возвращает internal CDP endpoint, process arguments или proxy credentials.
+
+### 7.4. LocalXvfbRuntime
+
+Local runtime MUST:
+
+1. зарезервировать display и internal ports без конфликтов;
+2. запустить Xvfb;
+3. запустить CloakBrowser без `--headless=false`;
+4. использовать отдельный persistent profile directory;
+5. дождаться CDP readiness;
+6. запустить x11vnc и websockify/noVNC target;
+7. сообщить `running` только после готовности обязательных компонентов;
+8. собирать stdout/stderr в ограниченные runtime logs;
+9. завершать только process group конкретного instance;
+10. освобождать display/ports и временные файлы;
+11. не использовать глобальный `pkill chrome`;
+12. не удалять active Chromium lock;
+13. корректно обрабатывать частичный start.
+
+### 7.5. Ошибка частичного запуска
+
+Если любой обязательный компонент не стартовал:
+
+- instance переходит в `failed`;
+- уже запущенные дочерние процессы завершаются в обратном порядке;
+- lease освобождается после cleanup;
+- persistent profile не удаляется;
+- временные ports/displays освобождаются;
+- API получает стабильный error code;
+- причина записывается без credentials.
+
+## 8. Browser instance lifecycle
+
+### 8.1. Состояния
+
+```text
+starting -> running -> stopping -> stopped
+    |          |          |
+    +-------> failed <-----+
+```
+
+Допустимые состояния:
+
+- `starting`;
+- `running`;
+- `stopping`;
+- `stopped`;
+- `failed`;
+- `orphaned` как временный reconciliation status, если нужен реализации.
+
+### 8.2. Правила
+
+- `running` означает готовые CloakBrowser, CDP и stream target.
+- Повторный start активного профиля не создаёт второй instance и возвращает conflict либо существующий instance согласно API contract.
+- Stop является idempotent.
+- Stop сначала прекращает новые подключения/automation, затем пытается закрыть браузер штатно и после timeout завершает process group.
+- Удаление профиля запрещено при active lease.
+- Очистка profile data запрещена при active lease.
+- Неожиданное завершение одного component переводит instance в failed и запускает scoped cleanup.
+- Profile entity не хранит PID как источник истины; runtime состояние связано с browser instance.
+
+### 8.3. Readiness
+
+Instance не считается готовым только по наличию PID. Минимальная readiness:
+
+- browser process жив;
+- CDP отвечает и относится к ожидаемому instance/profile;
+- X display существует;
+- stream target принимает соединение;
+- persistent profile directory доступна на запись runtime user.
+
+## 9. Profile lease
+
+### 9.1. Инвариант
+
+У одного `profileId` может быть не более одного активного владельца browser session.
+
+Owner types MVP:
+
+- `manual`;
+- `automation`.
+
+Owner identity:
+
+- manual: authenticated session/user operation;
+- automation: `runId` и при необходимости `runTaskId`.
+
+### 9.2. Получение lease
+
+Lease получается атомарно в DB transaction до запуска runtime.
+
+Lease содержит минимум:
+
+- `profileId`;
+- `ownerType`;
+- `ownerId`;
+- `browserInstanceId` после создания instance;
+- `state`;
+- `acquiredAt`;
+- `heartbeatAt`;
+- `expiresAt` либо эквивалентную recovery metadata.
+
+### 9.3. Конфликты
+
+- Manual start занятого профиля получает `409 PROFILE_BUSY`.
+- Automation task по умолчанию переходит в `waiting_lease` и остаётся в очереди.
+- Automation не перехватывает manual lease.
+- Manual start не прерывает automation lease.
+- Retry одной task не должен создавать второй lease.
+
+Дополнительные policies `skip` или `fail` MAY быть добавлены позже, но default MVP — ожидание с timeout.
+
+### 9.4. Освобождение и reconciliation
+
+Lease освобождается после завершения scoped cleanup.
+
+После server restart reconciler:
+
+1. читает незавершённые leases и instances;
+2. проверяет фактические process identities;
+3. восстанавливает управляемый instance либо завершает orphan;
+4. помечает прерванные tasks согласно recovery policy;
+5. освобождает только доказанно stale lease.
+
+Возраст записи или существование PID сами по себе недостаточны.
+
+## 10. Profiles
+
+### 10.1. Основные возможности
+
+Пользователь может:
+
+- создать, просмотреть, изменить и удалить профиль;
+- клонировать профиль без browser state, если функция включена отдельной задачей;
+- назначить proxy;
+- назначить extensions;
+- импортировать/export cookies;
+- настроить fingerprint, timezone, locale, screen и hardware values;
+- добавить tags и notes;
+- запустить/остановить browser session;
+- видеть derived runtime status.
+
+### 10.2. Идентичность и пути
+
+- `profileId` — UUID и не меняется.
+- Display name не используется как filesystem key.
+- Все profile paths формируются server-side.
+- Rename не перемещает persistent directory.
+- Удаление profile metadata и browser data является отдельным явным действием с подтверждением.
+
+### 10.3. Fingerprint
+
+Fingerprint configuration MUST быть воспроизводимой из сохранённого snapshot/seed. Обновление несвязанных полей профиля не должно неявно регенерировать fingerprint.
+
+Runtime применяет настройки до передачи instance пользователю или automation. Неподдерживаемая комбинация должна завершать start понятной ошибкой, а не запускать частично настроенный профиль.
+
+### 10.4. Cookies
+
+- Import валидирует структуру, domain, expiration и допустимый размер.
+- Export не логирует cookie values.
+- Изменения cookies работающего браузера выполняются через CDP и относятся только к выбранному instance.
+- Persistent browser cookie store считается основным runtime state; DB cookie records, если сохраняются, имеют явно определённое назначение и sync policy.
+
+### 10.5. Секреты аккаунтов
+
+Пароли и tokens профиля:
+
+- не возвращаются в list responses;
+- возвращаются только через отдельный разрешённый сценарий, если он вообще необходим;
+- не попадают в HTML информационных страниц;
+- не логируются;
+- хранятся зашифрованно до production-доступа извне;
+- не включают seed phrases/private keys.
+
+## 11. Proxies
+
+### 11.1. Возможности
+
+- CRUD proxy configurations;
+- HTTP/HTTPS/SOCKS support только для реально проверенных schemes;
+- проверка доступности;
+- определение external IP и при необходимости timezone/location;
+- привязка к профилям;
+- controlled rotation URL;
+- понятные ошибки authentication, timeout, connection refused и unsupported scheme.
+
+### 11.2. Безопасность
+
+- Credentials маскируются в API и UI.
+- Полный proxy URL не логируется.
+- Credentials не передаются в browser argv.
+- Check и rotation защищены от SSRF: запрещены loopback, link-local, private и metadata addresses, если пользователь явно не работает в доверенной private deployment и это не включено отдельной настройкой.
+- Redirects проходят повторную проверку.
+- DNS resolution и proxy behavior не должны позволять обход allow/deny policy.
+
+### 11.3. Runtime
+
+Proxy snapshot фиксируется на время start. Изменение proxy у профиля не меняет уже активный instance автоматически; UI сообщает, что требуется restart.
+
+## 12. Extensions
+
+### 12.1. Управление
+
+Система поддерживает:
+
+- установку проверенного unpacked/архивного extension package;
+- чтение manifest metadata;
+- включение/выключение;
+- назначение профилям;
+- удаление только при отсутствии небезопасного активного использования;
+- проверку целостности и версии.
+
+### 12.2. Isolation
+
+- Исходный extension package хранится отдельно от profile state.
+- Runtime использует server-resolved allowlisted paths.
+- Extension state хранится внутри persistent profile directory.
+- Путь из manifest или архива не может выйти из extension root.
+- Zip slip и symlink escape блокируются.
+- Повреждённый extension не должен ломать запуск остальных без явной policy.
+
+### 12.3. Wallet extensions
+
+MultiManager Server MAY запускать wallet extension UI, но:
+
+- не хранит seed phrase/private key;
+- не импортирует реальные секреты в tests;
+- не логирует unlock password;
+- не предоставляет automation process секреты без отдельного явно разрешённого contract.
+
+## 13. Интерактивный stream
+
+### 13.1. MVP transport
+
+MVP использует noVNC поверх WebSocket. WebRTC не требуется.
+
+### 13.2. Доступ
+
+Пользователь:
+
+1. запрашивает stream для активного browser instance;
+2. проходит обычную auth/authorization;
+3. получает короткоживущий одноразовый или ограниченный stream ticket;
+4. подключается через HTTPS/WSS gateway;
+5. не получает internal VNC/CDP address.
+
+Ticket MUST:
+
+- иметь короткий TTL;
+- быть связан с user/session и instance;
+- быть непригодным для другого профиля;
+- не храниться в browser history дольше необходимого;
+- инвалидироваться после истечения или остановки instance.
+
+### 13.3. Ограничения MVP
+
+- Ручной clipboard через noVNC panel допустим для MVP.
+- Ограничение clipboard должно быть явно показано пользователю.
+- Видео/high-FPS UX не является целью noVNC MVP.
+- Reconnect клиента не перезапускает browser instance.
+- Закрытие вкладки stream не освобождает manual lease автоматически; остановка выполняется отдельной командой или configured idle policy.
+
+### 13.4. Network boundary
+
+- VNC слушает только internal interface/namespace.
+- noVNC backend не публикуется напрямую без gateway.
+- TLS завершается на reverse proxy/gateway.
+- Origin и Host проверяются.
+- `--remote-allow-origins=*` допустим только внутри изолированного spike/dev runtime; production SHOULD использовать ограниченный origin либо дополнительную internal boundary.
+
+## 14. Projects и automation contract
+
+### 14.1. Trust model
+
+MVP выполняет только доверенные automation projects, заранее размещённые оператором в `/automation`. Загрузка произвольного кода пользователем не поддерживается.
+
+### 14.2. Регистрация проекта
+
+Проект имеет:
+
+- устойчивый `projectId` или безопасный key;
+- display name;
+- enabled flag;
+- server-resolved directory;
+- entrypoint;
+- configuration schema/defaults;
+- timeout;
+- допустимые runtime requirements.
+
+Client не передаёт произвольный executable или absolute path.
+
+### 14.3. Process boundary
+
+Core server не импортирует stAuto0 или другой automation project как внутреннюю библиотеку. Executor запускает отдельный process.
+
+Automation получает строго необходимый launch context:
+
+- `runId`;
+- `runTaskId`;
+- `profileId`;
+- internal CDP endpoint;
+- validated project/profile configuration;
+- callback или event contract;
+- путь к выделенному log/output directory.
+
+Secrets и CDP endpoint не должны попадать в process list. Контекст SHOULD передаваться через защищённый временный file descriptor/file с permissions `0600` либо эквивалентный IPC. Временный файл удаляется в `finally`.
+
+### 14.4. Filesystem
+
+- project source — read-only;
+- run output/logs — отдельный write root;
+- profile directory недоступна напрямую, если automation достаточно CDP;
+- working directory не позволяет изменить source;
+- environment очищается от лишних server secrets.
+
+## 15. Runs, Tasks и Executor
+
+### 15.1. Domain model
+
+```text
+Project x Profiles
+  -> Run
+      -> one RunTask per Project/Profile execution unit
+```
+
+Run snapshot фиксирует выбранные проекты, профили, configuration и concurrency на момент создания. Последующее изменение project/profile settings не должно незаметно менять уже созданный Run.
+
+### 15.2. Run states
+
+- `draft` или `template`, если сохраняются шаблоны;
+- `queued`;
+- `running`;
+- `completed`;
+- `partial`;
+- `failed`;
+- `cancelling`;
+- `cancelled`.
+
+### 15.3. RunTask states
+
+- `queued`;
+- `waiting_lease`;
+- `starting_browser`;
+- `running`;
+- `succeeded`;
+- `failed`;
+- `timed_out`;
+- `cancelling`;
+- `cancelled`;
+- `skipped`, если такая policy явно выбрана.
+
+Переходы должны быть централизованы и валидироваться. Произвольная запись status из routers запрещена.
+
+### 15.4. Concurrency
+
+Executor применяет:
+
+- global automation concurrency limit;
+- per-run concurrency limit;
+- один active task на profile через lease;
+- optional resource admission limit.
+
+Эффективный лимит не превышает минимальный применимый предел. Manual browser sessions учитываются в browser resource limits, но не обязательно в automation process concurrency.
+
+### 15.5. Browser ownership
+
+Для MVP automation task получает собственный `automation` lease и browser instance. Она не подключается к существующей manual session.
+
+После task:
+
+- automation process завершается;
+- browser закрывается согласно run policy;
+- runtime cleanup выполняется;
+- lease освобождается;
+- persistent profile сохраняется.
+
+Reuse browser между несколькими tasks не входит в MVP без отдельного решения.
+
+### 15.6. Cancellation и timeout
+
+- Cancellation является idempotent.
+- Queued tasks отменяются без запуска.
+- Running task сначала получает graceful signal.
+- После configurable grace period process group завершается принудительно.
+- Browser cleanup выполняется даже при ошибке automation.
+- Late callback от завершённой/отменённой task не меняет финальный status.
+- Timeout имеет отдельный status/error code и виден в UI.
+
+### 15.7. Logs
+
+Для каждой task создаётся отдельный log stream/file. Логи включают timestamps, run/task/profile IDs, stages и exit code, но не credentials, cookies, CDP URL или полный environment.
+
+## 16. Scheduler
+
+### 16.1. Возможности
+
+Пользователь может:
+
+- создать schedule из run template;
+- выбрать timezone;
+- настроить время и дни/выражение поддерживаемого формата;
+- включить/выключить schedule;
+- задать concurrency и lease wait timeout;
+- выбрать missed-run policy;
+- видеть следующую попытку и историю occurrences;
+- запустить или отменить occurrence вручную.
+
+### 16.2. Time
+
+- DB хранит timestamps в UTC.
+- Schedule хранит IANA timezone.
+- UI показывает время в выбранной timezone.
+- DST ambiguity/nonexistent time обрабатывается детерминированно и документируется.
+- Изменение timezone влияет только на будущие occurrences.
+
+### 16.3. Missed-run policy
+
+MVP поддерживает минимум:
+
+- `skip` — пропустить пропущенные occurrences;
+- `run_once` — создать одну компенсирующую попытку после восстановления.
+
+Создание всех исторических пропусков без limit запрещено.
+
+### 16.4. Idempotency
+
+Для `scheduleId + plannedStartAt` существует уникальность. Повторный scheduler tick или restart не создаёт duplicate Run.
+
+### 16.5. Retry
+
+Retry допускается только для классифицированных transient errors, имеет максимальное число попыток и backoff. Configuration/auth/validation errors не повторяются бесконечно.
+
+## 17. Authentication и access model
+
+### 17.1. MVP tenancy
+
+MVP — single-tenant installation. Минимальная роль — administrator/operator. Архитектура не должна заявлять изоляцию разных SaaS tenants до отдельной реализации и security review.
+
+### 17.2. Web authentication
+
+Production web deployment MUST использовать:
+
+- HTTPS;
+- login;
+- server-side session либо подписанную session scheme;
+- `HttpOnly`, `Secure`, `SameSite` cookies;
+- CSRF protection для state-changing requests;
+- rate limit login и чувствительных операций;
+- session expiration и logout invalidation.
+
+Пароль хранится только как password hash с актуальным memory-hard KDF. Bootstrap credential передаётся через secret/configuration, не в image и не в Git.
+
+### 17.3. API tokens
+
+Отдельные API tokens MAY поддерживаться для доверенных интеграций:
+
+- токен имеет scope и имя;
+- в DB хранится hash, а plaintext показывается только при создании;
+- token rotation/revocation действует немедленно;
+- токен не передаётся в query string;
+- WebSocket не использует постоянный bearer token в URL.
+
+### 17.4. Authorization
+
+Каждая операция проверяет доступ к запрашиваемому profile, run, task, project, schedule и stream. Даже single-tenant MVP не должен полагаться только на скрытие UI.
+
+## 18. HTTP API
+
+### 18.1. Общие требования
+
+Целевой API version prefix: `/api/v1`.
+
+Все ответы JSON, кроме stream/static assets и export downloads.
+
+Успешный mutation response SHOULD содержать актуальный resource DTO. Ошибка:
 
 ```json
 {
-  "status": "success",
-  "profile_id": "8f3b201a-...",
-  "pid": 14208,
-  "cdp_port": 9331,
-  "ws_endpoint": "http://127.0.0.1:9331"
+  "error": {
+    "code": "PROFILE_BUSY",
+    "message": "Профиль уже используется",
+    "details": {}
+  },
+  "requestId": "..."
 }
 ```
 
-✅ `src/api/browser.js:377-419` — `await waitForCdpPort(req.params.id)` ждёт порт до 15 сек, затем `cdp_port` и `ws_endpoint` формируются из реального порта.
+Правила:
 
-Python: `connect_over_cdp("http://127.0.0.1:9331")`.
+- стабильный machine-readable `code`;
+- локализованный текст формирует UI, server message остаётся диагностическим;
+- validation errors указывают поля;
+- secrets не включаются в `details`;
+- каждый request имеет correlation/request ID;
+- pagination обязательна для потенциально растущих collections;
+- timestamps — ISO 8601 UTC;
+- destructive действия требуют явного endpoint и UI confirmation.
 
-**Коды ошибок API:** 200 / 201 / 204 / 400 / 401 / 404 / 409 (конфликт) / 412 (прокси недоступен) / 500 / 502 (ротация прокси). ✅ Соответствует коду.
+### 18.2. Целевые resource groups
 
--------------------------------
+- `/auth` — login, logout, current session;
+- `/profiles` — CRUD и profile configuration;
+- `/profiles/:id/browser` — start, stop, status;
+- `/browser-instances/:id/stream-ticket` — авторизованный stream access;
+- `/proxies` — CRUD, check, rotation;
+- `/extensions` — install, list, assign, enable, delete;
+- `/profiles/:id/cookies` — import/export/clear;
+- `/projects` — registered trusted projects;
+- `/runs` — create, list, start, cancel, retry;
+- `/runs/:id/tasks` — task state/log metadata;
+- `/schedules` — CRUD и occurrences;
+- `/logs` — ограниченный просмотр разрешённых logs;
+- `/health/live` — process liveness;
+- `/health/ready` — DB/runtime readiness.
 
-## РАЗДЕЛ: ГРАФИЧЕСКИЙ ИНТЕРФЕЙС (GUI)
+Точные request/response DTO фиксируются в `docs/API.md` в задаче реализации соответствующего vertical slice.
 
-## 8. Технологический стек GUI ✅ РЕАЛИЗОВАНО
-- Electron + Vue 3 + Vite + electron-builder (NSIS/DMG/AppImage). ✅ `gui/package.json`
-- Tailwind CSS + Ant Design Vue (`ant-design-vue ^4.2.6`).
-- HTTP + WebSocket к Core (127.0.0.1:порт).
+### 18.3. Idempotency и concurrency control
 
+- Stop/cancel/delete responses должны быть детерминированны при повторе.
+- Создание Run из schedule защищено DB unique constraint.
+- Для опасных повторяемых create operations MAY использоваться `Idempotency-Key`.
+- Update SHOULD использовать `updatedAt`/revision либо иной optimistic concurrency mechanism там, где возможна потеря параллельных изменений.
 
-## 8.1. Нефункциональные требования (NFR) ✅
+### 18.4. Compatibility
 
-### Производительность
-- **Старт Core:** время инициализации < 3 сек (включая initDatabase, backup).
-- **Лимит профилей:** до 500 профилей в БД без деградации UI (виртуализация таблицы).
-- **Concurrent browsers:** до 10 одновременных процессов CloakBrowser (семафор в RunExecutor).
-- **API latency:** медианный ответ < 100ms для CRUD-операций (better-sqlite3 WAL mode).
+Старый unversioned desktop API не является обязательным публичным контрактом. Временный compatibility adapter допускается только в отдельной задаче с датой удаления.
 
-### Безопасность
-- **Аутентификация:** Bearer-токен для API, ?token= для WebSocket. Токен ротируется при каждом старте. ✅ §2
-- **SSRF protection:** валидация scheme + блокировка private/local адресов в proxy rotation. ✅ §4.2
+## 19. WebSocket events
 
-### Доступность
-- **Graceful shutdown:** CDP `Browser.close` → ожидание exit 8 сек → graceful-сигнал (`SIGTERM` / `taskkill /T`) → force kill (`SIGKILL` / `taskkill /T /F`). ✅ §4.9
-- **Error recovery:** heartbeat каждые 5 сек (PID check), health-check при запуске. ✅ §4.9
-- **Mutex при старте:** duplicate start → 409 Conflict. ✅ §4.1
+### 19.1. Подключение
 
-### Логирование
-- **Фреймворк:** Pino (core.log + profile_[ID].log). ✅ §5
-- **Уровни:** info (операции), warn (ошибки API), error (краши), debug (trace).
-- **Ротация:** Rolling Window backup (7 дней), логи браузеров — в папке профиля.
+- используется WSS в production;
+- auth выполняется безопасным session/cookie или короткоживущим ticket, не постоянным token в URL;
+- server проверяет Origin;
+- client поддерживает reconnect с backoff;
+- после reconnect client заново загружает REST snapshot.
 
-### Мониторинг
-- **WebSocket heartbeat:** periodical status polling (10 сек) как страховка от потери broadcast'ов. ✅ §10.3
-- **Anti-Zombie:** PID health-check каждые 5 сек, graceful shutdown при потере процесса. ✅ §4.9
-- **Run status:** Executor автоматически финализирует статус run после завершения всех процессов. ✅ §4.14
+### 19.2. Event envelope
 
-## 9. Функциональные экраны GUI
+```json
+{
+  "eventId": "...",
+  "type": "browser.instance.updated",
+  "occurredAt": "2026-09-09T00:00:00.000Z",
+  "resourceId": "...",
+  "revision": 12,
+  "payload": {}
+}
+```
 
-### 9.1. Экран «Менеджер профилей» ⚠️ РАСШИРЯЕТСЯ
-**Реализовано ✅** (`gui/src/renderer/views/Profiles.vue`, `ProfileModal.vue`):
-- Toolbar: Создать, «В 1 клик», активация синхронизатора, массовые операции, поиск, фильтр по тегам.
-- Таблица профилей: №, имя+теги, прокси (host:port одной строкой, локация — второй строкой при наличии, клик → редактирование прокси), Proxy Status (badge + кнопка Check), отпечаток, статус, СТАРТ/СТОП, контекстное меню. WebSocket-обновление статусов.
-- Модалка редактирования с вкладками «Основные»/«Прокси»/«Дополнительно».
-- **Сохранение fingerprint (v1.5.1):** кнопка `Generate Fingerprint` генерирует полный fingerprint через `POST /api/fingerprint/generate` и заполняет форму (seed, User-Agent, разрешение, cores, memory). По `OK` подготовленный набор сохраняется в БД одной операцией обновления без повторной генерации; отмена формы не меняет профиль. Смена платформы без нажатия `Generate` сохраняет автогенерацию backend; обычное редактирование остальных полей не сбрасывает fingerprint.
-- Удаление профиля (одиночное и массовое) через `ConfirmDeleteModal.vue`: чекбокс «Я понимаю, что удаление необратимо» + `OK` (без чекбокса кнопка недоступна, DELETE не отправляется). Запущенные профили исключаются из массового удаления заранее, перечисляются с причиной и не удаляются; после операции показывается результат «Удалено/пропущено».
+Минимальные event families:
 
-**Реализовано ✅ (Roadmap Ф5):**
-- **Новые вкладки в ProfileModal:**
-  - «Аккаунты»: `email`, `email_password`, блоки X/Twitter и Discord (4+4 поля). Пароли маскируются, есть кнопка «показать/скрыть».
-  - «Кошельки»: `wallet_evm_address`, `wallet_sol_address` (read-only, копируемые), `wallet_password` (с возможностью смены).
-  - Поле `timezone` — searchable select из 30+ часовых поясов. Кнопка «From Proxy» для авто-определения таймзоны по IP прокси. При смене прокси таймзона обновляется автоматически. Таймзона обязательна при создании профиля.
+- profile updated/deleted;
+- browser instance state;
+- lease state;
+- run state;
+- task state/progress;
+- schedule/occurrence state;
+- system capacity warning.
 
-### 9.2. Window Arranger ⚠️ ЧАСТИЧНО (см. §4.7)
-### 9.3. Экран «Менеджер прокси» ✅ РЕАЛИЗОВАНО (`gui/src/renderer/views/Proxies.vue`)
-- Таблица: Status (badge Active/Inactive), Type (tag), Connection (host:port одной строкой), Rotation URL, Ping (last_ip), Accounts (имена привязанных профилей, кликабельны → ProfileModal), Actions (Check, Edit, Delete).
-- Единый `ProxyModal.vue` для создания/редактирования: badge статуса, кнопка Check, все поля формы.
-- Одиночное и массовое удаление прокси — через модальное окно подтверждения (`ConfirmDeleteModal.vue`) с чекбоксом необратимости; после массового удаления выбор очищается.
-### 9.4. Cookie Manager ⚠️ ЧАСТИЧНО (`gui/src/renderer/views/CookieImportModal.vue`)
-- Drag-and-drop + пре-валидатор — ❌ (ToDo.md §2).
-### 9.5. Extensions Manager ✅ РЕАЛИЗОВАНО (`gui/src/renderer/views/Extensions.vue`)
-- На каждой карточке расширения кнопка «Назначить всем профилям» → `POST /api/extensions/:id/assign-all`.
-- Удаление расширения — через модальное окно подтверждения (`ConfirmDeleteModal.vue`); физически удаляет каталог, предупреждение явно обозначает необратимость. Массового удаления расширений нет.
+Events не содержат credentials, cookie values, CDP endpoints или unrestricted log chunks.
 
-### 9.6. Мониторинг логов и статуса API ✅ РЕАЛИЗОВАНО
-- Панель разработчика: бегущая строка core.log. ✅ `gui/src/renderer/components/LogPanel.vue`
-- Статус-бар: статус сервера, порт, копирование AUTH_TOKEN. ✅ `gui/src/renderer/components/StatusBar.vue`
+### 19.3. Ordering
 
-### 9.7. Встроенный терминал (xterm.js + child_process) ✅ РЕАЛИЗОВАНО (Roadmap Ф6)
-> **Компонент:** `gui/src/renderer/components/Terminal.vue` (xterm.js renderer).
-> **Бэкенд:** `gui/src/main/pty.js` — IPC-модуль на child_process.spawn (powershell Get-Content -Wait на Windows, tail -f на Linux/macOS).
-> **Интеграция:** Расположен над LogPanel в Layout.vue. Поле ввода пути к файлу + кнопки Tail/Stop.
-> **Зависимости:** xterm ^5.3.0, xterm-addon-fit ^0.8.0 (без node-pty — используется нативный child_process).
-> **Тесты:** `tests/unit/pty.test.js` (4 теста: экспорт, ошибка несуществующего файла, успешный запуск, безопасный stop).
+Revision или updatedAt позволяет клиенту игнорировать stale events. WebSocket delivery не считается exactly-once; UI обязан восстанавливать состояние через REST.
 
-### 9.9. Локализация (i18n) ✅ РЕАЛИЗОВАНО
-- i18next, English (default) / Русский / 简体中文. Ключи `t('...')`. Выбор сохраняется в SQLite. ✅ `gui/src/renderer/i18n/`
-- Коды ошибок бэкенда (`ERR_PROXY_REFUSED`) локализуются на фронтенде.
+## 20. Database
 
-### 9.10. Automation Matrix ✅ (Roadmap Ф7)
-- **Матрица** (`AutomationMatrix.vue`): таблица Проекты (колонки) × Профили (строки) с чекбоксами на пересечениях. Проекты загружаются из БД через `GET /api/matrix` (только `is_active=1`). Чекбоксы ограничены `allowed_profile_ids`, вычисленными из `default_config.accounts` проекта в БД MM. Фильтр профилей. Кнопка «Создать задачу» → создаёт run.
-- **Задачи** (`AutomationRuns.vue`): список созданных runs со статусами. Раскрываемая цветная матрица: ⚪=pending, 🔵=running, 🟢=success, 🔴=failed. Кнопки «Выполнить» и «Отмена».
-- **История** (`AutomationHistory.vue`): выполненные runs с ленивой подгрузкой (infinite scroll/pagination).
-- Pinia store: `stores/automation.js` — fetchMatrix, updateMatrix, createRun, startRun, fetchRuns, fetchRun.
+### 20.1. Общие требования
 
-## 10. Системная интеграция
-### 10.1. Темизация ✅ РЕАЛИЗОВАНО (`gui/src/renderer/composables/useTheme.js`)
-### 10.2. Автозапуск Core и конфликты портов ✅ РЕАЛИЗОВАНО (`gui/src/main/core-manager.js:42-49` — инкрементный поиск 3000–3100)
-### 10.3. WebSocket Auto-Reconnect ✅ РЕАЛИЗОВАНО (exponential backoff 1→2→4→8 сек)
-### 10.4. Single Instance и системный трей ✅ РЕАЛИЗОВАНО (`gui/src/main/tray.js`, `gui/src/main/index.js`)
-- **Single instance:** `app.requestSingleInstanceLock()` останавливает второй экземпляр до старта backend/окна; событие `second-instance` показывает, восстанавливает (если минимизировано) и фокусирует существующее окно. ✅ `gui/src/main/index.js`, `gui/src/main/main-window-utils.js`
-- **Tray:** обычный и двойной клик по иконке восстанавливают окно (единый `activateMainWindow`, без повторного запуска backend); контекстное меню «Выход» полностью завершает GUI и backend. Иконка резолвится относительно `__dirname` внутри `app.asar` (dev+packaged), выбор ICO/PNG и fallback с диагностическим логом. ✅ `gui/src/main/tray.js`, `gui/src/main/tray-paths.js`
-### 10.5. Автообновление ❌ ОТСУТСТВУЕТ (обновление только вручную)
+- SQLite + WAL + foreign keys;
+- один writer deployment;
+- transactions для lease, state transitions и schedule dispatch;
+- UTC timestamps;
+- indexes для частых filters/status/foreign keys;
+- migration version table;
+- backup перед destructive migration;
+- `PRAGMA integrity_check` и `foreign_key_check` после migration;
+- rollback или документированная restore procedure.
 
-Автоматическое обновление Electron не является частью production-функциональности: приложение запускается без updater-модуля, не проверяет update-серверы, не скачивает и не устанавливает новые версии. Обновление MultiManager выполняется только вручную пользователем. `electron-updater` удалён из GUI runtime dependencies; `gui/src/main/updater.js` больше не существует. Механизм установки/обновления CloakBrowser не изменён.
+### 20.2. Целевые сущности
 
-### 10.6. Settings — расширение ✅ РЕАЛИЗОВАНО (Roadmap Ф5)
-- Раздел «Автоматизация»: путь к stAuto0, выбор Python-интерпретатора, список доступных проектов. ✅ `gui/src/renderer/views/Settings.vue`, `src/api/settings.js`
-- Управление проектами: чекбоксы вкл/выкл (is_active), кнопка удаления, синхронизация проектов обновляет список. Удаление проекта — через модальное окно подтверждения; ошибка `409` при связанных задачах не скрывается. ✅ `gui/src/renderer/views/Settings.vue`, `src/api/projects.js` (DELETE /api/projects/:name)
+Минимально:
 
--------------------------------
-## 11. Границы документа
+- `profiles`;
+- `proxies`;
+- `extensions`;
+- связь profile/extensions;
+- `projects`;
+- project/profile configuration;
+- `runs`;
+- `run_tasks`;
+- `schedules`;
+- schedule occurrences;
+- `browser_instances`;
+- `profile_leases`;
+- authentication sessions/users либо эквивалент;
+- scoped API tokens, если поддерживаются;
+- `system_config`;
+- audit/security events, если они не реализованы отдельным append-only log.
 
-Этот документ фиксирует действующие архитектурные решения, требования и контракты MultiManager. История завершённых изменений ведётся в [CHANGELOG.md](./CHANGELOG.md); будущие и отложенные возможности — в [ToDo.md](./ToDo.md); детальный план активной задачи — в [TASK.md](./TASK.md).
+### 20.3. Разделение profile и instance
 
-## Сводка действующих возможностей
+`profiles` хранит устойчивую конфигурацию. В ней не должны быть источником истины:
 
-| # | Фича | В ТЗ | В коде | Приоритет |
-|---|------|------|--------|-----------|
-| 1 | БД: 30 колонок profiles | ✅ | ✅ `schema.js` | — |
-| 2 | БД: новые колонки v1.1.0 | ✅ | ✅ `schema.js:50-63` | Ф1 ✅ |
-| 3 | Timezone в профиле | ✅ | ✅ `schema.js:47` | Ф1 ✅ |
-| 4 | Секреты профилей/прокси plaintext (crypto-модуль удалён) | ✅ | ✅ `src/db/queries.js` | — |
-| 5 | Hot Backup + Rolling | ✅ | ✅ `src/backup/index.js` | Ф3 ✅ |
-| 6 | `/api/internal/profiles?range=` | ✅ | ✅ `src/api/internal.js` | Ф4 ✅ |
-| 7 | Human-like Typing endpoint | ✅ | ✅ `src/api/browser.js:587-630` | Ф4 ✅ |
-| 8 | Авто-логин Zerion по CDP | ✅ | ✅ `src/api/browser.js` | Ф2/Ф4 ✅ |
-| 9 | `POST /api/profiles/batch` | ✅ | ✅ `src/api/profiles.js:24-81` | Ф4 ✅ |
-| 10 | Исправление `ws_endpoint` | ✅ | ✅ `src/api/browser.js:377-419` | Ф4 ✅ |
-| 11 | ProfileModal вкладки (акки/кошельки) | ✅ | ✅ `gui/.../AccountsTab.vue`, `WalletsTab.vue` | Ф5 ✅ |
-| 12 | Встроенный терминал | ✅ | ✅ `gui/.../pty.js`, `Terminal.vue` | Ф6 ✅ |
-| 13 | Settings: automation | ✅ | ✅ `gui/.../Settings.vue`, `src/api/settings.js` | Ф5 ✅ |
-| 14 | БД: таблицы projects/project_profile_config/runs/run_tasks | ✅ | ✅ `schema.js` | Ф7 ✅ |
-| 15 | `/api/projects` (CRUD + sync) | ✅ | ✅ `src/api/projects.js` | Ф7 ✅ |
-| 16 | `/api/matrix` (GET + PUT) | ✅ | ✅ `src/api/matrix.js` | Ф7 ✅ |
-| 17 | `/api/runs` (CRUD + start/cancel) | ✅ | ✅ `src/api/runs.js` | Ф7 ✅ |
-| 18 | `/api/internal/runs/:id/task-status` | ✅ | ✅ `src/api/internal-runs.js` | Ф7 ✅ |
-| 19 | RunExecutor (parallel spawn) | ✅ | ✅ `src/executor/index.js` | Ф7 ✅ |
-| 20 | GUI: Automation Matrix / Runs / History | ✅ | ✅ `gui/.../Automation*.vue`, `stores/automation.js` | Ф7 ✅ |
-| 22 | Cookie drag-and-drop + валидатор | ✅ | ⚠️ deferred | Ф8 (ToDo §2) |
-| 23 | Window Arranger cross-platform | ✅ | ⚠️ deferred | Ф9 (ToDo §4) |
-| 24 | Migration Wizard (AdsPower) | ❌ заморожено | ❌ | ToDo §5 |
-| 25 | Cloud Sync | ❌ заморожено | ❌ | ToDo §6 |
-| 26 | Multi-Control v0.17.0 | ✅ | ✅ | — |
-| 27 | Fingerprint Generator | ✅ | ✅ | — |
-| 28 | Proxy Manager + ротация | ✅ | ✅ | — |
-| 29 | Extensions Manager | ✅ | ✅ | — |
-| 30 | Anti-Zombie процесс-контроль | ✅ | ✅ | — |
-| 31 | Очистка кэша | ✅ | ✅ | — |
-| 32 | i18n / Темизация / Tray / Auto-update | ✅ | ✅ | — |
-| 33 | Порт через env `PORT` (не `--port`) | ⚠️ док | ✅ факт | Ф4 док. |
+- PID;
+- X display;
+- CDP port;
+- VNC port;
+- текущий process handle.
 
--------------------------------
+Эти поля относятся к `browser_instances` или runtime registry.
+
+### 20.4. Secrets
+
+До внешнего production-доступа чувствительные значения в DB MUST шифроваться authenticated encryption. Master key:
+
+- передаётся через secret manager/file permission boundary;
+- не хранится в SQLite;
+- не попадает в backup;
+- имеет documented rotation procedure.
+
+Password hashes не шифруются обратимо.
+
+### 20.5. Legacy data
+
+Новый server repository не обязан автоматически открывать desktop MultiManager DB. Если импорт существующих profiles нужен, он реализуется отдельным one-way migration/import tool с dry run, backup, validation и отчётом.
+
+## 21. Security baseline
+
+### 21.1. Network
+
+- внешний ingress только через HTTPS/WSS reverse proxy;
+- API server MAY слушать private container network;
+- CDP и VNC никогда не публикуются наружу;
+- noVNC backend доступен только gateway;
+- health endpoints раскрывают минимум данных;
+- debug endpoints выключены в production.
+
+### 21.2. Process/container
+
+- non-root runtime user;
+- no privileged mode;
+- no Docker socket в browser/automation container;
+- минимальные capabilities;
+- read-only root filesystem, если совместимо;
+- writable mounts только для явно разрешённых roots;
+- PID/process group isolation;
+- CPU, memory, process и disk limits;
+- seccomp/AppArmor/аналог SHOULD применяться в production deployment.
+
+### 21.3. Application
+
+- validation всех inputs;
+- output encoding;
+- CSRF и Origin checks;
+- rate limits;
+- защита архивов и paths от traversal/symlink escape;
+- SSRF protection proxy/rotation/download functions;
+- upload size/type limits;
+- dependency audit;
+- redaction secrets;
+- запрет shell interpolation пользовательских значений;
+- child processes запускаются без `shell: true`, если нет отдельно проверенной необходимости.
+
+### 21.4. Browser boundary
+
+CloakBrowser обрабатывает недоверенный web-контент. Server не должен считать браузер доверенным процессом. Browser compromise не должен автоматически давать доступ к server secrets, Docker socket, automation sources других проектов или профилям других browser instances.
+
+### 21.5. Audit
+
+Security-relevant события:
+
+- login success/failure;
+- logout/session revoke;
+- profile start/stop/clean/delete;
+- proxy change/check/rotation;
+- extension install/delete;
+- run start/cancel/retry;
+- schedule change;
+- token create/revoke;
+- backup/restore;
+- repeated runtime failure.
+
+Audit event содержит actor, action, resource ID, result, timestamp и request ID без secret payload.
+
+## 22. Graceful shutdown и recovery
+
+### 22.1. Shutdown sequence
+
+При SIGTERM/SIGINT server:
+
+1. переходит в draining;
+2. readiness становится false;
+3. перестаёт принимать новые starts/runs;
+4. останавливает scheduler dispatch;
+5. прекращает выдачу новых stream tickets;
+6. даёт active automation tasks configurable grace period;
+7. отменяет или завершает их принудительно после timeout;
+8. штатно останавливает browser instances;
+9. завершает stream/Xvfb process groups;
+10. flush/close logs и DB;
+11. завершает process с корректным exit code.
+
+Повторный signal сокращает grace period и запускает forced cleanup.
+
+### 22.2. Browser crash
+
+- health monitor обнаруживает завершение process;
+- instance становится failed;
+- stream закрывается с понятной причиной;
+- automation task получает controlled failure;
+- scoped cleanup не затрагивает другие instances;
+- profile data сохраняется;
+- lease освобождается после cleanup;
+- автоматический restart выполняется только при явной policy и bounded attempts.
+
+### 22.3. Automation crash
+
+- exit code и stderr фиксируются;
+- task получает failed;
+- browser cleanup выполняется;
+- lease освобождается;
+- retry решает executor/scheduler policy, а не child process.
+
+### 22.4. Server restart
+
+На старте до приёма новых задач выполняется reconciliation. Незавершённые tasks не должны оставаться бесконечно `running`. Для MVP допустимо пометить их `failed: interrupted_by_restart`, если resume не реализован.
+
+## 23. Observability и logs
+
+### 23.1. Structured logs
+
+Каждая запись SHOULD иметь:
+
+- timestamp;
+- level;
+- component;
+- event/action;
+- requestId/correlationId;
+- profileId, browserInstanceId, runId или taskId при наличии;
+- error code/class;
+- безопасное message.
+
+### 23.2. Redaction
+
+Автоматически маскируются:
+
+- passwords;
+- bearer/session/API tokens;
+- cookies;
+- proxy credentials и полный proxy URL;
+- wallet secrets;
+- CDP WebSocket URL;
+- sensitive environment variables.
+
+Redaction проверяется тестами.
+
+### 23.3. Metrics MVP
+
+Минимум:
+
+- active/starting/failed browser instances;
+- active manual и automation leases;
+- queued/running/completed/failed tasks;
+- scheduler lag;
+- browser start duration;
+- task duration;
+- process/container CPU и memory;
+- disk usage data/logs;
+- runtime crash count;
+- stream connections.
+
+Конкретный metrics backend MAY быть отложен; обязательны health state и структурированные measurements, пригодные для диагностики.
+
+### 23.4. Log retention
+
+Retention configurable. Удаление logs:
+
+- не затрагивает active run;
+- не выходит из log root;
+- фиксирует освобождённый объём;
+- не следует symlinks наружу;
+- не удаляет persistent profiles.
+
+## 24. Backup и восстановление
+
+### 24.1. Что резервируется
+
+- SQLite consistent backup;
+- server configuration, необходимая для восстановления;
+- profile data согласно выбранной backup policy;
+- extension packages/metadata;
+- encryption-key procedure отдельно от самих backups.
+
+Logs MAY исключаться либо иметь отдельную policy.
+
+### 24.2. Требования
+
+- Backup не создаётся простым копированием live WAL DB без корректного SQLite backup/checkpoint mechanism.
+- Backup получает timestamp/version metadata.
+- Проверяется integrity.
+- Rolling retention configurable.
+- Restore выполняется при остановленном writer.
+- Restore procedure проверяется тестом до production.
+- Ошибка backup не повреждает рабочую DB, но отображается в health/alerts.
+
+## 25. Web UI
+
+### 25.1. Общие требования
+
+- responsive web SPA для актуальных Chrome/Firefox;
+- отсутствие Electron dependencies;
+- единый API client;
+- WebSocket reconnect;
+- loading, empty, error и stale-state handling;
+- подтверждение destructive действий;
+- i18n минимум для поддерживаемых языков, выбранных продуктом;
+- секреты скрыты по умолчанию и не кэшируются в browser storage.
+
+### 25.2. Login
+
+- login form;
+- понятная ошибка без раскрытия существования account;
+- session expiration handling;
+- logout;
+- redirect к исходному route после успешного login, если безопасно.
+
+### 25.3. Profiles
+
+- таблица/список с search, tags, proxy и runtime status;
+- create/edit;
+- start/stop;
+- открыть stream;
+- назначить proxy/extensions;
+- cookie import/export;
+- fingerprint configuration;
+- запрет опасного delete/clean активного профиля;
+- realtime status.
+
+### 25.4. Interactive browser
+
+- отдельная route/view для instance;
+- состояние подключения;
+- reconnect;
+- manual clipboard panel;
+- stop control;
+- сообщение о завершении/ошибке instance;
+- отсутствие CDP/VNC details.
+
+### 25.5. Proxies
+
+- CRUD;
+- masked credentials;
+- check result;
+- last checked time;
+- latency/external IP без раскрытия auth;
+- назначенные профили;
+- rotation action с подтверждением при необходимости.
+
+### 25.6. Extensions
+
+- list/metadata/version/status;
+- install;
+- assign to profiles;
+- enable/disable;
+- delete confirmation;
+- отображение invalid/corrupted package.
+
+### 25.7. Automation
+
+- Projects;
+- matrix/list выбора profiles;
+- create Run;
+- concurrency;
+- Runs list/details;
+- Task status;
+- cancel/retry;
+- live logs с bounded chunks;
+- history и pagination.
+
+### 25.8. Scheduler
+
+- schedule CRUD;
+- timezone;
+- next occurrence;
+- missed policy;
+- enable/disable;
+- occurrence history;
+- manual execute/dismiss, если поддерживается contract.
+
+### 25.9. System
+
+- health summary;
+- resource/capacity warning;
+- version/build information без секретных environment details;
+- settings, разрешённые к изменению через UI.
+
+Встроенный произвольный terminal в web UI не входит в MVP.
+
+## 26. Configuration
+
+### 26.1. Категории
+
+Deployment configuration:
+
+- listen address/port;
+- public base URL;
+- trusted proxy settings;
+- data/log/automation roots;
+- CloakBrowser executable;
+- runtime limits;
+- TLS/reverse-proxy mode;
+- session/encryption secrets;
+- log level.
+
+Mutable application configuration:
+
+- global concurrency;
+- browser start/stop timeouts;
+- task timeout/grace period;
+- retention;
+- scheduler defaults;
+- optional idle policy.
+
+### 26.2. Приоритет и validation
+
+Явно документируется приоритет file/env/DB/default. Invalid critical configuration блокирует readiness и выдаёт безопасную диагностическую ошибку. Secrets не печатаются в effective-config output.
+
+### 26.3. Development mode
+
+Dev mode MAY ослаблять TLS или использовать local ports, но:
+
+- включается явно;
+- выводит предупреждение;
+- не используется автоматически из-за `NODE_ENV` ambiguity;
+- не разрешает production deployment с default credentials.
+
+## 27. Нефункциональные требования
+
+### 27.1. Надёжность
+
+- Один browser crash не останавливает server и другие browser instances.
+- Один automation crash не ломает очередь.
+- Все process operations имеют timeout.
+- Start/stop/cancel повторяемы без duplicate processes.
+- Restart не уничтожает persistent data.
+- DB integrity проверяема.
+
+### 27.2. Производительность
+
+- API list endpoints используют pagination и не читают целые logs/profile directories.
+- Event loop не блокируется длительными filesystem/process/DB operations.
+- Log streaming имеет backpressure и bounded buffer.
+- Resource admission предотвращает запуск сверх configured limit.
+- Capacity target определяется нагрузочным тестом; число 15–20 browsers не является требованием.
+
+### 27.3. Масштабируемость архитектуры
+
+Domain model и external API не должны предполагать:
+
+- один X display;
+- фиксированные ports;
+- PID как global identity;
+- automation process в том же OS namespace;
+- публичный CDP;
+- container-per-user;
+- SQLite при future multi-worker control plane.
+
+MVP не обязан реализовывать remote workers.
+
+### 27.4. Совместимость
+
+- server runtime — Linux only;
+- web client — текущие стабильные Chrome/Chromium и Firefox;
+- CloakBrowser version pin фиксируется deployment configuration/build;
+- обновление browser version требует smoke/regression tests;
+- desktop API compatibility не гарантируется.
+
+### 27.5. Поддерживаемость
+
+- modules имеют явные responsibilities;
+- routers не содержат process orchestration;
+- state transitions централизованы;
+- error codes документированы;
+- critical recovery/security behavior покрыто тестами;
+- generated/runtime files отделены от source.
+
+## 28. Тестовая стратегия
+
+### 28.1. Unit
+
+- validation;
+- state transitions;
+- lease conflicts;
+- scheduler time/DST/missed policy;
+- path normalization;
+- redaction;
+- runtime allocation;
+- error mapping;
+- concurrency calculation.
+
+### 28.2. DB integration
+
+- clean schema;
+- upgrade с каждой поддерживаемой server schema;
+- unique active lease;
+- schedule idempotency;
+- concurrent acquisition;
+- cascades;
+- backup/integrity/restore;
+- failure rollback.
+
+### 28.3. API integration
+
+- auth/session/CSRF;
+- Profiles/Proxies/Extensions;
+- browser start/stop/status;
+- conflict/error responses;
+- Run lifecycle;
+- Scheduler;
+- pagination;
+- WebSocket snapshot/reconnect behavior.
+
+### 28.4. Runtime integration
+
+На Linux:
+
+- CloakBrowser start/readiness/stop;
+- partial start cleanup;
+- two-instance isolation;
+- persistent state after recreate;
+- proxy;
+- extensions;
+- stream;
+- simultaneous CDP + noVNC;
+- browser crash;
+- stale lock;
+- SIGTERM;
+- port/display conflict;
+- resource limit failure.
+
+### 28.5. Security
+
+- unauthenticated/unauthorized API;
+- expired/reused stream ticket;
+- CDP/VNC external exposure;
+- path traversal/symlink/zip slip;
+- SSRF;
+- command injection;
+- secret redaction;
+- cross-profile and cross-run access;
+- malicious archive;
+- rate limits.
+
+### 28.6. End-to-end MVP
+
+Минимальный сценарий:
+
+1. login;
+2. создать proxy и профиль;
+3. назначить extension;
+4. запустить профиль;
+5. открыть stream и выполнить ручное действие;
+6. остановить и запустить без потери состояния;
+7. зарегистрировать/выбрать trusted project;
+8. создать Run минимум на двух профилях;
+9. выполнить с concurrency;
+10. увидеть live statuses и logs;
+11. создать schedule и получить один idempotent occurrence;
+12. перезапустить server и проверить recovery.
+
+## 29. Переход от исходного desktop-кода
+
+### 29.1. Удалить
+
+- Electron main/preload;
+- desktop packaging;
+- Windows/macOS platform branches;
+- native input hooks и bindings;
+- Multi-Control;
+- window arranger;
+- physical window tracking/focus;
+- tray/single-instance desktop lifecycle;
+- embedded terminal;
+- desktop-only API routes;
+- desktop-only tests и dependencies;
+- устаревшую desktop documentation.
+
+### 29.2. Сохранить после проверки
+
+- backend validation и error helpers;
+- profile/proxy/cookie/fingerprint/extensions logic;
+- SQLite query patterns;
+- scheduler и executor domain behavior;
+- logging/redaction;
+- Vue domain components/stores;
+- релевантные tests.
+
+### 29.3. Сначала отделить, затем удалить
+
+Browser lifecycle в исходнике смешивает HTTP, platform process control, CDP, proxy, extensions, cookies и autologin. Перед массовым удалением необходимо определить server-facing application contract и runtime boundary, чтобы не потерять сохраняемое поведение.
+
+### 29.4. Документация перехода
+
+После каждой реализованной фазы:
+
+- `README.md` описывает только реально работающий server product;
+- `docs/API.md` не содержит удалённых routes;
+- `docs/DATABASE.md` соответствует schema;
+- `docs/DEPLOY.md` не содержит Electron/Windows builds;
+- translations либо обновлены, либо явно удалены из поддерживаемых;
+- `CHANGELOG.md` фиксирует завершённое изменение.
+
+## 30. Критерии готовности MVP
+
+MVP считается готовым, если выполнены все условия:
+
+1. Пользователь входит через HTTPS-защищённый web login.
+2. Неаутентифицированный пользователь не получает profiles, streams, logs или runtime data.
+3. Пользователь создаёт profile, proxy и extension assignment.
+4. CloakBrowser запускается через `BrowserRuntime`, а не напрямую из HTTP router.
+5. Два профиля работают одновременно и изолированно.
+6. У каждого instance отдельные profile directory, display, CDP и stream target.
+7. CDP и VNC недоступны извне deployment boundary.
+8. Stream открывается через авторизованный short-lived access mechanism.
+9. Browser state сохраняется после stop/start и runtime recreation.
+10. Manual и automation запуск используют один profile lease.
+11. Занятый профиль нельзя перехватить.
+12. Trusted automation project запускается минимум на двух профилях.
+13. Global и per-run concurrency соблюдаются.
+14. Cancellation и timeout освобождают processes и leases.
+15. Statuses и logs доступны в realtime и после reconnect.
+16. Schedule создаёт Run idempotently.
+17. Server restart корректно обрабатывает stale instances/tasks/leases.
+18. SIGTERM выполняет bounded graceful shutdown.
+19. SQLite backup и restore проверены.
+20. Secrets отсутствуют в logs, URLs, argv и API list responses.
+21. Persistent data остаётся вне disposable runtime.
+22. Unit, integration, runtime и E2E checks согласованного MVP проходят.
+23. Документация соответствует фактической реализации.
+
+## 31. Архитектурные инварианты
+
+1. MultiManager Server — самостоятельный продукт, а desktop MultiManager — только исходная база.
+2. Browser lifecycle доступен application/domain слоям только через `BrowserRuntime`.
+3. Profile и browser instance — разные сущности.
+4. Manual и automation используют один lease mechanism.
+5. Один profile — максимум один active lease.
+6. Persistent state не принадлежит disposable runtime.
+7. Каждый active profile имеет изолированные directory, display и endpoints.
+8. CDP никогда не является пользовательским API.
+9. VNC никогда не публикуется напрямую.
+10. Stream проходит через auth gateway.
+11. Automation source read-only и считается доверенным только в MVP.
+12. Logs/output отделены от source и profiles.
+13. PID не является устойчивой идентичностью.
+14. Cleanup всегда scoped по instance/profile и не использует global kill.
+15. Scheduler создаёт обычные Runs и не имеет отдельного execution path.
+16. SQLite используется только при одном writer deployment.
+17. API не раскрывает secrets и internal runtime details.
+18. Desktop compatibility не оправдывает сохранение desktop-кода.
+19. Любое ослабление безопасности явно ограничено dev/spike средой.
+20. Future infrastructure не реализуется без доказанной необходимости.
+
+## 32. Отложенные решения
+
+Следующие вопросы не блокируют первый server vertical slice и решаются отдельными задачами:
+
+- container-per-user, container-per-browser или shared worker;
+- remote worker protocol;
+- PostgreSQL/control-plane DB;
+- multi-tenant SaaS isolation;
+- billing и quotas;
+- WebRTC вместо noVNC;
+- автоматический clipboard sync;
+- browser reuse между automation tasks;
+- загрузка недоверенных automation projects;
+- autoscaling;
+- HA;
+- object storage для backups/logs;
+- гарантированная browser density на конкретном hardware;
+- импорт данных из desktop MultiManager.
+
+До отдельного решения девелопер не должен выбирать один из этих вариантов как необратимую архитектуру.
+
+## 33. Границы документации
+
+- Этот документ содержит целевые требования и устойчивые архитектурные решения.
+- `TASK.md` содержит подробный план только одной текущей согласованной задачи.
+- `README.md` описывает только реализованный продукт.
+- `docs/API.md`, `docs/DATABASE.md` и `docs/DEPLOY.md` описывают реализованные contracts.
+- `ToDo.md` содержит будущие идеи.
+- `CHANGELOG.md` содержит завершённые изменения.
+- `docs/SPIKE_RESULT.md` и `docs/SPIKE_RESULT_PHASE0B.md` сохраняют исторические экспериментальные результаты.
+
+При конфликте целевого решения с фактической реализацией задача разработки должна явно описать переход, compatibility, migration и проверку. Расхождение нельзя скрывать изменением одного документа.
