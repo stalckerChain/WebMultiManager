@@ -1,6 +1,6 @@
 # API MultiManager Server
 
-## Стаatus
+## Статус
 
 Стабильный server API ещё не реализован. Целевой prefix `/api/v1`
 взят из [TS.md](../TS.md). Точные endpoints появляются в этом файле

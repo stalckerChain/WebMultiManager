@@ -30,7 +30,7 @@ foreign keys — целевая база MVP.
 - `runs` — запуски автоматизации
 - `run_tasks` — задачи внутри run
 - `schedules` — расписания для scheduler
-- `system_config` — системные настройки (API token и др.)
+- `system_config` — несекретные системные настройки
 
 ## Правила изменения схемы
 

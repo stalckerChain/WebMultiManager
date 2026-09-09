@@ -1,9 +1,9 @@
-# Database MultiManager Server
+# 数据库 MultiManager Server
 
-**Status:** not implemented yet
+**状态：** 尚未实现
 
-Current server schema is not yet approved by implementation. SQLite + WAL + foreign keys is the target MVP database.
+当前 server schema 尚未由实现确认。SQLite + WAL + foreign keys 是目标 MVP 数据库。
 
-Russian [DATABASE.md](DATABASE.md) is the primary document. Old desktop schema is archived in [legacy DATABASE](legacy/desktop/docs/DATABASE.zh.md) and is not the current server contract.
+俄语 [DATABASE.md](DATABASE.md) 是主要文档。旧 desktop schema 归档在 [legacy DATABASE](legacy/desktop/docs/DATABASE.zh.md)，不是当前 server contract。
 
-See [TS.md](../TS.md) for target architecture.
+目标架构参见 [TS.md](../TS.md)。

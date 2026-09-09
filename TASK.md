@@ -970,34 +970,34 @@ Unit/integration tests приложения для этой чисто доку�
 
 Разработчик отмечает пункты только после фактической проверки:
 
-- [ ] Снят исходный Git status, пользовательские изменения сохранены.
-- [ ] Создан зеркальный legacy archive.
-- [ ] Архивированы root README и переводы.
-- [ ] Архивированы API документы и переводы.
-- [ ] Архивированы DB документы и переводы.
-- [ ] Архивированы DEPLOY, CICD и MULTI-CONTROL.
-- [ ] Архивированы старые ToDo и CHANGELOG.
-- [ ] Архивирован старый GUI README.
-- [ ] Preliminary и Phase 0 материалы организованы в history.
-- [ ] Персональные значения в history проверены и отредактированы.
-- [ ] Созданы legacy/history indices.
-- [ ] Создан новый root README.
-- [ ] Созданы README translation notices.
-- [ ] Создан текущий API baseline и translation notices.
-- [ ] Создан текущий DATABASE baseline и translation notices.
-- [ ] Создан текущий DEPLOY baseline.
-- [ ] Создан текущий CICD baseline.
-- [ ] Создан Multi-Control tombstone.
-- [ ] Создан GUI transition README.
-- [ ] Создан новый ToDo.
-- [ ] Создан новый CHANGELOG.
-- [ ] Обновлены history/legacy ссылки в TS и AGENTS.
-- [ ] Проверены текущие Markdown links.
-- [ ] Проверены legacy links.
-- [ ] Проверены secrets/personal identifiers.
-- [ ] Проверены ложные claims и старые quick-start команды.
-- [ ] Проверен итоговый diff и scope.
-- [ ] `git diff --check` проходит.
+- [x] Снят исходный Git status, пользовательские изменения сохранены.
+- [x] Создан зеркальный legacy archive.
+- [x] Архивированы root README и переводы.
+- [x] Архивированы API документы и переводы.
+- [x] Архивированы DB документы и переводы.
+- [x] Архивированы DEPLOY, CICD и MULTI-CONTROL.
+- [x] Архивированы старые ToDo и CHANGELOG.
+- [x] Архивирован старый GUI README.
+- [x] Preliminary и Phase 0 материалы организованы в history.
+- [x] Персональные значения в history проверены и отредактированы.
+- [x] Созданы legacy/history indices.
+- [x] Создан новый root README.
+- [x] Созданы README translation notices.
+- [x] Создан текущий API baseline и translation notices.
+- [x] Создан текущий DATABASE baseline и translation notices.
+- [x] Создан текущий DEPLOY baseline.
+- [x] Создан текущий CICD baseline.
+- [x] Создан Multi-Control tombstone.
+- [x] Создан GUI transition README.
+- [x] Создан новый ToDo.
+- [x] Создан новый CHANGELOG.
+- [x] Обновлены history/legacy ссылки в TS и AGENTS.
+- [x] Проверены текущие Markdown links.
+- [x] Проверены legacy links.
+- [x] Проверены secrets/personal identifiers.
+- [x] Проверены ложные claims и старые quick-start команды.
+- [x] Проверен итоговый diff и scope.
+- [x] `git diff --check` проходит.
 
 ## 12. Риски и способы контроля
 

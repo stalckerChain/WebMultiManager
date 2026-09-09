@@ -930,7 +930,7 @@ ws://127.0.0.1:{PORT}/ws?token={API_TOKEN}
 
 ### POST /api/multi-control/os-keyboard
 
-Получить событие клавиатуры от OS-level hook (Electron main process, WH_KEYBOARD_LL C++ addon). 
+Получить событие клавиатуры от OS-level hook (Electron main process, WH_KEYBOARD_LL C++ addon).
 
 **Перехватывает ВСЕ клавиши на уровне ОС**, включая:
 - Browser shortcuts (Ctrl+T, Ctrl+W, etc.)
@@ -2124,14 +2124,14 @@ GUI использует `status`, `stage`, необязательный `error`
 
 Ручной «Запустить сейчас» для `missed`. Атомарно `missed→processing`, затем транзакция `processing→executed` + создание `pending` run копией валидных задач шаблона (без `template has no valid tasks` → `failed`). Передача `run` в `RunExecutor` после коммита. `attempt_count` не меняется (только для авто-retry). При ошибке до создания run запись остаётся `missed` с `last_error`/`last_error_at` и возвращается в `409` с `scheduled_run`.
 
-**Ответ (200):** `{scheduled_run, run_id}`  
+**Ответ (200):** `{scheduled_run, run_id}`
 **Ответ (409):** `{error, code:'INVALID_STATUS'|'INVALID_TEMPLATE', scheduled_run}`
 
 ### POST /api/schedules/:schedule_id/runs/:scheduled_run_id/dismiss
 
 `missed→dismissed`.
 
-**Ответ (200):** `{scheduled_run}`  
+**Ответ (200):** `{scheduled_run}`
 **Ответ (409):** если не `missed`.
 
 **Общие ошибки:** `400` валидация, `401` нет токена, `404` нет ресурса/несоответствие `schedule_id`, `409` недопустимый переход или `processing` при удалении. Тело ошибки `{error, code?, scheduled_run?}`. Все endpoint’ы за `authMiddleware`.

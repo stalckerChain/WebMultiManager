@@ -2,8 +2,8 @@
 
 AI-Driven Web Automation Platform — кроссплатформенный антидетект-браузер с графическим интерфейсом и локальным REST API / WebSocket для автономных ИИ-агентов (аналог AdsPower) на базе C++ ядра CloakBrowser.
 
-> **Полная спецификация:** [TS.md](./TS.md)
-> **Текущая задача и план:** [TASK.md](./TASK.md)
+> **Полная спецификация:** [TS.md](../../../TS.md)
+> **Текущая задача и план:** [TASK.md](../../../TASK.md)
 
 ## История изменений
 
@@ -302,9 +302,9 @@ requests.post(f"{BASE}/api/browser/{profile['id']}/stop", headers=HEADERS)
 
 | Файл | Описание |
 |------|----------|
-| [TS.md](./TS.md) | Полное ТЗ MultiManager |
-| [ToDo.md](./ToDo.md) | Реестр нереализованного функционала |
-| [TASK.md](./TASK.md) | Текущая задача разработки |
+|| [TS.md](../../../TS.md) | Полное ТЗ MultiManager |
+|| [ToDo.md](./ToDo.md) | Реестр нереализованного функционала |
+|| [TASK.md](../../../TASK.md) | Текущая задача разработки |
 | [CHANGELOG.md](./CHANGELOG.md) | История изменений |
 | [docs/DATABASE.md](./docs/DATABASE.md) | Схема БД (таблицы, индексы, триггеры) |
 | [docs/API.md](./docs/API.md) | REST API Reference |
