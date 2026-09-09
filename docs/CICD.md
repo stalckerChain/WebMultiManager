@@ -1,26 +1,29 @@
-# CI/CD - Process Build and Release
+# CI/CD MultiManager Server
 
-## Current Process (Manual)
+## Статус
 
-Project does not use automated CI/CD. Build and publishing are done manually.
+Server pipeline ещё не реализован. Документ описывает будущие gates.
 
-### Release Checklist
+## Целевые принципы
 
-1. Update version in package.json, gui/package.json, CHANGELOG.md, README.md
-2. Run tests: npm test, npm run lint, npm run typecheck
-3. Build GUI without publishing: cd gui && npm run build -- --publish never
-4. Verify: launch installer, check Core, profiles, browser, WebSocket
-5. Publish artifacts manually: cd gui && npm run build -- --publish always
-6. Create GitHub Release with tag vX.Y.Z
+- Команды описываются в `package.json` scripts и будущих задачах
+- Release/deploy не выполняются автоматически до отдельного решения
 
-## Updates (Manual Only)
+## Обязательные будущие gates
 
-MultiManager has no runtime auto-updater: the app does not check update servers,
-download, or install updates at startup or on quit. Updating is always performed
-manually by the user by installing a new build.
+- `tests` — unit/integration tests (если настроены)
+- `lint` / `typecheck` (если настроены)
+- `image/container build` — для deployment-задач
+- `secret scan` — проверка утечек секретов
+- `dependency audit` — аудит зависимостей
+- `linux runtime smoke` — smoke test runtime на Linux
 
-- `gui/src/main/updater.js` no longer exists.
-- The `electron-updater` dependency was removed from `gui/package.json` and `gui/package-lock.json`.
-- Production builds are made with `--publish never`; publishing release artifacts
-  is a manual step and is not treated as runtime auto-update.
-- CloakBrowser has its own separate install/update mechanism (`npx cloakbrowser update`).
+## Что не входит
+
+- Описание CI provider или YAML — выбирается отдельной задачей
+- Electron artifacts или desktop update process
+
+## Legacy CI/CD
+
+Старый CI/CD сохранён в [legacy CICD](legacy/desktop/docs/CICD.md).
+Он включает desktop release pipeline и не является текущим server contract.

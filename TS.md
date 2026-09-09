@@ -1482,6 +1482,6 @@ MVP считается готовым, если выполнены все усл
 - `docs/API.md`, `docs/DATABASE.md` и `docs/DEPLOY.md` описывают реализованные contracts.
 - `ToDo.md` содержит будущие идеи.
 - `CHANGELOG.md` содержит завершённые изменения.
-- `docs/SPIKE_RESULT.md` и `docs/SPIKE_RESULT_PHASE0B.md` сохраняют исторические экспериментальные результаты.
+- `docs/history/phase0/SPIKE_RESULT.md` и `docs/history/phase0/SPIKE_RESULT_PHASE0B.md` сохраняют исторические экспериментальные результаты.
 
 При конфликте целевого решения с фактической реализацией задача разработки должна явно описать переход, compatibility, migration и проверку. Расхождение нельзя скрывать изменением одного документа.

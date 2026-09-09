@@ -1,44 +1,37 @@
-# MultiManager GUI
+# GUI — переход к Web UI
 
-Electron frontend для MultiManager.
+## Текущее состояние
 
-## Архитектура
+`gui/` сейчас содержит унаследованный Electron + Vue код desktop
+MultiManager. Этот код является материалом для выборочного
+переиспользования, а не готовым Web UI MultiManager Server.
 
-```
-gui/
-├── src/
-│   ├── main/          # Electron Main Process
-│   │   ├── index.js       # Окно, IPC, graceful shutdown
-│   │   ├── core-manager.js # Fork бэкенда, динамические порты
-│   │   ├── tray.js        # Системный трей
-│   │   ├── pty.js         # PTY-терминал
-│   │   └── keyboard-hooks.js
-│   ├── preload/       # IPC контекстный мост
-│   ├── renderer/      # Vue 3 SPA (Ant Design, Pinia, Tailwind)
-│   └── shared/        # Общие коды ошибок
-├── backend/           # ← Junction → ../src/ (бэкенд-движок)
-├── dist/              # Собранный Vue bundle
-└── release/           # Собранный Electron installer/portable
-```
+## Что не входит в продукт
 
-## Как GUI запускает бэкенд
+- Electron main process, preload, IPC
+- Electron dev/build команды (`npm run dev`, `npm run build` в gui/)
+- electron-builder packaging (NSIS, portable, DMG, AppImage)
+- native keyboard hooks, tray, PTY terminal
 
-- **Dev-режим**: `core-manager.js` форкает `../../src/index.js` напрямую
-- **Production**: `core-manager.js` форкает `resources/backend/src/index.js` (копия `src/` через `extraResources` в `gui/package.json`)
+Старые команды запуска и сборки **не являются server quick start**.
 
-Бэкенд работает как отдельный процесс. GUI общается с ним через REST API (`http://127.0.0.1:{PORT}`) и WebSocket (`ws://127.0.0.1:{PORT}/ws`).
+## Потенциальное переиспользование
 
-## Запуск
+После аудита может быть переиспользован browser-compatible Vue renderer:
 
-```bash
-cd gui
-npm install
-npm run dev    # Vite dev server + Electron
-```
+- stores (Pinia)
+- components (если не зависят от Electron)
+- utilities
+- i18n infrastructure
 
-## Сборка
+Electron-specific IPC заменяется обычным HTTP/WebSocket client layer.
 
-```bash
-npm run build  # vite build + electron-builder
-# Результат: gui/release/
-```
+## Целевое состояние
+
+MultiManager Server использует web-интерфейс (Vue SPA), отделённый от
+Electron. Подробнее в [TS.md](../TS.md).
+
+## Legacy documentation
+
+Старый GUI README сохранён в
+[legacy gui README](../docs/legacy/desktop/gui/README.md).
