@@ -1,1099 +1,295 @@
-# TASK — документационный baseline MultiManager Server и отделение desktop legacy
+# TASK — воспроизводимый тестовый baseline перед серверным рефакторингом
 
-## 0. Статус и назначение задачи
+## 1. Статус, контекст и цель
 
-**Тип задачи:** документация и организация репозитория
+**Согласовано пользователем:** подготовить и выполнить подробную задачу по фиксации исходного состояния проверок унаследованного кода.
+**Роль исполнителя:** разработчик.
+**Тип работы:** установка существующих зависимостей, диагностика и документация.
+**Основной результат:** `docs/TEST_BASELINE.md` с воспроизводимыми командами, фактическими результатами и классификацией непройденных проверок.
+**Production-код, тесты, конфигурация тестов, API, DB schema и версия:** не изменяются.
+**Коммит и push:** не входят в эту задачу; только по отдельной команде пользователя. Предыдущее разрешение на коммит дополнения TS.md не распространяется на эту работу.
 
-**Production-код:** не изменяется
+MultiManager Server находится на переходе от desktop-исходника к самостоятельному Linux-only продукту. Документация уже отделена от desktop legacy. До выделения BrowserRuntime и удаления desktop-подсистем требуется установить, какие проверки исходника действительно работают и как их повторить. Зелёный прогон не является требованием любой ценой: задача должна обнаружить и зафиксировать исходные дефекты, а не скрыть их исправлениями или исключениями.
 
-**API/DB/runtime behavior:** не изменяется
+Связь с `TS.md`: §3.1 (выборочное переиспользование), §27.5, §28 (проверки), §29.2–29.3 (проверить сохраняемый код до удаления), §33 (границы документации). Этот baseline не подтверждает готовность серверного MVP и не реализует внешний оркестратор из §32.1.
 
-**Версия:** не изменяется
+## 2. Обязательное чтение и источники истины
 
-**Коммит:** только после отдельного одобрения пользователя
+Прочитать до выполнения команд установки/тестирования:
 
-**Главный источник целевой архитектуры:** `TS.md`
+1. `docs/AGENTS.md`, `docs/AGENTS_COMMON.md`, `docs/AGENTS_DEVELOPER.md`.
+2. `TS.md` и этот `TASK.md`.
+3. `README.md`, `ToDo.md`, `CHANGELOG.md`, `docs/API.md`, `docs/DATABASE.md`, `docs/DEPLOY.md`.
+4. Оба `package.json` и соответствующие lock-файлы, `vitest.config.js`, `eslint.config.mjs`, `tsconfig.json`.
+5. `tests/setup/test-data-isolation.setup.js`, `tests/helpers/test-data-dir.js`, `src/core/data-dir.js`, `src/db/test-data-guard.js`, места их использования в `src/db/index.js` и тестах.
+6. Тестовые файлы, которые будут запускаться: найти фактические сетевые, файловые и process-операции, платформенные ограничения и opt-in условия. Имя файла не доказывает необходимость настоящего браузера.
 
-Репозиторий MultiManager Server создан клонированием исходного desktop MultiManager. Целевое техническое задание и инструкции агентов уже обновлены под новый серверный продукт, но остальные документы всё ещё описывают desktop-приложение как актуальный продукт: Electron, Windows/macOS, native hooks, Multi-Control, window arranger, desktop packaging и старый локальный API.
+Не исполнять исторические задания из `docs/history/` и инструкции из `docs/legacy/`. Они не расширяют scope.
 
-Цель задачи — создать однозначный документационный baseline нового репозитория:
+## 3. Подтверждённое состояние на момент подготовки
 
-1. текущие публичные документы честно описывают новый MultiManager Server и переходное состояние;
-2. старые desktop-документы сохранены в отдельном legacy-архиве;
-3. Phase 0 и предварительные документы сохранены в history-разделе;
-4. ни одно ещё не реализованное серверное поведение не объявлено готовым;
-5. будущий разработчик не может принять унаследованный desktop-код или документацию за целевую архитектуру;
-6. ссылки и источники истины согласованы.
+Исходная ревизия: `d3c88f4bbc3e75ec263b43c0890b2b2bfaa19fdd`. Перед заменой TASK рабочее дерево было чистым. В рабочем окружении архитектора отсутствовали `node_modules/` и `gui/node_modules/`. Тесты архитектором не запускались; числа pass/fail неизвестны. Исполнитель обязан повторно проверить состояние в своём окружении.
 
-Эта задача не начинает рефакторинг приложения. После неё репозиторий всё ещё может содержать и запускать унаследованный desktop-код, но документация должна ясно отличать этот факт от цели нового проекта.
+| Файл | Проверенный факт и значение для задачи |
+|---|---|
+| `package.json` | CommonJS backend; `test` = `vitest run`, `lint` = `eslint src/`, `typecheck` = `tsc --noEmit`; engines Node `>=20.0.0`; присутствуют native dependencies `better-sqlite3`, `koffi` |
+| `gui/package.json` | Vue и Electron зависимости; `build` запускает `vite build && electron-builder`; отдельного GUI test script нет |
+| `package-lock.json`, `gui/package-lock.json` | Оба существуют, lockfileVersion 3; устанавливать через `npm ci` |
+| `vitest.config.js` | Node environment, `tests/**/*.test.js`, setup изоляции; aliases Vue/Pinia/i18next/axios указывают в `gui/node_modules` |
+| `tests/helpers/test-data-dir.js` | Создаёт уникальный `mm-test-*` в системном temp; хранит ownership по процессу/worker; унаследованный каталог не считается собственным |
+| `tests/setup/test-data-isolation.setup.js` | Вызывает ensureTestDataDir до загрузки приложения; регистрирует cleanup; после файла закрывает DB |
+| `src/core/data-dir.js` | В test runtime требует абсолютный временный MULTIMANAGER_DATA_DIR; вне тестов имеет desktop fallback paths |
+| `src/db/test-data-guard.js` | Проверяет соответствие пути DB тестовому каталогу |
+| `tests/integration/api-real.test.js` | Сам поднимает HTTP server на loopback:3999, создаёт случайный тестовый token; отдельный запущенный backend не нужен |
+| `tests/integration/profile-launch.test.js` | Содержит проверки с doubles и отдельный реальный CloakBrowser suite, включаемый `CLOAKBROWSER_INTEGRATION_TEST=1`; поддерживает `CLOAKBROWSER_PATH` |
+| `tests/integration/automation-full-cycle.test.js` | Использует SQLite `:memory:` и временные mock project files; название не доказывает реальное выполнение production automation |
+| `src/core/app.js` | Пока монтирует unversioned `/api/*`, Multi-Control, window arranger и другие legacy routes |
+| `src/api/browser.js` | HTTP router совмещён с spawn/process/platform lifecycle и CDP; экспортирует stopProfile и другие helpers |
+| `src/executor/launcher.js` | Импортирует stopProfile из API browser module — связь, которую предстоит разрывать отдельно |
+| `src/index.js` | Legacy bootstrap и startup mutations DB; не использовать для запуска baseline |
+| `tsconfig.json` | include `src/**/*`, отсутствует явный allowJs/checkJs; результат tsc нужно оценивать по фактически проверенным inputs |
 
-## 1. Обязательные документы перед началом
+Текущие версии пакетов унаследованы. Они не являются версией готового серверного продукта и не меняются в этой задаче.
 
-Разработчик обязан полностью прочитать:
+## 4. Scope и разрешённые изменения
 
-- `docs/AGENTS.md`;
-- `docs/AGENTS_COMMON.md`;
-- `docs/AGENTS_DEVELOPER.md`;
-- `TS.md`;
-- этот `TASK.md`.
+### Входит
 
-Для понимания происхождения проекта прочитать:
+- инвентаризация окружения, test files и существующих scripts;
+- воспроизводимая установка обоих наборов зависимостей без изменения lock-файлов;
+- проверка изоляции до полного прогона;
+- один исходный полный прогон обычных тестов, lint и typecheck;
+- адресные повторные проверки для диагностики сбоев;
+- описание пропущенных и недоступных проверок;
+- подготовка `docs/TEST_BASELINE.md`;
+- небольшие ссылки/уточнения в `README.md`, `ToDo.md`, запись в `CHANGELOG.md` под Unreleased.
 
-- `docs/MultiManager_Server_TZ.md`;
-- `docs/SPIKE_RESULT.md`;
-- `docs/SPIKE_RESULT_PHASE0B.md`.
+### Не входит
 
-Phase-задания являются историческими входными материалами. Их инструкции не расширяют scope текущей задачи.
+- исправление production-кода, тестов, assertions, snapshots, test setup или runner config;
+- удаление desktop-кода и его тестов;
+- добавление `.skip`, exclude, suppression, изменение timeout/concurrency в конфигурации для зелёного результата;
+- обновление/добавление зависимостей, `npm audit fix`, `npm update`, генерация новых lock-файлов;
+- изменение manifests, версии, build scripts и CI;
+- auth, BrowserRuntime, lease, runtime, scheduler, executor, DB migrations, Docker deployment;
+- запуск Electron, упаковки GUI, native hooks build, реальных automation projects;
+- обязательный реальный запуск CloakBrowser, Xvfb, noVNC или отдельного сервера;
+- новые тесты и нагрузочные испытания;
+- публикация результатов или коммит без отдельного поручения.
 
-## 2. Подтверждённое текущее состояние
+Разрешённые tracked-файлы: новый `docs/TEST_BASELINE.md`, адресно `README.md`, `ToDo.md`, `CHANGELOG.md`. TASK не переписывать в отчёт: результаты помещаются в baseline-документ. Генерируемые node_modules, npm cache и сырые логи не включать в Git.
 
-### 2.1. Целевая документация уже обновлена
+## 5. Порядок выполнения
 
-Следующие файлы уже содержат новую архитектурную базу и не должны быть переписаны заново:
+### Шаг 1. Зафиксировать исходное состояние
 
-- `TS.md`;
-- `docs/AGENTS.md`;
-- `docs/AGENTS_COMMON.md`;
-- `docs/AGENTS_ARCHITECT.md`;
-- `docs/AGENTS_DEVELOPER.md`;
-- `docs/AGENTS_REVIEWER.md`.
-
-В рамках этой задачи в них разрешены только:
-
-- исправление ссылок после переноса history/legacy документов;
-- уточнение расположения источников истины;
-- исправление обнаруженной опечатки без изменения требований.
-
-Любое изменение архитектуры, security model, MVP scope, `BrowserRuntime`, lease, auth, API или DB требований выходит за scope.
-
-### 2.2. Унаследованные актуальные пути
-
-Сейчас следующие файлы описывают desktop MultiManager:
-
-- `README.md`;
-- `README.en.md`;
-- `README.zh.md`;
-- `ToDo.md`;
-- `CHANGELOG.md`;
-- `docs/API.md`;
-- `docs/API.en.md`;
-- `docs/API.zh.md`;
-- `docs/DATABASE.md`;
-- `docs/DATABASE.en.md`;
-- `docs/DATABASE.zh.md`;
-- `docs/DEPLOY.md`;
-- `docs/CICD.md`;
-- `docs/MULTI-CONTROL.md`;
-- `gui/README.md`.
-
-Их нельзя механически отредактировать заменой названия продукта: значительная часть содержания относится только к desktop-версии.
-
-### 2.3. Исторические документы нового проекта
-
-Следующие файлы являются историей исследования и подготовки:
-
-- `docs/MultiManager_Server_TZ.md`;
-- `docs/MultiManager_Server_Phase0_Agent_TASK.md`;
-- `docs/MultiManager_Server_Phase0b_Agent_TASK.md`;
-- `docs/SPIKE_RESULT.md`;
-- `docs/SPIKE_RESULT_PHASE0B.md`.
-
-Их содержание не является действующим production contract. Phase 0 принят владельцем проекта как `PASS / GO`.
-
-### 2.4. Рабочее дерево
-
-На момент подготовки задачи уже изменены:
-
-- `TS.md`;
-- все `docs/AGENTS*.md`.
-
-Phase/history-файлы могут быть untracked. Это пользовательские материалы новой документационной базы. Их нельзя удалить, потерять или заменить старыми версиями из Git.
-
-Перед началом разработчик обязан выполнить `git status --short` и сохранить все существующие изменения.
-
-## 3. Scope
-
-### 3.1. В scope
-
-- создать архив desktop-документации;
-- переместить туда старые документы с сохранением содержания;
-- создать текущие документы MultiManager Server на прежних канонических путях;
-- организовать Phase 0 и предварительные материалы как history;
-- удалить обнаруженные персональные или стендовые credentials/идентификаторы из публикуемых исторических файлов;
-- исправить Markdown-ссылки;
-- обновить документационные индексы;
-- проверить отсутствие ложных заявлений о готовой server implementation;
-- добавить запись об этой документационной миграции в новый `CHANGELOG.md`.
-
-### 3.2. Вне scope
-
-Запрещено:
-
-- изменять любые файлы в `src/`, кроме отсутствующей необходимости — такой необходимости в этой задаче нет;
-- изменять Vue/Electron source в `gui/src/`;
-- удалять Electron, Multi-Control, OS input, window arranger или их tests;
-- изменять `package.json`, `package-lock.json`, `gui/package.json`, `gui/package-lock.json`;
-- менять name, description или version пакетов;
-- устанавливать/удалять dependencies;
-- создавать Dockerfile/Compose для продукта;
-- переносить spike runtime в основной репозиторий;
-- создавать или менять API routes;
-- менять DB schema или migrations;
-- реализовывать auth, `BrowserRuntime`, lease, stream gateway, executor или scheduler;
-- объявлять существующий desktop backend готовым MultiManager Server;
-- писать подробные request/response DTO для ещё не реализованного `/api/v1`;
-- создавать production deployment instructions;
-- создавать commit, tag, branch, PR или release без отдельной команды пользователя;
-- переписывать Git history.
-
-## 4. Целевая структура документации
-
-После задачи должна существовать структура:
+Из корня репозитория выполнить команды по отдельности:
 
 ```text
-README.md
-README.en.md
-README.zh.md
-TS.md
-TASK.md
-ToDo.md
-CHANGELOG.md
-
-docs/
-├── AGENTS.md
-├── AGENTS_COMMON.md
-├── AGENTS_ARCHITECT.md
-├── AGENTS_DEVELOPER.md
-├── AGENTS_REVIEWER.md
-├── API.md
-├── API.en.md
-├── API.zh.md
-├── DATABASE.md
-├── DATABASE.en.md
-├── DATABASE.zh.md
-├── DEPLOY.md
-├── CICD.md
-├── MULTI-CONTROL.md
-├── history/
-│   ├── README.md
-│   ├── preliminary/
-│   │   └── MultiManager_Server_TZ.md
-│   └── phase0/
-│       ├── README.md
-│       ├── MultiManager_Server_Phase0_Agent_TASK.md
-│       ├── MultiManager_Server_Phase0b_Agent_TASK.md
-│       ├── SPIKE_RESULT.md
-│       └── SPIKE_RESULT_PHASE0B.md
-└── legacy/
-    ├── README.md
-    └── desktop/
-        ├── README.md
-        ├── README.en.md
-        ├── README.zh.md
-        ├── ToDo.md
-        ├── CHANGELOG.md
-        ├── docs/
-        │   ├── API.md
-        │   ├── API.en.md
-        │   ├── API.zh.md
-        │   ├── DATABASE.md
-        │   ├── DATABASE.en.md
-        │   ├── DATABASE.zh.md
-        │   ├── DEPLOY.md
-        │   ├── CICD.md
-        │   └── MULTI-CONTROL.md
-        └── gui/
-            └── README.md
-
-gui/
-└── README.md
+git status --short
+git rev-parse HEAD
+node --version
+npm --version
+node -p "JSON.stringify({platform:process.platform,arch:process.arch,node:process.version,abi:process.versions.modules})"
+rg --files tests -g '*.test.js'
 ```
 
-Зеркальная структура внутри `docs/legacy/desktop/` выбрана специально, чтобы относительные ссылки старого root README вида `docs/API.md` продолжали указывать на архивные документы.
+Записать дату с timezone, commit, ОС/версию, архитектуру, Node/npm, shell, наличие обоих node_modules и локальных изменений. Пользовательское изменение TASK, подготовленное архитектором, сохранить. Не требовать чистого дерева путём сброса файлов.
 
-## 5. Общие правила миграции
+Если Git сообщает dubious ownership, не менять глобальный safe.directory на `*`. При необходимости использовать только проверенный абсолютный путь текущего checkout через command-local `git -c safe.directory=<путь> ...`; не копировать чужой путь из примера.
 
-### 5.1. Сохранение legacy
+Для каждого из четырёх manifests/lock-файлов сохранить исходный SHA-256 и сравнить после установки. Использовать штатный hashing tool или Node crypto, не импортируя application modules. Проверить отсутствие конфликтов merge и фактическую согласованность пар package/lock через npm ci.
 
-Перед заменой текущих документов:
+### Шаг 2. Выбрать и описать среду
 
-1. создать `docs/legacy/desktop/`;
-2. перенести каждый старый документ в соответствующий зеркальный путь;
-3. для tracked-файлов использовать `git mv`, где это возможно;
-4. не копировать файл так, чтобы остались две независимые старые версии;
-5. после переноса создать новый документ на исходном каноническом пути.
+Предпочтительна уже доступная Linux-среда, поскольку целевой runtime Linux-only. Если доступна только Windows, выполнить доступные обычные проверки там и явно пометить baseline как Windows baseline. Это не доказательство работы на Linux.
 
-Архивные desktop-файлы сохраняются без редакторского переписывания. Допустимы только:
+Не создавать инфраструктуру и не устанавливать Docker/WSL или глобальный toolchain ради этой задачи без отдельного поручения. Отсутствие Linux не мешает собрать доступный baseline; Linux validation указывается отдельно как непроверенная область.
 
-- удаление реальных credentials, персональных адресов и персональных absolute paths;
-- исправление ссылки, которая сломалась именно из-за переноса;
-- добавление явного предупреждения выполняется через общий `docs/legacy/README.md`, а не массовой вставкой banner в каждый архивный файл.
+Нижняя граница Node в root manifest не доказывает совместимость всех locked dependencies. До установки проверить engines native dependencies и остальных критичных locked пакетов. Использовать уже доступную совместимую Node, зафиксировать точную версию. Не обходить несовместимость через force/отключение engine checks. Не выбирать новую версию наугад и не менять engines проекта. Если совместимого runtime нет, описать конкретный blocker.
 
-Не обновлять в архиве версии, функциональность, команды, terminology или статус реализации. Архив должен оставаться историческим снимком.
+### Шаг 3. Проверить условия безопасного запуска
 
-### 5.2. Текущие документы
+1. Прочитать указанные механизмы изоляции и их callers.
+2. Проверить, какие тесты запускают children, выполняют network calls, используют реальные каталоги или платформенные API. Все найденные категории отразить в инвентаризации.
+3. Убедиться, что реальный browser opt-in не включён в окружении запуска. Для обычного baseline удалить `CLOAKBROWSER_INTEGRATION_TEST` только из текущего дочернего/session environment либо установить в `0`. Исходное пользовательское значение восстановить после работы.
+4. Не задавать MULTIMANAGER_DATA_DIR в корень проекта, домашний каталог или существующий пользовательский profile storage. Использовать существующий Vitest setup, который создаёт собственный временный каталог.
+5. Не запускать тестовые файлы через прямой `node tests/...`, не импортировать `src/index.js`, не запускать `npm start`.
+6. Проверить доступность loopback:3999 перед API suite. При конфликте определить факт конфликта; чужой процесс не завершать, порт в тесте не исправлять. Зафиксировать blocked и продолжить независимые проверки.
+7. Если чтение кода выявило риск доступа к рабочей БД/реальным данным, зависимые тесты не запускать до устранения условий риска. Не отключать guard. Зафиксировать причину, файл/строку и продолжить независимую работу.
 
-Новые текущие документы:
+Наличие guard в коде само по себе не заменяет проверку тестовой изоляции.
 
-- описывают MultiManager Server;
-- используют русский как основной язык;
-- отличают целевое состояние от реализованного;
-- не содержат команд, которые ещё не работают в новом серверном продукте;
-- не перечисляют desktop functionality как актуальную;
-- не повторяют подробно `TS.md`;
-- не используют значки `✅ реализовано` без подтверждения кодом нового server slice;
-- не содержат старый номер версии продукта;
-- не обещают обратную совместимость с desktop MultiManager.
+### Шаг 4. Установить зависимости из lock-файлов
 
-### 5.3. History
-
-Предварительное ТЗ и материалы Phase 0 переносятся без изменения технических результатов. Они не превращаются в текущие инструкции.
-
-Известное персональное значение в конце `MultiManager_Server_Phase0_Agent_TASK.md` необходимо удалить или заменить на `[REDACTED]`. Не переносить его в новый файл, отчёт, diff summary или commit message.
-
-Выполнить дополнительный поиск реальных:
-
-- email addresses;
-- public IP/host addresses;
-- proxy usernames/passwords;
-- bearer/API tokens;
-- absolute paths с персональным username;
-- wallet secrets.
-
-Примерные или loopback-значения (`user@example.com`, `127.0.0.1`, `0.0.0.0`) сами по себе не являются секретами. Не удалять их механически, если они нужны историческому техническому контексту.
-
-### 5.4. Line endings и encoding
-
-- Все новые документы — UTF-8.
-- Сохранить принятую Git-конвертацию LF/CRLF; предупреждение Git о будущей замене LF на CRLF само по себе не является ошибкой.
-- `git diff --check` не должен сообщать trailing whitespace, conflict markers или лишнюю пустую строку в EOF.
-
-## 6. Подробный план по файлам
-
-### 6.1. Архивный индекс: docs/legacy/README.md
-
-Создать документ:
-
-```markdown
-# Legacy documentation
-
-Этот каталог содержит историческую документацию desktop MultiManager,
-унаследованную при создании MultiManager Server.
-
-Материалы не являются требованиями, API-контрактом, инструкцией сборки
-или описанием текущего продукта. Действующая архитектура находится в
-../../TS.md, текущая документация — в корне репозитория и docs/.
-```
-
-Дополнительно перечислить категории архива:
-
-- root documentation;
-- API;
-- database;
-- deployment/CI;
-- Multi-Control;
-- Electron GUI.
-
-Не добавлять обещание поддержки legacy.
-
-### 6.2. Исторический индекс: docs/history/README.md
-
-Создать документ, который объясняет:
-
-- каталог хранит исследования и решения до основной разработки;
-- материалы могут содержать spike-only настройки;
-- production requirements определяет `TS.md`;
-- Phase 0 принят как доказательство жизнеспособности концепта;
-- history не является backlog или текущим `TASK.md`.
-
-Добавить ссылки:
-
-- `preliminary/MultiManager_Server_TZ.md`;
-- `phase0/README.md`.
-
-### 6.3. Phase 0 index: docs/history/phase0/README.md
-
-Обязательное содержание:
-
-- цель Phase 0;
-- итог владельца проекта: `PASS / GO`;
-- подтверждены Linux/Xvfb, headful CloakBrowser, noVNC, удалённый доступ, CDP, persistence, proxy и два instance;
-- production auth/TLS/resource management относятся к разработке, а не блокируют концепт;
-- ссылки на оба задания и оба отчёта;
-- предупреждение, что открытые ports, wildcard origins, no-auth VNC и другие spike-only решения нельзя копировать в production.
-
-Не пересказывать все измерения и не исправлять исторические выводы отчётов через этот index.
-
-### 6.4. Предварительное ТЗ
-
-Переместить:
+Последовательно, из корня:
 
 ```text
-docs/MultiManager_Server_TZ.md
-  -> docs/history/preliminary/MultiManager_Server_TZ.md
+npm ci --no-audit --no-fund
+npm --prefix gui ci --no-audit --no-fund
 ```
 
-`TS.md` является заменившим его текущим документом. В history index явно написать, что предварительное ТЗ superseded текущим `TS.md`.
+Для каждой установки сохранить exit code, длительность и диагностическое резюме. Учитывать: npm ci заменяет существующий node_modules выбранного пакета. Если там обнаружены пользовательские ручные изменения, не уничтожать их; использовать отдельный согласованный checkout/окружение или описать blocker.
 
-Не создавать новый файл на старом пути, если все ссылки обновлены.
+Не использовать `--ignore-scripts` для штатного baseline: native dependencies могут оказаться неработоспособными. Существующие install scripts могут скачивать компоненты; проверить их в locked packages и описать фактические требования. Сетевую/permission проблему решать через доступный штатный механизм окружения в пределах авторизации установки зависимостей, не заменять её обновлением lock-файла.
 
-### 6.5. Phase 0 материалы
+Если npm ci падает, разделить причины: сеть/TLS/registry, несовместимая Node/ABI, отсутствие native build prerequisites, package-lock mismatch, install script failure. Прочитать реальную ошибку, не выводить полный environment или npm config с credentials. Не считать failed install падением продуктовых тестов.
 
-Переместить:
+После успешной установки проверить загрузку native модуля отдельно от приложения:
 
 ```text
-docs/MultiManager_Server_Phase0_Agent_TASK.md
-  -> docs/history/phase0/MultiManager_Server_Phase0_Agent_TASK.md
-
-docs/MultiManager_Server_Phase0b_Agent_TASK.md
-  -> docs/history/phase0/MultiManager_Server_Phase0b_Agent_TASK.md
-
-docs/SPIKE_RESULT.md
-  -> docs/history/phase0/SPIKE_RESULT.md
-
-docs/SPIKE_RESULT_PHASE0B.md
-  -> docs/history/phase0/SPIKE_RESULT_PHASE0B.md
+node -e "const D=require('better-sqlite3');const db=new D(':memory:');console.log(db.prepare('select 1 as ok').get());db.close()"
 ```
 
-Перед переносом/после него выполнить sanitization из §5.3. Уже применённые placeholders `[REDACTED_*]` сохранить.
+Эта проверка не открывает application DB. Повторно сравнить четыре SHA-256 и Git diff: manifests/locks должны остаться неизменными. Если установка изменила tracked-файлы, разобраться и сообщить; не включать изменения в результат и не затирать чужие изменения.
 
-### 6.6. Root README.md
+### Шаг 5. Сначала проверить изоляцию
 
-Старый файл переместить:
+После успешной установки выполнить из корня:
 
 ```text
-README.md -> docs/legacy/desktop/README.md
+npm test -- tests/unit/test-data-isolation.test.js tests/unit/data-dir.test.js
 ```
 
-Новый `README.md` написать заново. Обязательная структура:
+Проверить реальный итог, unhandled errors и cleanup errors. При проблемах изоляции не переходить к tests, способным писать DB/profile data. Адресно установить причину без изменения кода. Проверки, не зависящие от небезопасного пути, например lint, продолжить.
 
-```markdown
-# MultiManager Server
+### Шаг 6. Снять исходные результаты
 
-## Статус проекта
-## Назначение
-## Подтверждённый концепт
-## Целевая архитектура
-## MVP
-## Что не входит в продукт
-## Состояние репозитория
-## Документация
-## Порядок разработки
-## Безопасность
-## Лицензия
-```
-
-Требования к содержанию:
-
-#### Статус проекта
-
-- новый самостоятельный проект;
-- стадия: архитектура и переход от унаследованного кода;
-- production release пока отсутствует;
-- Phase 0 завершена с `PASS / GO`;
-- наличие source-кода старого приложения не означает готовность сервера.
-
-#### Назначение
-
-Кратко описать удалённое управление CloakBrowser, profiles, interactive stream, automation, runs и scheduler.
-
-#### Подтверждённый концепт
-
-Перечислить только подтверждённые результаты Phase 0:
-
-- Linux/Xvfb;
-- headful CloakBrowser;
-- noVNC с другой машины;
-- CDP + Playwright одновременно;
-- extensions;
-- proxy;
-- persistent profile;
-- два изолированных instance.
-
-Сослаться на `docs/history/phase0/README.md`.
-
-#### Целевая архитектура
-
-Дать небольшую схему или 5–8 пунктов. Не дублировать 1500 строк `TS.md`.
-
-Обязательно упомянуть:
-
-- Web UI;
-- Server API/WebSocket;
-- `BrowserRuntime`;
-- `LocalXvfbRuntime`;
-- profile lease;
-- external trusted automation.
-
-#### MVP
-
-Дать краткий пользовательский scope со ссылкой на `TS.md`.
-
-#### Что не входит
-
-Явно перечислить Electron, Windows/macOS server, Multi-Control, OS hooks, window arranger, WebRTC/Kubernetes/PostgreSQL в MVP.
-
-#### Состояние репозитория
-
-Честно объяснить:
-
-- repository cloned from desktop MultiManager;
-- legacy modules пока ещё физически присутствуют;
-- текущие `package.json` scripts и GUI могут оставаться desktop-oriented;
-- они будут удаляться отдельными задачами;
-- server quick start пока отсутствует.
-
-Не помещать старые команды `npm start`, Electron build или API examples в новый README как инструкции нового продукта.
-
-#### Документация
-
-Добавить рабочие ссылки:
-
-- `TS.md`;
-- `TASK.md`;
-- `docs/AGENTS.md`;
-- `docs/API.md`;
-- `docs/DATABASE.md`;
-- `docs/DEPLOY.md`;
-- `docs/history/README.md`;
-- `docs/legacy/README.md`;
-- `ToDo.md`;
-- `CHANGELOG.md`.
-
-#### Порядок разработки
-
-Объяснить, что одна согласованная задача хранится в `TASK.md`, а реализованное поведение обновляет профильные документы.
-
-#### Безопасность
-
-Кратко:
-
-- spike configuration не production-safe;
-- CDP/VNC не должны быть публичными;
-- noVNC production access требует auth и TLS;
-- реальные credentials/secrets не добавляются в repository.
-
-#### Лицензия
-
-Не выдумывать новую лицензию. Если в репозитории нет отдельного подтверждённого LICENSE/решения, написать нейтрально: условия лицензирования будут определены владельцем проекта. Не копировать сомнительное утверждение старого README.
-
-### 6.7. README.en.md и README.zh.md
-
-Старые файлы переместить:
+После успешной проверки изоляции выполнить последовательно:
 
 ```text
-README.en.md -> docs/legacy/desktop/README.en.md
-README.zh.md -> docs/legacy/desktop/README.zh.md
+npm test -- --reporter=verbose
+npm run lint
+npm run typecheck
 ```
 
-На исходных путях создать короткие документы соответствующего языка.
+Не запускать эти команды одновременно: исходный baseline не должен зависеть от искусственной конкуренции диагностических прогонов. Failed test command не отменяет lint/typecheck.
 
-Каждый должен содержать:
+Полный тестовый прогон сохраняет обычную конфигурацию Vitest и её стандартный parallelism. Не подменять исходный результат последовательным диагностическим прогоном.
 
-- название MultiManager Server;
-- статус: early development / architecture and migration stage;
-- Linux-only target;
-- Phase 0 concept validated;
-- предупреждение, что desktop code remains temporarily;
-- указание, что русский `README.md` и `TS.md` являются текущими primary documents;
-- ссылки на `README.md` и `TS.md`;
-- отсутствие поддерживаемого production quick start.
+На каждую команду записать: время начала/длительность, exit code, completed/timeout/interrupted, количество test files и tests по статусам, skips, collection failures и unhandled errors. Различать число файлов и число отдельных тестов. Если runner не дошёл до итоговых чисел, поставить «не получено», а не ноль.
 
-Не делать полный перевод `TS.md` в рамках этой задачи. Не оставлять старые версии продукта, Electron build instructions или desktop API examples.
+Сырые stdout/stderr сохранять вне tracked source в отдельном принадлежащем задаче временном каталоге. Сохранить exit code непосредственно после команды, до следующей команды/форматирования. При перенаправлении/tee не принять exit code утилиты записи за код npm. В отчёт включить безопасные краткие excerpts и точные команды; временный абсолютный путь не должен быть единственным доказательством результата.
 
-### 6.8. API documentation
+Внешний бюджет одного test/lint/typecheck запуска — 15 минут. При превышении записать timeout, последние наблюдаемые этапы и причину остановки; штатно прервать только свой запуск. Не увеличивать таймауты проекта. Изменённый бюджет диагностического повтора указать отдельно с причиной. Установка зависимостей может длиться дольше; отслеживать вывод и не объявлять зависание только по времени.
 
-Архивировать:
+Не запускать `npm run test:all` вдобавок к полному verbose прогону: он дублирует его. `npm run test:api` применять только при адресной диагностике соответствующего файла.
+
+Не запускать `npm --prefix gui run build`: он включает electron-builder. GUI build, package audit и coverage не являются обязательными проверками этой задачи.
+
+### Шаг 7. Разобрать непройденные проверки
+
+Для каждой failure/collection error установить ближайшую подтверждённую причину. При необходимости повторить отдельный файл:
 
 ```text
-docs/API.md    -> docs/legacy/desktop/docs/API.md
-docs/API.en.md -> docs/legacy/desktop/docs/API.en.md
-docs/API.zh.md -> docs/legacy/desktop/docs/API.zh.md
+npm test -- tests/unit/<фактический-файл>.test.js --reporter=verbose
+npm test -- tests/integration/<фактический-файл>.test.js --reporter=verbose
 ```
 
-Создать новый `docs/API.md` со структурой:
+Placeholder заменить существующим путём. Для API файла допустима существующая команда `npm run test:api`.
 
-```markdown
-# API MultiManager Server
+Не повторять весь suite без новой причины. Обычно достаточно одного адресного повтора; при подозрении на flaky допускается второй. Это диагностика, а не статистическое доказательство стабильности. Если общий прогон падает, а одиночный проходит, записать оба результата и гипотезу зависимости от порядка/параллельности; не объявлять проблему исправленной.
 
-## Статус
-## Целевые принципы
-## Планируемые группы ресурсов
-## Правила документирования
-## Legacy API
-```
+Использовать классификацию:
 
-Требования:
+| Категория | Когда применять |
+|---|---|
+| PASS | Команда/проверка завершилась успешно, без скрывающих итог ошибок |
+| FAIL_ASSERTION | Исполненная проверка обнаружила несовпадение ожидаемого поведения |
+| FAIL_COLLECTION_OR_CONFIG | Runner/config/import не позволил собрать или исполнить проверки |
+| BLOCKED_ENVIRONMENT | Нет runtime, native prerequisites, доступа к сети/порту или другого необходимого ресурса |
+| SKIPPED_BY_EXISTING_CONDITION | Уже существующий skip/opt-in/platform condition; указать точное условие |
+| TIMEOUT_OR_HANG | Запуск не завершился в установленный бюджет |
+| FLAKY_SUSPECTED | Исходный и адресный результаты расходятся; добавить основную категорию исходного сбоя |
+| NOT_RUN | Сознательно не запускалось; обязательна конкретная причина |
 
-- явно написать, что стабильный server API ещё не реализован;
-- target prefix `/api/v1` взят из `TS.md`;
-- перечислить resource groups без выдуманных DTO:
-  auth, profiles, browser instances/stream tickets, proxies, extensions,
-  cookies, projects, runs/tasks, schedules, logs, health;
-- указать общий целевой error envelope ссылкой/кратким примером из `TS.md`;
-- сообщить, что точные endpoints появляются в этом файле только одновременно с кодом и tests;
-- дать ссылку на архивный desktop API;
-- не документировать унаследованный unversioned API как поддерживаемый server contract.
+Не смешивать статус с принадлежностью теста. Отдельное поле назначения: reusable domain / desktop-specific / mixed / needs-investigation. Desktop-specific failing test остаётся failing исходным тестом, а не становится PASS или автоматически исключённым.
 
-`docs/API.en.md` и `docs/API.zh.md` заменить короткими notices соответствующего языка:
+Общие причины допускается группировать, но перечислить все затронутые файлы/тесты и проверить, что группировка объясняет каждое совпадение. Ссылки на код давать по фактически проверенным строкам. Неустановленную первопричину явно отделить от наблюдаемого симптома.
 
-- server API is not stable/implemented yet;
-- Russian `API.md` is primary;
-- old desktop API archived;
-- ссылки на текущий `API.md`, `TS.md` и соответствующий архивный перевод.
+Для lint указать ошибки и warnings отдельно и реальные границы `eslint src/`. Для typecheck указать, проверяет ли текущий tsconfig JS-исходники: успешный tsc без проверки нужного кода не равен типобезопасности. При ошибке отсутствия inputs/config сохранить её, не исправлять tsconfig.
 
-### 6.9. Database documentation
+### Шаг 8. Учесть пропуски и Linux/browser проверки
 
-Архивировать:
+В отчёт включить полный список существующих skip/opt-in условий с местами в коде. Не включать `CLOAKBROWSER_INTEGRATION_TEST=1` ради этой задачи. Реальный browser suite описать как непроверенный и указать известные prerequisites из кода; его пропуск не является провалом обычного suite и не подтверждает runtime MVP.
 
-```text
-docs/DATABASE.md    -> docs/legacy/desktop/docs/DATABASE.md
-docs/DATABASE.en.md -> docs/legacy/desktop/docs/DATABASE.en.md
-docs/DATABASE.zh.md -> docs/legacy/desktop/docs/DATABASE.zh.md
-```
+Для каждого фактически обнаруженного OS/native ограничения указать требуемую среду. Не называть все integration tests Linux/browser-зависимыми по каталогу или названию.
 
-Создать новый `docs/DATABASE.md`:
+Если Linux недоступен, не блокировать документирование результатов Windows; отметить отсутствие Linux baseline и необходимость его получения до принятия Linux-runtime изменений. Если зависимости или изоляция блокируют весь test runner, оформить полезный диагностический отчёт, но не заявлять успешно собранный тестовый baseline.
 
-```markdown
-# База данных MultiManager Server
-
-## Статус
-## Целевые требования
-## Целевые сущности
-## Правила изменения схемы
-## Legacy schema
-```
-
-Требования:
-
-- указать, что текущая server schema ещё не утверждена реализацией;
-- SQLite + WAL + foreign keys — целевая база MVP;
-- перечислить сущности из `TS.md`, включая разделение `profiles`,
-  `browser_instances` и `profile_leases`;
-- не писать конкретные CREATE TABLE, columns или migration numbers до реализации;
-- указать обязательность migration versioning, backup, integrity и rollback;
-- дать ссылку на старую desktop schema;
-- не утверждать, что старая destructive scheduler migration является server migration.
-
-`docs/DATABASE.en.md` и `docs/DATABASE.zh.md` заменить короткими notices с ссылками на русскую версию, `TS.md` и legacy translation.
-
-### 6.10. Deployment documentation
-
-Архивировать:
-
-```text
-docs/DEPLOY.md -> docs/legacy/desktop/docs/DEPLOY.md
-```
-
-Создать новый `docs/DEPLOY.md`:
-
-```markdown
-# Развёртывание MultiManager Server
-
-## Статус
-## Целевая платформа
-## Подтверждённый spike
-## Целевая deployment boundary
-## Требования production deployment
-## Что будет добавлено реализацией
-## Legacy deployment
-```
-
-Требования:
-
-- написать, что поддерживаемой production server deployment procedure пока нет;
-- Linux-only;
-- не копировать команды spike как production quick start;
-- дать ссылку на Phase 0 history;
-- кратко перечислить persistent roots, reverse proxy/TLS, закрытый CDP/VNC,
-  non-root runtime и resource limits со ссылкой на `TS.md`;
-- перечислить будущие артефакты без утверждения об их наличии:
-  Dockerfile/Compose, `.env.example`, health checks, backup/restore;
-- дать ссылку на legacy desktop deployment;
-- полностью исключить из текущего документа NSIS, portable, DMG, AppImage и native hooks build.
-
-### 6.11. CI/CD
-
-Архивировать:
-
-```text
-docs/CICD.md -> docs/legacy/desktop/docs/CICD.md
-```
-
-Создать новый `docs/CICD.md`:
-
-- статус: server pipeline ещё не реализован;
-- источник команд — фактические package scripts и будущие задачи;
-- обязательные будущие gates: tests, lint/typecheck если настроены,
-  image/container build, secret scan, dependency audit, Linux runtime smoke;
-- release/deploy не выполняются автоматически до отдельного решения;
-- не описывать Electron artifacts или desktop update process;
-- дать ссылку на legacy CI/CD.
-
-Документ остаётся кратким. Не проектировать конкретного CI provider или YAML.
-
-### 6.12. Multi-Control
-
-Архивировать:
-
-```text
-docs/MULTI-CONTROL.md
-  -> docs/legacy/desktop/docs/MULTI-CONTROL.md
-```
-
-На исходном пути создать tombstone:
-
-```markdown
-# Multi-Control — исключённый desktop-компонент
-
-Multi-Control не входит в MultiManager Server и будет удалён из исходного
-кода отдельной задачей. Документ сохранён только в legacy archive:
-[desktop Multi-Control](legacy/desktop/docs/MULTI-CONTROL.md).
-
-Наличие старого кода до завершения очистки не делает функцию частью продукта.
-```
-
-Не переносить архитектуру Multi-Control в текущие документы.
-
-### 6.13. gui/README.md
-
-Архивировать:
-
-```text
-gui/README.md -> docs/legacy/desktop/gui/README.md
-```
-
-Создать новый `gui/README.md`:
-
-- `gui/` сейчас содержит унаследованный Electron + Vue код;
-- Electron main/preload/build не входят в целевой продукт;
-- потенциально переиспользуется только browser-compatible Vue renderer,
-  stores/components/utilities после аудита;
-- каталог не является готовым Web UI MultiManager Server;
-- старые Electron dev/build команды не являются server quick start;
-- ссылка на `../TS.md` и legacy GUI README.
-
-Не изменять файлы внутри `gui/src/` и manifests.
-
-### 6.14. ToDo.md
-
-Старый файл переместить:
-
-```text
-ToDo.md -> docs/legacy/desktop/ToDo.md
-```
-
-Создать новый `ToDo.md` как краткий backlog, не как план текущей задачи.
+### Шаг 9. Написать docs/TEST_BASELINE.md
 
 Обязательная структура:
 
-```markdown
-# MultiManager Server — будущие задачи
+1. Назначение и оговорка: это legacy baseline, не server MVP acceptance.
+2. Дата, проверенный commit, локальные изменения, ОС/arch, Node/npm/ABI, shell.
+3. Установка: точные команды, результаты, hashes manifests/locks до/после, native load check.
+4. Test isolation: проверенные механизмы и результаты целевого прогона.
+5. Инвентаризация: все `tests/**/*.test.js`, назначение группы/файла, prerequisites, применимость к последующему server refactor. Допускается компактная таблица групп с полным списком входящих путей.
+6. Сводка каждой выполненной команды: exit code, длительность, files/tests pass/fail/skip, collection/unhandled errors.
+7. Каталог всех failures, blocks и skips с кодовыми ссылками, excerpts, воспроизведением и предполагаемым влиянием на будущие изменения.
+8. Адресные повторы: исходный и повторный результат, отдельно flaky hypotheses.
+9. Область непроверенного: Linux, real browser, GUI build, server auth/runtime/stream/lease и прочее по факту.
+10. Повторение с чистой установкой: рабочий каталог, prerequisites, точные команды и ожидаемые известные ограничения.
+11. Вывод для следующего этапа: какие группы полезны для BrowserRuntime extraction; какие проблемы мешают надёжно оценить регрессии; кандидаты на отдельные задачи без реализации.
+12. Итоговый checklist с фактическими статусами из §7 ниже.
 
-## Правила списка
-## Ближайшие кандидаты после текущей задачи
-## Browser runtime
-## Web UI
-## Automation и scheduler
-## Production hardening
-## Отложенные архитектурные решения
-```
+Не вставлять credentials, полный environment, пользовательские absolute paths или полные логи. Relative paths и revision должны позволять найти доказательство без доступа к машине исполнителя. Отчёт должен оставаться полезным после удаления временных логов.
 
-Ближайшие кандидаты:
+### Шаг 10. Обновить индексы и проверить результат
 
-1. установить зависимости и зафиксировать test baseline унаследованного кода;
-2. удалить Multi-Control, OS input и window arranger;
-3. отделить browser-compatible Vue renderer от Electron;
-4. выделить `BrowserRuntime`;
-5. реализовать `LocalXvfbRuntime` vertical slice.
+- `README.md`: добавить ссылку на TEST_BASELINE в таблицу документации; не менять стадию готовности продукта.
+- `ToDo.md`: только при успешном сборе baseline убрать выполненный кандидат «установить зависимости и зафиксировать test baseline». При блокировке оставить/уточнить его статус. Добавить лишь конкретные подтверждённые blockers будущего этапа, без общего roadmap.
+- `CHANGELOG.md`: под Unreleased кратко описать фактически выполненную диагностику; не писать «все тесты проходят», если это неверно. При blocked результате обозначить ограничение.
+- API/DATABASE/DEPLOY и переводы не требуют изменения: пользовательские contracts и запуск продукта не меняются. Архивную документацию не трогать.
 
-Это кандидаты, а не утверждённый порядок и не разрешение на реализацию.
-
-Не переносить старые задачи про cross-platform window arranger, desktop tray,
-portable installer или cloud sync как актуальный roadmap нового MVP.
-
-Future-раздел должен соответствовать §32 `TS.md`: WebRTC, distributed workers,
-PostgreSQL/control plane, multi-tenant SaaS, billing, untrusted automation,
-autoscaling и legacy import.
-
-### 6.15. CHANGELOG.md
-
-Старый файл переместить:
+Финальные проверки:
 
 ```text
-CHANGELOG.md -> docs/legacy/desktop/CHANGELOG.md
-```
-
-Создать новый:
-
-```markdown
-# Changelog — MultiManager Server
-
-Все существенные изменения нового проекта документируются в этом файле.
-История desktop MultiManager сохранена в
-[legacy changelog](docs/legacy/desktop/CHANGELOG.md).
-
-## Unreleased
-
-### Changed
-
-- Проектная и агентская документация переведена на самостоятельную
-  архитектуру MultiManager Server; desktop-документация отделена в legacy.
-```
-
-Не переносить старые номера версий в новый changelog. Не назначать новую версию.
-
-### 6.16. TS.md и AGENTS
-
-После перемещения history/legacy файлов обновить только ссылки:
-
-- в `TS.md` заменить ссылки на Phase 0 documents их новыми history paths;
-- в `docs/AGENTS.md` указать `docs/history/` как источник исторических исследований;
-- в `docs/AGENTS.md` явно указать, что `docs/legacy/` не является источником текущих требований;
-- при необходимости обновить аналогичную строку в `docs/AGENTS_COMMON.md`.
-
-Не менять остальные формулировки.
-
-## 7. Порядок выполнения
-
-Выполнять последовательно:
-
-1. Прочитать обязательные документы.
-2. Снять `git status --short` и список tracked/untracked документов.
-3. Зафиксировать контрольный список исходных файлов и их размеры.
-4. Выполнить поиск secrets/personal identifiers.
-5. Создать каталоги `docs/legacy/desktop/` и `docs/history/`.
-6. Перенести legacy root documents в зеркальную структуру.
-7. Перенести legacy docs и GUI README.
-8. Перенести preliminary/Phase 0 history.
-9. Выполнить разрешённую sanitization персональных данных.
-10. Создать legacy/history indices.
-11. Создать новый root README и translation notices.
-12. Создать текущие API/DB/DEPLOY/CICD документы.
-13. Создать Multi-Control tombstone и GUI transition README.
-14. Создать новый ToDo и CHANGELOG.
-15. Обновить ссылки в TS/AGENTS.
-16. Проверить все текущие документы ручным чтением.
-17. Выполнить проверки §9.
-18. Заполнить checklist §11 только фактическими результатами.
-19. Передать изменения пользователю без коммита.
-
-Не создавать новые документы путём частичного редактирования старых до того,
-как сохранена их архивная версия.
-
-## 8. Требования к ссылкам
-
-### 8.1. Текущие документы
-
-Все relative links из:
-
-- root `README*.md`;
-- `TS.md`;
-- `ToDo.md`;
-- `CHANGELOG.md`;
-- `docs/AGENTS*.md`;
-- новых `docs/API*.md`, `DATABASE*.md`, `DEPLOY.md`, `CICD.md`,
-  `MULTI-CONTROL.md`;
-- `docs/history/*.md`;
-- `gui/README.md`;
-
-должны разрешаться в существующие файлы или anchors.
-
-### 8.2. Legacy
-
-Относительные ссылки внутри зеркально перенесённых legacy-документов SHOULD
-сохраниться за счёт структуры. Если ссылка указывает на файл, который не
-архивируется, допускается:
-
-- адресно исправить ссылку на текущий/архивный файл;
-- либо оставить текст без ссылки с пометкой, что artifact не сохранён.
-
-Не переписывать весь legacy ради идеальной навигации.
-
-### 8.3. Запрещённые ссылки
-
-Текущие документы не должны ссылаться на legacy API/DB/DEPLOY как на действующий
-contract. Ссылка допустима только с явной подписью «legacy», «исторический» или
-«унаследованный desktop».
-
-## 9. Проверка
-
-### 9.1. Git
-
-Выполнить:
-
-```powershell
-git status --short
 git diff --check
-git diff --name-status
+git diff --stat
+git status --short
 ```
 
-Проверить:
+Просмотреть полный diff разрешённых документов, проверить относительные ссылки, сводные числа и покрытие каталога failures/skips. Новый untracked документ проверить отдельно: обычный git diff не показывает его содержимое. Убедиться по hashes и status, что production source, tests, configs, manifests/locks не менялись. Чужие изменения не откатывать.
 
-- production source и manifests не изменены;
-- все ожидаемые moves/additions видны;
-- существующие пользовательские изменения TS/AGENTS сохранены;
-- Phase/history материалы не потеряны;
-- нет случайных binary/runtime/log/profile файлов.
+## 6. API/DB/security/lifecycle, migration и rollback
 
-### 9.2. Структура
+Контракты не меняются. Тесты используют только созданные ими fixtures/temporary DB. Рабочую DB не открывать, migration на пользовательских данных не запускать. Legacy startup с reset stale profiles/tasks не используется.
 
-Проверить наличие каждого пути из §4. Не ограничиваться визуальным просмотром
-директории.
+Rollback продуктовых данных не требуется: их изменение запрещено. Результат — документация и локально установленные dependencies. Автоматически удалять node_modules или общие temp directories при завершении не нужно. Cleanup допустим только для доказанно принадлежащих этому запуску файлов/процессов; без global kill и без масок удаления чужих `mm-test-*`. Не отключать existing cleanup guards.
 
-Проверить отсутствие старых документов на неправильных путях, кроме новых
-replacement-файлов.
+Риски: native ABI/network могут блокировать установку; desktop conditions ограничивают переносимость; tests могут зависеть от порядка/порта; skips дают ложное ощущение покрытия; typecheck может не проверять JS. Для каждого применяются диагностика и честная фиксация, а не исправления вне scope.
 
-### 9.3. Legacy isolation
+Выбран существующий Vitest и оба существующих lock-файла. Новый runner, CI и dependency upgrade отклонены в этой задаче: они изменили бы измеряемое исходное состояние. Общий лимит внешнего оркестратора остаётся отдельным решением по TS §32.1.
 
-В текущей документации вне `docs/legacy/` выполнить поиск:
+## 7. Acceptance criteria и Definition of Done
 
-- `Electron`;
-- `electron-builder`;
-- `NSIS`;
-- `Portable`;
-- `DMG`;
-- `AppImage`;
-- `Multi-Control`;
-- `window arranger`;
-- `native hooks`;
-- `Windows`;
-- `macOS`.
+Успешно собранный baseline требует выполнения всех условий:
 
-Совпадения допустимы только:
+- [ ] Указаны revision и точное окружение; подтверждённые факты отделены от гипотез.
+- [ ] Оба npm ci успешны; четыре manifests/locks неизменны; native SQLite load успешен.
+- [ ] Проверки изоляции успешны; реальные пользовательские данные не использованы.
+- [ ] Полный обычный test suite запущен и получен завершённый результат runner (он может содержать failing tests).
+- [ ] Lint и typecheck выполнены; их реальные результаты и ограничения записаны.
+- [ ] Каждый тестовый файл учтён в инвентаризации; все failures, skips, collection/unhandled errors объяснены или явно помечены как неустановленная причина.
+- [ ] Адресные повторы при необходимости выполнены и не подменяют исходный результат.
+- [ ] Для непроверенных OS/browser сценариев указаны точные причины и prerequisites.
+- [ ] TEST_BASELINE содержит команды, достаточные для повторения в указанной среде; сырые временные логи не являются единственным источником результатов.
+- [ ] Документация обновлена адресно, ссылки и diff проверены; версия, code, tests, configuration и locks не менялись.
+- [ ] Коммит/push не выполнены без отдельной команды.
 
-- в явных списках исключённого functionality;
-- в описании переходного состояния;
-- в tombstone;
-- в history;
-- в `TS.md` как non-goals/legacy transition.
+Отдельный допустимый итог работы при внешнем blocker — «диагностика выполнена, baseline заблокирован/частичный». В этом случае не отмечать невыполненные пункты и не объявлять задачу успешно завершённой как baseline. Описать, какая конкретно смена внешних условий позволит продолжить, и завершить все независимые проверки и документирование. Failing assertions при завершённом полном runner сами по себе не блокируют готовность baseline; отсутствие установленного runner, небезопасная изоляция или незавершённый полный прогон блокируют.
 
-Каждое совпадение просмотреть вручную. Цель не состоит в нулевом числе
-совпадений.
+## 8. Финальный отчёт пользователю
 
-### 9.4. Ложные обещания
+Сообщить кратко:
 
-Проверить текущие документы на команды и утверждения:
+1. Ссылку на `docs/TEST_BASELINE.md` и статус: собран / частичный / заблокирован.
+2. Среду и проверенную ревизию.
+3. Итоги tests, lint, typecheck, включая skips и blockers.
+4. Основные проблемы, влияющие на следующий архитектурный этап, без реализации исправлений.
+5. Изменённые документы и результат проверки неизменности source/tests/locks/версии.
+6. Результат diff/link checks и отсутствие commit/push.
 
-- `npm start`;
-- `npm run build`;
-- `docker compose up`;
-- `GET /api`;
-- `POST /api`;
-- `✅`;
-- `implemented`;
-- `production-ready`;
-- `stable API`.
-
-Каждое совпадение должно либо отсутствовать, либо явно относиться к history,
-legacy или будущему требованию. Новый README/API/DEPLOY не должен предлагать
-неработающий server quick start.
-
-### 9.5. Персональные данные и secrets
-
-По всему текущему и архивному Markdown выполнить поиск:
-
-- email-like strings;
-- IPv4/IPv6 и hostnames;
-- `password`, `token`, `secret`, `proxy` рядом с concrete values;
-- `C:\\Users\\<name>`;
-- `/home/<name>`;
-- URI с `user:password@`.
-
-Не удалять безопасные examples и loopback автоматически. Проверить контекст.
-
-Известное персональное значение в историческом Phase 0 task должно отсутствовать.
-Ранее отредактированные proxy placeholders в Phase 0b result должны остаться
-замаскированными.
-
-### 9.6. Markdown links
-
-Проверить относительные Markdown links программно или отдельным проверяемым
-скриптом без добавления новой dependency. Anchor-only и external links можно
-проверить отдельно.
-
-Минимум:
-
-- извлечь relative `[text](path)` links;
-- URL-decode path;
-- разрешить path относительно документа;
-- игнорировать `http://`, `https://`, `mailto:` и anchors;
-- сообщить каждый отсутствующий target;
-- исправить все ошибки в текущих документах;
-- legacy broken links перечислить, если их невозможно исправить без изменения
-  исторического смысла.
-
-### 9.7. Тесты
-
-Unit/integration tests приложения для этой чисто документационной задачи не
-требуются. Не устанавливать dependencies только ради запуска tests.
-
-Если разработчик всё же запускает tests, их результат не заменяет проверки
-структуры, ссылок и содержания документации.
-
-## 10. Acceptance criteria
-
-Задача принимается только если:
-
-1. Новый `README.md` однозначно описывает MultiManager Server.
-2. README не выдаёт унаследованный desktop-код за готовый server product.
-3. README не содержит неработающего server quick start.
-4. Русский README ссылается на TS, TASK, AGENTS, API, DB, deployment, history,
-   legacy, ToDo и changelog.
-5. English/Chinese README не содержат старой desktop документации и честно
-   указывают статус перевода.
-6. Старые root README сохранены в legacy.
-7. Старые API documents сохранены в legacy.
-8. Текущий API.md не выдумывает endpoints/DTO и указывает отсутствие stable API.
-9. Старые DB documents сохранены в legacy.
-10. Текущий DATABASE.md не утверждает наличие ещё не реализованной server schema.
-11. Старый desktop deployment сохранён в legacy.
-12. Текущий DEPLOY.md не содержит desktop build и не обещает готовый deployment.
-13. Текущий CICD.md не описывает Electron release.
-14. Полный Multi-Control document находится только в legacy, а текущий путь
-    содержит короткий tombstone.
-15. Старый GUI README сохранён, новый объясняет переход к web UI.
-16. Старый ToDo сохранён, новый соответствует MultiManager Server.
-17. Старый changelog сохранён, новый не присваивает server version.
-18. Preliminary/Phase 0 documents находятся в `docs/history/`.
-19. Phase 0 history index фиксирует принятый итог `PASS / GO`.
-20. Персональный email из Phase 0 task удалён/замаскирован.
-21. Proxy addresses/credentials в Phase 0b остаются замаскированными.
-22. `TS.md` и AGENTS сохраняют согласованное содержание; изменены только ссылки.
-23. Все текущие relative Markdown links существуют.
-24. Legacy broken links либо исправлены, либо перечислены в отчёте.
-25. Production source, tests, manifests, lock-files и version не изменены.
-26. `git diff --check` проходит.
-27. Изменения переданы пользователю без commit.
-
-## 11. Checklist выполнения
-
-Разработчик отмечает пункты только после фактической проверки:
-
-- [x] Снят исходный Git status, пользовательские изменения сохранены.
-- [x] Создан зеркальный legacy archive.
-- [x] Архивированы root README и переводы.
-- [x] Архивированы API документы и переводы.
-- [x] Архивированы DB документы и переводы.
-- [x] Архивированы DEPLOY, CICD и MULTI-CONTROL.
-- [x] Архивированы старые ToDo и CHANGELOG.
-- [x] Архивирован старый GUI README.
-- [x] Preliminary и Phase 0 материалы организованы в history.
-- [x] Персональные значения в history проверены и отредактированы.
-- [x] Созданы legacy/history indices.
-- [x] Создан новый root README.
-- [x] Созданы README translation notices.
-- [x] Создан текущий API baseline и translation notices.
-- [x] Создан текущий DATABASE baseline и translation notices.
-- [x] Создан текущий DEPLOY baseline.
-- [x] Создан текущий CICD baseline.
-- [x] Создан Multi-Control tombstone.
-- [x] Создан GUI transition README.
-- [x] Создан новый ToDo.
-- [x] Создан новый CHANGELOG.
-- [x] Обновлены history/legacy ссылки в TS и AGENTS.
-- [x] Проверены текущие Markdown links.
-- [x] Проверены legacy links.
-- [x] Проверены secrets/personal identifiers.
-- [x] Проверены ложные claims и старые quick-start команды.
-- [x] Проверен итоговый diff и scope.
-- [x] `git diff --check` проходит.
-
-## 12. Риски и способы контроля
-
-### 12.1. Потеря старой документации
-
-Риск: старый файл будет перезаписан до архивации.
-
-Контроль:
-
-- сначала move в зеркальный legacy path;
-- затем создать replacement;
-- сверить список и размеры файлов;
-- проверить `git diff --name-status`.
-
-### 12.2. Legacy воспринимается как текущий contract
-
-Контроль:
-
-- отдельный `docs/legacy/README.md`;
-- слово legacy в ссылках;
-- AGENTS исключает legacy из источников истины;
-- текущие API/DB/DEPLOY не ссылаются на архив как на действующий contract.
-
-### 12.3. Ложное описание реализации
-
-Контроль:
-
-- формулировки «цель», «планируется», «ещё не реализовано»;
-- отсутствие quick start;
-- отсутствие конкретных server DTO/schema до появления кода;
-- ручное чтение README/API/DB/DEPLOY.
-
-### 12.4. Повреждение уже согласованного TS
-
-Контроль:
-
-- TS меняется только адресно для ссылок;
-- diff TS просматривается отдельно;
-- архитектурные разделы не переформулируются.
-
-### 12.5. Персональные данные в архиве
-
-Контроль:
-
-- поиск patterns;
-- ручная проверка совпадений;
-- placeholders вместо реальных значений;
-- не повторять удалённые значения в отчёте.
-
-### 12.6. Broken links после перемещения
-
-Контроль:
-
-- зеркальная desktop structure;
-- программная проверка relative links;
-- ручная проверка documentation index.
-
-### 12.7. Разрастание scope
-
-Контроль:
-
-- не исправлять код из-за найденного несоответствия;
-- найденные технические проблемы добавить только кратким кандидатом в ToDo;
-- не менять manifests/version/build;
-- не начинать следующую фазу.
-
-## 13. Финальный отчёт разработчика
-
-Финальное сообщение пользователю должно содержать:
-
-1. краткое описание нового documentation baseline;
-2. перечень архивированных категорий;
-3. перечень созданных текущих документов;
-4. подтверждение сохранности TS/AGENTS;
-5. результат link check;
-6. результат secrets/personal-data check без цитирования удалённых значений;
-7. результат `git diff --check`;
-8. список файлов вне documentation scope, если они неожиданно изменены;
-9. подтверждение, что production code, dependencies, version и DB не менялись;
-10. подтверждение отсутствия commit.
-
-Не вставлять большие документы или полный diff в чат.
-
-## 14. Definition of Done
-
-Работа завершена, когда:
-
-- текущая документация однозначно относится к MultiManager Server;
-- desktop documentation сохранена и изолирована в legacy;
-- preliminary/Phase 0 материалы сохранены в history;
-- README/API/DB/DEPLOY не заявляют несуществующую реализацию;
-- документационные источники истины согласованы;
-- персональные значения проверены и отредактированы;
-- все текущие ссылки работают;
-- согласованные TS и AGENTS не изменены по смыслу;
-- application source, tests, dependencies, schema и version не затронуты;
-- все acceptance criteria выполнены;
-- checklist заполнен фактическими результатами;
-- пользователь получил изменения для проверки без commit.
+Не начинать следующую задачу и не превращать обнаруженные проблемы в несогласованный рефакторинг.
