@@ -95,8 +95,8 @@ MultiManager Server **не включает**:
 ## Состояние репозитория
 
 - Репозиторий склонирован из desktop MultiManager
-- Legacy-модули (Electron, Multi-Control, OS hooks, window arranger)
-  пока ещё физически присутствуют — они будут удаляться отдельными задачами
+- Legacy-модули (Electron, OS hooks, window arranger) частично удалены; оставшиеся будут удаляться отдельными задачами
+- Multi-Control полностью удалён (см. [docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))
 - Текущие `package.json` scripts и GUI могут оставаться desktop-oriented
 - Server quick start пока отсутствует
 - Документация отделена: текущая — в корне и `docs/`, legacy — в `docs/legacy/`

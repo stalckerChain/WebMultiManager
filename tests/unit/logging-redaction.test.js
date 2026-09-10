@@ -3,38 +3,6 @@ import { readFileSync } from 'fs';
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf-8');
 
-describe('Фильтрация сырых input/mouse-событий', () => {
-  it('multi-control/index.js: нет per-event SENT/BROADCAST с координатами', () => {
-    const src = read('../../src/multi-control/index.js');
-    expect(src).not.toMatch(/SENT to slave/);
-    expect(src).not.toMatch(/BROADCAST to slaves/);
-    expect(src).toContain('mouse error slave');
-  });
-
-  it('multi-control/index.js: клавиши не логируются в MC-KEY', () => {
-    const src = read('../../src/multi-control/index.js');
-    expect(src).not.toMatch(/logger\.debug\(\{[^}]*key: params\.key/);
-  });
-
-  it('cdp-manager.js: нет per-event Input.dispatchMouseEvent и sync-лога с key', () => {
-    const src = read('../../src/multi-control/cdp-manager.js');
-    expect(src).not.toContain('CDP: Input.dispatchMouseEvent');
-    expect(src).not.toContain('CDP-SYNC: received event');
-    expect(src).not.toMatch(/logger\.info\(\{[^}]*key: event\.key/);
-    // предупреждения об отсутствии соединения остаются
-    expect(src).toContain('CDP: dispatchMouseEvent — no session');
-    expect(src).toContain('CDP: dispatchMouseEventToSession — session not found');
-  });
-
-  it('api/multi-control.js: OS-KEYBOARD без key, диагностика Ctrl+T/W остаётся', () => {
-    const src = read('../../src/api/multi-control.js');
-    expect(src).not.toMatch(/logger\.info\(\{[^}]*event\.key/);
-    expect(src).toContain('OS-KEYBOARD: Ctrl+T detected');
-    expect(src).toContain('OS-KEYBOARD: Ctrl+W detected');
-    expect(src).toContain('logger.error');
-  });
-});
-
 describe('Защита логов и связь run-логов (browser/executor/runs)', () => {
   it('api/browser.js: proxyUrl не логируется целиком', () => {
     const src = read('../../src/api/browser.js');

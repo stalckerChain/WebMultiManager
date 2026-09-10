@@ -8,7 +8,6 @@ const { startCore, stopCore, getCorePort, getCoreToken, onTokenChange } = requir
 const { createTray } = require('./tray');
 const { setupBrowserManager } = require('./browser-manager');
 const { activateMainWindow } = require('./main-window-utils');
-const keyboardHooks = require('./keyboard-hooks');
 const pty = require('./pty');
 
 let appVersion = '0.0.0';
@@ -203,23 +202,6 @@ if (process.platform === 'win32') {
     app.quit();
   });
 
-  ipcMain.handle('hooks:start', () => {
-    log('INFO', 'hooks:start IPC received');
-    try {
-      keyboardHooks.start(getCorePort(), getCoreToken());
-      log('INFO', 'hooks:start completed');
-    } catch (err) {
-      log('ERROR', 'hooks:start failed:', err.message, err.stack);
-    }
-  });
-  ipcMain.handle('hooks:stop', () => {
-    log('INFO', 'hooks:stop IPC received');
-    try {
-      keyboardHooks.stop();
-    } catch (err) {
-      log('ERROR', 'hooks:stop failed:', err.message);
-    }
-  });
 
   ipcMain.handle('dialog:select-folder', async () => {
     const result = await dialog.showOpenDialog(mainWindow, {
@@ -283,7 +265,6 @@ app.on('activate', () => {
 app.on('before-quit', async () => {
   log('INFO', 'before-quit');
   app.isQuitting = true;
-  keyboardHooks.stop();
   if (mainWindow) {
     await gracefulShutdown();
   }

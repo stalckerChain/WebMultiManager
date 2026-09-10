@@ -19,8 +19,6 @@ gui/src/proxy/
 gui/src/typing/
 tmp/
 build/
-!src/os-input/native-hooks/build/
-/src/os-input/native-hooks/build/binding.sln
 .opencode/
 .mimocode/
 _dream_inspect.js

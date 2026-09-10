@@ -739,70 +739,6 @@ describe('Browser', () => {
   });
 });
 
-describe('Multi-Control', () => {
-  let profileId;
-
-  beforeAll(async () => {
-    const res = await request('POST', '/api/profiles', {
-      name: 'MultiControl Test Profile',
-      platform: 'windows',
-      timezone: 'Europe/Berlin',
-    });
-    profileId = res.body.id;
-  });
-
-  afterAll(async () => {
-    await request('POST', '/api/multi-control/stop').catch(() => {});
-    await request('DELETE', `/api/profiles/${profileId}`).catch(() => {});
-  });
-
-  it('GET /api/multi-control/status returns inactive', async () => {
-    const res = await request('GET', '/api/multi-control/status');
-    expect(res.status).toBe(200);
-    expect(res.body.active).toBe(false);
-  });
-
-  it('POST /api/multi-control/start returns 412 when no browser running', async () => {
-    const res = await request('POST', '/api/multi-control/start', {
-      masterId: profileId,
-    });
-    expect(res.status).toBe(412);
-  });
-
-  it('POST /api/multi-control/slave/add returns 409 when inactive', async () => {
-    const res = await request('POST', '/api/multi-control/slave/add', {
-      profileId: 'slave-uuid-1',
-    });
-    expect(res.status).toBe(409);
-  });
-
-  it('GET /api/multi-control/status shows inactive (no CDP)', async () => {
-    const res = await request('GET', '/api/multi-control/status');
-    expect(res.body.active).toBe(false);
-    expect(res.body.slaveCount).toBe(0);
-  });
-
-  it('POST /api/multi-control/slave/remove removes slave', async () => {
-    const res = await request('POST', '/api/multi-control/slave/remove', {
-      profileId: 'slave-uuid-1',
-    });
-    expect(res.status).toBe(200);
-    expect(res.body.status).toBe('removed');
-  });
-
-  it('POST /api/multi-control/stop deactivates', async () => {
-    const res = await request('POST', '/api/multi-control/stop');
-    expect(res.status).toBe(200);
-    expect(res.body.status).toBe('stopped');
-  });
-
-  it('POST /api/multi-control/slave/add returns 409 when inactive', async () => {
-    const res = await request('POST', '/api/multi-control/slave/add', {
-      profileId: 'slave-uuid-2',
-    });
-    expect(res.status).toBe(409);
-  });
-});
 
 describe('Cleanup', () => {
   it('DELETE /api/profiles/:id deletes profile', async () => {
@@ -822,6 +758,73 @@ describe('Cleanup', () => {
 
   it('DELETE /api/profiles/:id returns 404 for unknown', async () => {
     const res = await request('DELETE', '/api/profiles/nonexistent');
+    expect(res.status).toBe(404);
+  });
+});
+
+describe('Desktop subsystems removed', () => {
+  it('GET /api/multi-control/status returns 404', async () => {
+    const res = await request('GET', '/api/multi-control/status');
+    expect(res.status).toBe(404);
+  });
+
+  it('POST /api/multi-control/start returns 404', async () => {
+    const res = await request('POST', '/api/multi-control/start', { masterId: 'x' });
+    expect(res.status).toBe(404);
+  });
+
+  it('POST /api/multi-control/stop returns 404', async () => {
+    const res = await request('POST', '/api/multi-control/stop');
+    expect(res.status).toBe(404);
+  });
+
+  it('POST /api/multi-control/slave/add returns 404', async () => {
+    const res = await request('POST', '/api/multi-control/slave/add', { profileId: 'x' });
+    expect(res.status).toBe(404);
+  });
+
+  it('POST /api/multi-control/slave/remove returns 404', async () => {
+    const res = await request('POST', '/api/multi-control/slave/remove', { profileId: 'x' });
+    expect(res.status).toBe(404);
+  });
+
+  it('POST /api/multi-control/os-keyboard returns 404', async () => {
+    const res = await request('POST', '/api/multi-control/os-keyboard', { type: 'keyDown', key: 'a' });
+    expect(res.status).toBe(404);
+  });
+
+  it('POST /api/multi-control/focus-windows returns 404', async () => {
+    const res = await request('POST', '/api/multi-control/focus-windows');
+    expect(res.status).toBe(404);
+  });
+
+  it('GET /api/window-arranger/windows returns 404', async () => {
+    const res = await request('GET', '/api/window-arranger/windows');
+    expect(res.status).toBe(404);
+  });
+
+  it('POST /api/window-arranger/grid returns 404', async () => {
+    const res = await request('POST', '/api/window-arranger/grid');
+    expect(res.status).toBe(404);
+  });
+
+  it('POST /api/window-arranger/cascade returns 404', async () => {
+    const res = await request('POST', '/api/window-arranger/cascade');
+    expect(res.status).toBe(404);
+  });
+
+  it('POST /api/window-arranger/focus/123 returns 404', async () => {
+    const res = await request('POST', '/api/window-arranger/focus/123');
+    expect(res.status).toBe(404);
+  });
+
+  it('POST /api/window-arranger/close-all-tabs returns 404', async () => {
+    const res = await request('POST', '/api/window-arranger/close-all-tabs');
+    expect(res.status).toBe(404);
+  });
+
+  it('POST /api/window-arranger/open-links returns 404', async () => {
+    const res = await request('POST', '/api/window-arranger/open-links', { links: ['http://example.com'] });
     expect(res.status).toBe(404);
   });
 });

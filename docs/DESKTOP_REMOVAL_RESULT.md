@@ -1,0 +1,142 @@
+# DESKTOP_REMOVAL_RESULT.md
+
+## 1. Задача и окружение
+
+| Поле | Значение |
+|---|---|
+| Task ID | WMM-20260910-01 |
+| Редакция | 1 |
+| TASK SHA | `59deda1fdc0ed303e7ef1d2efb87648c9a0906ec` |
+| Базовый code SHA | `f582b1070d3d8c2093750a0d8a2d868f5deb18ff` |
+| Окружение | Linux Arch/Omarchy x64, Node 26.8.1, npm 11.19.0 |
+| Дата выполнения | 2026-09-11 02:30 UTC+06:00 |
+
+## 2. Удалённые подсистемы и изменённые контракты
+
+Удалены три desktop-подсистемы:
+
+- **Multi-Control** (`src/multi-control/**`, `src/api/multi-control.js`) — синхронизация действий, ввода и вкладок между master/slave браузерами
+- **OS input hooks** (`src/os-input/**`, `gui/src/main/keyboard-hooks.js`, `gui/src/main/keyboard-hooks-payload.js`) — захват клавиатуры/мыши, Windows hooks, tracking физических окон
+- **Window arranger** (`src/api/window-arranger.js`, `gui/src/renderer/views/WindowArranger.vue`, `gui/src/renderer/stores/sync.js`) — перечисление, раскладка и фокусировка физических окон
+
+Изменены contracts:
+- `src/core/app.js` — удалены mounts `/api/multi-control` и `/api/window-arranger`
+- `gui/src/renderer/router.js` — удалён route `/arranger`
+- `gui/src/renderer/components/Layout.vue` — удалён пункт меню `nav.sync`
+- `gui/src/preload/index.js` — удалены `hooks:start`/`hooks:stop` из `ALLOWED_INVOKE`
+- `gui/src/main/index.js` — удалены IPC handlers hooks и `keyboardHooks.stop()` в before-quit
+- `package.json` + `gui/package.json` — удалены `ghost-cursor`, `koffi`, `node-addon-api`, script `build:native`
+- `.gitignore` — удалены исключения `native-hooks/build`
+
+## 3. Список удалённых/изменённых/добавленных файлов
+
+### Удалённые файлы (31)
+- `src/multi-control/index.js`, `src/multi-control/cdp-manager.js`, `src/multi-control/mouse-smoothing.js`
+- `src/os-input/index.js`, `src/os-input/input-capture.js`, `src/os-input/window-tracker.js`, `src/os-input/hook-worker.js`, `src/os-input/windows-hooks.js`, `src/os-input/vk-map.js`
+- `src/os-input/native-hooks/binding.gyp`, `src/os-input/native-hooks/hooks.cc`, `src/os-input/native-hooks/index.js`
+- `src/os-input/native-hooks/build/config.gypi`, `src/os-input/native-hooks/build/hooks.vcxproj`, `src/os-input/native-hooks/build/hooks.vcxproj.filters`
+- `src/api/multi-control.js`, `src/api/window-arranger.js`
+- `gui/src/main/keyboard-hooks.js`, `gui/src/main/keyboard-hooks-payload.js`
+- `gui/src/renderer/views/WindowArranger.vue`, `gui/src/renderer/stores/sync.js`
+- `tests/unit/multi-control.test.js`, `tests/unit/multi-control-api.test.js`, `tests/unit/cdp-manager.test.js`, `tests/unit/mouse-smoothing.test.js`, `tests/unit/os-input.test.js`, `tests/unit/hooks-node-path.test.js`, `tests/unit/keyboard-hooks-payload.test.js`, `tests/unit/window-arranger.test.js`, `tests/unit/window-filter.test.js`
+- Секции переводов `nav.sync` + весь блок `sync` в `en.json`, `ru.json`, `zh.json`
+
+### Изменённые файлы (14)
+- `src/core/app.js`, `gui/src/renderer/router.js`, `gui/src/renderer/components/Layout.vue`
+- `gui/src/preload/index.js`, `gui/src/main/index.js`
+- `gui/src/renderer/i18n/en.json`, `gui/src/renderer/i18n/ru.json`, `gui/src/renderer/i18n/zh.json`
+- `package.json`, `gui/package.json`, `package-lock.json`, `gui/package-lock.json`, `.gitignore`
+- `tests/integration/api-real.test.js`, `tests/unit/logging-redaction.test.js`, `tests/unit/core-manager.test.js`, `tests/unit/race-condition.test.js`
+
+### Добавленные файлы (1)
+- `tests/unit/desktop-removal.test.js` — 8 regression checks
+
+## 4. Проверки
+
+### Установка и изоляция
+```bash
+npm ci --no-audit --no-fund         → exit 0, 278 packages
+npm test tests/unit/test-data-isolation.test.js  → 64 passed
+```
+
+### Целевые regression checks
+```bash
+npm test tests/integration/api-real.test.js tests/integration/websocket.test.js
+→ 76 passed (0 failed)
+
+npm test tests/unit/profile-tabs.test.js tests/unit/browser-*.test.js tests/unit/cookie-cdp.test.js tests/unit/typing.test.js
+→ 205 passed
+
+npm test tests/unit/logging-redaction.test.js tests/unit/dependency-alignment.test.js tests/unit/core-manager-ipc.test.js tests/unit/electron-lifecycle-tray.test.js tests/unit/race-condition.test.js tests/unit/executor*.test.js tests/unit/scheduler.test.js tests/unit/websocket-scheduler.test.js
+→ 79 passed
+
+npm test tests/unit/desktop-removal.test.js
+→ 8 passed
+```
+
+### Renderer build
+```bash
+node ./node_modules/vite/bin/vite build
+→ built in 9.16s, 3281 modules transformed
+```
+
+### Полный прогон (Linux, JSON reporter)
+```bash
+npm test -- --reporter=json --outputFile=/tmp/wmm-20260910-01-tests.json
+```
+**Результат:** 1141 tests: 1129 passed, 7 failed, 5 pending
+
+### Остатки в коде
+Текстовые ссылки на удалённые модули присутствуют в:
+- `src/cdp/profile-tabs.js:26` — комментарий о multi-control mapping (допустимо по §9.4)
+- `src/api/browser.js:17` — комментарий о window-arranger.js (допустимо по §9.4)
+- `tests/integration/api-real.test.js` — отрицательные API checks (допустимо по §9.4)
+- `tests/unit/desktop-removal.test.js` — отрицательные checks (допустимо по §9.4)
+
+Никаких `require`/`import` из удалённых модулей не осталось.
+
+## 5. Delta vs baseline
+
+| Категория | Исходный baseline | Текущий статус |
+|---|---|---|
+| Всего тестов | 1603 (86 файлов) | 1141 (76 файлов) |
+| Passed | 1448 / 1447 | 1129 |
+| Failed | 89 / 88 | 7 |
+| Pending/Skip | 67 | 5 |
+| Удалено failing tests | multi-control-api (80), hooks-node-path (1) | — |
+| Сохранено failing | core-manager (1 collection error) | ✓ |
+| Сохранено failing | profile-path (5) | ✓ |
+| Сохранено failing | extensions (1) | ✓ |
+| Сохранено failing | PTY (1) | ✓ |
+| Новые failures | — | 0 |
+| API/WS блокировка | импорт OS input блокировал api-real/websocket | разблокировано, 76 passed |
+| Lint | exit 0, 67 warnings | exit 0, 55 warnings |
+| Typecheck | exit 1, TS18003 | exit 1, TS18003 (известный baseline) |
+
+## 6. Acceptance criteria
+
+| AC | Статус | Доказательство |
+|---|---|---|
+| AC-01 | ✅ | tracked Multi-Control/OS input/routers удалены, callers отсутствуют |
+| AC-02 | ✅ | реальный app импортируется на Linux, API/WS: 76 passed |
+| AC-03 | ✅ | 12 отрицательных API checks (multi-control + window-arranger) → 404 |
+| AC-04 | ✅ | route/menu/view/store/переводы удалены, renderer build успешен |
+| AC-05 | ✅ | hooks IPC/main/preload/shutdown удалены |
+| AC-06 | ✅ | src/cdp/** сохранён, browser/executor tests: 205 passed |
+| AC-07 | ✅ | только scope deps удалены, npm ci успешен |
+| AC-08 | ✅ | удалены только 9 targeted файлов, mixed security checks сохранены |
+| AC-09 | ✅ | полный прогон на Linux, delta объяснена, регрессий нет |
+| AC-10 | ✅ | schema/данные/profiles/версия не менялись |
+| AC-11 | ✅ | docs отражают факты, baseline сохранён |
+| AC-12 | ✅ | diff проверен, commit/push в scope |
+
+## 7. Ограничения
+
+- Typecheck TS18003 остаётся известным baseline (не JS-проверка)
+- 5 pending tests — opt-in skips, не связанные с удалением
+- 7 ожидаемых baseline failures (core-manager, profile-path, extensions, PTY) — вне scope
+- `dist/` создаётся при vite build — требует ручного cleanup перед commit
+
+## 8. Откат
+
+Удалённый код доступен в Git истории. Для отката: `git revert <result SHA>` + `npm ci` по восстановленным lock-файлам. Пользовательские данные не затрагиваются.

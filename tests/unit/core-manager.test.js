@@ -48,7 +48,6 @@ describe('Core Manager — packaged mode path validation', () => {
       path.join('proxy', 'index.js'),
       path.join('cookie', 'index.js'),
       path.join('typing', 'index.js'),
-      path.join('multi-control', 'index.js'),
     ];
 
     for (const m of modules) {

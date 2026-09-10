@@ -173,21 +173,5 @@ describe('Race condition — initialized flag prevents 401', () => {
     expect(fetchLog).toHaveLength(1);
   });
 
-  it('эмуляция WindowArranger watcher sequence', async () => {
-    const { state, init } = createAppStore();
-    const fetchLog = [];
 
-    const simulateWindowArrangerWatcher = (ready) => {
-      if (ready) {
-        fetchLog.push('windowArranger:refreshWindows');
-      }
-    };
-
-    simulateWindowArrangerWatcher(state.initialized);
-    expect(fetchLog).toHaveLength(0);
-
-    await init();
-    simulateWindowArrangerWatcher(state.initialized);
-    expect(fetchLog).toHaveLength(1);
-  });
 });
