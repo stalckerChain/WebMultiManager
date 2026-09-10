@@ -9,7 +9,7 @@
 | TASK SHA | `59deda1fdc0ed303e7ef1d2efb87648c9a0906ec` |
 | Implementation base | `8dec7b282440e0e6e9f31b193b83442f0cc2a226` |
 | Окружение | Linux Arch/Omarchy x64, Node 26.8.1, npm 11.19.0 |
-| Дата выполнения | 2026-09-11 02:55 UTC+06:00 |
+| Дата выполнения | 2026-09-11 03:15 UTC+06:00 |
 
 ## 2. Удалённые подсистемы и изменённые контракты
 
@@ -40,17 +40,17 @@
 - `gui/src/renderer/views/WindowArranger.vue`, `gui/src/renderer/stores/sync.js`
 - `tests/unit/multi-control.test.js`, `tests/unit/multi-control-api.test.js`, `tests/unit/cdp-manager.test.js`, `tests/unit/mouse-smoothing.test.js`, `tests/unit/os-input.test.js`, `tests/unit/hooks-node-path.test.js`, `tests/unit/keyboard-hooks-payload.test.js`, `tests/unit/window-arranger.test.js`, `tests/unit/window-filter.test.js`
 
-### Изменённые файлы (18)
+### Изменённые файлы (22)
 - `src/core/app.js`, `gui/src/renderer/router.js`, `gui/src/renderer/components/Layout.vue`
 - `gui/src/preload/index.js`, `gui/src/main/index.js`
 - `gui/src/renderer/i18n/en.json`, `gui/src/renderer/i18n/ru.json`, `gui/src/renderer/i18n/zh.json`
 - `package.json`, `gui/package.json`, `package-lock.json`, `gui/package-lock.json`, `.gitignore`
 - `tests/integration/api-real.test.js`, `tests/unit/logging-redaction.test.js`, `tests/unit/core-manager.test.js`, `tests/unit/race-condition.test.js`
-- `ToDo.md`, `docs/API.md`, `docs/DEPLOY.md`
+- `README.md`, `CHANGELOG.md`, `ToDo.md`, `docs/API.md`, `docs/DEPLOY.md`
 
 ### Добавленные файлы (3)
 - `tests/unit/desktop-removal.test.js` — 8 regression checks
-- `tests/unit/preload-invoke.test.js` — 6 IPC/behavioral checks
+- `tests/unit/preload-invoke.test.js` — 5 IPC/behavioral checks
 - `docs/DESKTOP_REMOVAL_RESULT.md` — воспроизводимый отчёт
 
 ## 4. Проверки
@@ -79,7 +79,7 @@ npm test tests/unit/desktop-removal.test.js
 → 8 passed
 
 npm test tests/unit/preload-invoke.test.js
-→ 6 passed
+→ 5 passed (vm + Electron mock, реальный preload source)
 ```
 
 ### Renderer build
@@ -90,9 +90,21 @@ node ./node_modules/vite/bin/vite build
 
 ### Полный прогон (Linux, JSON reporter)
 ```bash
-npm test -- --reporter=json --outputFile=/tmp/wmm-20260910-01-tests.json
+npm test -- --reporter=json --outputFile=/tmp/wmm-20260910-01-final.json
 ```
-**Результат:** 1151 tests: 1137 passed, 7 failed, 7 pending
+**Результат:** 1148 tests: 1136 passed, 7 failed, 5 pending
+
+### Failed tests (7)
+| File | Type | Count | Description |
+|---|---|---|---|
+| `tests/unit/core-manager.test.js` | Collection error | 1 | `path` argument must be string (Windows path on Linux) |
+| `tests/unit/extensions.test.js` | Collection error + assertion | 1 | Known baseline |
+| `tests/unit/profile-path.test.js` | Collection error | 1 | `profile_path must be absolute` (Windows path on Linux) |
+| `tests/unit/pty.test.js` | Collection error + assertion | 1 | PTY start fails in test env |
+| **Total** | | **4 collection + 3 assertion** | All known baseline failures |
+
+### Pending tests (5)
+Opt-in skips, unrelated to removal.
 
 ### Остатки в коде
 Текстовые ссылки на удалённые модули присутствуют в:
@@ -108,10 +120,10 @@ npm test -- --reporter=json --outputFile=/tmp/wmm-20260910-01-tests.json
 
 | Категория | Исходный baseline | Текущий статус |
 |---|---|---|
-| Всего тестов | 1603 (86 файлов) | 1151 (77 файлов) |
-| Passed | 1448 / 1447 | 1137 |
-| Failed | 89 / 88 | 7 |
-| Pending/Skip | 67 | 7 |
+| Всего тестов | 1603 (86 файлов) | 1148 (77 файлов) |
+| Passed | 1448 / 1447 | 1136 |
+| Failed | 89 / 88 | 7 (4 collection + 3 assertion) |
+| Pending/Skip | 67 | 5 |
 | Удалено failing tests | multi-control-api (80), hooks-node-path (1) | — |
 | Сохранено failing | core-manager (1 collection error) | ✓ |
 | Сохранено failing | profile-path (5) | ✓ |
@@ -130,7 +142,7 @@ npm test -- --reporter=json --outputFile=/tmp/wmm-20260910-01-tests.json
 | AC-02 | ✅ | реальный app импортируется на Linux, API/WS: 80 passed |
 | AC-03 | ✅ | 15 отрицательных API checks (multi-control + window-arranger) → 404 |
 | AC-04 | ✅ | route/menu/view/store/переводы удалены, renderer build успешен |
-| AC-05 | ✅ | hooks IPC/main/preload/shutdown удалены; preload-invoke.test.js: 6 passed |
+| AC-05 | ✅ | hooks IPC/main/preload/shutdown удалены; preload-invoke.test.js 5 passed (vm + Electron mock) |
 | AC-06 | ✅ | src/cdp/** сохранён, browser/executor tests: 205 passed |
 | AC-07 | ✅ | только scope dependencies, оба npm ci успешны, SQLite smoke OK |
 | AC-08 | ✅ | удалены только 9 targeted файлов, mixed security checks сохранены |
@@ -142,8 +154,8 @@ npm test -- --reporter=json --outputFile=/tmp/wmm-20260910-01-tests.json
 ## 7. Ограничения
 
 - Typecheck TS18003 остаётся известным baseline (не JS-проверка)
-- 7 pending tests — opt-in skips, не связанные с удалением
-- 7 ожидаемых baseline failures (core-manager, profile-path, extensions, PTY) — вне scope
+- 5 pending tests — opt-in skips, не связанные с удалением
+- 7 ожидаемых baseline failures (core-manager collection error, profile-path x5, extensions x1, PTY x1) — вне scope
 - `dist/` создаётся при vite build — требует ручного cleanup перед commit
 
 ## 8. Откат

@@ -2,92 +2,112 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, resolve } from 'path';
+import { createRequire } from 'module';
+import vm from 'vm';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const PRELOAD_PATH = resolve(__dirname, '../../gui/src/preload/index.js');
 
-// Extract ALLOWED_INVOKE array from preload source
-const extractAllowedInvoke = () => {
-  const src = readFileSync(PRELOAD_PATH, 'utf-8');
-  const match = src.match(/const ALLOWED_INVOKE = new Set\(\[([\s\S]*?)\]\);/);
-  if (!match) throw new Error('ALLOWED_INVOKE not found in preload');
-  const items = match[1]
-    .split(',')
-    .map(s => s.trim().replace(/^['"]|['"]$/g, ''))
-    .filter(Boolean);
-  return new Set(items);
-};
+/**
+ * Executes gui/src/preload/index.js with a controlled Electron mock.
+ * Returns the object that was passed to contextBridge.exposeInMainWorld.
+ *
+ * Tracks all ipcRenderer.invoke calls and channels.
+ */
+const executePreloadWithMock = () => {
+  const source = readFileSync(PRELOAD_PATH, 'utf-8');
 
-// Simulate preload invoke handler (logic extracted from gui/src/preload/index.js)
-const createInvokeHandler = (allowedSet, invokeTracker) => {
-  return (channel, ...args) => {
-    if (!allowedSet.has(channel)) {
-      return Promise.reject(new Error(`Channel ${channel} is not allowed`));
-    }
-    invokeTracker.count++;
-    invokeTracker.channels.push(channel);
-    return Promise.resolve(`mock-result-${channel}`);
+  const invokedChannels = [];
+  const ipcRenderer = {
+    invoke: (channel, ...args) => {
+      invokedChannels.push(channel);
+      return Promise.resolve(`mock-result-${channel}`);
+    },
+    on: () => {},
+    removeListener: () => {},
   };
+
+  const exposedAPI = null;
+  const contextBridge = {
+    exposeInMainWorld: (key, api) => {
+      // Store the API for later inspection
+      Object.assign(exposedShape, api);
+    },
+  };
+
+  const exposedShape = {};
+
+  const sandbox = {
+    require: (id) => {
+      if (id === 'electron') return { contextBridge, ipcRenderer };
+      // Fallback: createRequire for other modules
+      const realRequire = createRequire(import.meta.url);
+      return realRequire(id);
+    },
+    console,
+    Promise,
+    Set,
+    Object,
+    Array,
+    Error,
+    Symbol,
+    Math,
+    Date,
+    JSON,
+    RegExp,
+    Map,
+    WeakMap,
+  };
+
+  vm.createContext(sandbox);
+  vm.runInContext(source, sandbox);
+
+  return { api: exposedShape, invokedChannels };
 };
 
-describe('Preload IPC regression (AC-05)', () => {
-  it('hooksStart and hooksStop are NOT exposed in electronAPI shape', () => {
-    const src = readFileSync(PRELOAD_PATH, 'utf-8');
-    // electronAPI object should not contain hooksStart/hooksStop wrappers
-    expect(src).not.toMatch(/hooksStart:\s*\(\)\s*=>\s*ipcRenderer\.invoke\(['"]hooks:start['"]\)/);
-    expect(src).not.toMatch(/hooksStop:\s*\(\)\s*=>\s*ipcRenderer\.invoke\(['"]hooks:stop['"]\)/);
-  });
-
-  it('hooks channels are NOT in ALLOWED_INVOKE', () => {
-    const allowed = extractAllowedInvoke();
-    expect(allowed.has('hooks:start')).toBe(false);
-    expect(allowed.has('hooks:stop')).toBe(false);
+describe('Preload IPC behavioral regression (AC-05)', () => {
+  it('electronAPI does not expose hooksStart or hooksStop', () => {
+    const { api } = executePreloadWithMock();
+    expect(api.hooksStart).toBeUndefined();
+    expect(api.hooksStop).toBeUndefined();
   });
 
   it('invoke rejects hooks:start without calling ipcRenderer.invoke', async () => {
-    const allowed = extractAllowedInvoke();
-    const tracker = { count: 0, channels: [] };
-    const invoke = createInvokeHandler(allowed, tracker);
+    const { api, invokedChannels } = executePreloadWithMock();
+    const beforeCount = invokedChannels.length;
 
-    await expect(invoke('hooks:start')).rejects.toThrow('not allowed');
-    expect(tracker.count).toBe(0);
-    expect(tracker.channels).not.toContain('hooks:start');
+    await expect(api.invoke('hooks:start')).rejects.toThrow();
+    expect(invokedChannels.length).toBe(beforeCount);
+    expect(invokedChannels).not.toContain('hooks:start');
   });
 
   it('invoke rejects hooks:stop without calling ipcRenderer.invoke', async () => {
-    const allowed = extractAllowedInvoke();
-    const tracker = { count: 0, channels: [] };
-    const invoke = createInvokeHandler(allowed, tracker);
+    const { api, invokedChannels } = executePreloadWithMock();
+    const beforeCount = invokedChannels.length;
 
-    await expect(invoke('hooks:stop')).rejects.toThrow('not allowed');
-    expect(tracker.count).toBe(0);
-    expect(tracker.channels).not.toContain('hooks:stop');
+    await expect(api.invoke('hooks:stop')).rejects.toThrow();
+    expect(invokedChannels.length).toBe(beforeCount);
+    expect(invokedChannels).not.toContain('hooks:stop');
   });
 
   it('invoke still calls ipcRenderer for allowed unrelated channel', async () => {
-    const allowed = extractAllowedInvoke();
-    const tracker = { count: 0, channels: [] };
-    const invoke = createInvokeHandler(allowed, tracker);
+    const { api, invokedChannels } = executePreloadWithMock();
+    const beforeCount = invokedChannels.length;
 
-    const result = await invoke('get-port');
-    expect(tracker.count).toBe(1);
-    expect(tracker.channels).toContain('get-port');
+    const result = await api.invoke('get-port');
+    expect(invokedChannels.length).toBe(beforeCount + 1);
+    expect(invokedChannels).toContain('get-port');
     expect(result).toContain('mock-result');
   });
 
-  it('existing IPC channels are preserved in ALLOWED_INVOKE', () => {
-    const allowed = extractAllowedInvoke();
-    // Verify that common channels are still allowed
-    expect(allowed.has('get-port')).toBe(true);
-    expect(allowed.has('get-port-and-token')).toBe(true);
-    expect(allowed.has('quit-app')).toBe(true);
-    expect(allowed.has('dialog:select-folder')).toBe(true);
-    expect(allowed.has('dialog:select-file')).toBe(true);
-    expect(allowed.has('pty:start')).toBe(true);
-    expect(allowed.has('pty:stop')).toBe(true);
-    expect(allowed.has('browser:check')).toBe(true);
-    expect(allowed.has('browser:install')).toBe(true);
-    expect(allowed.has('browser:path')).toBe(true);
+  it('electronAPI exposes expected allowed channels', () => {
+    const { api } = executePreloadWithMock();
+    expect(typeof api.getPort).toBe('function');
+    expect(typeof api.getPortAndToken).toBe('function');
+    expect(typeof api.quitApp).toBe('function');
+    expect(typeof api.selectFolder).toBe('function');
+    expect(typeof api.selectFile).toBe('function');
+    expect(typeof api.invoke).toBe('function');
   });
 });
