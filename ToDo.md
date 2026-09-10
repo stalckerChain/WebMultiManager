@@ -9,7 +9,8 @@
 ## Ближайшие кандидаты после текущей задачи
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
-2. Удалить Multi-Control, OS input и window arranger
+2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))
+3. Отделить browser-compatible Vue renderer от Electron
 3. Отделить browser-compatible Vue renderer от Electron
 4. Выделить `BrowserRuntime`
 5. Реализовать `LocalXvfbRuntime` vertical slice

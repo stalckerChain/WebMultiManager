@@ -54,7 +54,15 @@ production-конфигурацией.
 - Deployment scripts
 - Monitoring и alerting
 
-## Legacy deployment
+## Текущее состояние проекта
+
+В рамках задачи `WMM-20260910-01` удалены legacy native hooks подсистема
+(`src/os-input/native-hooks/**`). Сборка `build:native` больше не требуется
+для текущего кода.
+
+Остальные native dependencies (`better-sqlite3`, `electron`) сохраняются
+до следующей задачи по удалению Electron и desktop packaging. Production
+deployment не реализован.
 
 Старый desktop deployment сохранён в
 [legacy DEPLOY](legacy/desktop/docs/DEPLOY.md). Он включает

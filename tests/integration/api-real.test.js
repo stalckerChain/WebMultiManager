@@ -798,6 +798,16 @@ describe('Desktop subsystems removed', () => {
     expect(res.status).toBe(404);
   });
 
+  it('GET /api/multi-control/cdp-status returns 404', async () => {
+    const res = await request('GET', '/api/multi-control/cdp-status');
+    expect(res.status).toBe(404);
+  });
+
+  it('POST /api/multi-control/window-position returns 404', async () => {
+    const res = await request('POST', '/api/multi-control/window-position', { x: 100, y: 200 });
+    expect(res.status).toBe(404);
+  });
+
   it('GET /api/window-arranger/windows returns 404', async () => {
     const res = await request('GET', '/api/window-arranger/windows');
     expect(res.status).toBe(404);

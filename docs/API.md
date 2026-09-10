@@ -39,6 +39,14 @@
 - Точные DTO и коды ошибок фиксируются в этом файле реализацией
 - Изменения API отражаются в `TASK.md` и `CHANGELOG.md`
 
+## Переходное состояние API
+
+В рамках задачи `WMM-20260910-01` удалены legacy desktop API:
+- `/api/multi-control/**` — все endpoints удалены, авторизованный запрос получает стандартный 404 Express
+- `/api/window-arranger/**` — все endpoints удалены, авторизованный запрос получает стандартный 404 Express
+
+Остальные API groups (profiles, browser, proxies, extensions, cookies, runs, schedules) сохраняют текущее поведение.
+
 ## Legacy API
 
 Старый desktop API сохранён в
