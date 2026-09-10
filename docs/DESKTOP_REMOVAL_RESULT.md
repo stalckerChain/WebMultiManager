@@ -92,30 +92,28 @@ node ./node_modules/vite/bin/vite build
 
 **Команда:**
 ```bash
-npm test -- --reporter=json --outputFile=/tmp/wmm-20260910-01-final.json
+npm test -- --reporter=json --outputFile=/tmp/wmm-20260910-01-final4.json
 ```
-**Exit code:** `0` (runner завершился, 7 failed tests)
+**Shell exit code:** `1` (vitest returns non-zero when tests fail)
 
-**Totals (tests):**
-| Metric | Value |
+**Top-level JSON fields (raw):**
+| Field | Value |
 |---|---|
-| Total | 1148 |
-| Passed | 1136 |
-| Failed | 7 |
-| Pending/Skipped | 5 |
-| Todo | 0 |
+| numTotalTestSuites | 308 |
+| numPassedTestSuites | 297 |
+| numFailedTestSuites | 11 |
+| numPendingTestSuites | 0 |
+| numTotalTests | 1148 |
+| numPassedTests | 1136 |
+| numFailedTests | 7 |
+| numPendingTests | 5 |
+| numTodoTests | 0 |
+| success | false |
 
-**Totals (suites/files):**
-| Metric | Value |
+**Collection errors (1 file):**
+| File | Description |
 |---|---|
-| Total | 308 |
-| Passed | 297 |
-| Failed | 11 |
-
-**Collection errors (4 files):**
-| File | Count | Description |
-|---|---|---|
-| `tests/unit/core-manager.test.js` | 1 | `path` argument must be string (Windows path on Linux) |
+| `tests/unit/core-manager.test.js` | `path` argument must be string (Windows path on Linux) |
 
 **Assertion failures (7 tests across 3 files):**
 | File | Count | Failing tests |
@@ -126,9 +124,9 @@ npm test -- --reporter=json --outputFile=/tmp/wmm-20260910-01-final.json
 
 **Unhandled errors:** 0 detected (no unhandledRejection/uncaughtException in JSON report)
 
-**Baseline note:** All 7 assertion failures + 4 collection errors are known Windows-on-Linux baseline failures. Core-manager path.join fails on undefined Windows path; profile-path tests use Windows-style paths; extensions `isSafeEntryName` expects POSIX behavior; PTY requires TTY. None are related to the removal task.
+**Baseline note:** All 7 assertion failures + 1 collection error are known Windows-on-Linux baseline failures. None are related to the removal task.
 
-**Summary:** 1136 passed / 7 failed (assertion) / 4 collection errors / 5 pending. All failures are pre-existing known baseline.
+**Summary:** 1136 passed / 7 failed (assertion) / 1 collection error / 5 pending. All failures are pre-existing known baseline.
 
 ### Остатки в коде
 Текстовые ссылки на удалённые модули присутствуют в:
@@ -146,7 +144,7 @@ npm test -- --reporter=json --outputFile=/tmp/wmm-20260910-01-final.json
 |---|---|---|
 | Всего тестов | 1603 (86 файлов) | 1148 (77 файлов) |
 | Passed | 1448 / 1447 | 1136 |
-| Failed | 89 / 88 | 7 (assertion) + 4 (collection) |
+| Failed | 89 / 88 | 7 (assertion) + 1 (collection) |
 | Pending/Skip | 67 | 5 |
 | Удалено failing tests | multi-control-api (80), hooks-node-path (1) | — |
 | Сохранено failing | core-manager (1 collection error) | ✓ |
@@ -179,7 +177,7 @@ npm test -- --reporter=json --outputFile=/tmp/wmm-20260910-01-final.json
 
 - Typecheck TS18003 остаётся известным baseline (не JS-проверка)
 - 5 pending tests — opt-in skips, не связанные с удалением
-- 7 failed assertion tests + 4 collection errors — известные Windows-on-Linux baseline failures (core-manager, profile-path, extensions, PTY), вне scope
+- 7 failed assertion tests + 1 collection error — известные Windows-on-Linux baseline failures (core-manager, profile-path, extensions, PTY), вне scope
 - `dist/` создаётся при vite build — требует ручного cleanup перед commit
 
 ## 8. Откат
