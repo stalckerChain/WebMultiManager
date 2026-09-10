@@ -108,6 +108,7 @@ MultiManager Server **не включает**:
 | [TS.md](TS.md) | Целевая архитектура, инварианты, MVP |
 | [TASK.md](TASK.md) | Текущая согласованная задача |
 | [docs/AGENTS.md](docs/AGENTS.md) | Правила работы с репозиторием |
+| [docs/TEST_BASELINE.md](docs/TEST_BASELINE.md) | Тестовый baseline унаследованного кода |
 | [docs/API.md](docs/API.md) | API MultiManager Server (статус: не реализован) |
 | [docs/DATABASE.md](docs/DATABASE.md) | База данных (статус: не реализована) |
 | [docs/DEPLOY.md](docs/DEPLOY.md) | Развёртывание (статус: не реализовано) |
