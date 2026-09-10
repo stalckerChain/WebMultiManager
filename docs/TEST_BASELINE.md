@@ -151,14 +151,14 @@ npm test -- tests/unit/test-data-isolation.test.js tests/unit/data-dir.test.js
 
 | Группа | Кол-во | Назначение |
 |--------|--------|------------|
-| **domain/unit** | 30 | Валидация, state transitions, lease, scheduler, path normalization, redaction, error mapping: `account-setup`, `api-client`, `api-token-resolve`, `app-data-dir`, `app-store`, `auth`, `backup`, `cookie`, `cookie-cdp`, `data-dir`, `default-paths`, `dependency-alignment`, `fingerprint`, `fingerprint-edge`, `fk-cascade-profile-delete`, `logger`, `logging-redaction`, `matrix-api`, `migration-automation`, `profile-email`, `profile-info`, `profile-path`, `profiles-fingerprint-update`, `profile-tabs`, `projects-api`, `proxy`, `proxy-distribution`, `proxy-normalization`, `queries-automation`, `runs-api`, `scheduler`, `schema-automation`, `schema-scheduler`, `settings-automation`, `settings-token`, `stauto0-config`, `typing` |
+| **domain/unit** | 37 | Валидация, state transitions, lease, scheduler, path normalization, redaction, error mapping: `account-setup`, `api-client`, `api-token-resolve`, `app-data-dir`, `app-store`, `auth`, `backup`, `cookie`, `cookie-cdp`, `data-dir`, `default-paths`, `dependency-alignment`, `fingerprint`, `fingerprint-edge`, `fk-cascade-profile-delete`, `logger`, `logging-redaction`, `matrix-api`, `migration-automation`, `profile-email`, `profile-info`, `profile-path`, `profiles-fingerprint-update`, `profile-tabs`, `projects-api`, `proxy`, `proxy-distribution`, `proxy-normalization`, `queries-automation`, `runs-api`, `scheduler`, `schema-automation`, `schema-scheduler`, `settings-automation`, `settings-token`, `stauto0-config`, `typing` |
 | **browser/unit** | 10 | Browser lifecycle, CDP, cookies, autologin: `browser-autologin`, `browser-cleanup`, `browser-cookie-inject`, `browser-get-path`, `browser-profile-info-tab`, `browser-powershell`, `browser-shutdown`, `browser-start-await`, `cdp-manager`, `cdp-port-capture` |
 | **desktop-specific** | 11 | Electron, Windows, Multi-Control, OS hooks: `core-manager`, `electron-lifecycle-tray`, `hooks-node-path`, `keyboard-hooks-payload`, `mouse-smoothing`, `multi-control`, `multi-control-api`, `os-input`, `pty`, `window-arranger`, `window-filter` |
 | **GUI/unit** | 9 | Vue components/stores: `gui-automation-store`, `gui-confirm-delete`, `gui-date-time`, `gui-fixed-table-layout`, `gui-matrix-selection`, `gui-no-updater`, `gui-page-size`, `gui-proxies-store`, `gui-scheduler` |
 | **integration** | 7 | HTTP API, DB, WebSocket, browser lifecycle: `api-real`, `api-schedules`, `automation-full-cycle`, `database`, `profile-launch`, `wal-stress`, `websocket` |
 | **extensions** | 1 | `extensions` — ZIP security, manifest, install |
 | **executor** | 3 | `executor`, `executor-queue`, `executor-runlog` |
-| **infrastructure** | 6 | `copy-backend`, `core-manager-ipc`, `internal-profiles`, `internal-runs-api`, `race-condition`, `test-data-isolation`, `websocket-reconnect`, `websocket-scheduler` |
+| **infrastructure** | 8 | `copy-backend`, `core-manager-ipc`, `internal-profiles`, `internal-runs-api`, `race-condition`, `test-data-isolation`, `websocket-reconnect`, `websocket-scheduler` |
 
 ### 5.3. Skip/opt-in условия в коде
 
@@ -171,9 +171,11 @@ npm test -- tests/unit/test-data-isolation.test.js tests/unit/data-dir.test.js
 
 | Команда | Exit code | Длительность | Files | Tests | Pass | Fail | Skip |
 |---------|-----------|--------------|-------|-------|------|------|------|
-| `npm test -- --reporter=verbose` | 1 | 61.58s | 86 | 1603 | 1448 | 88 | 67 |
+| `npm test -- --reporter=json` | 1 | 61.58s | 86 | 1603 | 1448 | 88 | 67 |
 | `npm run lint` | 0 | — | — | — | — | 0 errors | 67 warnings |
 | `npm run typecheck` | 1 | — | — | — | — | TS18003 | — |
+
+**Примечание:** итоги 1448/88/67 получены из JSON reporter повторного прога. Первоначальный verbose прогон дал 1447/89/67 — расхождение в 1 тест вызвано тем, что verbose прогон был прерван `tail -150` и часть вывода потеряна. JSON reporter дал полную картину без потерь.
 
 ## 7. Каталог результатов
 
@@ -239,7 +241,7 @@ npm test -- tests/unit/test-data-isolation.test.js tests/unit/data-dir.test.js
 | `matrix-api.test.js` | 7 | 0 | 0 | PASS |
 | `migration-automation.test.js` | 2 | 0 | 0 | PASS |
 | `mouse-smoothing.test.js` | 20 | 0 | 0 | PASS |
-| `multi-control-api.test.js` | 60 | 80 | 0 | BLOCKED_ENVIRONMENT |
+| `multi-control-api.test.js` | 60 | 80 | 0 | FAIL_ASSERTION |
 | `multi-control.test.js` | 149 | 0 | 0 | PASS |
 | `os-input.test.js` | 0 | 0 | 0 | BLOCKED_ENVIRONMENT |
 | `profile-email.test.js` | 3 | 0 | 0 | PASS |
@@ -279,19 +281,18 @@ npm test -- tests/unit/test-data-isolation.test.js tests/unit/data-dir.test.js
 | `websocket.test.js` | 0 (collection error) | `Failed to load shared library` — `koffi` native library | `src/os-input/window-tracker.js:4` |
 | `os-input.test.js` | 0 (collection error) | `Failed to load shared library` — `koffi.load('user32.dll')` | `src/os-input/window-tracker.js:4` |
 | `core-manager.test.js` | 0 (collection error) | `TypeError: The "path" argument must be of type string. Received undefined` — `path.join(undefined, ...)` при отсутствии `LOCALAPPDATA`/`APPDATA` | `tests/unit/core-manager.test.js:5-7` |
-| `multi-control-api.test.js` | 80 fail | `Failed to load shared library` — `koffi` native library | `src/os-input/window-tracker.js:4` |
 
 **Примечание по `core-manager.test.js`:** файл содержит `it.skipIf(!isInstalled)` для 5 проверок, но это условие не выполняется на практике — файл падает при импорте до выполнения любого `it`. Наблюдаемый результат: collection error, а не skip.
 
-### 7.3. FAIL_ASSERTION — несовпадения (4 файла, 88 тестов)
+### 7.3. FAIL_ASSERTION — несовпадения (5 файлов, 88 тестов)
 
-| Файл | Тестов | Тесты | Причина | Ссылка |
-|------|--------|-------|---------|--------|
-| `multi-control-api.test.js` | 80 | focus-windows route, inputCapture lifecycle, POST /os-keyboard, Zerion popup, multi-control lifecycle | `koffi` native library (тесты не могут инициализировать desktop-модуль) | `src/os-input/window-tracker.js:4` |
-| `profile-path.test.js` | 5 | `getBrowserDataDir > returns external path`, `validateProfilePath > rejects traversal/exceeds length/accepts valid`, `getDefaultCookiesFile > external profile` | Тесты передают относительные пути, `validateProfilePath` требует абсолютные | `src/core/profile-path.js:22` |
-| `extensions.test.js` | 1 | `isSafeEntryName > rejects absolute paths` | `isSafeEntryName('C:\\Windows...')` возвращает `true` на Linux (Windows path pattern не распознан) | `tests/unit/extensions.test.js:106` |
-| `hooks-node-path.test.js` | 1 | `hooks.node > compiled hooks.node exists in build/Release/` | `hooks.node` не собран (native addon отсутствует) | `tests/unit/hooks-node-path.test.js:27` |
-| `pty.test.js` | 1 | `startPty > возвращает success при успешном запуске` | `startPty` возвращает `false` вместо `true` | `tests/unit/pty.test.js:34` |
+| Файл | Pass | Fail | Тесты | Причина | Ссылка |
+|------|------|-------|---------|---------|--------|
+| `multi-control-api.test.js` | 60 | 80 | focus-windows route, inputCapture lifecycle, POST /os-keyboard, Zerion popup, multi-control lifecycle | `koffi` native library (desktop-модуль не инициализируется на Linux) | `src/os-input/window-tracker.js:4` |
+| `profile-path.test.js` | 17 | 5 | `getBrowserDataDir > returns external path`, `validateProfilePath > rejects traversal/exceeds length/accepts valid`, `getDefaultCookiesFile > external profile` | Тесты передают относительные пути, `validateProfilePath` требует абсолютные | `src/core/profile-path.js:22` |
+| `extensions.test.js` | 76 | 1 | `isSafeEntryName > rejects absolute paths` | `isSafeEntryName('C:\\Windows...')` возвращает `true` на Linux (Windows path pattern не распознан) | `tests/unit/extensions.test.js:106` |
+| `hooks-node-path.test.js` | 8 | 1 | `hooks.node > compiled hooks.node exists in build/Release/` | `hooks.node` не собран (native addon отсутствует) | `tests/unit/hooks-node-path.test.js:27` |
+| `pty.test.js` | 3 | 1 | `startPty > возвращает success при успешном запуске` | `startPty` возвращает `false` вместо `true` | `tests/unit/pty.test.js:34` |
 
 ### 7.4. SKIPPED_BY_EXISTING_CONDITION — реальные пропуски (1 файл, 5 тестов)
 
@@ -301,18 +302,19 @@ npm test -- tests/unit/test-data-isolation.test.js tests/unit/data-dir.test.js
 
 ### 7.5. Collection/Unhandled errors
 
-| Тип | Файл | Описание |
-|-----|------|----------|
-| Collection error | `api-real.test.js` | Файл не собирается — 62 теста в статусе pending |
-| Collection error | `websocket.test.js` | Файл не собирается — 0 тестов выполнено |
-| Collection error | `core-manager.test.js` | Файл не собирается — 0 тестов выполнено |
-| Collection error | `os-input.test.js` | Файл не собирается — 0 тестов выполнено |
+**Collection errors (4 файла):**
+- `api-real.test.js` — файл не собирается из-за `koffi`, 62 теста в статусе pending
+- `websocket.test.js` — файл не собирается из-за `koffi`, 0 тестов выполнено
+- `core-manager.test.js` — файл не собирается из-за `path.join(undefined)`, 0 тестов выполнено
+- `os-input.test.js` — файл не собирается из-за `koffi`, 0 тестов выполнено
+
+**Unhandled errors:** отсутствовали. Проверено по полному выводу `npm test` и JSON reporter — ни одного `UnhandledPromiseRejection` или `UncaughtException` не зафиксировано.
 
 ## 8. Адресные повторы
 
 | Файл | Исходный | Повторный | Гипотеза |
 |------|---------|-----------|----------|
-| `multi-control-api.test.js` | 80 fail | 80 fail | Стабильный BLOCKED_ENVIRONMENT (koffi) |
+| `multi-control-api.test.js` | 80 fail | 80 fail | Стабильный FAIL_ASSERTION (koffi) |
 | `profile-path.test.js` | 5 fail | 5 fail | Стабильный FAIL_ASSERTION |
 | `pty.test.js` | 1 fail | 1 fail | Стабильный FAIL_ASSERTION |
 | `extensions.test.js` | 1 fail | 1 fail | Стабильный FAIL_ASSERTION |
