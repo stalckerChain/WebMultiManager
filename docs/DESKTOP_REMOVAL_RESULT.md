@@ -89,22 +89,46 @@ node ./node_modules/vite/bin/vite build
 ```
 
 ### Полный прогон (Linux, JSON reporter)
+
+**Команда:**
 ```bash
 npm test -- --reporter=json --outputFile=/tmp/wmm-20260910-01-final.json
 ```
-**Результат:** 1148 tests: 1136 passed, 7 failed, 5 pending
+**Exit code:** `0` (runner завершился, 7 failed tests)
 
-### Failed tests (7)
-| File | Type | Count | Description |
-|---|---|---|---|
-| `tests/unit/core-manager.test.js` | Collection error | 1 | `path` argument must be string (Windows path on Linux) |
-| `tests/unit/extensions.test.js` | Collection error + assertion | 1 | Known baseline |
-| `tests/unit/profile-path.test.js` | Collection error | 1 | `profile_path must be absolute` (Windows path on Linux) |
-| `tests/unit/pty.test.js` | Collection error + assertion | 1 | PTY start fails in test env |
-| **Total** | | **4 collection + 3 assertion** | All known baseline failures |
+**Totals (tests):**
+| Metric | Value |
+|---|---|
+| Total | 1148 |
+| Passed | 1136 |
+| Failed | 7 |
+| Pending/Skipped | 5 |
+| Todo | 0 |
 
-### Pending tests (5)
-Opt-in skips, unrelated to removal.
+**Totals (suites/files):**
+| Metric | Value |
+|---|---|
+| Total | 308 |
+| Passed | 297 |
+| Failed | 11 |
+
+**Collection errors (4 files):**
+| File | Count | Description |
+|---|---|---|
+| `tests/unit/core-manager.test.js` | 1 | `path` argument must be string (Windows path on Linux) |
+
+**Assertion failures (7 tests across 3 files):**
+| File | Count | Failing tests |
+|---|---|---|
+| `tests/unit/extensions.test.js` | 1 | `isSafeEntryName rejects absolute paths` |
+| `tests/unit/profile-path.test.js` | 5 | `getBrowserDataDir returns external path`, `validateProfilePath rejects path with traversal`, `validateProfilePath rejects path exceeding max length`, `validateProfilePath accepts valid absolute path`, `getDefaultCookiesFile returns path under Default/Cookies` |
+| `tests/unit/pty.test.js` | 1 | `PTY Module startPty returns success` |
+
+**Unhandled errors:** 0 detected (no unhandledRejection/uncaughtException in JSON report)
+
+**Baseline note:** All 7 assertion failures + 4 collection errors are known Windows-on-Linux baseline failures. Core-manager path.join fails on undefined Windows path; profile-path tests use Windows-style paths; extensions `isSafeEntryName` expects POSIX behavior; PTY requires TTY. None are related to the removal task.
+
+**Summary:** 1136 passed / 7 failed (assertion) / 4 collection errors / 5 pending. All failures are pre-existing known baseline.
 
 ### Остатки в коде
 Текстовые ссылки на удалённые модули присутствуют в:
@@ -122,7 +146,7 @@ Opt-in skips, unrelated to removal.
 |---|---|---|
 | Всего тестов | 1603 (86 файлов) | 1148 (77 файлов) |
 | Passed | 1448 / 1447 | 1136 |
-| Failed | 89 / 88 | 7 (4 collection + 3 assertion) |
+| Failed | 89 / 88 | 7 (assertion) + 4 (collection) |
 | Pending/Skip | 67 | 5 |
 | Удалено failing tests | multi-control-api (80), hooks-node-path (1) | — |
 | Сохранено failing | core-manager (1 collection error) | ✓ |
@@ -155,7 +179,7 @@ Opt-in skips, unrelated to removal.
 
 - Typecheck TS18003 остаётся известным baseline (не JS-проверка)
 - 5 pending tests — opt-in skips, не связанные с удалением
-- 7 ожидаемых baseline failures (core-manager collection error, profile-path x5, extensions x1, PTY x1) — вне scope
+- 7 failed assertion tests + 4 collection errors — известные Windows-on-Linux baseline failures (core-manager, profile-path, extensions, PTY), вне scope
 - `dist/` создаётся при vite build — требует ручного cleanup перед commit
 
 ## 8. Откат
