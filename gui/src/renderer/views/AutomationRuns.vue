@@ -126,17 +126,15 @@
                           <div
                             class="w-4 h-4 rounded cursor-pointer relative"
                             :class="cellColorClass(getTaskStatus(run.id, proj, profileKey))"
-                            @click="openLog(getTaskLog(run.id, proj, profileKey))"
                           >
                             <span class="absolute -top-1 -right-1 text-[8px] text-red-400 font-bold">!</span>
                           </div>
                         </a-tooltip>
                         <div
                           v-else
-                          class="w-4 h-4 rounded cursor-pointer"
+                          class="w-4 h-4 rounded"
                           :class="cellColorClass(getTaskStatus(run.id, proj, profileKey))"
                           :title="getTaskStatus(run.id, proj, profileKey)"
-                          @click="openLog(getTaskLog(run.id, proj, profileKey))"
                         />
                       </div>
                     </td>
@@ -323,14 +321,6 @@ function cellColorClass(status) {
     cancelled: 'bg-yellow-500',
   };
   return map[status] || 'bg-slate-700';
-}
-
-function openLog(logPath) {
-  if (logPath) {
-    if (window.electronAPI?.openFile) {
-      window.electronAPI.openFile(logPath);
-    }
-  }
 }
 
 async function handleStart(run) {

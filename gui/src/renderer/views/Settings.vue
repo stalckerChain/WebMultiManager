@@ -44,17 +44,11 @@
         <a-form-item :label="t('settings.stAuto0Path')">
           <div class="flex gap-2">
             <a-input v-model:value="automation.stAuto0Path" :placeholder="t('settings.stAuto0PathPlaceholder')" class="flex-1" />
-            <a-button @click="browseStAuto0">
-              <FolderOpenOutlined />
-            </a-button>
           </div>
         </a-form-item>
         <a-form-item :label="t('settings.pythonPath')">
           <div class="flex gap-2">
             <a-input v-model:value="automation.pythonPath" :placeholder="t('settings.pythonPathPlaceholder')" class="flex-1" />
-            <a-button @click="browsePython">
-              <FolderOpenOutlined />
-            </a-button>
           </div>
         </a-form-item>
         <a-form-item :label="t('settings.parallelLimit')" :help="t('settings.parallelLimitHelp')">
@@ -104,7 +98,7 @@
 
 <script setup>
 import { ref, onMounted } from 'vue';
-import { EyeOutlined, EyeInvisibleOutlined, FolderOpenOutlined, DeleteOutlined } from '@ant-design/icons-vue';
+import { EyeOutlined, EyeInvisibleOutlined, DeleteOutlined } from '@ant-design/icons-vue';
 import { useTranslation } from 'i18next-vue';
 import { useAppStore } from '../stores/app.js';
 import { useAutomationStore } from '../stores/automation.js';
@@ -207,22 +201,6 @@ async function handleSyncProjects() {
     message.error(err.message || t('common.error'));
   } finally {
     syncingProjects.value = false;
-  }
-}
-
-async function browseStAuto0() {
-  if (!window.electronAPI?.selectFolder) return;
-  const dir = await window.electronAPI.selectFolder();
-  if (dir) {
-    automation.value.stAuto0Path = dir;
-  }
-}
-
-async function browsePython() {
-  if (!window.electronAPI?.selectFile) return;
-  const file = await window.electronAPI.selectFile([{ name: 'Python', extensions: ['exe', 'bat', 'cmd'] }]);
-  if (file) {
-    automation.value.pythonPath = file;
   }
 }
 

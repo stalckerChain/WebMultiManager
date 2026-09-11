@@ -2,6 +2,7 @@ import { ref, watch, onUnmounted } from 'vue';
 import { useAppStore } from '../stores/app.js';
 import { useProfilesStore } from '../stores/profiles.js';
 import { useAutomationStore } from '../stores/automation.js';
+import { getWsBase } from '../api/endpoint-resolver.js';
 
 export function useWebSocket() {
   const appStore = useAppStore();
@@ -13,12 +14,17 @@ export function useWebSocket() {
   let manualDisconnect = false;
 
   function connect() {
-    if (!appStore.port) return;
     if (ws && ws.readyState === WebSocket.OPEN) return;
     manualDisconnect = false;
 
-    const url = `ws://127.0.0.1:${appStore.port}/ws?token=${appStore.token}`;
-    console.log('[WS] Connecting to', `ws://127.0.0.1:${appStore.port}/ws`);
+    const wsBase = getWsBase();
+    if (!wsBase) {
+      console.error('[WS] No WebSocket base URL resolved');
+      return;
+    }
+
+    const url = `${wsBase}/ws`;
+    console.log('[WS] Connecting to', url);
     ws = new WebSocket(url);
 
     ws.onopen = () => {
@@ -65,7 +71,6 @@ export function useWebSocket() {
               } else {
                 if (idx !== -1) automationStore.missedRuns.splice(idx, 1);
               }
-              // also update schedules next run if needed
               automationStore.fetchSchedules().catch(() => {});
             } catch {}
             break;
@@ -73,7 +78,6 @@ export function useWebSocket() {
           case 'schedule_update': {
             try {
               const automationStore = useAutomationStore();
-              // if deleted, remove; else update
               if (msg.schedule && msg.schedule._deleted) {
                 automationStore.schedules = automationStore.schedules.filter(s => s.id !== msg.schedule.id);
               } else if (msg.schedule) {
@@ -142,13 +146,7 @@ export function useWebSocket() {
     }
   }
 
-  watch(() => appStore.port, (newPort) => {
-    if (newPort) {
-      disconnect();
-      connect();
-    }
-  });
-
+  // Watch token changes - reconnect when token changes
   watch(() => appStore.token, () => {
     disconnect();
     connect();

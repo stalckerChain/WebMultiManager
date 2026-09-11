@@ -8,11 +8,12 @@
 
 ## Целевые принципы
 
-- REST + WebSocket
+- REST + WebSocket (same-origin WS для Web UI браузера)
 - аутентификация (Bearer token / session)
 - input validation
 - стабильные DTO и error codes
 - HTTP API не возвращает внутренние CDP endpoints, PID, proxy credentials
+- Web UI теперь browser-based: тот же origin, что и API; WebSocket использует тот же TLS/authentication layer
 
 Общий целевой error envelope зафиксирован в [TS.md](../TS.md).
 

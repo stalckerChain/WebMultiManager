@@ -60,11 +60,71 @@ production-конфигурацией.
 (`src/os-input/native-hooks/**`). Сборка `build:native` больше не требуется
 для текущего кода.
 
-Остальные native dependencies (`better-sqlite3`, `electron`) сохраняются
-до следующей задачи по удалению Electron и desktop packaging. Production
-deployment не реализован.
+Electron полностью удалён из проекта. Production deployment не реализован.
 
 Старый desktop deployment сохранён в
 [legacy DEPLOY](legacy/desktop/docs/DEPLOY.md). Он включает
 NSIS installer, portable, DMG, AppImage и native hooks build — эти
 артефакты не являются частью MultiManager Server.
+
+## Развёртывание Web SPA
+
+Собранный Web UI (`gui/dist`) — это статический SPA (HTML/JS/CSS),
+который раздаётся через reverse proxy или любой static file server.
+
+### Вариант 1: Reverse proxy (Nginx/Caddy)
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name mm.example.com;
+
+    root /opt/multimanager/gui/dist;
+    index index.html;
+
+    # SPA fallback — все неизвестные пути → index.html
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    # API проксируется на backend
+    location /api/ {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+
+    # WebSocket
+    location /ws {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+```
+
+### Вариант 2: Static server (serve, http-server)
+
+```bash
+cd gui
+npm run build
+npx serve -s dist -l 3001
+```
+
+### Вариант 3: Docker
+
+```dockerfile
+FROM nginx:alpine
+COPY gui/dist /usr/share/nginx/html
+COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
+```
+
+### Требования
+
+- SPA fallback (`index.html` для всех путей)
+- API и WebSocket проксируются на backend (тот же origin)
+- TLS termination на reverse proxy
+- Gzip/Brotli для статики
+- Cache headers для хэшированных assets (`assets/*.js`, `assets/*.css`)

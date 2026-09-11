@@ -1,14 +1,14 @@
 import axios from 'axios';
+import { getHttpBase } from './endpoint-resolver.js';
 
-let baseURL = 'http://127.0.0.1:3000';
 let authToken = '';
-
-export function setBaseURL(port) {
-  baseURL = `http://127.0.0.1:${port}`;
-}
 
 export function setAuthToken(token) {
   authToken = token;
+}
+
+export function getAuthToken() {
+  return authToken;
 }
 
 const client = axios.create({
@@ -19,7 +19,7 @@ const client = axios.create({
 });
 
 client.interceptors.request.use((config) => {
-  config.baseURL = baseURL;
+  config.baseURL = getHttpBase();
   if (authToken) {
     config.headers.Authorization = `Bearer ${authToken}`;
   }

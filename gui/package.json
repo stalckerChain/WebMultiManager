@@ -2,89 +2,29 @@
   "name": "multimanager-gui",
   "version": "1.7.0",
   "description": "GUI for MultiManager anti-detect browser",
-  "main": "src/main/index.js",
   "scripts": {
     "dev": "vite",
-    "build": "vite build && electron-builder",
+    "build": "vite build",
     "preview": "vite preview",
-    "electron:dev": "concurrently \"vite\" \"wait-on http://localhost:5173 && electron .\"",
-    "electron:build": "vite build && electron-builder",
-    "build:portable": "electron-builder --win portable",
-    "build:installer": "electron-builder --win nsis",
     "security:audit": "npm audit --audit-level=high"
   },
   "dependencies": {
-    "adm-zip": "^0.6.0",
     "ant-design-vue": "^4.2.6",
     "axios": "^1.7.9",
-    "better-sqlite3": "^13.0.3",
-    "cloakbrowser": "^0.5.4",
-    "express": "^4.21.0",
-    "express-rate-limit": "^8.5.2",
     "i18next": "^24.2.2",
     "i18next-vue": "^5.0.0",
     "pinia": "^2.3.0",
-    "pino": "^9.6.0",
-    "pino-pretty": "^13.1.3",
-    "pino-roll": "^2.2.0",
-    "socks": "^2.8.9",
-    "tree-kill": "^1.2.2",
     "uuid": "^11.1.0",
     "vue": "^3.5.13",
     "vue-i18next": "^0.9.4",
     "vue-router": "^4.5.0",
-    "ws": "^8.21.0",
-    "xterm": "^5.3.0",
-    "xterm-addon-fit": "^0.8.0",
     "zod": "^4.4.3"
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^5.2.3",
     "autoprefixer": "^10.4.20",
-    "concurrently": "^9.2.4",
-    "electron": "43.3.0",
-    "electron-builder": "^26.15.3",
     "postcss": "^8.5.25",
     "tailwindcss": "^3.4.17",
-    "vite": "^6.0.11",
-    "wait-on": "^8.0.3"
-  },
-  "overrides": {
-    "tar": "7.5.22"
-  },
-  "build": {
-    "appId": "com.multimanager.gui",
-    "productName": "MultiManager",
-    "files": [
-      "dist/**/*",
-      "src/main/**/*",
-      "src/preload/**/*",
-      "resources/**/*"
-    ],
-    "asarUnpack": [
-      "**/*.node"
-    ],
-    "afterPack": "./scripts/copy-backend.js",
-    "directories": {
-      "output": "release"
-    },
-    "mac": {
-      "target": "dmg",
-      "icon": "resources/icon.icns"
-    },
-    "win": {
-      "target": [
-        "nsis",
-        "portable"
-      ],
-      "icon": "resources/icon.ico"
-    },
-    "linux": {
-      "target": "AppImage",
-      "icon": "resources/icon.png"
-    },
-    "nsis": {
-      "include": "installer.nsh"
-    }
+    "vite": "^6.0.11"
   }
 }

@@ -17,6 +17,8 @@
 - 9 test files targeting deleted subsystems
 - Mixed tests updated: `api-real.test.js`, `logging-redaction.test.js`, `core-manager.test.js`, `race-condition.test.js`
 - `tests/unit/desktop-removal.test.js` — 8 regression checks
+- Electron main process, preload, IPC, electron-builder packaging (NSIS, portable, DMG, AppImage)
+- All Electron-related scripts and desktop-oriented build pipeline
 
 ### Changed
 
@@ -26,7 +28,10 @@
 - `gui/src/preload/index.js` — removed `hooks:start`/`hooks:stop` from ALLOWED_INVOKE
 - `gui/src/main/index.js` — removed hooks IPC handlers and shutdown
 - Both `package.json` and `gui/package.json` synchronized with lock files
+- Web UI отделён от Electron — теперь самостоятельное Vue SPA на Vite, доступное через браузер
 
 ### Added
 
 - `docs/DESKTOP_REMOVAL_RESULT.md` — воспроизводимый отчёт по удалению
+- Vite dev server (`npm run dev`), build (`npm run build`), preview (`npm run preview`) в `gui/`
+- Web deployment: сборка SPA (`gui/dist`) раздаётся через reverse proxy или static server

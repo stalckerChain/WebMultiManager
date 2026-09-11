@@ -1,19 +1,26 @@
-# GUI — переход к Web UI
+# GUI — Vue SPA (Vite)
 
 ## Текущее состояние
 
-`gui/` сейчас содержит унаследованный Electron + Vue код desktop
-MultiManager. Этот код является материалом для выборочного
-переиспользования, а не готовым Web UI MultiManager Server.
+`gui/` теперь содержит самостоятельное Vue SPA на Vite, отделённое от
+Electron. Код доступен через браузер — не требует desktop runtime.
+
+## Разработка
+
+```bash
+cd gui
+npm install
+npm run dev      # Vite dev server (hot reload)
+npm run build    # Production build → gui/dist
+npm run preview  # Preview production build локально
+```
 
 ## Что не входит в продукт
 
 - Electron main process, preload, IPC
-- Electron dev/build команды (`npm run dev`, `npm run build` в gui/)
 - electron-builder packaging (NSIS, portable, DMG, AppImage)
 - native keyboard hooks, tray, PTY terminal
-
-Старые команды запуска и сборки **не являются server quick start**.
+- Любые desktop-specific зависимости
 
 ## Потенциальное переиспользование
 

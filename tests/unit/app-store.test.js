@@ -5,7 +5,6 @@ vi.mock('../../gui/src/renderer/i18n/index.js', () => ({
 }));
 
 vi.mock('../../gui/src/renderer/api/client.js', () => ({
-  setBaseURL: vi.fn(),
   setAuthToken: vi.fn(),
   default: {},
 }));
@@ -21,10 +20,6 @@ function createAppStore() {
   };
 
   async function init() {
-    if (globalThis.window?.electronAPI) {
-      state.port = await globalThis.window.electronAPI.getPort();
-      state.token = await globalThis.window.electronAPI.getToken();
-    }
     state.serverStatus = 'connected';
     state.initialized = true;
   }
@@ -49,8 +44,6 @@ function createAppStore() {
 describe('App Store — initialized state', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    globalThis.window = globalThis.window || {};
-    delete globalThis.window.electronAPI;
   });
 
   it('initialized = false до вызова init()', () => {
@@ -65,20 +58,6 @@ describe('App Store — initialized state', () => {
 
     expect(state.initialized).toBe(true);
     expect(state.serverStatus).toBe('connected');
-  });
-
-  it('init() с electronAPI получает порт и токен', async () => {
-    globalThis.window.electronAPI = {
-      getPort: vi.fn().mockResolvedValue(3005),
-      getToken: vi.fn().mockResolvedValue('my-secret-token'),
-    };
-
-    const { state, init } = createAppStore();
-    await init();
-
-    expect(state.port).toBe(3005);
-    expect(state.token).toBe('my-secret-token');
-    expect(state.initialized).toBe(true);
   });
 
   it('init() без electronAPI использует дефолтные значения', async () => {
@@ -100,20 +79,6 @@ describe('App Store — initialized state', () => {
     const { state, setLanguage } = createAppStore();
     setLanguage('ru');
     expect(state.language).toBe('ru');
-  });
-
-  it('setAuthToken вызывается с правильным токеном', async () => {
-    globalThis.window.electronAPI = {
-      getPort: vi.fn().mockResolvedValue(3000),
-      getToken: vi.fn().mockResolvedValue('abc-123'),
-    };
-
-    const { init } = createAppStore();
-    await init();
-
-    const { setAuthToken } = await import('../../gui/src/renderer/api/client.js');
-    setAuthToken('abc-123');
-    expect(setAuthToken).toHaveBeenCalledWith('abc-123');
   });
 
   it('applyToken обновляет токен состояния', () => {

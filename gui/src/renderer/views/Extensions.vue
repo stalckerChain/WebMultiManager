@@ -10,12 +10,6 @@
           </a-button>
           <template #overlay>
             <a-menu>
-              <a-menu-item @click="addFromFolder">
-                <FolderOpenOutlined /> {{ t('extensions.fromFolder') }}
-              </a-menu-item>
-              <a-menu-item @click="addFromZip">
-                <FileZipOutlined /> {{ t('extensions.fromZip') }}
-              </a-menu-item>
               <a-menu-item @click="showStoreModal = true">
                 <GlobalOutlined /> {{ t('extensions.fromStore') }}
               </a-menu-item>
@@ -85,7 +79,7 @@
 <script setup>
 import { ref, watch } from 'vue';
 import { useTranslation } from 'i18next-vue';
-import { PlusOutlined, DownOutlined, FolderOpenOutlined, FileZipOutlined, GlobalOutlined, ToolOutlined, DeleteOutlined } from '@ant-design/icons-vue';
+import { PlusOutlined, DownOutlined, GlobalOutlined, ToolOutlined, DeleteOutlined } from '@ant-design/icons-vue';
 import { message } from 'ant-design-vue';
 import client from '../api/client.js';
 import { useAppStore } from '../stores/app.js';
@@ -155,52 +149,6 @@ async function fetchExtensions() {
     extensions.value = data;
   } finally {
     loading.value = false;
-  }
-}
-
-async function addFromFolder() {
-  let folderPath;
-  if (window.electronAPI) {
-    folderPath = await window.electronAPI.invoke('dialog:select-folder');
-  } else {
-    message.error('Folder selection is only available in Electron');
-    return;
-  }
-  if (!folderPath) return;
-
-  try {
-    const { data } = await client.post('/api/extensions', {
-      name: folderPath.split(/[\\/]/).pop(),
-      path: folderPath,
-    });
-    message.success('Extension added');
-    await fetchExtensions();
-    showAssignDialog(data.id);
-  } catch (err) {
-    message.error(err.message || 'Failed to add extension');
-  }
-}
-
-async function addFromZip() {
-  let zipPath;
-  if (window.electronAPI) {
-    zipPath = await window.electronAPI.invoke('dialog:select-zip');
-  } else {
-    message.error('File selection is only available in Electron');
-    return;
-  }
-  if (!zipPath) return;
-
-  try {
-    const { data } = await client.post('/api/extensions/from-zip', {
-      name: zipPath.split(/[\\/]/).pop().replace(/\.(zip|crx)$/i, ''),
-      zipPath,
-    });
-    message.success('Extension installed from archive');
-    await fetchExtensions();
-    showAssignDialog(data.id);
-  } catch (err) {
-    message.error(err.message || 'Failed to install extension');
   }
 }
 

@@ -4,11 +4,10 @@ vi.mock('../../gui/src/renderer/i18n/index.js', () => ({
   default: { changeLanguage: vi.fn() },
 }));
 
-const { setBaseURL, setAuthToken, default: client } = await import('../../gui/src/renderer/api/client.js');
+const { setAuthToken, default: client } = await import('../../gui/src/renderer/api/client.js');
 
 describe('API Client — Authorization header', () => {
   beforeEach(() => {
-    setBaseURL(3000);
     setAuthToken('');
   });
 
@@ -17,7 +16,7 @@ describe('API Client — Authorization header', () => {
     const config = { headers: {} };
     const interceptor = client.interceptors?.request?.handlers?.[0]?.fulfilled;
     if (interceptor) {
-      const result = interceptor({ ...config, baseURL: 'http://127.0.0.1:3000' });
+      const result = interceptor({ ...config, baseURL: '' });
       expect(result.headers.Authorization).toBe('Bearer test-123');
     }
   });
@@ -27,18 +26,8 @@ describe('API Client — Authorization header', () => {
     const config = { headers: {} };
     const interceptor = client.interceptors?.request?.handlers?.[0]?.fulfilled;
     if (interceptor) {
-      const result = interceptor({ ...config, baseURL: 'http://127.0.0.1:3000' });
+      const result = interceptor({ ...config, baseURL: '' });
       expect(result.headers.Authorization).toBeUndefined();
-    }
-  });
-
-  it('setBaseURL обновляет baseURL', () => {
-    setBaseURL(3005);
-    const config = { headers: {} };
-    const interceptor = client.interceptors?.request?.handlers?.[0]?.fulfilled;
-    if (interceptor) {
-      const result = interceptor({ ...config, baseURL: 'http://127.0.0.1:3000' });
-      expect(result.baseURL).toBe('http://127.0.0.1:3005');
     }
   });
 

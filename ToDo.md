@@ -44,6 +44,8 @@
 
 - TLS termination
 - Authentication (API, noVNC)
+- Web auth/session/CSRF
+- Reverse proxy setup
 - Resource limits
 - Health checks
 - Backup/restore

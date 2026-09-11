@@ -95,9 +95,10 @@ MultiManager Server **не включает**:
 ## Состояние репозитория
 
 - Репозиторий склонирован из desktop MultiManager
-- Legacy-модули (Electron, OS hooks, window arranger) частично удалены; оставшиеся будут удаляться отдельными задачами
+- Electron полностью удалён; desktop GUI packaging исключена из продукта
+- Legacy-модули (OS hooks, window arranger) частично удалены; оставшиеся будут удаляться отдельными задачами
 - Multi-Control полностью удалён (см. [docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))
-- Текущие `package.json` scripts и GUI могут оставаться desktop-oriented
+- GUI теперь — самостоятельное Vue SPA на Vite (см. [gui/README.md](gui/README.md))
 - Server quick start пока отсутствует
 - Документация отделена: текущая — в корне и `docs/`, legacy — в `docs/legacy/`
 

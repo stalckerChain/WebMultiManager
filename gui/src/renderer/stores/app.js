@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
-import { setBaseURL, setAuthToken } from '../api/client.js';
+import { setAuthToken } from '../api/client.js';
 import i18next from '../i18n/index.js';
 
 export const useAppStore = defineStore('app', () => {
@@ -12,23 +12,8 @@ export const useAppStore = defineStore('app', () => {
   const initialized = ref(false);
 
   async function init() {
-    if (window.electronAPI) {
-      if (window.electronAPI.getPortAndToken) {
-        const result = await window.electronAPI.getPortAndToken();
-        port.value = result.port;
-        token.value = result.token;
-      } else {
-        port.value = await window.electronAPI.getPort();
-        token.value = await window.electronAPI.getToken();
-      }
-      if (window.electronAPI.onApiTokenChanged) {
-        window.electronAPI.onApiTokenChanged((newToken) => {
-          applyToken(newToken);
-        });
-      }
-    }
-    setBaseURL(port.value);
-    setAuthToken(token.value);
+    // Token устанавливается явно через вызов setToken/applyToken
+    // (после перехода на Web UI без Electron preload)
     serverStatus.value = 'connected';
     initialized.value = true;
   }
