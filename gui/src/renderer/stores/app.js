@@ -12,9 +12,19 @@ export const useAppStore = defineStore('app', () => {
   const initialized = ref(false);
 
   async function init() {
-    // Token устанавливается явно через вызов setToken/applyToken
+    // Token устанавливается явно через вызов applyToken
     // (после перехода на Web UI без Electron preload)
-    serverStatus.value = 'connected';
+    // Проверяем соединение с сервером
+    try {
+      const resp = await fetch('/api/health', { method: 'GET' });
+      if (resp.ok) {
+        serverStatus.value = 'connected';
+      } else {
+        serverStatus.value = 'error';
+      }
+    } catch (e) {
+      serverStatus.value = 'disconnected';
+    }
     initialized.value = true;
   }
 

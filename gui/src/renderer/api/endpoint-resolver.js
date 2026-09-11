@@ -2,6 +2,24 @@ let httpBase = null;
 let wsBase = null;
 
 /**
+ * Read import.meta.env safely.
+ * Priority: globalThis.import.meta.env (test/mock) → import.meta.env (browser/Vite) → {}
+ */
+function getImportMetaEnv() {
+  // Test/mock context
+  if (globalThis.import?.meta?.env) {
+    return globalThis.import.meta.env;
+  }
+  // Browser/Vite runtime
+  try {
+    if (typeof import.meta !== 'undefined' && import.meta?.env) {
+      return import.meta.env;
+    }
+  } catch {}
+  return {};
+}
+
+/**
  * Core resolve function — pure, accepts explicit window/env for testability.
  * @param {object} [opts]
  * @param {object} [opts.window] - window-like object
@@ -10,11 +28,10 @@ let wsBase = null;
  */
 export function resolveEndpoints(opts = {}) {
   const w = opts.window || (typeof window !== 'undefined' ? window : null);
-  const env = opts.env;
+  const env = opts.env || getImportMetaEnv();
 
   if (!w) return { http: '', ws: '' };
 
-  // Vite dev override (только для dev-сервера, не для secrets)
   if (env?.VITE_API_BASE) {
     try {
       const url = new URL(env.VITE_API_BASE);
@@ -32,11 +49,10 @@ export function resolveEndpoints(opts = {}) {
     }
   }
 
-  // Same-origin default
   const { protocol, host } = w.location;
   const wsProtocol = protocol === 'https:' ? 'wss:' : 'ws:';
   return {
-    http: '', // относительные URL = same-origin
+    http: '',
     ws: `${wsProtocol}//${host}`,
   };
 }
@@ -61,7 +77,7 @@ export function getResolverError(opts = {}) {
   const w = opts.window || (typeof window !== 'undefined' ? window : null);
   if (!w) return null;
 
-  const env = opts.env;
+  const env = opts.env || getImportMetaEnv();
   if (env?.VITE_API_BASE) {
     try {
       const url = new URL(env.VITE_API_BASE);

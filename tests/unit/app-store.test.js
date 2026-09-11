@@ -20,7 +20,19 @@ function createAppStore() {
   };
 
   async function init() {
-    state.serverStatus = 'connected';
+    // Token устанавливается явно через вызов applyToken
+    // (после перехода на Web UI без Electron preload)
+    // Проверяем соединение с сервером
+    try {
+      const resp = await fetch('/api/health', { method: 'GET' });
+      if (resp.ok) {
+        state.serverStatus = 'connected';
+      } else {
+        state.serverStatus = 'error';
+      }
+    } catch (e) {
+      state.serverStatus = 'disconnected';
+    }
     state.initialized = true;
   }
 
@@ -42,8 +54,15 @@ function createAppStore() {
 }
 
 describe('App Store — initialized state', () => {
+  let originalFetch;
+
   beforeEach(() => {
     vi.clearAllMocks();
+    originalFetch = globalThis.fetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
   });
 
   it('initialized = false до вызова init()', () => {
@@ -52,7 +71,8 @@ describe('App Store — initialized state', () => {
     expect(state.serverStatus).toBe('disconnected');
   });
 
-  it('init() устанавливает initialized = true', async () => {
+  it('init() устанавливает initialized = true и serverStatus = connected (mocked fetch)', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: true });
     const { state, init } = createAppStore();
     await init();
 
@@ -60,7 +80,26 @@ describe('App Store — initialized state', () => {
     expect(state.serverStatus).toBe('connected');
   });
 
+  it('init() с fetch error устанавливает serverStatus = disconnected', async () => {
+    globalThis.fetch = vi.fn().mockRejectedValue(new Error('Network error'));
+    const { state, init } = createAppStore();
+    await init();
+
+    expect(state.initialized).toBe(true);
+    expect(state.serverStatus).toBe('disconnected');
+  });
+
+  it('init() с fetch not ok устанавливает serverStatus = error', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: false });
+    const { state, init } = createAppStore();
+    await init();
+
+    expect(state.initialized).toBe(true);
+    expect(state.serverStatus).toBe('error');
+  });
+
   it('init() без electronAPI использует дефолтные значения', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: true });
     const { state, init } = createAppStore();
     await init();
 

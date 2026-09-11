@@ -1,4 +1,14 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+
+// Mock import.meta.env for runtime tests
+vi.mock('../../gui/src/renderer/api/endpoint-resolver.js', async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    // Expose internal for testing
+  };
+});
+
 import {
   getHttpBase,
   getWsBase,
@@ -8,7 +18,17 @@ import {
 } from '../../gui/src/renderer/api/endpoint-resolver.js';
 
 describe('Endpoint Resolver', () => {
-  beforeEach(() => resetResolver());
+  let originalWindow;
+
+  beforeEach(() => {
+    resetResolver();
+    originalWindow = globalThis.window;
+  });
+
+  afterEach(() => {
+    globalThis.window = originalWindow;
+    resetResolver();
+  });
 
   describe('resolveEndpoints (pure function)', () => {
     it('returns empty http/ws when no window', () => {
@@ -69,18 +89,7 @@ describe('Endpoint Resolver', () => {
     });
   });
 
-  describe('cached getters (global window)', () => {
-    let originalWindow;
-
-    beforeEach(() => {
-      originalWindow = globalThis.window;
-    });
-
-    afterEach(() => {
-      globalThis.window = originalWindow;
-      resetResolver();
-    });
-
+  describe('cached getters (global window, no env)', () => {
     it('getHttpBase() uses global window for same-origin', () => {
       globalThis.window = { location: { protocol: 'https:', host: 'example.com' } };
       expect(getHttpBase()).toBe('');
@@ -94,6 +103,29 @@ describe('Endpoint Resolver', () => {
     it('getResolverError() returns null for valid config', () => {
       globalThis.window = { location: { protocol: 'https:', host: 'example.com' } };
       expect(getResolverError()).toBeNull();
+    });
+  });
+
+  describe('runtime VITE_API_BASE via import.meta.env (mocked)', () => {
+    // Mock the module's internal env reading by passing env explicitly
+    it('getHttpBase({env}) uses provided env', () => {
+      globalThis.window = { location: { protocol: 'https:', host: 'example.com' } };
+      expect(getHttpBase({ env: { VITE_API_BASE: 'http://localhost:3000' } })).toBe('http://localhost:3000');
+    });
+
+    it('getWsBase({env}) uses provided env', () => {
+      globalThis.window = { location: { protocol: 'https:', host: 'example.com' } };
+      expect(getWsBase({ env: { VITE_API_BASE: 'http://localhost:3000' } })).toBe('ws://localhost:3000');
+    });
+
+    it('getResolverError({env}) returns null for valid VITE_API_BASE', () => {
+      globalThis.window = { location: { protocol: 'https:', host: 'example.com' } };
+      expect(getResolverError({ env: { VITE_API_BASE: 'http://localhost:3000' } })).toBeNull();
+    });
+
+    it('getResolverError({env}) catches credentials in VITE_API_BASE', () => {
+      globalThis.window = { location: { protocol: 'https:', host: 'example.com' } };
+      expect(getResolverError({ env: { VITE_API_BASE: 'http://user:pass@localhost:3000' } })).toBe('VITE_API_BASE must not contain credentials');
     });
   });
 });

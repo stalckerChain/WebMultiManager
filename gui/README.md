@@ -18,7 +18,6 @@ npm run preview  # Preview production build локально
 ## Что не входит в продукт
 
 - Electron main process, preload, IPC
-- electron-builder packaging (NSIS, portable, DMG, AppImage)
 - native keyboard hooks, tray, PTY terminal
 - Любые desktop-specific зависимости
 
