@@ -48,6 +48,22 @@
 
 Остальные API groups (profiles, browser, proxies, extensions, cookies, runs, schedules) сохраняют текущее поведение.
 
+### Browser API transition
+
+`POST /api/browser/:id/start` и `GET /api/browser/:id/status` возвращают новые DTO без раскрытия внутренней информации:
+
+**Start response** (вместо pid/cdp_port/ws_endpoint):
+```json
+{ "status": "success", "profile_id": "...", "browser_instance_id": "uuid-v4" }
+```
+
+**Status response** (вместо pid):
+```json
+{ "id": "...", "status": "running", "browser_instance_id": "uuid-v4" }
+```
+
+Trusted in-process CDP access выполняется через `runtime-provider.getCdpPort(profileId)` (для `profile-tabs`, `executor`, `internal`).
+
 ## Legacy API
 
 Старый desktop API сохранён в

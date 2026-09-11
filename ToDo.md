@@ -10,8 +10,8 @@
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))
-3. Отделить browser-compatible Vue renderer от Electron
-4. Выделить `BrowserRuntime`
+3. ~~Отделить browser-compatible Vue renderer от Electron~~ ✅ ([docs/WEB_RENDERER_SEPARATION_RESULT.md](docs/WEB_RENDERER_SEPARATION_RESULT.md))
+4. ~~Выделить `BrowserRuntime` boundary и browser lifecycle service~~ ✅ ([docs/BROWSER_RUNTIME_BOUNDARY_RESULT.md](docs/BROWSER_RUNTIME_BOUNDARY_RESULT.md))
 5. Реализовать `LocalXvfbRuntime` vertical slice
 
 ## Browser runtime

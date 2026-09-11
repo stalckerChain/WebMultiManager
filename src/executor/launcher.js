@@ -4,7 +4,7 @@ const os = require('os');
 const { getDatabase } = require('../db');
 const { createRunQueries, createRunTaskQueries, createSystemConfigQueries, createProfileQueries } = require('../db/queries');
 const { RunExecutor } = require('./index');
-const { stopProfile } = require('../api/browser');
+const { stopProfile } = require('../runtime-provider');
 const { logger } = require('../logger');
 
 function getSystemConfig(db) {

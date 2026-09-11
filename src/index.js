@@ -1,3 +1,9 @@
+/**
+ * Application entry point.
+ */
+
+'use strict';
+
 const http = require('http');
 const { app, setupWebSocket } = require('./core/app');
 const { logger, cleanupRunLogs } = require('./logger');
@@ -5,6 +11,7 @@ const { initDatabase, getDatabase } = require('./db');
 const { createSystemConfigQueries } = require('./db/queries');
 const { setToken, notifyToken, resolveToken } = require('./api/auth');
 const { performBackup } = require('./backup');
+const { getBrowserRuntime, getRuntime } = require('./runtime');
 const crypto = require('crypto');
 
 const args = process.argv.slice(2);
@@ -24,7 +31,7 @@ try {
 const db = getDatabase();
 const systemConfigQueries = createSystemConfigQueries(db);
 
-// Приоритет источников токена: --api-token= → API_TOKEN → system_config.api_token → новая генерация.
+// Token resolution
 const { token } = resolveToken({
   explicitToken,
   configQueries: systemConfigQueries,
@@ -34,14 +41,14 @@ const { token } = resolveToken({
 setToken(token);
 notifyToken(token);
 
-// Сначала sync-операции, до async
+// Sync operations before async
 const staleProfiles = db.prepare("SELECT id FROM profiles WHERE status IN ('running', 'starting')").all();
 if (staleProfiles.length > 0) {
   db.prepare("UPDATE profiles SET status = 'stopped', pid = NULL WHERE status IN ('running', 'starting')").run();
   logger.info(`Сброшены ${staleProfiles.length} профилей со старыми статусами`);
 }
 
-// Global Profile Queue: reset stale run_tasks before launching new tasks
+// Global Profile Queue: reset stale run_tasks
 try {
   const { resetStaleTasks } = require('./executor');
   resetStaleTasks(db);
@@ -49,10 +56,10 @@ try {
   logger.warn({ err: err.message }, 'Failed to reset stale run_tasks');
 }
 
-// Затем async-операции
+// Async backup
 performBackup(db).catch(err => logger.warn(`Hot backup пропущен (некритично): ${err.message}`));
 
-// Очистка старых run-логов при старте приложения (без отдельного процесса)
+// Run logs cleanup
 try {
   const result = cleanupRunLogs({ activeRunId: null });
   if (result.removed > 0) {
@@ -62,7 +69,18 @@ try {
   logger.warn(`Очистка run-логов при старте не удалась: ${err.message}`);
 }
 
-// Scheduler initialization (strict order per TASK) after DB and backup, before listening
+// Runtime reconcile on startup
+try {
+  const runtime = getRuntime();
+  const registry = runtime.getRegistry();
+  if (registry.getManagedCount() > 0) {
+    logger.warn('Runtime registry not empty on startup — unexpected state');
+  }
+} catch (err) {
+  logger.warn({ err: err.message }, 'Runtime check failed');
+}
+
+// Scheduler initialization
 try {
   const scheduler = require('./scheduler');
   scheduler.start().then(() => { schedulerStarted = true; }).catch(err => {
@@ -80,9 +98,41 @@ server.listen(port, '127.0.0.1', () => {
   logger.info(`WebSocket доступен на ws://127.0.0.1:${port}/ws`);
 });
 
-function shutdown() {
+/**
+ * Coordinated shutdown: runtime cleanup → scheduler → server → exit.
+ */
+let isShuttingDown = false;
+async function shutdown(signal) {
+  if (isShuttingDown) {
+    logger.warn(`Repeated ${signal} — forcing immediate exit`);
+    process.exit(1);
+  }
+  isShuttingDown = true;
+
+  logger.info(`${signal} received — starting coordinated shutdown`);
+
+  // 1. Stop scheduler
   try { require('./scheduler').stop(); } catch (_e) { /* ignore */ }
+
+  // 2. Runtime coordinated shutdown
+  try {
+    const runtime = getRuntime();
+    await runtime.coordinatedShutdown();
+  } catch (err) {
+    logger.error({ err: err.message }, 'Runtime shutdown failed');
+  }
+
+  // 3. Close HTTP server
   try { server.close(); } catch (_e) { /* ignore */ }
+
+  // 4. Close DB
+  try {
+    const { closeDatabase } = require('./db');
+    closeDatabase();
+  } catch (_e) { /* ignore */ }
+
+  process.exit(0);
 }
-process.on('SIGTERM', shutdown);
-process.on('SIGINT', shutdown);
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

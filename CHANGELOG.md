@@ -6,32 +6,22 @@
 
 ## Unreleased
 
-### Removed
-
-- `src/multi-control/**`, `src/os-input/**`, `src/api/multi-control.js`, `src/api/window-arranger.js`
-- `gui/src/main/keyboard-hooks.js`, `gui/src/main/keyboard-hooks-payload.js`
-- `gui/src/renderer/views/WindowArranger.vue`, `gui/src/renderer/stores/sync.js`
-- All desktop-only translation keys (`nav.sync`, entire `sync` section) in en/ru/zh
-- Dependencies: `ghost-cursor`, `koffi`, `node-addon-api`; script `build:native`
-- Native-hooks exceptions from `.gitignore`
-- 9 test files targeting deleted subsystems
-- Mixed tests updated: `api-real.test.js`, `logging-redaction.test.js`, `core-manager.test.js`, `race-condition.test.js`
-- `tests/unit/desktop-removal.test.js` — 8 regression checks
-- Electron main process, preload, IPC, electron-builder packaging (NSIS, portable, DMG, AppImage)
-- All Electron-related scripts and desktop-oriented build pipeline
-
 ### Changed
 
-- `src/core/app.js` — removed multi-control and window-arranger mounts
-- `gui/src/renderer/router.js` — removed `/arranger` route
-- `gui/src/renderer/components/Layout.vue` — removed `nav.sync` menu item
-- `gui/src/preload/index.js` — removed `hooks:start`/`hooks:stop` from ALLOWED_INVOKE
-- `gui/src/main/index.js` — removed hooks IPC handlers and shutdown
-- Both `package.json` and `gui/package.json` synchronized with lock files
-- Web UI отделён от Electron — теперь самостоятельное Vue SPA на Vite, доступное через браузер
+- **BrowserRuntime boundary**: выделен контракт `BrowserRuntime` и browser lifecycle service; состояние процессов/CDP/health/stopping перенесено из HTTP router во временный runtime adapter (`CurrentProcessBrowserRuntime`); каждый start создаёт отдельный `browserInstanceId`; router стал thin wrapper, делегирующим lifecycle service и runtime provider; callers (`profile-tabs`, `executor/launcher`) теперь импортируют из `runtime-provider`, не из router; `src/index.ts` выполняет coordinated shutdown (runtime → scheduler → server → DB → exit)
+
+### Removed
+
+- `src/api/browser.js` больше не содержит: `child_process`, `tree-kill`, `runningProfiles`, `profileWindows`, `cdpPorts`, `stoppingProfiles`, `spawnBrowserWithCdp`, `gracefulCloseBrowser`, `CDP_CLOSE_TIMEOUT_MS`, `PROCESS_EXIT_TIMEOUT_MS`, `SIGNAL_FALLBACK_TIMEOUT_MS`, `CDP_READY_TIMEOUT_MS`, `HEALTH_CHECK_INTERVAL_MS`
 
 ### Added
 
-- `docs/DESKTOP_REMOVAL_RESULT.md` — воспроизводимый отчёт по удалению
-- Vite dev server (`npm run dev`), build (`npm run build`), preview (`npm run preview`) в `gui/`
-- Web deployment: сборка SPA (`gui/dist`) раздаётся через reverse proxy или static server
+- `src/runtime/browser-runtime.js` — контракт, состояния, ошибки
+- `src/runtime/registry.js` — in-memory instance registry с индексацией по `browserInstanceId`
+- `src/runtime/current-process-runtime.js` — временный process adapter (NOT LocalXvfbRuntime)
+- `src/runtime/index.js` — factory/DI/singleton
+- `src/runtime/process-utils.js` — PowerShell/spawn utilities
+- `src/services/browser-lifecycle.js` — Express-independent lifecycle orchestration
+- `src/runtime-provider.js` — обратно совместимый provider для callers
+- `tests/unit/browser-runtime.test.js`, `tests/unit/browser-lifecycle.test.js` — behavioral tests
+- `docs/BROWSER_RUNTIME_BOUNDARY_RESULT.md` — отчёт о границе

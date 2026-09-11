@@ -40,7 +40,7 @@ production-конфигурацией.
 - CDP доступен только внутренней сети/runtime
 - Закрытый VNC port
 - Backup SQLite и persistent configuration
-- Graceful shutdown
+- Graceful shutdown: блокировка новых starts → остановка managed instances → Promise.allSettled → очистка → DB close → exit
 - Secret storage: ключи шифрования вне БД и backup
 
 ## Что будет добавлено реализацией

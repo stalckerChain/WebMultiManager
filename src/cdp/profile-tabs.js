@@ -7,7 +7,7 @@ const DEFAULT_WS_TIMEOUT = 10000;
 const originalCdpClient = require('../cdp/client');
 let cdpClient = originalCdpClient;
 
-const originalCdpPortProvider = require('../api/browser').getCdpPort;
+const originalCdpPortProvider = require('../runtime-provider').getCdpPort;
 let cdpPortProvider = originalCdpPortProvider;
 
 function setCdpClientForTesting(mod) {
