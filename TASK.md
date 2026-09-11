@@ -6,12 +6,14 @@
 |---|---|
 | Task ID | WMM-20260911-01 |
 | Редакция | 1 |
-| Статус | Согласовано и подготовлено к реализации |
+| Статус | Принята и завершена |
 | Режим | Архитектор-координатор: [правила](docs/AGENTS_ARCHITECT_COORDINATOR.md) |
 | Ветка | `main` |
 | Исходный проверенный commit | `a79c5d1` |
 | Репозиторий | `stalckerChain/WebMultiManager` |
 | Предыдущая задача | WMM-20260910-01 принята; [итог](docs/DESKTOP_REMOVAL_RESULT.md) |
+| Result SHA | `46e037f3443c1cc3e74edc1ff2a4f7cb90de72e2` |
+| Итог | [docs/WEB_RENDERER_SEPARATION_RESULT.md](docs/WEB_RENDERER_SEPARATION_RESULT.md) |
 
 TASK SHA передаётся координатором после публикации. Разработчику разрешено коммитить и push-ить реализацию и доработки этой задачи в `origin/main`, затем сообщать полные SHA в `wmm-dev`. Не включать чужие изменения, не менять критерии и не начинать следующую задачу.
 
