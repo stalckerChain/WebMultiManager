@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
 import { setAuthToken } from '../api/client.js';
+import { getHttpBase } from '../api/endpoint-resolver.js';
 import i18next from '../i18n/index.js';
 
 export const useAppStore = defineStore('app', () => {
@@ -14,9 +15,11 @@ export const useAppStore = defineStore('app', () => {
   async function init() {
     // Token устанавливается явно через вызов applyToken
     // (после перехода на Web UI без Electron preload)
-    // Проверяем соединение с сервером
+    // Проверяем соединение с сервером через endpoint resolver
     try {
-      const resp = await fetch('/api/health', { method: 'GET' });
+      const base = getHttpBase();
+      const healthUrl = `${base}/api/health`;
+      const resp = await fetch(healthUrl, { method: 'GET' });
       if (resp.ok) {
         serverStatus.value = 'connected';
       } else {

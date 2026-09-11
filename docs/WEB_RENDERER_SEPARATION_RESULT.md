@@ -12,7 +12,13 @@
 
 Separate Vue Web UI from Electron desktop app. Result is browser-compatible SPA with no IPC/preload/Electron runtime.
 
-## Files Deleted
+## Round 3 Changes (this commit)
+
+1. **app.js init()** — uses `getHttpBase()` from endpoint resolver for health URL, not hardcoded `/api/health`. Correctly resolves to VITE_API_BASE when override is set.
+2. **app-store.test.js** — now tests the real Pinia store (imported from `gui/src/renderer/stores/app.js`), not a duplicated `createAppStore()`. Mocks `fetch` and `getHttpBase` to verify behavior.
+3. **WEB_RENDERER_SEPARATION_RESULT.md** — updated with current facts and numbers.
+
+## Files Deleted (from previous rounds)
 
 ```
 gui/src/main/index.js          gui/src/preload/index.js
@@ -26,45 +32,44 @@ gui/src/main/main-window-utils.js
 gui/src/main/tray-paths.js
 gui/src/renderer/components/Terminal.vue
 gui/src/renderer/components/BrowserDownload.vue
-tests/unit/app-data-dir.test.js
-tests/unit/copy-backend.test.js
-tests/unit/core-manager-ipc.test.js
+tests/unit/app-data-dir.test.js       tests/unit/gui-no-updater.test.js
+tests/unit/copy-backend.test.js      tests/unit/preload-invoke.test.js
+tests/unit/core-manager-ipc.test.js  tests/unit/pty.test.js
 tests/unit/core-manager.test.js
 tests/unit/electron-lifecycle-tray.test.js
-tests/unit/gui-no-updater.test.js
-tests/unit/preload-invoke.test.js
-tests/unit/pty.test.js
 ```
 
 ## Files Modified
 
 ```
-gui/src/renderer/api/client.js            — removed setBaseURL, uses endpoint-resolver
+gui/src/renderer/api/client.js               — removed setBaseURL, uses endpoint-resolver
 gui/src/renderer/composables/useWebSocket.js — uses getWsBase(), removed hardcoded loopback
-gui/src/renderer/stores/app.js            — removed window.electronAPI, setBaseURL
-gui/src/renderer/components/Layout.vue    — removed Terminal import/render
-gui/src/renderer/App.vue                  — removed BrowserDownload import/render
-gui/src/renderer/views/Settings.vue       — removed browseStAuto0/browsePython (IPC dialogs)
-gui/src/renderer/views/Extensions.vue     — removed addFromFolder/addFromZip (IPC dialogs)
+gui/src/renderer/stores/app.js               — init() uses getHttpBase() + fetch for health check
+gui/src/renderer/components/Layout.vue       — removed Terminal import/render
+gui/src/renderer/App.vue                     — removed BrowserDownload import/render
+gui/src/renderer/views/Settings.vue          — removed IPC dialogs
+gui/src/renderer/views/Extensions.vue        — removed folder/zip IPC pickers
 gui/src/renderer/views/AutomationHistory.vue — removed openLog (IPC openFile)
-gui/src/renderer/views/AutomationRuns.vue   — removed openLog (IPC openFile)
-gui/package.json                          — removed Electron/main/scripts/resources/build config
-tests/unit/app-store.test.js              — rewritten without electronAPI
-tests/unit/api-client.test.js             — rewritten without setBaseURL
-tests/unit/dependency-alignment.test.js   — fixed for separate SPA (GUI no longer mirrors root backend deps)
-docs/API.md                               — added same-origin WS note
-docs/DEPLOY.md                            — added Web SPA deployment section
-gui/README.md                             — updated to Vite SPA description
-README.md                                 — updated Electron removal status
-ToDo.md                                   — added Web auth/session/CSRF future item
-CHANGELOG.md Unreleased                   — added Web UI separation entry
+gui/src/renderer/views/AutomationRuns.vue    — removed openLog (IPC openFile)
+gui/src/renderer/index.html                  — CSP same-origin only (no loopback)
+gui/package.json                             — removed Electron/main/scripts/resources/build
+gui/package-lock.json                         — regenerated, no electron/electron-builder
+tests/unit/api-client.test.js                — rewritten without setBaseURL
+tests/unit/app-store.test.js                 — tests real Pinia store (not duplicated)
+tests/unit/dependency-alignment.test.js      — fixed for separate SPA
+docs/API.md                                  — added same-origin WS note
+docs/DEPLOY.md                               — added Web SPA deployment section
+gui/README.md                                — updated to Vite SPA description
+README.md                                    — updated Electron removal status
+ToDo.md                                      — added Web auth/session/CSRF future item
+CHANGELOG.md Unreleased                      — added Web UI separation entry
 ```
 
 ## Files Added
 
 ```
 gui/src/renderer/api/endpoint-resolver.js  — single source for HTTP/WS base URL
-tests/unit/endpoint-resolver.test.js       — 10 tests (same-origin, wss/ws, VITE_API_BASE, credentials validation)
+tests/unit/endpoint-resolver.test.js       — 14 tests (same-origin, wss/ws, VITE_API_BASE, runtime env)
 ```
 
 ## Dependencies Removed (gui/package.json)
@@ -83,12 +88,19 @@ tests/unit/endpoint-resolver.test.js       — 10 tests (same-origin, wss/ws, VI
 - HTTPS page → `wss://`, HTTP page → `ws://`
 - Override via `VITE_API_BASE` (validated as URL, embedded credentials rejected)
 - Invalid value blocks initialization with `getResolverError()`
+- Runtime: reads `import.meta.env` via `getImportMetaEnv()` (with test-friendly fallback)
 
 ### Transitional Auth (§6.2)
 
 - Bearer API preserved; token stored in-memory only
 - No localStorage/sessionStorage/URL-hash/VITE_* secrets
 - 401 is treated as auth failure, not network success
+
+### Initialization (AC-07)
+
+- `init()` calls `fetch('${getHttpBase()}/api/health')` — uses unified resolver
+- serverStatus = 'connected' (200), 'error' (4xx/5xx), 'disconnected' (network fail)
+- Never shows connected before actual health signal
 
 ## Verification Commands
 
@@ -98,17 +110,17 @@ npm --version           # 11.19.0
 npm ci --no-audit --no-fund
 npm --prefix gui ci --no-audit --no-fund
 npm --prefix gui run build           # vite build OK
-npm test -- tests/unit/endpoint-resolver.test.js tests/unit/api-client.test.js tests/unit/app-store.test.js  # 22 passed
+npm test -- tests/unit/endpoint-resolver.test.js tests/unit/api-client.test.js tests/unit/app-store.test.js  # 28 passed (14 + 4 + 10)
 npm run lint            # 0 errors, 55 warnings (all pre-existing)
 npm run typecheck       # TS18003 (pre-existing, no src/**/* matching tsconfig)
 ```
 
 ## Full Test Suite Delta
 
-| Metric | After DESKTOP_REMOVAL (baseline) | After WEB_RENDERER_SEPARATION | Delta |
+| Metric | After DESKTOP_REMOVAL (baseline) | After WEB_RENDERER_SEPARATION (round 3) | Delta |
 |---|---|---|---|
-| Total tests | 1148 | 1112 | -36 (desktop tests removed) |
-| Passed | 1136 | 1101 | -35 |
+| Total tests | 1148 | 1118 | -30 |
+| Passed | 1136 | 1107 | -29 |
 | Failed | 7 | 6 | -1 |
 | Pending | 5 | 5 | 0 |
 | Unhandled errors | 0 | 0 | 0 |
@@ -120,18 +132,18 @@ npm run typecheck       # TS18003 (pre-existing, no src/**/* matching tsconfig)
 
 ### Acceptance Criteria
 
-- [x] AC-01: main/preload/scripts/resources и executable callers удалены
-- [x] AC-02: GUI manifest/lock не содержат Electron/electron-builder/xterm; version сохранена (1.7.0)
-- [x] AC-03: renderer не использует electronAPI/IPC/Node APIs/Electron lifecycle CSS
-- [x] AC-04: Terminal/browser installer/local path pickers/open-log отсутствуют; web flows доступны
-- [x] AC-05: HTTP default same-origin, override валиден и документирован, loopback не production default
-- [x] AC-06: WS использует согласованный origin/ws-wss, reconnect сохранён, token не логируется
-- [x] AC-07: token bootstrap не зависит от Electron, memory-only, auth failure честный
-- [x] AC-08: Vue routes/stores и Profiles/Proxies/Extensions/Automation flows собираются
-- [x] AC-09: desktop tests удалены только с кодом; web boundary tests содержательны (endpoint-resolver 10 tests)
-- [x] AC-10: full Linux runner завершён; baseline delta объяснён; необъяснённых regressions нет
-- [x] AC-11: API/DB/runtime/version/security вне scope не изменены; secrets отсутствуют
-- [x] AC-12: docs соответствуют факту, web build OK, staged diff проверен, commit/push только scope
+- [x] AC-01: main/preload/desktop packaging/scripts/resources и executable callers удалены.
+- [x] AC-02: GUI manifest/lock не содержат Electron/electron-builder/xterm и desktop-only closure; version сохранена.
+- [x] AC-03: renderer не использует electronAPI/IPC/Node APIs/Electron lifecycle CSS.
+- [x] AC-04: Terminal/browser installer/local path pickers/open-log actions отсутствуют; сохраняемые web flows доступны.
+- [x] AC-05: HTTP default same-origin, override валиден и документирован, loopback не production default.
+- [x] AC-06: WS использует согласованный origin/ws-wss, reconnect сохранён, secret не логируется.
+- [x] AC-07: token bootstrap не зависит от Electron, memory-only; init показывает connected только после health signal.
+- [x] AC-08: Vue routes/stores и сохраняемые Profiles/Proxies/Extensions/Automation flows собираются.
+- [x] AC-09: desktop tests удалены только с кодом; mixed renderer/security/domain assertions сохранены/переписаны; web boundary tests содержательны (endpoint-resolver 14 tests + app-store тестирует реальный store).
+- [x] AC-10: full Linux runner завершён; baseline delta/errors объяснены; необъяснённых regressions нет.
+- [x] AC-11: API/DB/runtime/version/security вне scope не изменены; secrets/generated artifacts отсутствуют.
+- [x] AC-12: docs соответствуют факту, web build и diff-check успешны, staged diff проверен, commit/push только scope.
 
 ## Known Limitations
 

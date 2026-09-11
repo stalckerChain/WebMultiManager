@@ -1,64 +1,50 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { setActivePinia, createPinia } from 'pinia';
+
+// Mock DOM for Pinia store tests
+const mockClassList = {
+  remove: vi.fn(),
+  add: vi.fn(),
+  contains: vi.fn().mockReturnValue(false),
+};
+
+vi.stubGlobal('document', {
+  documentElement: {
+    classList: mockClassList,
+  },
+});
+vi.stubGlobal('window', {
+  matchMedia: vi.fn().mockReturnValue({ matches: false }),
+  addEventListener: vi.fn(),
+  removeEventListener: vi.fn(),
+});
+
+// Mock client before importing store
+vi.mock('../../gui/src/renderer/api/client.js', () => ({
+  setAuthToken: vi.fn(),
+  getAuthToken: vi.fn(),
+  default: { interceptors: { request: { handlers: [] }, response: { handlers: [] } } },
+}));
 
 vi.mock('../../gui/src/renderer/i18n/index.js', () => ({
   default: { changeLanguage: vi.fn() },
 }));
 
-vi.mock('../../gui/src/renderer/api/client.js', () => ({
-  setAuthToken: vi.fn(),
-  default: {},
+vi.mock('../../gui/src/renderer/api/endpoint-resolver.js', () => ({
+  getHttpBase: vi.fn().mockReturnValue(''),
+  getWsBase: vi.fn().mockReturnValue(''),
+  resetResolver: vi.fn(),
 }));
 
-function createAppStore() {
-  const state = {
-    port: 3000,
-    token: '',
-    theme: 'dark',
-    language: 'en',
-    serverStatus: 'disconnected',
-    initialized: false,
-  };
+const { useAppStore } = await import('../../gui/src/renderer/stores/app.js');
 
-  async function init() {
-    // Token устанавливается явно через вызов applyToken
-    // (после перехода на Web UI без Electron preload)
-    // Проверяем соединение с сервером
-    try {
-      const resp = await fetch('/api/health', { method: 'GET' });
-      if (resp.ok) {
-        state.serverStatus = 'connected';
-      } else {
-        state.serverStatus = 'error';
-      }
-    } catch (e) {
-      state.serverStatus = 'disconnected';
-    }
-    state.initialized = true;
-  }
-
-  function setTheme(newTheme) {
-    state.theme = newTheme;
-  }
-
-  function setLanguage(lang) {
-    state.language = lang;
-  }
-
-  function applyToken(newToken) {
-    if (!newToken) return;
-    state.token = newToken;
-    return newToken;
-  }
-
-  return { state, init, setTheme, setLanguage, applyToken };
-}
-
-describe('App Store — initialized state', () => {
+describe('App Store (real Pinia store)', () => {
   let originalFetch;
 
   beforeEach(() => {
-    vi.clearAllMocks();
+    setActivePinia(createPinia());
     originalFetch = globalThis.fetch;
+    vi.clearAllMocks();
   });
 
   afterEach(() => {
@@ -66,78 +52,81 @@ describe('App Store — initialized state', () => {
   });
 
   it('initialized = false до вызова init()', () => {
-    const { state } = createAppStore();
-    expect(state.initialized).toBe(false);
-    expect(state.serverStatus).toBe('disconnected');
+    const store = useAppStore();
+    expect(store.initialized).toBe(false);
+    expect(store.serverStatus).toBe('disconnected');
   });
 
-  it('init() устанавливает initialized = true и serverStatus = connected (mocked fetch)', async () => {
+  it('init() with fetch ok → serverStatus = connected', async () => {
     globalThis.fetch = vi.fn().mockResolvedValue({ ok: true });
-    const { state, init } = createAppStore();
-    await init();
+    const store = useAppStore();
+    await store.init();
 
-    expect(state.initialized).toBe(true);
-    expect(state.serverStatus).toBe('connected');
+    expect(store.initialized).toBe(true);
+    expect(store.serverStatus).toBe('connected');
+    expect(globalThis.fetch).toHaveBeenCalledWith('/api/health', { method: 'GET' });
   });
 
-  it('init() с fetch error устанавливает serverStatus = disconnected', async () => {
-    globalThis.fetch = vi.fn().mockRejectedValue(new Error('Network error'));
-    const { state, init } = createAppStore();
-    await init();
-
-    expect(state.initialized).toBe(true);
-    expect(state.serverStatus).toBe('disconnected');
-  });
-
-  it('init() с fetch not ok устанавливает serverStatus = error', async () => {
+  it('init() with fetch error → serverStatus = error', async () => {
     globalThis.fetch = vi.fn().mockResolvedValue({ ok: false });
-    const { state, init } = createAppStore();
-    await init();
+    const store = useAppStore();
+    await store.init();
 
-    expect(state.initialized).toBe(true);
-    expect(state.serverStatus).toBe('error');
+    expect(store.initialized).toBe(true);
+    expect(store.serverStatus).toBe('error');
   });
 
-  it('init() без electronAPI использует дефолтные значения', async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({ ok: true });
-    const { state, init } = createAppStore();
-    await init();
+  it('init() with network failure → serverStatus = disconnected', async () => {
+    globalThis.fetch = vi.fn().mockRejectedValue(new Error('Network error'));
+    const store = useAppStore();
+    await store.init();
 
-    expect(state.port).toBe(3000);
-    expect(state.token).toBe('');
-    expect(state.initialized).toBe(true);
+    expect(store.initialized).toBe(true);
+    expect(store.serverStatus).toBe('disconnected');
+  });
+
+  it('init() uses getHttpBase from resolver', async () => {
+    const { getHttpBase } = await import('../../gui/src/renderer/api/endpoint-resolver.js');
+    getHttpBase.mockReturnValue('http://localhost:3000');
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: true });
+
+    const store = useAppStore();
+    await store.init();
+
+    expect(getHttpBase).toHaveBeenCalled();
+    expect(globalThis.fetch).toHaveBeenCalledWith('http://localhost:3000/api/health', { method: 'GET' });
   });
 
   it('setTheme устанавливает тему', () => {
-    const { state, setTheme } = createAppStore();
-    setTheme('light');
-    expect(state.theme).toBe('light');
+    const store = useAppStore();
+    store.setTheme('light');
+    expect(store.theme).toBe('light');
   });
 
   it('setLanguage устанавливает язык', () => {
-    const { state, setLanguage } = createAppStore();
-    setLanguage('ru');
-    expect(state.language).toBe('ru');
+    const store = useAppStore();
+    store.setLanguage('ru');
+    expect(store.language).toBe('ru');
   });
 
   it('applyToken обновляет токен состояния', () => {
-    const { state, applyToken } = createAppStore();
-    applyToken('new-token-456');
-    expect(state.token).toBe('new-token-456');
+    const store = useAppStore();
+    store.applyToken('new-token-456');
+    expect(store.token).toBe('new-token-456');
   });
 
   it('applyToken игнорирует пустое значение', () => {
-    const { state, applyToken } = createAppStore();
-    applyToken('');
-    expect(state.token).toBe('');
+    const store = useAppStore();
+    store.applyToken('');
+    expect(store.token).toBe('');
   });
 
-  it('6.12: при ошибке регенерации (пустой/ложное значение) токен GUI не меняется', () => {
-    const { state, applyToken } = createAppStore();
-    state.token = 'current-token';
-    applyToken(null);
-    applyToken('');
-    applyToken(undefined);
-    expect(state.token).toBe('current-token');
+  it('игнорирует null/undefined при регенерации', () => {
+    const store = useAppStore();
+    store.token = 'current-token';
+    store.applyToken(null);
+    store.applyToken('');
+    store.applyToken(undefined);
+    expect(store.token).toBe('current-token');
   });
 });
