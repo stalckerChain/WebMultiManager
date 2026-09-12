@@ -442,7 +442,6 @@ module.exports.setCdpClientForTesting = setCdpClientForTesting;
 module.exports.setExtensionsApiForTesting = setExtensionsApiForTesting;
 module.exports.setCookieInjectForTesting = setCookieInjectForTesting;
 module.exports.setCdpPortForTesting = () => {};
-module.exports.setTaskkillForTesting = () => {};
 module.exports.gracefulCloseBrowser = async (child, profileId) => {
   const runtime = getRuntime();
   const registry = runtime.getRegistry();
