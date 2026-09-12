@@ -105,7 +105,7 @@ npm test -- tests/unit/browser-runtime.test.js tests/unit/browser-lifecycle.test
 Full suite:
 ```bash
 npm test
-# 1021 total, 1009 passed, 6 failed (pre-existing baseline: extensions x1, profile-path x5), 6 skipped
+# 1020 total, 1008 passed, 6 failed (pre-existing baseline: extensions x1, profile-path x5), 6 skipped
 ```
 
 Other checks:
@@ -119,8 +119,8 @@ git diff --check        # clean
 
 | Metric | After DESKTOP_REMOVAL | After WEB_RENDERER_SEPARATION | After BOUNDARY (this) | Delta from previous |
 |---|---|---|---|---|
-| Total tests | 1148 | 1118 | 1021 | -97 |
-| Passed | 1136 | 1107 | 1009 | -98 |
+| Total tests | 1148 | 1118 | 1020 | -98 |
+| Passed | 1136 | 1107 | 1008 | -99 |
 | Failed | 7 | 6 | 6 | 0 |
 | Pending | 5 | 5 | 6 | +1 |
 
@@ -131,8 +131,8 @@ All 6 failures are pre-existing baseline (extensions x1, profile-path x5) — ou
 ```
 numTotalTestSuites: 287
 numPassedTestSuites: 281
-numTotalTests: 1021
-numPassedTests: 1009
+numTotalTests: 1020
+numPassedTests: 1008
 numFailedTests: 6
 numPendingTests: 6
 ```
@@ -164,4 +164,4 @@ numPendingTests: 6
 - Source-level tests updated to verify runtime modules: browser-autologin (lifecycle invariants), browser-get-path (lifecycle), browser-runtime, browser-lifecycle, browser-cleanup; browser-runtime-errors (runtime errors); browser-shutdown (coordinated shutdown); browser-start-await (runId);
 - browser-zerion-login.test.js — HTTP-тесты (express + supertest) для негативных веток POST /api/browser/:id/zerion-login: wallet_password, folder_name, extId;
 - test files added: browser-runtime-errors.test.js, browser-shutdown.test.js, browser-zerion-login.test.js
-- Full suite: 1021 total, 1009 passed, 6 failed (pre-existing baseline: extensions x1, profile-path x5), 6 skipped
+- Full suite: 1020 total, 1008 passed, 6 failed (pre-existing baseline: extensions x1, profile-path x5), 6 skipped
