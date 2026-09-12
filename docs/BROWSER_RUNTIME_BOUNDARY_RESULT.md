@@ -161,6 +161,7 @@ numPendingTests: 6
 - Upload/multipart for ZIP/CRX not implemented (separate task)
 - LocalXvfbRuntime with real Xvfb/noVNC is NOT this runtime — separate task
 - DB-backed instances/leases, restart recovery — separate tasks
-- Source-level tests updated to verify runtime modules: browser-autologin (lifecycle invariants), browser-get-path (lifecycle), browser-runtime, browser-lifecycle, browser-cleanup, browser-zerion-login (badRequest invariant); browser-runtime-errors (runtime errors); browser-shutdown (coordinated shutdown); browser-start-await (runId);
+- Source-level tests updated to verify runtime modules: browser-autologin (lifecycle invariants), browser-get-path (lifecycle), browser-runtime, browser-lifecycle, browser-cleanup; browser-runtime-errors (runtime errors); browser-shutdown (coordinated shutdown); browser-start-await (runId);
+- browser-zerion-login.test.js — HTTP-тесты (express + supertest) для негативных веток POST /api/browser/:id/zerion-login: wallet_password, folder_name, extId;
 - test files added: browser-runtime-errors.test.js, browser-shutdown.test.js, browser-zerion-login.test.js
 - Full suite: 1021 total, 1009 passed, 6 failed (pre-existing baseline: extensions x1, profile-path x5), 6 skipped
