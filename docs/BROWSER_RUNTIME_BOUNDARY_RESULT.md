@@ -109,18 +109,23 @@ git diff --check        # clean
 
 | Metric | After DESKTOP_REMOVAL | After WEB_RENDERER_SEPARATION | After BOUNDARY (this) | Delta from previous |
 |---|---|---|---|---|
-| Total tests | 1148 | 1118 | 999 | -119 |
-| Passed | 1136 | 1107 | 883 | -224 |
-| Failed | 7 | 6 | 46 | +40 |
-| Pending | 5 | 5 | 70 | +65 |
+| Total tests | 1148 | 1118 | 1017 | -101 |
+| Passed | 1136 | 1107 | 1005 | -102 |
+| Failed | 7 | 6 | 6 | 0 |
+| Pending | 5 | 5 | 6 | +1 |
 
-### New failures (all pre-existing Windows-on-Linux or environment-specific)
+All 6 failures are pre-existing baseline (extensions x1, profile-path x5) — outside this task scope.
 
-The test count dropped significantly because:
-1. Many browser tests were source-level tests that checked for patterns in `src/api/browser.js` that have moved to runtime modules
-2. These tests need to be updated to check the new architecture
+### JSON counts (vitest run)
 
-**Key point**: The core behavioral tests (browser-runtime.test.js, browser-lifecycle.test.js) all pass. The failures are in tests that verify OLD source-level patterns that no longer exist in the router.
+```
+numTotalTestSuites: 267
+numPassedTestSuites: 261
+numTotalTests: 1017
+numPassedTests: 1005
+numFailedTests: 6
+numPendingTests: 6
+```
 
 ### Acceptance Criteria
 
@@ -146,4 +151,5 @@ The test count dropped significantly because:
 - Upload/multipart for ZIP/CRX not implemented (separate task)
 - LocalXvfbRuntime with real Xvfb/noVNC is NOT this runtime — separate task
 - DB-backed instances/leases, restart recovery — separate tasks
-- Old source-level tests (browser-start-await, browser-get-path, browser-powershell, cdp-port-capture, logging-redaction) need updating to check new module locations
+- Old source-level tests updated to verify runtime modules: browser-autologin (lifecycle invariants), browser-get-path (lifecycle), browser-runtime, browser-lifecycle, browser-cleanup, browser-zerion-login (badRequest invariant); browser-runtime-errors (runtime errors); browser-shutdown (coordinated shutdown); browser-start-await (runId);
+- test files added: browser-runtime-errors.test.js, browser-shutdown.test.js, browser-zerion-login.test.js
