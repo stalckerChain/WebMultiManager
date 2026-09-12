@@ -25,10 +25,13 @@ Extract BrowserRuntime boundary and browser lifecycle service; remove process/CD
 
 ### Modified
 
-- `src/api/browser.js` — thin router: removed child_process, tree-kill, process maps, CDP supervision; delegates to BrowserLifecycleService + runtime-provider
+- `src/api/browser.js` — thin router: removed child_process, tree-kill, process maps, CDP supervision; delegates to BrowserLifecycleService + runtime-provider; badRequest preserved for zerion-login route
 - `src/index.js` — coordinated shutdown (runtime → scheduler → server → DB → exit)
 - `src/cdp/profile-tabs.js` — imports getCdpPort from runtime-provider (not browser.js)
 - `src/executor/launcher.js` — imports stopProfile from runtime-provider (not browser.js)
+- `src/api/cookies.js` — imports from runtime-provider (not browser.js)
+- `src/api/runs.js` — imports from runtime-provider (not browser.js)
+- `src/api/internal.js` — imports from runtime-provider (not browser.js)
 
 ## Contracts
 
@@ -93,14 +96,21 @@ tests/unit/browser-cleanup.test.js
 
 ## Verification
 
+Targeted (57 tests across 9 files):
 ```bash
-node --version          # v26.8.1
-npm --version           # 11.19.0
-npm ci --no-audit --no-fund
-npm --prefix gui ci --no-audit --no-fund
-npm --prefix gui run build  # vite build OK
-npm test -- tests/unit/browser-runtime.test.js tests/unit/browser-lifecycle.test.js tests/unit/browser-cleanup.test.js  # 19 passed
-npm run lint            # pre-existing warnings only
+npm test -- tests/unit/browser-runtime.test.js tests/unit/browser-lifecycle.test.js tests/unit/browser-cleanup.test.js tests/unit/browser-autologin.test.js tests/unit/browser-get-path.test.js tests/unit/browser-powershell.test.js tests/unit/browser-zerion-login.test.js tests/unit/browser-runtime-errors.test.js tests/unit/browser-shutdown.test.js
+# 57 passed
+```
+
+Full suite:
+```bash
+npm test
+# 1021 total, 1009 passed, 6 failed (pre-existing baseline: extensions x1, profile-path x5), 6 skipped
+```
+
+Other checks:
+```bash
+npm run lint            # 0 errors
 npm run typecheck       # TS18003 (pre-existing)
 git diff --check        # clean
 ```
@@ -109,8 +119,8 @@ git diff --check        # clean
 
 | Metric | After DESKTOP_REMOVAL | After WEB_RENDERER_SEPARATION | After BOUNDARY (this) | Delta from previous |
 |---|---|---|---|---|
-| Total tests | 1148 | 1118 | 1017 | -101 |
-| Passed | 1136 | 1107 | 1005 | -102 |
+| Total tests | 1148 | 1118 | 1021 | -97 |
+| Passed | 1136 | 1107 | 1009 | -98 |
 | Failed | 7 | 6 | 6 | 0 |
 | Pending | 5 | 5 | 6 | +1 |
 
@@ -119,10 +129,10 @@ All 6 failures are pre-existing baseline (extensions x1, profile-path x5) — ou
 ### JSON counts (vitest run)
 
 ```
-numTotalTestSuites: 267
-numPassedTestSuites: 261
-numTotalTests: 1017
-numPassedTests: 1005
+numTotalTestSuites: 287
+numPassedTestSuites: 281
+numTotalTests: 1021
+numPassedTests: 1009
 numFailedTests: 6
 numPendingTests: 6
 ```
@@ -151,5 +161,6 @@ numPendingTests: 6
 - Upload/multipart for ZIP/CRX not implemented (separate task)
 - LocalXvfbRuntime with real Xvfb/noVNC is NOT this runtime — separate task
 - DB-backed instances/leases, restart recovery — separate tasks
-- Old source-level tests updated to verify runtime modules: browser-autologin (lifecycle invariants), browser-get-path (lifecycle), browser-runtime, browser-lifecycle, browser-cleanup, browser-zerion-login (badRequest invariant); browser-runtime-errors (runtime errors); browser-shutdown (coordinated shutdown); browser-start-await (runId);
+- Source-level tests updated to verify runtime modules: browser-autologin (lifecycle invariants), browser-get-path (lifecycle), browser-runtime, browser-lifecycle, browser-cleanup, browser-zerion-login (badRequest invariant); browser-runtime-errors (runtime errors); browser-shutdown (coordinated shutdown); browser-start-await (runId);
 - test files added: browser-runtime-errors.test.js, browser-shutdown.test.js, browser-zerion-login.test.js
+- Full suite: 1021 total, 1009 passed, 6 failed (pre-existing baseline: extensions x1, profile-path x5), 6 skipped

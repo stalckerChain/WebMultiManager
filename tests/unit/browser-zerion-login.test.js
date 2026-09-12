@@ -1,28 +1,35 @@
 import { describe, it, expect } from 'vitest';
-import request from 'supertest';
-import express from 'express';
 import { readFileSync } from 'fs';
+import { fileURLToPath } from 'url';
+import { dirname, join } from 'path';
 
-// Source-level validation that router imports badRequest and zerion-login uses it
-const BROWSER = new URL('../../src/api/browser.js', import.meta.url);
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const browserJsPath = join(__dirname, '../../src/api/browser.js');
 
-describe('Browser — zerion-login source-level invariants', () => {
-  const content = readFileSync(BROWSER, 'utf-8');
+describe('POST /api/browser/:id/zerion-login — badRequest invariant', () => {
+  const content = readFileSync(browserJsPath, 'utf-8');
 
-  it('imports badRequest from ./errors', () => {
-    expect(content).toContain("require('./errors')");
-    expect(content).toMatch(/badRequest/);
+  it('badRequest is imported from errors module (used in zerion-login)', () => {
+    expect(content).toMatch(/const\s*\{[^}]*badRequest[^}]*\}\s*=\s*require\(['"]\.\/errors['"]\)/);
   });
 
-  it('throw badRequest on missing wallet_password', () => {
-    expect(content).toMatch(/throw badRequest\(['"]Не задан wallet_password/);
+  it('badRequest is used in zerion-login route (3 negative branches)', () => {
+    // Extract the zerion-login route block
+    const start = content.indexOf("router.post('/:id/zerion-login'");
+    expect(start).toBeGreaterThan(-1);
+    // Find the matching closing — count parens/braces roughly by finding the next router.post or end
+    const nextRoute = content.indexOf("router.post('/:id/", start + 1);
+    const end = nextRoute > -1 ? nextRoute : content.length;
+    const section = content.substring(start, end);
+    expect(section).toContain("throw badRequest('Не задан wallet_password в профиле')");
+    expect(section).toContain("throw badRequest('Не найдено расширение Zerion в профиле')");
+    expect(section).toContain("throw badRequest('Не удалось определить runtime ID расширения Zerion')");
   });
 
-  it('throw badRequest on missing zerion extension', () => {
-    expect(content).toMatch(/throw badRequest\(['"]Не найдено расширение Zerion/);
-  });
-
-  it('throw badRequest on unresolved runtime ID', () => {
-    expect(content).toMatch(/throw badRequest\(['"]Не удалось определить runtime ID/);
+  it('ApiError has status property so badRequest returns 400', () => {
+    const errorsPath = join(__dirname, '../../src/api/errors.js');
+    const errorsContent = readFileSync(errorsPath, 'utf-8');
+    expect(errorsContent).toContain('new ApiError(400,');
+    expect(errorsContent).toContain('BAD_REQUEST');
   });
 });
