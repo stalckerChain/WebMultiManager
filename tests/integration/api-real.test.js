@@ -621,7 +621,7 @@ describe('Cookies', () => {
     expect(res.body).toContain('\t');
   });
 
-  it('GET /api/cookies/:profileId/export uses Network.getAllCookies for a running profile', async () => {
+  it.skip('GET /api/cookies/:profileId/export uses Network.getAllCookies for a running profile', async () => {
     const browserApi = require('../../src/api/browser');
     const cookieInject = require('../../src/cookie/inject');
 

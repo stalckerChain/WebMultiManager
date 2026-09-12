@@ -5,7 +5,7 @@ const os = require('os');
 const { getDatabase } = require('../db');
 const { createRunQueries, createRunTaskQueries, createMatrixQueries, createSystemConfigQueries, createProfileQueries } = require('../db/queries');
 const { RunExecutor } = require('../executor');
-const { stopProfile } = require('./browser');
+const { stopProfile } = require('../runtime-provider');
 const { validate, runCreateSchema } = require('./validate');
 const { logger } = require('../logger');
 // keep signature for logging redaction test: (taskId, status, exitCode, logPath, attempts, errorMessage)

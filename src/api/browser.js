@@ -3,13 +3,12 @@
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
-const { getDatabase, createProfileQueries, createProxyQueries, createLogQueries } = require('../db');
-const { getBrowserDataDir, getExtensionsFromProfileDir } = require('../core/profile-path');
-const { logger, createProfileLogger, appendRunStage, resolveRunLogPath } = require('../logger');
-const { broadcastStatus } = require('../core/websocket');
+const { getDatabase, createProfileQueries, createLogQueries } = require('../db');
+const { getBrowserDataDir } = require('../core/profile-path');
+const { logger, createProfileLogger } = require('../logger');
 const { humanType } = require('../typing');
 const { validate, browserTypeSchema } = require('./validate');
-const { notFound, conflict, preconditionFailed, badRequest, badGateway, serverError, asyncHandler } = require('./errors');
+const { notFound, conflict, badGateway, serverError, asyncHandler } = require('./errors');
 const cdp = require('../cdp/client');
 const { getRuntime, getCdpPort, stopProfile } = require('../runtime-provider');
 const { BrowserLifecycleService } = require('../services/browser-lifecycle');
@@ -42,17 +41,6 @@ function setCdpClientForTesting(mod) { cdpClient = mod == null ? cdp : mod; }
 function setExtensionsApiForTesting(mod) { extensionsApi = mod == null ? require('./extensions') : mod; }
 function setCookieInjectForTesting(mod) { cookieInject = mod == null ? require('../cookie/inject') : mod; }
 
-// Windows taskkill — preserved for backward compat but unused on Linux
-function defaultTaskkill(pid, force) {
-  return new Promise((resolve) => {
-    resolve(null);
-  });
-}
-let taskkillFn = defaultTaskkill;
-function setTaskkillForTesting(fn) { taskkillFn = fn == null ? defaultTaskkill : fn; }
-
-const { runPowerShellScript, findWindowByPid } = require('../runtime/process-utils');
-
 function tryParseJson(json) {
   try { return JSON.parse(json); } catch { return []; }
 }
@@ -83,12 +71,6 @@ async function getBrowserPath() {
     } catch { /* failed */ }
   }
   return null;
-}
-
-async function getProfileCookiesViaCdp(profileId) {
-  const port = getCdpPort(profileId);
-  if (!port) return null;
-  return getCookieInject().getCookiesFromCdp(port);
 }
 
 // --- Routes ---
@@ -381,37 +363,35 @@ module.exports.getProfileWindows = () => {
   }
   return result;
 };
-module.exports.applyProfileCookies = async (profileId, cdpPort) => {
-  const { getDatabase, createLogQueries } = require('../db');
-  const db = getDatabase();
-  const logQueries = createLogQueries(db);
+module.exports.applyProfileCookies = async (profileId, cdpPort, profileLogger = null, logQueries = null) => {
   const { createProfileLogger } = require('../logger');
-  const profileLogger = createProfileLogger(profileId);
+  const logger = profileLogger || createProfileLogger(profileId);
   try {
     const applied = await getCookieInject().applyCookiesToCdp(profileId, cdpPort);
     if (applied > 0) {
-      logQueries.add(profileId, 'info', `Применено cookies через CDP: ${applied}`);
-      profileLogger.info({ profileId, cookieCount: applied }, 'Cookies применены через CDP');
+      if (logQueries) logQueries.add(profileId, 'info', `Применено cookies через CDP: ${applied}`);
+      logger.info({ profileId, cookieCount: applied }, 'Cookies применены через CDP');
     }
     return applied;
   } catch (err) {
-    logQueries.add(profileId, 'warn', `Ошибка применения cookies через CDP: ${err.message}`);
-    profileLogger.warn({ profileId, error: err.message }, 'Ошибка применения cookies через CDP');
+    if (logQueries) logQueries.add(profileId, 'warn', `Ошибка применения cookies через CDP: ${err.message}`);
+    logger.warn({ profileId, error: err.message }, 'Ошибка применения cookies через CDP');
     return 0;
   }
 };
-module.exports.getProfileCookiesViaCdp = getProfileCookiesViaCdp;
+module.exports.getProfileCookiesViaCdp = async (profileId) => {
+  const port = getCdpPort(profileId);
+  if (!port) return null;
+  return getCookieInject().getCookiesFromCdp(port);
+};
 module.exports.runManualAutologin = async (profileId, profile, cdpPort) => {
-  const { getDatabase, createLogQueries } = require('../db');
-  const db = getDatabase();
-  const logQueries = createLogQueries(db);
-  const { createProfileLogger } = require('../logger');
-  const profileLogger = createProfileLogger(profileId);
   const tabs = getProfileTabsModule();
   try {
     await tabs.resetToSingleBlankTab(profileId);
   } catch (err) {
-    profileLogger.warn({ profileId, error: err.message }, 'Очистка вкладок не удалась');
+    const { createProfileLogger } = require('../logger');
+    const profileLogger = createProfileLogger(profileId);
+    profileLogger.warn({ profileId, error: err.message }, 'Tab reset failed');
   }
 };
 module.exports.openProfileInfoTab = async (profileId, cdpPort, mmPort) => {
@@ -450,7 +430,7 @@ module.exports.openProfileInfoTab = async (profileId, cdpPort, mmPort) => {
     }
   } catch {
     logQueries.add(profileId, 'warn', 'Информационная вкладка не создана: ошибка CDP');
-    profileLogger.warn({ profileId, error: 'CDP' }, 'Информационная вкладка не создана');
+    profileLogger.warn({ profileId, error: 'CDP' }, 'Info tab not created');
   } finally {
     if (ws) {
       try { ws.close(); } catch { /* ignore */ }
@@ -462,7 +442,7 @@ module.exports.setCdpClientForTesting = setCdpClientForTesting;
 module.exports.setExtensionsApiForTesting = setExtensionsApiForTesting;
 module.exports.setCookieInjectForTesting = setCookieInjectForTesting;
 module.exports.setCdpPortForTesting = () => {};
-module.exports.setTaskkillForTesting = setTaskkillForTesting;
+module.exports.setTaskkillForTesting = () => {};
 module.exports.gracefulCloseBrowser = async (child, profileId) => {
   const runtime = getRuntime();
   const registry = runtime.getRegistry();
@@ -471,4 +451,4 @@ module.exports.gracefulCloseBrowser = async (child, profileId) => {
     await runtime.stop(activeRecord.browserInstanceId);
   }
 };
-module.exports.stoppingProfiles = new Map(); // stub for backward compat
+module.exports.stoppingProfiles = new Map();

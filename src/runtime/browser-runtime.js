@@ -1,6 +1,6 @@
 /**
  * BrowserRuntime contract and shared types/states for browser lifecycle.
- * 
+ *
  * This module defines the runtime boundary between the application layer
  * and the actual browser process execution. Implementations provide
  * the concrete behavior for managing browser processes.
@@ -91,11 +91,11 @@ class ProfileBusyError extends RuntimeError {
  * Error thrown when a profile directory is not found.
  */
 class ProfileDirNotFoundError extends RuntimeError {
-  constructor(profileId, path) {
+  constructor(profileId) {
     super(RuntimeErrorCode.PROFILE_DIR_NOT_FOUND, `Директория профиля не найдена`);
     this.name = 'ProfileDirNotFoundError';
     this.profileId = profileId;
-    this.details = { path };
+    this.details = {};
   }
 }
 

@@ -5,7 +5,7 @@ const fs = require('fs');
 const { getDatabase, createCookieQueries, createProfileQueries } = require('../db');
 const { parseJsonCookies, parseNetscapeCookies } = require('../cookie');
 const { validate, cookieImportSchema } = require('./validate');
-const { getProfileCookiesViaCdp } = require('./browser');
+const { getProfileCookiesViaCdp } = require('../runtime-provider');
 
 const router = express.Router();
 

@@ -145,7 +145,7 @@ class BrowserLifecycleService {
       broadcastStatus(profileId, 'stopped');
       logQueries.add(profileId, 'error', `Внешний профиль не найден: ${userDataDir}`);
       profileLogger.error({ profileId, path: userDataDir }, 'External profile directory not found');
-      throw new ProfileDirNotFoundError(profileId, userDataDir);
+      throw new ProfileDirNotFoundError(profileId);
     }
 
     // Build args

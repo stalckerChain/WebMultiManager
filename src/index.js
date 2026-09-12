@@ -7,11 +7,11 @@
 const http = require('http');
 const { app, setupWebSocket } = require('./core/app');
 const { logger, cleanupRunLogs } = require('./logger');
-const { initDatabase, getDatabase } = require('./db');
+const { initDatabase, getDatabase, closeDatabase } = require('./db');
 const { createSystemConfigQueries } = require('./db/queries');
 const { setToken, notifyToken, resolveToken } = require('./api/auth');
 const { performBackup } = require('./backup');
-const { getBrowserRuntime, getRuntime } = require('./runtime');
+const { getRuntime } = require('./runtime');
 const crypto = require('crypto');
 
 const args = process.argv.slice(2);
@@ -31,7 +31,6 @@ try {
 const db = getDatabase();
 const systemConfigQueries = createSystemConfigQueries(db);
 
-// Token resolution
 const { token } = resolveToken({
   explicitToken,
   configQueries: systemConfigQueries,
@@ -41,14 +40,13 @@ const { token } = resolveToken({
 setToken(token);
 notifyToken(token);
 
-// Sync operations before async
+// Reset stale profile projection on startup
 const staleProfiles = db.prepare("SELECT id FROM profiles WHERE status IN ('running', 'starting')").all();
 if (staleProfiles.length > 0) {
   db.prepare("UPDATE profiles SET status = 'stopped', pid = NULL WHERE status IN ('running', 'starting')").run();
   logger.info(`Сброшены ${staleProfiles.length} профилей со старыми статусами`);
 }
 
-// Global Profile Queue: reset stale run_tasks
 try {
   const { resetStaleTasks } = require('./executor');
   resetStaleTasks(db);
@@ -56,10 +54,8 @@ try {
   logger.warn({ err: err.message }, 'Failed to reset stale run_tasks');
 }
 
-// Async backup
 performBackup(db).catch(err => logger.warn(`Hot backup пропущен (некритично): ${err.message}`));
 
-// Run logs cleanup
 try {
   const result = cleanupRunLogs({ activeRunId: null });
   if (result.removed > 0) {
@@ -72,15 +68,12 @@ try {
 // Runtime reconcile on startup
 try {
   const runtime = getRuntime();
-  const registry = runtime.getRegistry();
-  if (registry.getManagedCount() > 0) {
-    logger.warn('Runtime registry not empty on startup — unexpected state');
-  }
+  const result = await runtime.reconcile();
+  logger.info(`Runtime reconcile: ${result.resetCount} stale instances cleared`);
 } catch (err) {
-  logger.warn({ err: err.message }, 'Runtime check failed');
+  logger.warn({ err: err.message }, 'Runtime reconcile failed');
 }
 
-// Scheduler initialization
 try {
   const scheduler = require('./scheduler');
   scheduler.start().then(() => { schedulerStarted = true; }).catch(err => {
@@ -99,39 +92,54 @@ server.listen(port, '127.0.0.1', () => {
 });
 
 /**
- * Coordinated shutdown: runtime cleanup → scheduler → server → exit.
+ * Idempotent bounded coordinated shutdown.
+ * Blocks new starts → scheduler stop → runtime cleanup → HTTP close (bounded) → DB close → exit.
  */
-let isShuttingDown = false;
+let shutdownPromise = null;
 async function shutdown(signal) {
-  if (isShuttingDown) {
-    logger.warn(`Repeated ${signal} — forcing immediate exit`);
-    process.exit(1);
-  }
-  isShuttingDown = true;
-
-  logger.info(`${signal} received — starting coordinated shutdown`);
-
-  // 1. Stop scheduler
-  try { require('./scheduler').stop(); } catch (_e) { /* ignore */ }
-
-  // 2. Runtime coordinated shutdown
-  try {
-    const runtime = getRuntime();
-    await runtime.coordinatedShutdown();
-  } catch (err) {
-    logger.error({ err: err.message }, 'Runtime shutdown failed');
+  if (shutdownPromise) {
+    return shutdownPromise;
   }
 
-  // 3. Close HTTP server
-  try { server.close(); } catch (_e) { /* ignore */ }
+  shutdownPromise = (async () => {
+    logger.info(`${signal} received — starting coordinated shutdown`);
 
-  // 4. Close DB
-  try {
-    const { closeDatabase } = require('./db');
-    closeDatabase();
-  } catch (_e) { /* ignore */ }
+    // 1. Stop scheduler
+    try { require('./scheduler').stop(); } catch (_e) { /* ignore */ }
 
-  process.exit(0);
+    // 2. Runtime coordinated shutdown (blocks new starts, stops instances)
+    try {
+      const runtime = getRuntime();
+      const result = await runtime.coordinatedShutdown();
+      logger.info(`Runtime shutdown: stopped ${result.stopped} browsers`);
+    } catch (err) {
+      logger.error({ err: err.message }, 'Runtime shutdown failed');
+    }
+
+    // 3. Close HTTP server with bounded fallback
+    await new Promise((resolve) => {
+      if (!server.listening) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(() => {
+        logger.warn('HTTP server close timeout — forcing');
+        resolve();
+      }, 5000);
+      server.close(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+
+    // 4. Close DB
+    try { closeDatabase(); } catch (_e) { /* ignore */ }
+
+    logger.info('Shutdown complete');
+    process.exit(0);
+  })();
+
+  return shutdownPromise;
 }
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));

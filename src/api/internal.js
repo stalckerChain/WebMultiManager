@@ -9,6 +9,7 @@ const { asyncHandler, notFound, badRequest, serverError, ApiError } = require('.
 const { getDataDir } = require('../core/data-dir');
 const { randomUUID } = require('crypto');
 const { acquireProfileSlot } = require('../executor');
+const { stopProfile } = require('../runtime-provider');
 
 const router = express.Router();
 const setupReservations = new Map();
@@ -19,7 +20,7 @@ async function releaseSetupReservationsForOwner(ownerId, closeOwnedBrowsers = fa
     setupReservations.delete(token);
     reservation.release();
     if (closeOwnedBrowsers) {
-      try { await require('./browser').stopProfile(reservation.profileId); } catch (err) {
+      try { await stopProfile(reservation.profileId); } catch (err) {
         logger.warn({ profileId: reservation.profileId, error: err.message }, 'Failed to close abandoned setup browser');
       }
     }
