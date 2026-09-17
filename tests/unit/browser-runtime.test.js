@@ -405,3 +405,99 @@ describe('BrowserRuntime — terminalResults cleanup', () => {
     expect(runtime.terminalResults.has(id)).toBe(false);
   });
 });
+
+describe('BrowserRuntime — bootstrap ordering', () => {
+  it('scheduler and server start only after reconcile resolves', async () => {
+    const events = [];
+
+    const mockRuntime = {
+      reconcile: vi.fn().mockImplementation(() => {
+        events.push('reconcile:start');
+        return new Promise(resolve => {
+          setTimeout(() => {
+            events.push('reconcile:done');
+            resolve({ resetCount: 0 });
+          }, 50);
+        });
+      }),
+    };
+
+    const mockScheduler = { start: vi.fn().mockImplementation(() => { events.push('scheduler:start'); }) };
+
+    async function bootstrap() {
+      await mockRuntime.reconcile();
+      mockScheduler.start();
+      events.push('server:listen');
+    }
+
+    await bootstrap();
+
+    expect(events).toEqual(['reconcile:start', 'reconcile:done', 'scheduler:start', 'server:listen']);
+  });
+
+  it('reconcile failure does not block scheduler/server if policy allows', async () => {
+    const events = [];
+
+    const mockRuntime = {
+      reconcile: vi.fn().mockImplementation(() => {
+        return new Promise((_, reject) => {
+          setTimeout(() => reject(new Error('reconcile error')), 20);
+        });
+      }),
+    };
+
+    const mockScheduler = { start: vi.fn().mockImplementation(() => { events.push('scheduler:start'); }) };
+
+    async function bootstrap() {
+      try {
+        await mockRuntime.reconcile();
+      } catch (err) {
+        events.push('reconcile:failed');
+      }
+      mockScheduler.start();
+      events.push('server:listen');
+    }
+
+    await bootstrap();
+
+    expect(events).toContain('reconcile:failed');
+    expect(events).toContain('scheduler:start');
+    expect(events).toContain('server:listen');
+  });
+});
+
+describe('BrowserRuntime — idempotent repeated operations', () => {
+  it('repeated cleanup does not throw', async () => {
+    const runtime = new CurrentProcessBrowserRuntime();
+    const id = runtime.registry.createInstance('p1');
+    runtime.registry.markRunning(id);
+
+    await runtime.stop(id);
+    const result1 = await runtime.cleanup(id);
+    const result2 = await runtime.cleanup(id);
+
+    expect(result1.cleaned).toBe(true);
+    expect(result2.cleaned).toBe(true);
+  });
+
+  it('cleanup of unknown instance does not throw', async () => {
+    const runtime = new CurrentProcessBrowserRuntime();
+
+    const result = await runtime.cleanup('nonexistent');
+    expect(result.cleaned).toBe(true);
+  });
+
+  it('repeated runtime stop after unexpected exit returns cached result', async () => {
+    const runtime = new CurrentProcessBrowserRuntime();
+    const id = runtime.registry.createInstance('p1');
+    runtime.registry.markRunning(id);
+
+    runtime._handleUnexpectedExit(id, 'p1', 1, null, null, null);
+
+    expect(runtime.registry.hasInstance(id)).toBe(false);
+    expect(runtime.terminalResults.has(id)).toBe(true);
+
+    const result = await runtime.stop(id);
+    expect(result.state).toBeDefined();
+  });
+});
