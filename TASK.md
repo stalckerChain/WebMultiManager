@@ -27,6 +27,7 @@ Commit `592abe1` выделил BrowserRuntime и lifecycle service, но фин
 - `src/runtime/current-process-runtime.js:540-559`: unexpected error/exit очищает registry, но не синхронизирует `profiles.status/pid` и WebSocket status.
 - `src/api/browser.js:135-148`: `GET /api/browser/:id/status` возвращает `profile.id` как `browser_instance_id` вместо ID активного instance.
 - `src/index.js:72-80`: startup не вызывает `runtime.reconcile()`.
+- В актуальном `origin/main` после исходного review появился `await runtime.reconcile()` на top level CommonJS-модуля `src/index.js`; Node не может загрузить такой entry point. Вызов reconcile должен оставаться async, но быть выполнен из допустимого async startup flow.
 - `tests/unit/browser-start-await.test.js` и связанные tests всё ещё проверяют исходный текст router, включая запрещённый `ws_endpoint`.
 
 ## 4. Scope
@@ -40,7 +41,7 @@ Commit `592abe1` выделил BrowserRuntime и lifecycle service, но фин
    - normal stop и shutdown сохраняют `stopped`/`pid = NULL`;
    - runtime сообщает lifecycle о terminal event через явную DI-зависимость, без import router и без скрытой DB-логики в registry.
 3. Перевести `GET /api/browser/:id/status` на `BrowserLifecycleService.getStatus()` либо эквивалент. Для running profile ответ содержит настоящий opaque `browser_instance_id`; PID, CDP/VNC endpoint, argv, stack и filesystem paths не возвращаются.
-4. На startup вызвать `runtime.reconcile()` до scheduler/server ready. Временный in-memory runtime не заявляет persistent process recovery; legacy stale projection reset остаётся явным и проверяемым.
+4. На startup вызвать `runtime.reconcile()` из синтаксически допустимого CommonJS async startup flow, до scheduler/server ready. Временный in-memory runtime не заявляет persistent process recovery; legacy stale projection reset остаётся явным и проверяемым.
 5. Заменить затронутые brittle source-text/harness tests behavioral tests production modules с injected doubles. Удалить ожидания `ws_endpoint`, PID/CDP в public DTO и привязку к размещению lifecycle-кода в `src/api/browser.js`.
 6. Добавить/расширить tests для normal stop с child exit; repeated stop/cleanup; unexpected exit/error одного из двух instances; start failure после `starting`; public status DTO с instance UUID; startup `reconcile`; отсутствия public PID/CDP/VNC; concurrent start одного profile без duplicate child.
 7. Обновить `docs/BROWSER_RUNTIME_BOUNDARY_RESULT.md`, `CHANGELOG.md` Unreleased и при изменении публичного описания `docs/API.md`. Указать только реально выполненные команды и результат WMM-20260917-01.
@@ -95,7 +96,7 @@ git status --short
 - [ ] AC-02: expected child exit при `stopping` не становится `failed`; unexpected exit/error переводит только свой instance в terminal state и очищает resources.
 - [ ] AC-03: start failure после `starting`, unexpected exit/error, normal stop и shutdown оставляют `profiles.status = stopped` и `pid = NULL`, публикуя безопасный status event.
 - [ ] AC-04: `GET /api/browser/:id/status` возвращает настоящий opaque `browser_instance_id` активного instance либо `null`; public DTO не раскрывают PID/CDP/VNC/argv.
-- [ ] AC-05: `runtime.reconcile()` вызывается на startup до scheduler/server ready; in-memory limitation и legacy projection semantics документированы честно.
+- [ ] AC-05: entry point загружается в CommonJS Node runtime; `runtime.reconcile()` вызывается на startup до scheduler/server ready; in-memory limitation и legacy projection semantics документированы честно.
 - [ ] AC-06: затронутые tests проверяют behavior production modules; нет требований к `ws_endpoint` или к исходному тексту `src/api/browser.js` как месту lifecycle logic.
 - [ ] AC-07: concurrent start одного profile не создаёт duplicate child; границы BrowserRuntime/service/router сохранены.
 - [ ] AC-08: документация/result report соответствуют проверенному факту; scope не расширен; secrets/runtime artifacts отсутствуют; `git diff --check` успешен.
