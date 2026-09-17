@@ -44,6 +44,8 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
     this.healthCheckTimer = null;
     /** @type {Map<string, {child: Object, onError: Function, onExit: Function}>} */
     this.monitoredProcesses = new Map();
+    /** @type {Map<string, Object>} browserInstanceId -> terminal result for idempotent repeated stop */
+    this.terminalResults = new Map();
   }
 
   /**
@@ -139,6 +141,12 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
    * {@inheritdoc}
    */
   async stop(browserInstanceId, stopOptions = {}) {
+    // Check cached terminal result for idempotent repeated stop
+    const cachedResult = this.terminalResults.get(browserInstanceId);
+    if (cachedResult) {
+      return cachedResult;
+    }
+
     const record = this.registry.getInstance(browserInstanceId);
     const profileId = record.profileId;
     const isForce = stopOptions.force === true;
@@ -175,14 +183,19 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
     // Capture stoppedAt BEFORE cleanup removes the record
     const stoppedAt = this.registry.getInstance(browserInstanceId).stoppedAt;
 
-    this._cleanupMonitored(browserInstanceId);
-
-    return {
+    const result = {
       browserInstanceId,
       profileId,
       state: BrowserInstanceState.STOPPED,
       stoppedAt,
     };
+
+    // Cache terminal result for idempotent repeated stop
+    this.terminalResults.set(browserInstanceId, result);
+
+    this._cleanupMonitored(browserInstanceId);
+
+    return result;
   }
 
   /**
@@ -220,6 +233,14 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
    * {@inheritdoc}
    */
   async cleanup(browserInstanceId) {
+    // Remove terminal result cache
+    this.terminalResults.delete(browserInstanceId);
+
+    // If record doesn't exist (already cleaned up), that's fine — idempotent
+    if (!this.registry.hasInstance(browserInstanceId)) {
+      return { cleaned: true };
+    }
+
     const record = this.registry.getInstance(browserInstanceId);
     if (record.state === BrowserInstanceState.RUNNING || record.state === BrowserInstanceState.STARTING) {
       // Must stop first
@@ -273,6 +294,7 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
 
       await Promise.allSettled(closePromises);
       this.registry.clear();
+      this.terminalResults.clear();
       this._stopHealthCheck();
 
       return { stopped: managed.length };
@@ -547,11 +569,19 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
     if (this.registry.hasInstance(browserInstanceId)) {
       this.registry.markFailed(browserInstanceId, 'PROCESS_ERROR', err.message);
     }
-    this._cleanupMonitored(browserInstanceId);
+
+    // Cache terminal result BEFORE cleanup (for idempotent repeated stop)
+    this.terminalResults.set(browserInstanceId, {
+      browserInstanceId,
+      profileId,
+      state: BrowserInstanceState.FAILED,
+      failure: { code: 'PROCESS_ERROR', message: err.message },
+    });
+
     logQueries?.add(profileId, 'error', `Browser process error: ${err.message}`);
     profileLogger?.error({ profileId, error: err.message }, 'Browser process error');
 
-    // Notify lifecycle service for DB projection sync
+    // Notify lifecycle service for DB projection sync BEFORE cleanup removes record
     if (this.onTerminalEvent) {
       this.onTerminalEvent({
         type: 'unexpected_error',
@@ -560,35 +590,59 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
         error: err.message,
       });
     }
+
+    this._cleanupMonitored(browserInstanceId);
   }
 
   _handleUnexpectedExit(browserInstanceId, profileId, code, signal, logQueries, profileLogger) {
-    if (this.registry.hasInstance(browserInstanceId)) {
-      const record = this.registry.getInstance(browserInstanceId);
-      if (record.state === BrowserInstanceState.STOPPING) {
-        // Expected exit during normal stop — not unexpected failure
-        this._cleanupMonitored(browserInstanceId);
-        return;
-      }
-      if (record.state !== BrowserInstanceState.STOPPED && record.state !== BrowserInstanceState.FAILED) {
-        this.registry.markFailed(browserInstanceId, 'UNEXPECTED_EXIT', code !== null ? `code=${code}` : `signal=${signal}`);
-        logQueries?.add(profileId, 'warn', `Browser process exited unexpectedly (${code !== null ? `code=${code}` : `signal=${signal}`})`);
+    if (!this.registry.hasInstance(browserInstanceId)) {
+      return;
+    }
 
-        profileLogger?.warn({ profileId }, 'Browser process exited unexpectedly');
+    const record = this.registry.getInstance(browserInstanceId);
 
-        // Notify lifecycle service for DB projection sync
-        if (this.onTerminalEvent) {
-          this.onTerminalEvent({
-            type: 'unexpected_exit',
-            browserInstanceId,
-            profileId,
-            code,
-            signal,
-          });
-        }
+    if (record.state === BrowserInstanceState.STOPPING) {
+      // Expected exit during normal stop — only remove listeners, leave record for stop()
+      this._cleanupListeners(browserInstanceId);
+      return;
+    }
+
+    if (record.state !== BrowserInstanceState.STOPPED && record.state !== BrowserInstanceState.FAILED) {
+      this.registry.markFailed(browserInstanceId, 'UNEXPECTED_EXIT', code !== null ? `code=${code}` : `signal=${signal}`);
+      logQueries?.add(profileId, 'warn', `Browser process exited unexpectedly (${code !== null ? `code=${code}` : `signal=${signal}`})`);
+      profileLogger?.warn({ profileId }, 'Browser process exited unexpectedly');
+
+      // Notify lifecycle service for DB projection sync
+      if (this.onTerminalEvent) {
+        this.onTerminalEvent({
+          type: 'unexpected_exit',
+          browserInstanceId,
+          profileId,
+          code,
+          signal,
+        });
       }
     }
     this._cleanupMonitored(browserInstanceId);
+
+    // Cache terminal result for idempotent repeated stop
+    this.terminalResults.set(browserInstanceId, {
+      browserInstanceId,
+      profileId,
+      state: record.state === BrowserInstanceState.FAILED ? BrowserInstanceState.FAILED : BrowserInstanceState.STOPPED,
+    });
+  }
+
+  _cleanupListeners(browserInstanceId) {
+    const monitored = this.monitoredProcesses.get(browserInstanceId);
+    if (monitored) {
+      const { child, onError, onExit } = monitored;
+      if (child) {
+        child.removeListener('error', onError);
+        child.removeListener('exit', onExit);
+      }
+      this.monitoredProcesses.delete(browserInstanceId);
+    }
   }
 
   _cleanupMonitored(browserInstanceId) {

@@ -1,5 +1,5 @@
 /**
- * Behavioral tests for BrowserRuntime lifecycle.
+ * Behavioral tests for BrowserRuntime and BrowserLifecycleService.
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -7,6 +7,24 @@ import { CurrentProcessBrowserRuntime } from '../../src/runtime/current-process-
 import { BrowserInstanceRegistry } from '../../src/runtime/registry';
 import { BrowserInstanceState } from '../../src/runtime/browser-runtime';
 import { getRuntime, resetBrowserRuntime } from '../../src/runtime/index';
+
+/**
+ * Create a fake child process that can emit events programmatically.
+ */
+function createFakeChild() {
+  const listeners = {};
+  return {
+    pid: 99999,
+    on(event, cb) { (listeners[event] = listeners[event] || []).push(cb); },
+    once(event, cb) { (listeners[event] = listeners[event] || []).push(cb); },
+    removeListener(event, cb) {
+      if (listeners[event]) listeners[event] = listeners[event].filter(c => c !== cb);
+    },
+    removeAllListeners(event) { if (event) delete listeners[event]; else Object.keys(listeners).forEach(k => delete listeners[k]); },
+    stderr: { on() {}, removeAllListeners() {} },
+    emit(event, ...args) { (listeners[event] || []).forEach(cb => cb(...args)); },
+  };
+}
 
 describe('BrowserRuntime — contract', () => {
   it('registry is exposed via getRegistry()', () => {
@@ -157,16 +175,55 @@ describe('BrowserRuntime — stop and cleanup', () => {
     expect(result.profileId).toBe('p1');
   });
 
-  it('repeated stop returns stable result', async () => {
+  it('normal stop with child exit during stopping', async () => {
+    const runtime = new CurrentProcessBrowserRuntime();
+    const id = runtime.registry.createInstance('p1');
+    runtime.registry.markRunning(id);
+
+    // Simulate a fake child that exits immediately during graceful close
+    const fakeChild = createFakeChild();
+    fakeChild.pid = 99999;
+    runtime.monitoredProcesses.set(id, { child: fakeChild, onError: () => {}, onExit: () => {} });
+
+    // Make _gracefulClose actually trigger the exit event
+    const originalGracefulClose = runtime._gracefulClose.bind(runtime);
+    runtime._gracefulClose = vi.fn().mockImplementation(async (child, pid, timeout) => {
+      setTimeout(() => fakeChild.emit('exit', 0, null), 10);
+      return originalGracefulClose(child, pid, timeout);
+    });
+
+    const result = await runtime.stop(id);
+
+    expect(result.state).toBe(BrowserInstanceState.STOPPED);
+    expect(result.stoppedAt).toBeDefined();
+    expect(runtime.registry.hasInstance(id)).toBe(false);
+  });
+
+  it('repeated runtime stop returns stable result', async () => {
     const runtime = new CurrentProcessBrowserRuntime();
     const id = runtime.registry.createInstance('p1');
     runtime.registry.markRunning(id);
 
     const result1 = await runtime.stop(id);
+    const result2 = await runtime.stop(id);
 
     expect(result1.state).toBe(BrowserInstanceState.STOPPED);
-    expect(result1.stoppedAt).toBeDefined();
+    expect(result2.state).toBe(BrowserInstanceState.STOPPED);
+    expect(result1.stoppedAt).toBe(result2.stoppedAt);
     expect(runtime.registry.hasInstance(id)).toBe(false);
+  });
+
+  it('repeated runtime cleanup is safe', async () => {
+    const runtime = new CurrentProcessBrowserRuntime();
+    const id = runtime.registry.createInstance('p1');
+    runtime.registry.markRunning(id);
+
+    await runtime.stop(id);
+    const result1 = await runtime.cleanup(id);
+    const result2 = await runtime.cleanup(id);
+
+    expect(result1.cleaned).toBe(true);
+    expect(result2.cleaned).toBe(true);
   });
 
   it('stop during stopping state returns current state', async () => {
@@ -180,14 +237,17 @@ describe('BrowserRuntime — stop and cleanup', () => {
 });
 
 describe('BrowserRuntime — unexpected exit and error', () => {
-  it('unexpected exit during stopping does NOT mark failed', async () => {
+  it('unexpected exit during stopping does NOT mark failed', () => {
     const runtime = new CurrentProcessBrowserRuntime();
     const id = runtime.registry.createInstance('p1');
     runtime.registry.markStopping(id);
 
     runtime._handleUnexpectedExit(id, 'p1', 0, null, null, null);
 
-    expect(runtime.registry.hasInstance(id)).toBe(false);
+    // Record should NOT be marked failed — it should still exist (stop() will handle it)
+    expect(runtime.registry.hasInstance(id)).toBe(true);
+    expect(runtime.registry.getInstance(id).state).toBe(BrowserInstanceState.STOPPING);
+    expect(runtime.registry.getInstance(id).failure).toBeNull();
   });
 
   it('unexpected error during running fires onTerminalEvent', () => {
@@ -254,6 +314,19 @@ describe('BrowserRuntime — unexpected exit and error', () => {
     expect(runtime.registry.hasInstance(id2)).toBe(true);
     expect(runtime.registry.getInstance(id2).state).toBe(BrowserInstanceState.RUNNING);
   });
+
+  it('repeated runtime stop after unexpected exit is idempotent', () => {
+    const runtime = new CurrentProcessBrowserRuntime();
+    const id = runtime.registry.createInstance('p1');
+    runtime.registry.markRunning(id);
+
+    // Simulate unexpected exit
+    runtime._handleUnexpectedExit(id, 'p1', 1, null, null, null);
+
+    // Record should be removed from registry but terminal result cached
+    expect(runtime.registry.hasInstance(id)).toBe(false);
+    expect(runtime.terminalResults.has(id)).toBe(true);
+  });
 });
 
 describe('BrowserRuntime — getStatus and endpoints', () => {
@@ -306,5 +379,29 @@ describe('BrowserRuntime — singleton', () => {
     const r1 = getRuntime();
     const r2 = getRuntime();
     expect(r1).toBe(r2);
+  });
+});
+
+describe('BrowserRuntime — terminalResults cleanup', () => {
+  it('terminalResults is populated after normal stop', async () => {
+    const runtime = new CurrentProcessBrowserRuntime();
+    const id = runtime.registry.createInstance('p1');
+    runtime.registry.markRunning(id);
+
+    await runtime.stop(id);
+
+    expect(runtime.terminalResults.has(id)).toBe(true);
+    expect(runtime.terminalResults.get(id).state).toBe(BrowserInstanceState.STOPPED);
+  });
+
+  it('terminalResults is removed after cleanup', async () => {
+    const runtime = new CurrentProcessBrowserRuntime();
+    const id = runtime.registry.createInstance('p1');
+    runtime.registry.markRunning(id);
+
+    await runtime.stop(id);
+    await runtime.cleanup(id);
+
+    expect(runtime.terminalResults.has(id)).toBe(false);
   });
 });

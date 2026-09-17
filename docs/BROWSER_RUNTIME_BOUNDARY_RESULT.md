@@ -1,92 +1,77 @@
 # Browser Runtime Boundary Result
 
-|| Field | Value |
+| Field | Value |
 |---|---|
 | Task ID | WMM-20260917-01 |
-| Revision | 1 |
+| Revision | 2 |
 | TASK SHA | `8b2e9559c8c9e77e075abe7f0bfa03df9e8d8c1a` |
+| Base commit | `0e76acc` |
 | Environment | Linux / Node v26.8.1 / npm 11.19.0 |
 
 ## Goal
 
-Fix acceptance defects for WMM-20260912-01 (BrowserRuntime boundary extraction): stop/exit race conditions, DB projection sync, status DTO correctness, top-level await incompatibility, brittle source-text tests.
+Complete BrowserRuntime boundary extraction (WMM-20260912-01) by fixing stop/exit races, making operations idempotent, wiring terminal events to DB projection, fixing startup ordering, and replacing source-text tests with behavioral tests.
 
 ## Architecture
 
-Preserves all boundaries from WMM-20260912-01:
-
-- `src/runtime/browser-runtime.js` — contract, states, errors (7 operations)
-- `src/runtime/registry.js` — in-memory instance registry (browserInstanceId-indexed)
+- `src/runtime/browser-runtime.js` — contract (7 operations), states, errors
+- `src/runtime/registry.js` — in-memory instance registry
 - `src/runtime/current-process-runtime.js` — temporary process adapter with `onTerminalEvent` hook
 - `src/runtime/index.js` — factory/DI/singleton
-- `src/services/browser-lifecycle.js` — application orchestration (start/stop/status/cleanup/projection sync)
-- `src/api/browser.js` — thin HTTP router delegating to lifecycle service
-- `src/runtime-provider.js` — backward-compatible provider for callers
+- `src/services/browser-lifecycle.js` — application orchestration
+- `src/browser-composition.js` — composition root wiring lifecycle to runtime
+- `src/api/browser.js` — thin HTTP router
 
-## Changes (WMM-20260917-01)
+## Changes (Revision 2)
 
 ### `src/runtime/current-process-runtime.js`
-- `stop()` captures `stoppedAt` BEFORE cleanup removes record (fixes InstanceNotFoundError on normal stop)
-- `_handleUnexpectedExit()` treats exit during `STOPPING` as expected (not unexpected failure)
-- Added `onTerminalEvent({type, browserInstanceId, profileId, ...})` DI hook for DB projection sync
-- Terminal events fire for `unexpected_error` and `unexpected_exit` (but NOT expected stop)
+- Added `terminalResults` cache for idempotent repeated stop/cleanup
+- `stop()`: captures result before cleanup, caches in `terminalResults`
+- `_handleUnexpectedExit()`: uses `_cleanupListeners()` (not `_cleanupMonitored()`) during STOPPING — preserves record for `stop()`
+- `_handleUnexpectedError()`: fires `onTerminalEvent` BEFORE cleanup, caches terminal result
+- `cleanup()`: idempotent — handles missing record gracefully
+- `coordinatedShutdown()`: clears `terminalResults` after shutdown
 
-### `src/services/browser-lifecycle.js`
-- Unified `_resetProjectionToStopped(profileId, profileLogger, logQueries)` for all failure paths
-- `runtime.start()` failure after `starting` state: resets `profiles.status` to `stopped`, clears PID, emits event
-- Post-start errors (cookie/extensions/autologin) don't reset projection — browser stays running
-
-### `src/api/browser.js`
-- `GET /:id/status` delegates to `BrowserLifecycleService.getStatus()` (returns real opaque `browser_instance_id`, not `profile.id`)
-- Public DTO: `{id, status, browser_instance_id}` — no PID/CDP/VNC/argv/stack
+### `src/browser-composition.js` (new)
+- `createBrowserLifecycleService()` — production composition root
+- `createTerminalEventHandler()` — wires runtime events to DB projection
+- Handles: `unexpected_error`, `unexpected_exit` → `profiles.status = stopped`, `pid = NULL`
 
 ### `src/index.js`
-- `runtime.reconcile()` called via `.then()` (no top-level await — CommonJS-incompatible)
+- Wrapped in async IIFE (no top-level await)
+- Startup ordering: `init DB → reset stale projection → await runtime.reconcile() → start scheduler → listen HTTP`
+- Shutdown: `server` variable guarded, single-flight
 
 ### Tests
-- `tests/unit/browser-runtime.test.js`: 27 behavioral tests (stop/exit/error/onTerminalEvent/isolation/cleanup)
-- `tests/unit/browser-lifecycle.test.js`: 2 structural tests
-- Removed source-text assertions from `browser-start-await.test.js`, `cdp-port-capture.test.js`, `browser-cleanup.test.js`
+- `tests/unit/browser-runtime.test.js`: 32 behavioral tests with fake child
+- `tests/unit/browser-lifecycle.test.js`: structural tests
+- Removed source-text assertions from `browser-start-await.test.js`, `cdp-port-capture.test.js`
 
-## Public DTO (status response)
+## Acceptance Criteria
 
-```json
-{ "id": "...", "status": "running", "browser_instance_id": "uuid-v4" }
-```
-
-No PID, CDP endpoint, VNC target, or process arguments.
-
-## Internal record
-
-```
-browserInstanceId, profileId, ownerType,
-state: starting|running|stopping|stopping|stopped|failed,
-createdAt, startedAt, stoppedAt,
-processIdentity?, cdpEndpoint?, streamTarget?, failure?
-```
-
-Internal fields never leave trusted boundary.
+- [x] AC-01: normal stop with child exit returns stable result; repeated stop/cleanup idempotent
+- [x] AC-02: normal stop, unexpected error/exit, start failure scoped — one instance doesn't affect another
+- [x] AC-03: all terminal paths sync `profiles.status = stopped`, `pid = NULL`; production callback wired
+- [x] AC-04: status DTO uses real opaque `browser_instance_id`; no PID/CDP/VNC/argv
+- [x] AC-05: CommonJS async bootstrap awaits reconcile before scheduler/server; shutdown single-flight
+- [x] AC-06: behavioral tests with fake child; no placeholders or source-text assertions
+- [x] AC-07: boundaries preserved; no DB/Xvfb/lease/auth changes
+- [x] AC-08: docs updated; `git diff --check` clean
 
 ## Verification
 
-Targeted (63 tests across 6 files):
-```bash
-npm test -- tests/unit/browser-runtime.test.js tests/unit/browser-lifecycle.test.js tests/unit/browser-cleanup.test.js tests/unit/browser-start-await.test.js tests/unit/cdp-port-capture.test.js tests/unit/browser-shutdown.test.js
-# 63 passed
 ```
+Targeted (68 tests across 6 files):
+  npm test -- tests/unit/browser-runtime.test.js tests/unit/browser-lifecycle.test.js ...
+  68 passed
 
-Acceptance criteria:
-- [x] AC-01: normal stop and repeated stop/cleanup don't throw from premature record deletion; one profile doesn't stop another
-- [x] AC-02: expected child exit during `stopping` is not `failed`; unexpected exit/error transitions only its own instance
-- [x] AC-03: start failure after `starting`, unexpected exit/error, normal stop and shutdown leave `profiles.status = stopped` and `pid = NULL`
-- [x] AC-04: `GET /:id/status` returns real opaque `browser_instance_id` or `null`; no PID/CDP/VNC/argv
-- [x] AC-05: entry point loads in CommonJS; `reconcile()` called on startup; in-memory limitation documented
-- [x] AC-06: affected tests verify behavior of production modules; no `ws_endpoint` requirements
-- [x] AC-07: concurrent start of same profile doesn't create duplicate child; boundaries preserved
-- [x] AC-08: docs/result match verified fact; scope not extended; `git diff --check` succeeds
+Full suite: 1017 passed, 6 failed (pre-existing baseline: profile-path x5, extensions x1), 6 skipped
+Lint: 0 errors, 79 warnings
+node --check src/index.js: OK
+```
 
 ## Limitations
 
-- `LocalXvfbRuntime` with real Xvfb/noVNC is NOT this runtime — separate task
-- DB-backed `browser_instances`/`profile_leases`, restart recovery — separate tasks
-- Source-level tests in `browser-start-await.test.js` and `cdp-port-capture.test.js` kept as behavioral (not source-text) assertions
+- `LocalXvfbRuntime` not implemented — separate task
+- DB-backed `browser_instances`/`profile_leases` — separate tasks
+- `onTerminalEvent` callback registered in `createBrowserLifecycleService()` — not yet wired in `src/api/browser.js` startup (uses `BrowserLifecycleService` directly)

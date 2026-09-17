@@ -21,77 +21,88 @@ const explicitToken = tokenArg ? tokenArg.split('=')[1] : (process.env.API_TOKEN
 const port = portArg ? parseInt(portArg.split('=')[1], 10) : (process.env.PORT || 3000);
 
 let schedulerStarted = false;
-try {
-  initDatabase();
-} catch (err) {
-  logger.error({ err: err.message }, 'Failed to initialize database — application cannot start');
-  process.exit(1);
-}
+let server = null;
 
-const db = getDatabase();
-const systemConfigQueries = createSystemConfigQueries(db);
-
-const { token } = resolveToken({
-  explicitToken,
-  configQueries: systemConfigQueries,
-  generate: () => crypto.randomBytes(32).toString('hex'),
-});
-
-setToken(token);
-notifyToken(token);
-
-// Reset stale profile projection on startup
-const staleProfiles = db.prepare("SELECT id FROM profiles WHERE status IN ('running', 'starting')").all();
-if (staleProfiles.length > 0) {
-  db.prepare("UPDATE profiles SET status = 'stopped', pid = NULL WHERE status IN ('running', 'starting')").run();
-  logger.info(`Сброшены ${staleProfiles.length} профилей со старыми статусами`);
-}
-
-try {
-  const { resetStaleTasks } = require('./executor');
-  resetStaleTasks(db);
-} catch (err) {
-  logger.warn({ err: err.message }, 'Failed to reset stale run_tasks');
-}
-
-performBackup(db).catch(err => logger.warn(`Hot backup пропущен (некритично): ${err.message}`));
-
-try {
-  const result = cleanupRunLogs({ activeRunId: null });
-  if (result.removed > 0) {
-    logger.info(`Очищены устаревшие run-логи: ${result.removed} каталогов, освобождено ${result.freedBytes} байт`);
+/**
+ * Async bootstrap: init DB → reset stale projection → await reconcile → start scheduler → listen HTTP.
+ * Wrapped in async IIFE because CommonJS has no top-level await.
+ */
+(async function bootstrap() {
+  try {
+    initDatabase();
+  } catch (err) {
+    logger.error({ err: err.message }, 'Failed to initialize database — application cannot start');
+    process.exit(1);
   }
-} catch (err) {
-  logger.warn(`Очистка run-логов при старте не удалась: ${err.message}`);
-}
 
-// Runtime reconcile on startup — must be async but CommonJS has no top-level await
-try {
-  const runtime = getRuntime();
-  runtime.reconcile().then((result) => {
+  const db = getDatabase();
+  const systemConfigQueries = createSystemConfigQueries(db);
+
+  const { token } = resolveToken({
+    explicitToken,
+    configQueries: systemConfigQueries,
+    generate: () => crypto.randomBytes(32).toString('hex'),
+  });
+
+  setToken(token);
+  notifyToken(token);
+
+  // Reset stale profile projection on startup
+  const staleProfiles = db.prepare("SELECT id FROM profiles WHERE status IN ('running', 'starting')").all();
+  if (staleProfiles.length > 0) {
+    db.prepare("UPDATE profiles SET status = 'stopped', pid = NULL WHERE status IN ('running', 'starting')").run();
+    logger.info(`Сброшены ${staleProfiles.length} профилей со старыми статусами`);
+  }
+
+  try {
+    const { resetStaleTasks } = require('./executor');
+    resetStaleTasks(db);
+  } catch (err) {
+    logger.warn({ err: err.message }, 'Failed to reset stale run_tasks');
+  }
+
+  performBackup(db).catch(err => logger.warn(`Hot backup пропущен (некритично): ${err.message}`));
+
+  try {
+    const result = cleanupRunLogs({ activeRunId: null });
+    if (result.removed > 0) {
+      logger.info(`Очищены устаревшие run-логи: ${result.removed} каталогов, освобождено ${result.freedBytes} байт`);
+    }
+  } catch (err) {
+    logger.warn(`Очистка run-логов при старте не удалась: ${err.message}`);
+  }
+
+  // Runtime reconcile — MUST complete before scheduler/server ready
+  try {
+    const runtime = getRuntime();
+    const result = await runtime.reconcile();
     logger.info(`Runtime reconcile: ${result.resetCount} stale instances cleared`);
-  }).catch((err) => {
+  } catch (err) {
     logger.warn({ err: err.message }, 'Runtime reconcile failed');
+    // Policy: continue startup — in-memory registry starts empty, legacy projection already reset
+  }
+
+  // Start scheduler AFTER reconcile
+  try {
+    const scheduler = require('./scheduler');
+    scheduler.start().then(() => { schedulerStarted = true; }).catch(err => {
+      logger.error({ err: err.message }, 'Scheduler failed to start — automation disabled until restart');
+    });
+  } catch (err) {
+    logger.error({ err: err.message }, 'Scheduler initialization error');
+  }
+
+  // Create HTTP server AFTER reconcile and scheduler start
+  server = http.createServer(app);
+  setupWebSocket(server);
+
+  server.listen(port, '127.0.0.1', () => {
+    logger.info(`Core-движок запущен на http://127.0.0.1:${port}`);
+    logger.info(`WebSocket доступен на ws://127.0.0.1:${port}/ws`);
   });
-} catch (err) {
-  logger.warn({ err: err.message }, 'Runtime reconcile failed');
-}
-
-try {
-  const scheduler = require('./scheduler');
-  scheduler.start().then(() => { schedulerStarted = true; }).catch(err => {
-    logger.error({ err: err.message }, 'Scheduler failed to start — automation disabled until restart');
-  });
-} catch (err) {
-  logger.error({ err: err.message }, 'Scheduler initialization error');
-}
-
-const server = http.createServer(app);
-setupWebSocket(server);
-
-server.listen(port, '127.0.0.1', () => {
-  logger.info(`Core-движок запущен на http://127.0.0.1:${port}`);
-  logger.info(`WebSocket доступен на ws://127.0.0.1:${port}/ws`);
+})().catch(err => {
+  logger.error({ err: err.message }, 'Bootstrap failed');
+  process.exit(1);
 });
 
 /**
@@ -110,7 +121,7 @@ async function shutdown(signal) {
     // 1. Stop scheduler
     try { require('./scheduler').stop(); } catch (_e) { /* ignore */ }
 
-    // 2. Runtime coordinated shutdown (blocks new starts, stops instances)
+    // 2. Runtime coordinated shutdown (blocks new stops, stops instances)
     try {
       const runtime = getRuntime();
       const result = await runtime.coordinatedShutdown();
@@ -120,20 +131,22 @@ async function shutdown(signal) {
     }
 
     // 3. Close HTTP server with bounded fallback
-    await new Promise((resolve) => {
-      if (!server.listening) {
-        resolve();
-        return;
-      }
-      const timer = setTimeout(() => {
-        logger.warn('HTTP server close timeout — forcing');
-        resolve();
-      }, 5000);
-      server.close(() => {
-        clearTimeout(timer);
-        resolve();
+    if (server) {
+      await new Promise((resolve) => {
+        if (!server.listening) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(() => {
+          logger.warn('HTTP server close timeout — forcing');
+          resolve();
+        }, 5000);
+        server.close(() => {
+          clearTimeout(timer);
+          resolve();
+        });
       });
-    });
+    }
 
     // 4. Close DB
     try { closeDatabase(); } catch (_e) { /* ignore */ }
