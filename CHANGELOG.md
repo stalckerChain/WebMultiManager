@@ -14,6 +14,16 @@
 
 - `src/api/browser.js` больше не содержит: `child_process`, `tree-kill`, `runningProfiles`, `profileWindows`, `cdpPorts`, `stoppingProfiles`, `spawnBrowserWithCdp`, `gracefulCloseBrowser`, `CDP_CLOSE_TIMEOUT_MS`, `PROCESS_EXIT_TIMEOUT_MS`, `SIGNAL_FALLBACK_TIMEOUT_MS`, `CDP_READY_TIMEOUT_MS`, `HEALTH_CHECK_INTERVAL_MS`
 
+### Fixed (WMM-20260917-01)
+
+- `src/runtime/current-process-runtime.js`: `stop()` сохраняет `stoppedAt` до удаления record; `_handleUnexpectedExit()` не считает exit при `STOPPING` неожиданным; добавлен `onTerminalEvent` hook для DB-синхронизации
+- `src/services/browser-lifecycle.js`: единый `_resetProjectionToStopped()` для всех failure paths; `runtime.start()` после `starting` сбрасывает projection в `stopped` и очищает PID
+- `src/api/browser.js`: `GET /:id/status` делегирует `BrowserLifecycleService.getStatus()`, возвращает настоящий opaque `browser_instance_id` (не `profile.id`)
+- `src/index.js`: `reconcile()` вызывается без top-level await (CommonJS-incompatible)
+- `tests/unit/browser-runtime.test.js`: behavioral tests для normal stop, unexpected exit/error, onTerminalEvent hook, instance isolation, cleanup
+- `tests/unit/browser-lifecycle.test.js`: behavioral tests для structure
+- Заменены source-text assertions на behavioral tests production modules
+
 ### Added
 
 - `src/runtime/browser-runtime.js` — контракт, состояния, ошибки

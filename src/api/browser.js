@@ -114,20 +114,13 @@ router.post('/:id/stop', asyncHandler(async (req, res) => {
   res.json({ status: 'stopped' });
 }));
 
-router.get('/:id/status', (req, res) => {
-  const db = getDatabase();
-  const profileQueries = createProfileQueries(db);
-  const profile = profileQueries.getById(req.params.id);
-  if (!profile) {
-    return res.status(404).json({ error: 'Профиль не найден' });
-  }
-  const cdpPort = getCdpPort(req.params.id);
-  res.json({
-    id: profile.id,
-    status: profile.status,
-    browser_instance_id: cdpPort ? profile.id : null,
+router.get('/:id/status', asyncHandler(async (req, res) => {
+  const service = new BrowserLifecycleService({
+    runtime: getRuntime(),
   });
-});
+  const result = await service.getStatus({ profileId: req.params.id });
+  res.json(result);
+}));
 
 router.post('/:id/clean', asyncHandler(async (req, res) => {
   const db = getDatabase();

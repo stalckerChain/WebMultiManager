@@ -45,6 +45,23 @@ class BrowserLifecycleService {
   }
 
   /**
+   * Reset profile projection to stopped and emit status event.
+   * Used for start-failure and terminal-event transitions.
+   * @param {string} profileId
+   * @param {Object} profileLogger
+   * @param {Object} logQueries
+   */
+  _resetProjectionToStopped(profileId, profileLogger, logQueries) {
+    const db = getDatabase();
+    const profileQueries = createProfileQueries(db);
+    profileQueries.updateStatus(profileId, 'stopped');
+    profileQueries.updatePid(profileId, null);
+    broadcastStatus(profileId, 'stopped');
+    logQueries.add(profileId, 'info', 'Profile projection reset to stopped');
+    profileLogger.info({ profileId }, 'Profile projection reset to stopped');
+  }
+
+  /**
    * Start a browser instance for a profile.
    * @param {Object} context
    * @param {string} context.profileId
@@ -90,8 +107,7 @@ class BrowserLifecycleService {
             await new Promise(resolve => setTimeout(resolve, 3000));
             logQueries.add(profileId, 'info', 'Ротация прокси выполнена');
           } catch (err) {
-            profileQueries.updateStatus(profileId, 'stopped');
-            broadcastStatus(profileId, 'stopped');
+            this._resetProjectionToStopped(profileId, profileLogger, logQueries);
             logQueries.add(profileId, 'error', 'Ошибка ротации прокси', { error: err.message });
             throw new BrowserStartFailedError(`Ошибка ротации прокси: ${err.message}`, err);
           }
@@ -106,8 +122,7 @@ class BrowserLifecycleService {
         });
 
         if (!checkResult.ok) {
-          profileQueries.updateStatus(profileId, 'stopped');
-          broadcastStatus(profileId, 'stopped');
+          this._resetProjectionToStopped(profileId, profileLogger, logQueries);
           logQueries.add(profileId, 'error', 'Прокси недоступен', { error: checkResult.error });
           throw new BrowserStartFailedError('Прокси недоступен');
         }
@@ -141,8 +156,7 @@ class BrowserLifecycleService {
     const userDataDir = getBrowserDataDir(profile);
 
     if (profile.profile_path && !fs.existsSync(userDataDir)) {
-      profileQueries.updateStatus(profileId, 'stopped');
-      broadcastStatus(profileId, 'stopped');
+      this._resetProjectionToStopped(profileId, profileLogger, logQueries);
       logQueries.add(profileId, 'error', `Внешний профиль не найден: ${userDataDir}`);
       profileLogger.error({ profileId, path: userDataDir }, 'External profile directory not found');
       throw new ProfileDirNotFoundError(profileId);
@@ -155,8 +169,7 @@ class BrowserLifecycleService {
 
     if (!browserPath || !fs.existsSync(browserPath)) {
       profileLogger.error({ profileId, browserPath }, 'CloakBrowser не найден');
-      profileQueries.updateStatus(profileId, 'stopped');
-      broadcastStatus(profileId, 'stopped');
+      this._resetProjectionToStopped(profileId, profileLogger, logQueries);
       logQueries.add(profileId, 'info', 'CloakBrowser не установлен');
       throw new BrowserNotInstalledError();
     }
@@ -167,56 +180,67 @@ class BrowserLifecycleService {
     logQueries.add(profileId, 'info', 'Запуск профиля...');
     profileLogger.info({ profileId }, 'Начало запуска профиля');
 
-    // Start via runtime
-    const startResult = await this.runtime.start({
-      profileId,
-      browserPath,
-      args,
-      ownerType,
-      ownerId,
-      maxRetries: 3,
-      retryDelayMs: 2000,
-      cdpReadyTimeoutMs: 15000,
-      loggers: { profileLogger, logQueries },
-    });
+    let browserInstanceId = null;
 
-    const browserInstanceId = startResult.browserInstanceId;
-
-    // Update DB projection
-    profileQueries.updateStatus(profileId, 'running');
-    broadcastStatus(profileId, 'running');
-    logQueries.add(profileId, 'info', `Браузер запущен, instance: ${browserInstanceId}`);
-
-    // Post-start actions
     try {
-      const cdpEndpoint = await this.runtime.getCdpEndpoint(browserInstanceId);
-      const cdpPort = parseInt(new URL(cdpEndpoint).port, 10);
+      // Start via runtime
+      const startResult = await this.runtime.start({
+        profileId,
+        browserPath,
+        args,
+        ownerType,
+        ownerId,
+        maxRetries: 3,
+        retryDelayMs: 2000,
+        cdpReadyTimeoutMs: 15000,
+        loggers: { profileLogger, logQueries },
+      });
 
-      // Apply cookies
-      await this._applyProfileCookies(profileId, cdpPort, profileLogger, logQueries);
+      browserInstanceId = startResult.browserInstanceId;
 
-      // Load extensions
-      await this._loadExtensionsViaCDP(profileId, runId, profile, cdpPort, profileLogger, logQueries);
+      // Update DB projection
+      profileQueries.updateStatus(profileId, 'running');
+      broadcastStatus(profileId, 'running');
+      logQueries.add(profileId, 'info', `Браузер запущен, instance: ${browserInstanceId}`);
 
-      // Manual autologin (only for manual start without run_id)
-      if (!runId && !walletSetup) {
-        await this._runManualAutologin(profileId, profile, cdpPort, profileLogger, logQueries);
+      // Post-start actions
+      try {
+        const cdpEndpoint = await this.runtime.getCdpEndpoint(browserInstanceId);
+        const cdpPort = parseInt(new URL(cdpEndpoint).port, 10);
+
+        // Apply cookies
+        await this._applyProfileCookies(profileId, cdpPort, profileLogger, logQueries);
+
+        // Load extensions
+        await this._loadExtensionsViaCDP(profileId, runId, profile, cdpPort, profileLogger, logQueries);
+
+        // Manual autologin (only for manual start without run_id)
+        if (!runId && !walletSetup) {
+          await this._runManualAutologin(profileId, profile, cdpPort, profileLogger, logQueries);
+        }
+
+        // Profile info tab
+        if (mmPort) {
+          await this._openProfileInfoTab(profileId, cdpPort, mmPort, profileLogger, logQueries);
+        }
+      } catch (err) {
+        // Post-start errors don't stop the browser — log and continue
+        profileLogger.warn({ profileId, error: err.message }, 'Post-start action failed (non-fatal)');
       }
 
-      // Profile info tab
-      if (mmPort) {
-        await this._openProfileInfoTab(profileId, cdpPort, mmPort, profileLogger, logQueries);
-      }
+      return {
+        status: 'success',
+        profile_id: profileId,
+        browser_instance_id: browserInstanceId,
+      };
     } catch (err) {
-      // Post-start errors don't stop the browser — log and continue
-      profileLogger.warn({ profileId, error: err.message }, 'Post-start action failed (non-fatal)');
+      // runtime.start() failed AFTER we set state to 'starting'
+      // Reset projection to stopped, clear PID, emit event
+      this._resetProjectionToStopped(profileId, profileLogger, logQueries);
+      logQueries.add(profileId, 'error', `Start failed: ${err.message}`);
+      profileLogger.error({ profileId, error: err.message }, 'Runtime start failed');
+      throw err;
     }
-
-    return {
-      status: 'success',
-      profile_id: profileId,
-      browser_instance_id: browserInstanceId,
-    };
   }
 
   /**

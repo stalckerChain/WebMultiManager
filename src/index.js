@@ -65,11 +65,14 @@ try {
   logger.warn(`Очистка run-логов при старте не удалась: ${err.message}`);
 }
 
-// Runtime reconcile on startup
+// Runtime reconcile on startup — must be async but CommonJS has no top-level await
 try {
   const runtime = getRuntime();
-  const result = await runtime.reconcile();
-  logger.info(`Runtime reconcile: ${result.resetCount} stale instances cleared`);
+  runtime.reconcile().then((result) => {
+    logger.info(`Runtime reconcile: ${result.resetCount} stale instances cleared`);
+  }).catch((err) => {
+    logger.warn({ err: err.message }, 'Runtime reconcile failed');
+  });
 } catch (err) {
   logger.warn({ err: err.message }, 'Runtime reconcile failed');
 }

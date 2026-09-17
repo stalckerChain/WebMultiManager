@@ -1,17 +1,12 @@
 /**
- * Behavioral tests for BrowserRuntime lifecycle:
- * - Contract compliance (start/stop/getStatus/getCdpEndpoint/cleanup/reconcile)
- * - Instance isolation (two concurrent profiles)
- * - Concurrent start rejection (same profile twice)
- * - Coordinated shutdown (SIGTERM/SIGINT)
- * - Idempotent stop/cleanup
+ * Behavioral tests for BrowserRuntime lifecycle.
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { CurrentProcessBrowserRuntime } from '../../src/runtime/current-process-runtime';
 import { BrowserInstanceRegistry } from '../../src/runtime/registry';
 import { BrowserInstanceState } from '../../src/runtime/browser-runtime';
-import { getRuntime, resetBrowserRuntime, BrowserLifecycleService } from '../../src/runtime/index';
+import { getRuntime, resetBrowserRuntime } from '../../src/runtime/index';
 
 describe('BrowserRuntime — contract', () => {
   it('registry is exposed via getRegistry()', () => {
@@ -148,6 +143,117 @@ describe('BrowserRuntime — stop and cleanup', () => {
     expect(result.cleaned).toBe(true);
     expect(runtime.registry.hasInstance(id)).toBe(false);
   });
+
+  it('normal stop returns stable StopResult with stoppedAt', async () => {
+    const runtime = new CurrentProcessBrowserRuntime();
+    const id = runtime.registry.createInstance('p1');
+    runtime.registry.markRunning(id);
+
+    const result = await runtime.stop(id);
+
+    expect(result.state).toBe(BrowserInstanceState.STOPPED);
+    expect(result.stoppedAt).toBeDefined();
+    expect(result.browserInstanceId).toBe(id);
+    expect(result.profileId).toBe('p1');
+  });
+
+  it('repeated stop returns stable result', async () => {
+    const runtime = new CurrentProcessBrowserRuntime();
+    const id = runtime.registry.createInstance('p1');
+    runtime.registry.markRunning(id);
+
+    const result1 = await runtime.stop(id);
+
+    expect(result1.state).toBe(BrowserInstanceState.STOPPED);
+    expect(result1.stoppedAt).toBeDefined();
+    expect(runtime.registry.hasInstance(id)).toBe(false);
+  });
+
+  it('stop during stopping state returns current state', async () => {
+    const runtime = new CurrentProcessBrowserRuntime();
+    const id = runtime.registry.createInstance('p1');
+    runtime.registry.markStopping(id);
+
+    const result = await runtime.stop(id);
+    expect(result.state).toBe(BrowserInstanceState.STOPPING);
+  });
+});
+
+describe('BrowserRuntime — unexpected exit and error', () => {
+  it('unexpected exit during stopping does NOT mark failed', async () => {
+    const runtime = new CurrentProcessBrowserRuntime();
+    const id = runtime.registry.createInstance('p1');
+    runtime.registry.markStopping(id);
+
+    runtime._handleUnexpectedExit(id, 'p1', 0, null, null, null);
+
+    expect(runtime.registry.hasInstance(id)).toBe(false);
+  });
+
+  it('unexpected error during running fires onTerminalEvent', () => {
+    const runtime = new CurrentProcessBrowserRuntime();
+    const id1 = runtime.registry.createInstance('p1');
+    const id2 = runtime.registry.createInstance('p2');
+    runtime.registry.markRunning(id1);
+    runtime.registry.markRunning(id2);
+
+    let capturedEvent = null;
+    runtime.onTerminalEvent = (event) => { capturedEvent = event; };
+
+    runtime._handleUnexpectedError(id1, 'p1', new Error('test error'), null, null);
+
+    expect(capturedEvent).not.toBeNull();
+    expect(capturedEvent.type).toBe('unexpected_error');
+    expect(capturedEvent.profileId).toBe('p1');
+
+    expect(runtime.registry.getInstance(id2).state).toBe(BrowserInstanceState.RUNNING);
+  });
+
+  it('onTerminalEvent hook receives unexpected_exit notification', () => {
+    const events = [];
+    const runtime = new CurrentProcessBrowserRuntime({
+      onTerminalEvent: (event) => events.push(event),
+    });
+    const id = runtime.registry.createInstance('p1');
+    runtime.registry.markRunning(id);
+
+    runtime._handleUnexpectedExit(id, 'p1', 1, null, null, null);
+
+    expect(events.length).toBe(1);
+    expect(events[0].type).toBe('unexpected_exit');
+    expect(events[0].profileId).toBe('p1');
+    expect(events[0].code).toBe(1);
+  });
+
+  it('onTerminalEvent hook receives unexpected_error notification', () => {
+    const events = [];
+    const runtime = new CurrentProcessBrowserRuntime({
+      onTerminalEvent: (event) => events.push(event),
+    });
+    const id = runtime.registry.createInstance('p1');
+    runtime.registry.markRunning(id);
+
+    runtime._handleUnexpectedError(id, 'p1', new Error('crash'), null, null);
+
+    expect(events.length).toBe(1);
+    expect(events[0].type).toBe('unexpected_error');
+    expect(events[0].profileId).toBe('p1');
+    expect(events[0].error).toBe('crash');
+  });
+
+  it('cleanup of one instance does not affect the other', () => {
+    const runtime = new CurrentProcessBrowserRuntime();
+    const id1 = runtime.registry.createInstance('p1');
+    const id2 = runtime.registry.createInstance('p2');
+    runtime.registry.markRunning(id1);
+    runtime.registry.markRunning(id2);
+
+    runtime._cleanupMonitored(id1);
+
+    expect(runtime.registry.hasInstance(id1)).toBe(false);
+    expect(runtime.registry.hasInstance(id2)).toBe(true);
+    expect(runtime.registry.getInstance(id2).state).toBe(BrowserInstanceState.RUNNING);
+  });
 });
 
 describe('BrowserRuntime — getStatus and endpoints', () => {
@@ -180,6 +286,14 @@ describe('BrowserRuntime — getStatus and endpoints', () => {
 
     const target = await runtime.getStreamTarget(id);
     expect(target).toBeNull();
+  });
+});
+
+describe('BrowserRuntime — reconcile', () => {
+  it('reconcile returns 0 for empty registry (in-memory only)', async () => {
+    const runtime = new CurrentProcessBrowserRuntime();
+    const result = await runtime.reconcile();
+    expect(result.resetCount).toBe(0);
   });
 });
 

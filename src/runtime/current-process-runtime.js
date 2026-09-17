@@ -31,12 +31,14 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
    * @param {BrowserInstanceRegistry} [deps.registry]
    * @param {Object} [deps.cdpClient] - CDP client module
    * @param {Object} [deps.cdpConfig] - CDP timeouts config
+   * @param {Function} [deps.onTerminalEvent] - callback({type, browserInstanceId, profileId, code?, signal?, error?})
    */
   constructor(deps = {}) {
     super();
     this.registry = deps.registry || new BrowserInstanceRegistry();
     this.cdpClient = deps.cdpClient || null;
     this.cdpConfig = deps.cdpConfig || {};
+    this.onTerminalEvent = deps.onTerminalEvent || null;
     this.shuttingDown = false;
     this.shutdownPromise = null;
     this.healthCheckTimer = null;
@@ -169,13 +171,17 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
     }
 
     this.registry.markStopped(browserInstanceId);
+
+    // Capture stoppedAt BEFORE cleanup removes the record
+    const stoppedAt = this.registry.getInstance(browserInstanceId).stoppedAt;
+
     this._cleanupMonitored(browserInstanceId);
 
     return {
       browserInstanceId,
       profileId,
       state: BrowserInstanceState.STOPPED,
-      stoppedAt: this.registry.getInstance(browserInstanceId).stoppedAt,
+      stoppedAt,
     };
   }
 
@@ -544,16 +550,42 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
     this._cleanupMonitored(browserInstanceId);
     logQueries?.add(profileId, 'error', `Browser process error: ${err.message}`);
     profileLogger?.error({ profileId, error: err.message }, 'Browser process error');
+
+    // Notify lifecycle service for DB projection sync
+    if (this.onTerminalEvent) {
+      this.onTerminalEvent({
+        type: 'unexpected_error',
+        browserInstanceId,
+        profileId,
+        error: err.message,
+      });
+    }
   }
 
   _handleUnexpectedExit(browserInstanceId, profileId, code, signal, logQueries, profileLogger) {
     if (this.registry.hasInstance(browserInstanceId)) {
       const record = this.registry.getInstance(browserInstanceId);
+      if (record.state === BrowserInstanceState.STOPPING) {
+        // Expected exit during normal stop — not unexpected failure
+        this._cleanupMonitored(browserInstanceId);
+        return;
+      }
       if (record.state !== BrowserInstanceState.STOPPED && record.state !== BrowserInstanceState.FAILED) {
         this.registry.markFailed(browserInstanceId, 'UNEXPECTED_EXIT', code !== null ? `code=${code}` : `signal=${signal}`);
         logQueries?.add(profileId, 'warn', `Browser process exited unexpectedly (${code !== null ? `code=${code}` : `signal=${signal}`})`);
 
         profileLogger?.warn({ profileId }, 'Browser process exited unexpectedly');
+
+        // Notify lifecycle service for DB projection sync
+        if (this.onTerminalEvent) {
+          this.onTerminalEvent({
+            type: 'unexpected_exit',
+            browserInstanceId,
+            profileId,
+            code,
+            signal,
+          });
+        }
       }
     }
     this._cleanupMonitored(browserInstanceId);
