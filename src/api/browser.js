@@ -11,7 +11,7 @@ const { validate, browserTypeSchema } = require('./validate');
 const { notFound, conflict, badGateway, badRequest, serverError, asyncHandler } = require('./errors');
 const cdp = require('../cdp/client');
 const { getRuntime, getCdpPort, stopProfile } = require('../runtime-provider');
-const { BrowserLifecycleService } = require('../services/browser-lifecycle');
+const { createBrowserLifecycleService } = require('../browser-composition');
 
 const router = express.Router();
 
@@ -84,8 +84,7 @@ router.post('/:id/start', asyncHandler(async (req, res) => {
     throw notFound('Профиль');
   }
 
-  const service = new BrowserLifecycleService({
-    runtime: getRuntime(),
+  const service = createBrowserLifecycleService({
     cdpClient,
     extensionsApi: getExtensionsApi(),
     cookieInject: getCookieInject(),
@@ -115,9 +114,7 @@ router.post('/:id/stop', asyncHandler(async (req, res) => {
 }));
 
 router.get('/:id/status', asyncHandler(async (req, res) => {
-  const service = new BrowserLifecycleService({
-    runtime: getRuntime(),
-  });
+  const service = createBrowserLifecycleService();
   const result = await service.getStatus({ profileId: req.params.id });
   res.json(result);
 }));
