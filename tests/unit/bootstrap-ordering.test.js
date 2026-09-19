@@ -1,0 +1,93 @@
+/**
+ * Behavioral bootstrap ordering tests against the real production
+ * implementation (src/bootstrap.js), not a local pseudo-bootstrap copy.
+ */
+
+import { describe, it, expect, vi } from 'vitest';
+import { runBootstrap } from '../../src/bootstrap';
+import { execFileSync } from 'child_process';
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+function baseDeps(overrides = {}) {
+  const noopLogger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  return {
+    logger: noopLogger,
+    initDatabase: vi.fn(),
+    getDatabase: () => ({ prepare: () => ({ all: () => [], run: vi.fn() }) }),
+    createSystemConfigQueries: () => ({}),
+    resolveToken: () => ({ token: 't' }),
+    setToken: vi.fn(),
+    notifyToken: vi.fn(),
+    resetStaleProjection: vi.fn(),
+    skipExecutorReset: true,
+    skipBackup: true,
+    skipLogCleanup: true,
+    compositionFactory: () => ({ runtime: null, service: null }),
+    ...overrides,
+  };
+}
+
+describe('bootstrap ordering — production implementation', () => {
+  it('scheduler start and server listen wait for deferred reconcile resolve', async () => {
+    const events = [];
+    const deferred = createDeferred();
+    const runtime = { reconcile: vi.fn(() => { events.push('reconcile:start'); return deferred.promise; }) };
+    const scheduler = { start: vi.fn(async () => { events.push('scheduler:start'); }) };
+
+    const bootstrapPromise = runBootstrap(baseDeps({
+      getRuntime: () => runtime,
+      compositionFactory: () => ({ runtime, service: null }),
+      scheduler,
+      skipScheduler: false,
+      createServer: () => ({ id: 'srv' }),
+      listenServer: async () => { events.push('server:listen'); },
+    }));
+
+    await new Promise((r) => setTimeout(r, 30));
+    // Reconcile still pending: scheduler/server must not have started.
+    expect(events).toEqual(['reconcile:start']);
+    expect(scheduler.start).not.toHaveBeenCalled();
+
+    events.push('reconcile:resolve');
+    deferred.resolve({ resetCount: 0 });
+    await bootstrapPromise;
+
+    expect(events).toEqual(['reconcile:start', 'reconcile:resolve', 'scheduler:start', 'server:listen']);
+  });
+
+  it('reconcile reject follows failure policy: logs safe reason then starts scheduler/server', async () => {
+    const events = [];
+    const runtime = {
+      reconcile: vi.fn(async () => { events.push('reconcile:start'); throw new Error('in-memory nope'); }),
+    };
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const scheduler = { start: vi.fn(async () => { events.push('scheduler:start'); }) };
+
+    await runBootstrap(baseDeps({
+      logger,
+      getRuntime: () => runtime,
+      compositionFactory: () => ({ runtime, service: null }),
+      scheduler,
+      skipScheduler: false,
+      createServer: () => ({}),
+      listenServer: async () => { events.push('server:listen'); },
+    }));
+
+    expect(logger.warn).toHaveBeenCalled();
+    expect(events).toContain('scheduler:start');
+    expect(events).toContain('server:listen');
+  });
+
+  it('entry point compiles as CommonJS (node --check exits 0)', () => {
+    const out = execFileSync('node', ['--check', 'src/index.js'], { encoding: 'utf-8' });
+    expect(typeof out).toBe('string');
+    // runBootstrap is the extracted production implementation under test.
+    expect(typeof runBootstrap).toBe('function');
+  });
+});

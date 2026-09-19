@@ -1,9 +1,31 @@
 'use strict';
 
 const { getBrowserRuntime, createBrowserRuntime } = require('./runtime');
-const { getDatabase, createProfileQueries, createLogQueries } = require('./db');
-const { logger, createProfileLogger } = require('./logger');
 const cdp = require('./cdp/client');
+
+/**
+ * Resolve the lifecycle service for trusted stop operations.
+ * Uses the single production composition root so every stop path shares one
+ * DB/event transition owner. Injectable for tests via opts.
+ */
+function _resolveLifecycleService(opts = {}) {
+  if (opts.lifecycleService) {
+    return opts.lifecycleService;
+  }
+  const { createProductionBrowserComposition } = require('./browser-composition');
+  return createProductionBrowserComposition({
+    runtime: opts.runtime || getBrowserRuntime(),
+    cdpClient: opts.cdpClient || null,
+    extensionsApi: opts.extensionsApi || null,
+    cookieInject: opts.cookieInject || null,
+    profileTabs: opts.profileTabs || null,
+    db: opts.db || null,
+    profileQueries: opts.profileQueries || null,
+    logQueries: opts.logQueries || null,
+    broadcaster: opts.broadcaster || null,
+    serviceLogger: opts.serviceLogger || null,
+  }).service;
+}
 
 /**
  * Get the CDP port for a profile via the runtime.
@@ -56,43 +78,33 @@ async function createCdpSession(port) {
 }
 
 /**
- * Stop a profile via the runtime service.
+ * Stop a profile via the single lifecycle service (thin trusted adapter).
+ * No duplicated DB logic: the service owns runtime stop + stopped projection
+ * + safe broadcast. Maps service errors to stable adapter statuses.
  * @param {string} profileId
+ * @param {Object} [opts] - injected lifecycleService/runtime for tests
  * @returns {Promise<{status: string}>}
  */
-async function stopProfile(profileId) {
-  const runtime = getBrowserRuntime();
-  const registry = runtime.getRegistry();
-  const activeRecord = registry.findActiveByProfileId(profileId);
-
-  if (!activeRecord) {
-    const db = getDatabase();
-    const profileQueries = createProfileQueries(db);
-    const profile = profileQueries.getById(profileId);
-    if (!profile) {
+async function stopProfile(profileId, opts = {}) {
+  const service = _resolveLifecycleService(opts);
+  try {
+    await service.stop({ profileId });
+    return { status: 'stopped' };
+  } catch (err) {
+    if (err && (err.name === 'ProfileNotFoundError' || err.code === 'PROFILE_NOT_FOUND')) {
       return { status: 'not_found' };
     }
-    if (profile.status === 'stopped') {
+    if (err && (err.name === 'ProfileBusyError' || err.code === 'PROFILE_BUSY')) {
+      // Service throws ProfileBusy when the profile is already stopped.
       return { status: 'already_stopped' };
     }
-    return { status: 'not_found' };
+    throw err;
   }
-
-  await runtime.stop(activeRecord.browserInstanceId, { timeoutMs: 8000 });
-
-  const db = getDatabase();
-  const profileQueries = createProfileQueries(db);
-  const logQueries = createLogQueries(db);
-  profileQueries.updateStatus(profileId, 'stopped');
-  profileQueries.updatePid(profileId, null);
-  logQueries.add(profileId, 'info', 'Профиль остановлен (via runtime)');
-
-  return { status: 'stopped' };
 }
 
 /**
  * Get the BrowserRuntime instance.
- * @returns {import('../runtime/browser-runtime').BrowserRuntime}
+ * @returns {import('./runtime/browser-runtime').BrowserRuntime}
  */
 function getRuntime() {
   return getBrowserRuntime();

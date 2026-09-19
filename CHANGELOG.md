@@ -14,6 +14,17 @@
 
 - `src/api/browser.js` больше не содержит: `child_process`, `tree-kill`, `runningProfiles`, `profileWindows`, `cdpPorts`, `stoppingProfiles`, `spawnBrowserWithCdp`, `gracefulCloseBrowser`, `CDP_CLOSE_TIMEOUT_MS`, `PROCESS_EXIT_TIMEOUT_MS`, `SIGNAL_FALLBACK_TIMEOUT_MS`, `CDP_READY_TIMEOUT_MS`, `HEALTH_CHECK_INTERVAL_MS`
 
+### Fixed (WMM-20260917-01 revision 3)
+
+- `src/runtime/browser-runtime.js`: explicit `TerminalEventType`/`TerminalEvent` contract (identity without PID/CDP/argv/paths/credentials); normal stop emits no terminal event
+- `src/runtime/current-process-runtime.js`: bounded terminal-result cache (`MAX_TERMINAL_RESULTS = 128`, FIFO, cleared on cleanup/shutdown); `setOnTerminalEvent()`; repeat stop stable with no second signal; post-cleanup stop defined as `InstanceNotFoundError`; unexpected paths cache+notify before identity destruction; `coordinatedShutdown()` emits per-instance `shutdown` events and returns `{ stopped, details }`, single-flight
+- `src/browser-composition.js`: single production composition root `createProductionBrowserComposition()` with eager singleton wiring before first start/scheduler/server; identity-safe handler delegating to lifecycle helper
+- `src/services/browser-lifecycle.js`: single owner `transitionProfileToStopped()` (identity guard, duplicate-safe, one safe event) used by start failure, normal stop, terminal events and shutdown
+- `src/runtime-provider.js`: `stopProfile()` is a thin trusted adapter of the lifecycle service (no duplicated DB logic, broadcast included, stable `not_found`/`already_stopped` mapping)
+- `src/api/browser.js`: stable error mapping for start/status (404/409/400/502); DTOs unchanged (opaque `browser_instance_id` or null)
+- `src/bootstrap.js` (new) + `src/index.js`: injectable `runBootstrap()` (awaited reconcile before scheduler/server, documented reject policy) and single-flight bounded `createShutdownHandler()` (projections before DB close); entry point stays CommonJS
+- Tests: 63 behavioral tests across 8 files with fake child/runtime/DB/broadcaster/scheduler/server doubles; removed all `expect(true)` and source-text assertions from affected coverage
+
 ### Fixed (WMM-20260917-01 revision 2)
 
 - `src/runtime/current-process-runtime.js`: `stop()` кэширует terminal result для idempotent repeated stop; `_handleUnexpectedExit()` использует `_cleanupListeners()` (не удаляет record при STOPPING); `_handleUnexpectedError()` вызывает `onTerminalEvent` до cleanup; `cleanup()` idempotent — обрабатывает отсутствующий record

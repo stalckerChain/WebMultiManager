@@ -1,0 +1,279 @@
+'use strict';
+
+/**
+ * Injectable production bootstrap and shutdown.
+ *
+ * Single startup flow (CommonJS-safe, no top-level await):
+ *   init DB/config/token
+ *   -> reset stale legacy projection
+ *   -> construct production browser composition and wire terminal handler
+ *   -> await runtime.reconcile()
+ *   -> start scheduler
+ *   -> create/listen HTTP server
+ *
+ * reconcile() MUST settle (resolve or policy-controlled reject) before
+ * scheduler start and server.listen. Fire-and-forget is forbidden.
+ * Shutdown is single-flight and bounded: runtime cleanup + lifecycle
+ * stopped transitions complete before DB close/process exit.
+ */
+
+function _defaultLogger() {
+  try {
+    return require('./logger').logger;
+  } catch {
+    return console;
+  }
+}
+
+/**
+ * Run production bootstrap with injectable dependencies.
+ * @param {Object} [deps]
+ * @returns {Promise<{server: Object|null, schedulerStarted: boolean, composition: Object|null}>}
+ */
+async function runBootstrap(deps = {}) {
+  const logger = deps.logger || _defaultLogger();
+  const initDatabase = deps.initDatabase || require('./db').initDatabase;
+  const getDatabase = deps.getDatabase || require('./db').getDatabase;
+  const createSystemConfigQueries = deps.createSystemConfigQueries
+    || require('./db/queries').createSystemConfigQueries;
+  const resolveToken = deps.resolveToken || require('./api/auth').resolveToken;
+  const setToken = deps.setToken || require('./api/auth').setToken;
+  const notifyToken = deps.notifyToken || require('./api/auth').notifyToken;
+  const generateToken = deps.generateToken || (() => require('crypto').randomBytes(32).toString('hex'));
+  const compositionFactory = deps.compositionFactory
+    || require('./browser-composition').createProductionBrowserComposition;
+  const getRuntimeFn = deps.getRuntime
+    || (() => require('./runtime').getBrowserRuntime());
+  const scheduler = deps.scheduler || (() => { try { return require('./scheduler'); } catch { return null; } })();
+  const createServer = deps.createServer || null;
+  const listenServer = deps.listenServer || null;
+  const port = deps.port != null ? deps.port : (process.env.PORT || 3000);
+
+  initDatabase();
+
+  const db = getDatabase();
+  const systemConfigQueries = createSystemConfigQueries(db);
+
+  const { token } = resolveToken({
+    explicitToken: deps.explicitToken !== undefined
+      ? deps.explicitToken
+      : ((() => {
+        const args = process.argv.slice(2);
+        const tokenArg = args.find((a) => a.startsWith('--api-token='));
+        return tokenArg ? tokenArg.split('=')[1] : (process.env.API_TOKEN || null);
+      })()),
+    configQueries: systemConfigQueries,
+    generate: generateToken,
+  });
+
+  setToken(token);
+  notifyToken(token);
+
+  // Reset stale legacy projection on startup.
+  const resetStaleProjection = deps.resetStaleProjection || ((database) => {
+    const stale = database.prepare("SELECT id FROM profiles WHERE status IN ('running', 'starting')").all();
+    if (stale.length > 0) {
+      database.prepare("UPDATE profiles SET status = 'stopped', pid = NULL WHERE status IN ('running', 'starting')").run();
+      logger.info(`Сброшены ${stale.length} профилей со старыми статусами`);
+    }
+    return stale.length;
+  });
+  resetStaleProjection(db);
+
+  if (!deps.skipExecutorReset) {
+    try {
+      const { resetStaleTasks } = deps.executorModule || require('./executor');
+      resetStaleTasks(db);
+    } catch (err) {
+      logger.warn({ err: err.message }, 'Failed to reset stale run_tasks');
+    }
+  }
+
+  if (!deps.skipBackup) {
+    try {
+      const performBackup = deps.performBackup || require('./backup').performBackup;
+      performBackup(db).catch((err) => logger.warn(`Hot backup пропущен (некритично): ${err.message}`));
+    } catch { /* ignore */ }
+  }
+
+  if (!deps.skipLogCleanup) {
+    try {
+      const cleanupRunLogs = deps.cleanupRunLogs || require('./logger').cleanupRunLogs;
+      const result = cleanupRunLogs({ activeRunId: null });
+      if (result.removed > 0) {
+        logger.info(`Очищены устаревшие run-логи: ${result.removed} каталогов, освобождено ${result.freedBytes} байт`);
+      }
+    } catch (err) {
+      logger.warn(`Очистка run-логов при старте не удалась: ${err.message}`);
+    }
+  }
+
+  // Eager production composition: wire terminal handler BEFORE first start.
+  let composition = null;
+  try {
+    composition = compositionFactory(deps.compositionDeps || {});
+  } catch (err) {
+    logger.error({ err: err.message }, 'Browser composition failed — terminal events unwired');
+    composition = null;
+  }
+
+  const runtime = (composition && composition.runtime) || getRuntimeFn();
+
+  // MUST complete before scheduler/server ready.
+  try {
+    const result = await runtime.reconcile();
+    logger.info(`Runtime reconcile: ${result.resetCount} stale instances cleared`);
+  } catch (err) {
+    // Policy: log the safe reason and continue only after catch.
+    // In-memory registry starts empty; legacy projection was already reset.
+    logger.warn({ err: err.message }, 'Runtime reconcile failed (in-memory limitation) — continuing with empty registry');
+  }
+
+  // Start scheduler AFTER reconcile settles.
+  let schedulerStarted = false;
+  if (scheduler && typeof scheduler.start === 'function' && !deps.skipScheduler) {
+    try {
+      await scheduler.start();
+      schedulerStarted = true;
+    } catch (err) {
+      logger.error({ err: err.message }, 'Scheduler failed to start — automation disabled until restart');
+    }
+  }
+
+  // Create/listen HTTP server AFTER reconcile and scheduler start.
+  let server = null;
+  if (createServer || listenServer) {
+    if (createServer) {
+      server = createServer();
+    }
+    if (listenServer && server) {
+      await listenServer(server, port);
+    }
+  } else if (!deps.skipServer) {
+    const http = require('http');
+    const { app, setupWebSocket } = require('./core/app');
+    server = http.createServer(app);
+    setupWebSocket(server);
+    await new Promise((resolve) => {
+      server.listen(port, '127.0.0.1', () => {
+        logger.info(`Core-движок запущен на http://127.0.0.1:${port}`);
+        logger.info(`WebSocket доступен на ws://127.0.0.1:${port}/ws`);
+        resolve();
+      });
+    });
+  }
+
+  return { server, schedulerStarted, composition, runtime };
+}
+
+/**
+ * Create a single-flight bounded shutdown handler.
+ * Order: scheduler stop -> runtime coordinatedShutdown -> lifecycle stopped
+ * transitions for each managed profile -> bounded HTTP close -> DB close.
+ * @param {Object} [deps]
+ * @returns {{shutdown: Function, getPromise: Function}}
+ */
+function createShutdownHandler(deps = {}) {
+  const logger = deps.logger || _defaultLogger();
+  const getScheduler = deps.getScheduler || (() => { try { return require('./scheduler'); } catch { return null; } });
+  const getRuntimeFn = deps.getRuntime
+    || (() => require('./runtime').getBrowserRuntime());
+  const getComposition = deps.getComposition || null;
+  const closeDatabase = deps.closeDatabase || require('./db').closeDatabase;
+  const getServer = deps.getServer || (() => null);
+  const exitFn = deps.exitFn || ((code) => process.exit(code));
+  const httpCloseTimeoutMs = deps.httpCloseTimeoutMs || 5000;
+
+  let shutdownPromise = null;
+
+  async function shutdown(signal) {
+    if (shutdownPromise) {
+      return shutdownPromise;
+    }
+    shutdownPromise = (async () => {
+      logger.info(`${signal} received — starting coordinated shutdown`);
+
+      try {
+        const scheduler = getScheduler();
+        if (scheduler && typeof scheduler.stop === 'function') {
+          scheduler.stop();
+        }
+      } catch { /* ignore */ }
+
+      let details = [];
+      try {
+        const runtime = getRuntimeFn();
+        const result = await runtime.coordinatedShutdown();
+        details = result.details || [];
+        logger.info(`Runtime shutdown: stopped ${result.stopped} browsers`);
+      } catch (err) {
+        logger.error({ err: err.message }, 'Runtime shutdown failed');
+      }
+
+      // Lifecycle stopped transitions BEFORE DB close.
+      try {
+        let service = deps.lifecycleService || null;
+        if (!service && getComposition) {
+          service = getComposition().service;
+        }
+        if (!service) {
+          try {
+            service = require('./browser-composition').createProductionBrowserComposition().service;
+          } catch { /* ignore */ }
+        }
+        if (service && details.length > 0) {
+          for (const d of details) {
+            try {
+              service.transitionProfileToStopped({
+                type: 'shutdown',
+                browserInstanceId: d.browserInstanceId,
+                profileId: d.profileId,
+              });
+            } catch { /* per-profile best effort */ }
+          }
+        }
+      } catch { /* ignore */ }
+
+      const server = getServer();
+      if (server) {
+        await new Promise((resolve) => {
+          try {
+            if (!server.listening) {
+              resolve();
+              return;
+            }
+          } catch {
+            resolve();
+            return;
+          }
+          const timer = setTimeout(() => {
+            logger.warn('HTTP server close timeout — forcing');
+            resolve();
+          }, httpCloseTimeoutMs);
+          if (timer.unref) timer.unref();
+          server.close(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+
+      try { closeDatabase(); } catch { /* ignore */ }
+
+      logger.info('Shutdown complete');
+      if (!deps.noExit) {
+        exitFn(0);
+      }
+      return { stopped: details.length };
+    })();
+    return shutdownPromise;
+  }
+
+  function getPromise() {
+    return shutdownPromise;
+  }
+
+  return { shutdown, getPromise };
+}
+
+module.exports = { runBootstrap, createShutdownHandler };

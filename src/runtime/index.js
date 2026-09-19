@@ -18,6 +18,7 @@ function createBrowserRuntime(deps = {}) {
     registry,
     cdpClient,
     cdpConfig: deps.cdpConfig || {},
+    onTerminalEvent: deps.onTerminalEvent || null,
   });
 }
 

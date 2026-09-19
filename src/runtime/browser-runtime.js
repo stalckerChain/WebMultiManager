@@ -142,6 +142,33 @@ class InstanceNotFoundError extends RuntimeError {
 }
 
 /**
+ * Terminal event types emitted by BrowserRuntime to lifecycle.
+ * - unexpected_error / unexpected_exit: crash paths (lifecycle must project to stopped).
+ * - shutdown: graceful shutdown path (lifecycle must project each managed profile).
+ * Normal stop is lifecycle-coordinated and does NOT emit a terminal event;
+ * the lifecycle service performs the explicit transition after confirmed runtime stop.
+ * @readonly
+ * @enum {string}
+ */
+const TerminalEventType = Object.freeze({
+  UNEXPECTED_ERROR: 'unexpected_error',
+  UNEXPECTED_EXIT: 'unexpected_exit',
+  SHUTDOWN: 'shutdown',
+});
+
+/**
+ * @typedef {Object} TerminalEvent
+ * @property {string} type - One of TerminalEventType values
+ * @property {string} browserInstanceId - Opaque UUID of the terminated instance
+ * @property {string} profileId - Associated profile
+ * @property {string} state - Terminal runtime state ('failed' for crash, 'stopped' for shutdown)
+ * @property {string} [reason] - Safe human-readable reason (no PID/CDP/argv/paths/credentials)
+ * @property {number|null} [code] - Process exit code (unexpected_exit only)
+ * @property {string|null} [signal] - Process signal (unexpected_exit only)
+ * Contract: never contains pid, cdpEndpoint, argv, paths, stack, credentials.
+ */
+
+/**
  * @typedef {Object} BrowserInstanceRecord
  * @property {string} browserInstanceId - UUID, unique per start
  * @property {string} profileId - Associated profile
@@ -280,6 +307,7 @@ module.exports = {
   BrowserInstanceState,
   OwnerType,
   RuntimeErrorCode,
+  TerminalEventType,
   RuntimeError,
   ProfileNotFoundError,
   ProfileBusyError,

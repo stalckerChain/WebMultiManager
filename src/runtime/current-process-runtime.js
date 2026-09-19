@@ -7,6 +7,7 @@ const { EventEmitter } = require('events');
 const {
   BrowserRuntime,
   BrowserInstanceState,
+  TerminalEventType,
   InstanceNotFoundError,
   BrowserStartFailedError,
   RuntimeShuttingDownError,
@@ -19,6 +20,9 @@ const PROCESS_EXIT_TIMEOUT_MS = 8000;
 const SIGNAL_FALLBACK_TIMEOUT_MS = 5000;
 const CDP_READY_TIMEOUT_MS = 15000;
 const HEALTH_CHECK_INTERVAL_MS = 5000;
+// Bounded terminal-result cache: prevents unbounded Map growth over process lifetime.
+// Oldest entries are evicted FIFO; cache is also cleared on explicit cleanup/shutdown.
+const MAX_TERMINAL_RESULTS = 128;
 
 /**
  * Temporary process-based BrowserRuntime adapter.
@@ -31,7 +35,7 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
    * @param {BrowserInstanceRegistry} [deps.registry]
    * @param {Object} [deps.cdpClient] - CDP client module
    * @param {Object} [deps.cdpConfig] - CDP timeouts config
-   * @param {Function} [deps.onTerminalEvent] - callback({type, browserInstanceId, profileId, code?, signal?, error?})
+   * @param {Function} [deps.onTerminalEvent] - callback(TerminalEvent). See browser-runtime.js contract.
    */
   constructor(deps = {}) {
     super();
@@ -53,6 +57,31 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
    */
   getRegistry() {
     return this.registry;
+  }
+
+  /**
+   * Register (or replace) the terminal-event callback.
+   * Used by the production composition root to wire lifecycle eagerly.
+   * @param {Function|null} fn - callback(TerminalEvent)
+   */
+  setOnTerminalEvent(fn) {
+    this.onTerminalEvent = fn || null;
+  }
+
+  /**
+   * Cache a terminal result with bounded FIFO eviction.
+   * @param {string} browserInstanceId
+   * @param {Object} result
+   */
+  _cacheTerminalResult(browserInstanceId, result) {
+    if (this.terminalResults.has(browserInstanceId)) {
+      this.terminalResults.delete(browserInstanceId);
+    }
+    while (this.terminalResults.size >= MAX_TERMINAL_RESULTS) {
+      const oldest = this.terminalResults.keys().next().value;
+      this.terminalResults.delete(oldest);
+    }
+    this.terminalResults.set(browserInstanceId, result);
   }
 
   /**
@@ -140,8 +169,16 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
   /**
    * {@inheritdoc}
    */
+  /**
+   * Stop a browser instance.
+   * Normal stop does NOT emit a terminal event: the lifecycle service performs
+   * the explicit DB/event transition after this method resolves.
+   * Repeat stop BEFORE explicit cleanup returns the cached terminal result
+   * without a second signal. After explicit cleanup the record and cache are
+   * gone and stop throws InstanceNotFoundError (defined post-cleanup behavior).
+   */
   async stop(browserInstanceId, stopOptions = {}) {
-    // Check cached terminal result for idempotent repeated stop
+    // Check cached terminal result for idempotent repeated stop (before cleanup)
     const cachedResult = this.terminalResults.get(browserInstanceId);
     if (cachedResult) {
       return cachedResult;
@@ -190,8 +227,8 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
       stoppedAt,
     };
 
-    // Cache terminal result for idempotent repeated stop
-    this.terminalResults.set(browserInstanceId, result);
+    // Cache terminal result (bounded) for idempotent repeated stop
+    this._cacheTerminalResult(browserInstanceId, result);
 
     this._cleanupMonitored(browserInstanceId);
 
@@ -230,23 +267,30 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
   }
 
   /**
+   * Idempotent cleanup for active, terminal and already-cleaned instances.
+   * Active instances are stopped first (scoped); terminal cache entry is
+   * removed so post-cleanup stop has defined behavior (InstanceNotFoundError).
    * {@inheritdoc}
    */
   async cleanup(browserInstanceId) {
-    // Remove terminal result cache
-    this.terminalResults.delete(browserInstanceId);
-
     // If record doesn't exist (already cleaned up), that's fine — idempotent
     if (!this.registry.hasInstance(browserInstanceId)) {
+      this.terminalResults.delete(browserInstanceId);
       return { cleaned: true };
     }
 
     const record = this.registry.getInstance(browserInstanceId);
-    if (record.state === BrowserInstanceState.RUNNING || record.state === BrowserInstanceState.STARTING) {
-      // Must stop first
+    if (record.state === BrowserInstanceState.RUNNING
+      || record.state === BrowserInstanceState.STARTING
+      || record.state === BrowserInstanceState.STOPPING) {
+      // Must stop first (scoped to this instance)
       await this.stop(browserInstanceId);
+    } else {
+      // Terminal record still present (STOPPED/FAILED): release scoped resources.
+      this._cleanupMonitored(browserInstanceId);
     }
-    this.registry.removeInstance(browserInstanceId);
+    // Remove terminal result cache — post-cleanup stop is a defined miss.
+    this.terminalResults.delete(browserInstanceId);
     return { cleaned: true };
   }
 
@@ -262,8 +306,13 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
 
   /**
    * Perform bounded coordinated shutdown.
-   * Blocks new starts, stops all managed instances, waits for cleanup.
-   * @returns {Promise<{stopped: number}>}
+   * Blocks new starts, takes a snapshot of managed instances, performs scoped
+   * stop for each, emits an explicit shutdown terminal event per instance
+   * BEFORE destroying identity records, then clears registry/timer/cache.
+   * The lifecycle layer also applies explicit stopped transitions for each
+   * returned detail; duplicate notifications are safe (idempotent helper).
+   * Single-flight: parallel calls share one promise.
+   * @returns {Promise<{stopped: number, details: Array<{browserInstanceId: string, profileId: string}>}>}
    */
   async coordinatedShutdown() {
     if (this.shutdownPromise) {
@@ -274,22 +323,51 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
 
     this.shutdownPromise = (async () => {
       const managed = this.registry.getManagedInstances();
+      const details = managed.map((r) => ({
+        browserInstanceId: r.browserInstanceId,
+        profileId: r.profileId,
+      }));
       if (managed.length === 0) {
+        this.terminalResults.clear();
         this._stopHealthCheck();
-        return { stopped: 0 };
+        return { stopped: 0, details: [] };
       }
 
       const closePromises = managed.map(async (record) => {
-        const monitored = this.monitoredProcesses.get(record.browserInstanceId);
+        const { browserInstanceId, profileId } = record;
+        const monitored = this.monitoredProcesses.get(browserInstanceId);
         if (monitored && monitored.child && monitored.child.pid) {
           try {
-            await this._gracefulClose(monitored.child, record.profileId, PROCESS_EXIT_TIMEOUT_MS, false);
+            await this._gracefulClose(monitored.child, profileId, PROCESS_EXIT_TIMEOUT_MS, false);
           } catch {
             // Best effort — ignore errors during shutdown
           }
         }
-        this.registry.markStopped(record.browserInstanceId);
-        this._cleanupMonitored(record.browserInstanceId);
+        if (this.registry.hasInstance(browserInstanceId)) {
+          try {
+            this.registry.markStopped(browserInstanceId);
+          } catch {
+            // already removed — ignore
+          }
+        }
+        // Explicit shutdown terminal event BEFORE identity record is destroyed.
+        if (this.onTerminalEvent) {
+          try {
+            this.onTerminalEvent({
+              type: TerminalEventType.SHUTDOWN,
+              browserInstanceId,
+              profileId,
+              state: BrowserInstanceState.STOPPED,
+              reason: 'Runtime shutdown',
+            });
+          } catch {
+            // Event handler must never break shutdown
+          }
+        }
+        this._cleanupListeners(browserInstanceId);
+        if (this.registry.hasInstance(browserInstanceId)) {
+          this.registry.removeInstance(browserInstanceId);
+        }
       });
 
       await Promise.allSettled(closePromises);
@@ -297,7 +375,7 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
       this.terminalResults.clear();
       this._stopHealthCheck();
 
-      return { stopped: managed.length };
+      return { stopped: managed.length, details };
     })();
 
     return this.shutdownPromise;
@@ -567,11 +645,16 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
 
   _handleUnexpectedError(browserInstanceId, profileId, err, logQueries, profileLogger) {
     if (this.registry.hasInstance(browserInstanceId)) {
-      this.registry.markFailed(browserInstanceId, 'PROCESS_ERROR', err.message);
+      try {
+        this.registry.markFailed(browserInstanceId, 'PROCESS_ERROR', err.message);
+      } catch {
+        // already removed — ignore
+      }
     }
 
-    // Cache terminal result BEFORE cleanup (for idempotent repeated stop)
-    this.terminalResults.set(browserInstanceId, {
+    const safeReason = 'Browser process error';
+    // Cache terminal result BEFORE cleanup (bounded, for idempotent repeated stop)
+    this._cacheTerminalResult(browserInstanceId, {
       browserInstanceId,
       profileId,
       state: BrowserInstanceState.FAILED,
@@ -582,13 +665,19 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
     profileLogger?.error({ profileId, error: err.message }, 'Browser process error');
 
     // Notify lifecycle service for DB projection sync BEFORE cleanup removes record
+    // so the handler can prove event identity against the active registry record.
     if (this.onTerminalEvent) {
-      this.onTerminalEvent({
-        type: 'unexpected_error',
-        browserInstanceId,
-        profileId,
-        error: err.message,
-      });
+      try {
+        this.onTerminalEvent({
+          type: TerminalEventType.UNEXPECTED_ERROR,
+          browserInstanceId,
+          profileId,
+          state: BrowserInstanceState.FAILED,
+          reason: safeReason,
+        });
+      } catch {
+        // handler failures must not break runtime cleanup
+      }
     }
 
     this._cleanupMonitored(browserInstanceId);
@@ -612,25 +701,40 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
       logQueries?.add(profileId, 'warn', `Browser process exited unexpectedly (${code !== null ? `code=${code}` : `signal=${signal}`})`);
       profileLogger?.warn({ profileId }, 'Browser process exited unexpectedly');
 
+      const safeReason = code !== null ? `Process exited (code=${code})` : `Process exited (signal=${signal})`;
+      // Cache BEFORE cleanup so repeated stop is stable; notify BEFORE cleanup
+      // so the handler can prove identity against the active record.
+      this._cacheTerminalResult(browserInstanceId, {
+        browserInstanceId,
+        profileId,
+        state: BrowserInstanceState.FAILED,
+        failure: { code: 'UNEXPECTED_EXIT', message: safeReason },
+      });
+
       // Notify lifecycle service for DB projection sync
       if (this.onTerminalEvent) {
-        this.onTerminalEvent({
-          type: 'unexpected_exit',
-          browserInstanceId,
-          profileId,
-          code,
-          signal,
-        });
+        try {
+          this.onTerminalEvent({
+            type: TerminalEventType.UNEXPECTED_EXIT,
+            browserInstanceId,
+            profileId,
+            state: BrowserInstanceState.FAILED,
+            reason: safeReason,
+            code: code ?? null,
+            signal: signal ?? null,
+          });
+        } catch {
+          // ignore handler errors
+        }
       }
+    } else {
+      this._cacheTerminalResult(browserInstanceId, {
+        browserInstanceId,
+        profileId,
+        state: record.state,
+      });
     }
     this._cleanupMonitored(browserInstanceId);
-
-    // Cache terminal result for idempotent repeated stop
-    this.terminalResults.set(browserInstanceId, {
-      browserInstanceId,
-      profileId,
-      state: record.state === BrowserInstanceState.FAILED ? BrowserInstanceState.FAILED : BrowserInstanceState.STOPPED,
-    });
   }
 
   _cleanupListeners(browserInstanceId) {
@@ -671,4 +775,4 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
   }
 }
 
-module.exports = { CurrentProcessBrowserRuntime };
+module.exports = { CurrentProcessBrowserRuntime, MAX_TERMINAL_RESULTS };

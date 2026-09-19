@@ -32,6 +32,11 @@ class BrowserLifecycleService {
    * @param {Object} [deps.extensionsApi] - Extensions API module
    * @param {Object} [deps.cookieInject] - Cookie inject module
    * @param {Object} [deps.profileTabs] - Profile tabs module
+   * @param {Object} [deps.db] - Injected database (tests)
+   * @param {Object} [deps.profileQueries] - Injected profile queries (tests)
+   * @param {Object} [deps.logQueries] - Injected log queries (tests)
+   * @param {Function} [deps.broadcaster] - Injected broadcastStatus(profileId, status) (tests)
+   * @param {Object} [deps.serviceLogger] - Injected logger with info/warn/error (tests)
    */
   constructor(deps = {}) {
     if (!deps.runtime) {
@@ -42,6 +47,101 @@ class BrowserLifecycleService {
     this.extensionsApi = deps.extensionsApi || null;
     this.cookieInject = deps.cookieInject || null;
     this.profileTabs = deps.profileTabs || null;
+    this._injectedDb = deps.db || null;
+    this._injectedProfileQueries = deps.profileQueries || null;
+    this._injectedLogQueries = deps.logQueries || null;
+    this._injectedProxyQueries = deps.proxyQueries || null;
+    this._broadcaster = deps.broadcaster || null;
+    this._serviceLogger = deps.serviceLogger || null;
+  }
+
+  _resolveQueries() {
+    if (this._injectedProfileQueries && this._injectedLogQueries) {
+      return { profileQueries: this._injectedProfileQueries, logQueries: this._injectedLogQueries };
+    }
+    const db = this._injectedDb || getDatabase();
+    return {
+      profileQueries: createProfileQueries(db),
+      logQueries: createLogQueries(db),
+    };
+  }
+
+  _emitStatus(profileId, status) {
+    if (this._broadcaster) {
+      this._broadcaster(profileId, status);
+      return;
+    }
+    broadcastStatus(profileId, status);
+  }
+
+  _serviceLog(level, obj, msg) {
+    if (this._serviceLogger && typeof this._serviceLogger[level] === 'function') {
+      this._serviceLogger[level](obj, msg);
+      return;
+    }
+    const profileLogger = (obj && obj.profileId)
+      ? createProfileLogger(obj.profileId)
+      : logger;
+    if (profileLogger && typeof profileLogger[level] === 'function') {
+      profileLogger[level](obj, msg);
+    }
+  }
+
+  /**
+   * Single owner of every DB/event transition to stopped.
+   * Used by start failure, unexpected terminal events, normal stop and shutdown.
+   * Identity-safe: a late/foreign event whose browserInstanceId does not match
+   * the current active registry record for the profile is logged as stale and
+   * performs no DB/event mutation. Duplicate notifications are safe: an
+   * already-stopped profile produces no second broadcast.
+   * Never writes PID/CDP/VNC/argv/paths/credentials to events or logs.
+   * @param {Object} event - {type, browserInstanceId?, profileId}
+   * @returns {{transitioned?: boolean, stale?: boolean, alreadyStopped?: boolean, notFound?: boolean}}
+   */
+  transitionProfileToStopped(event = {}) {
+    const { browserInstanceId = null, profileId, type = 'unknown' } = event;
+    if (!profileId) {
+      return { notFound: true };
+    }
+    const { profileQueries, logQueries } = this._resolveQueries();
+
+    // Identity guard: prove the event belongs to the current managed instance.
+    // PID is never used for identity.
+    if (browserInstanceId && this.runtime && typeof this.runtime.getRegistry === 'function') {
+      try {
+        const active = this.runtime.getRegistry().findActiveByProfileId(profileId);
+        if (active && active.browserInstanceId !== browserInstanceId) {
+          this._serviceLog('warn', { profileId, terminalType: type }, 'Stale terminal event ignored');
+          try {
+            logQueries.add(profileId, 'warn', `Stale terminal event ignored (${type})`);
+          } catch { /* ignore */ }
+          return { stale: true };
+        }
+      } catch { /* registry unavailable — fall through to DB guard */ }
+    }
+
+    let profile = null;
+    try {
+      profile = profileQueries.getById(profileId);
+    } catch {
+      return { notFound: true };
+    }
+    if (!profile) {
+      return { notFound: true };
+    }
+    if (profile.status === 'stopped') {
+      return { alreadyStopped: true };
+    }
+
+    profileQueries.updateStatus(profileId, 'stopped');
+    profileQueries.updatePid(profileId, null);
+    // Safe event: status only, no PID/CDP/VNC/argv/path/stack.
+    this._emitStatus(profileId, 'stopped');
+    try {
+      logQueries.add(profileId, 'info', `Profile stopped (${type})`);
+    } catch { /* ignore */ }
+    this._serviceLog('info', { profileId, terminalType: type }, 'Profile projection transitioned to stopped');
+    return { transitioned: true };
   }
 
   /**
@@ -52,13 +152,11 @@ class BrowserLifecycleService {
    * @param {Object} logQueries
    */
   _resetProjectionToStopped(profileId, profileLogger, logQueries) {
-    const db = getDatabase();
-    const profileQueries = createProfileQueries(db);
-    profileQueries.updateStatus(profileId, 'stopped');
-    profileQueries.updatePid(profileId, null);
-    broadcastStatus(profileId, 'stopped');
-    logQueries.add(profileId, 'info', 'Profile projection reset to stopped');
-    profileLogger.info({ profileId }, 'Profile projection reset to stopped');
+    // Delegate to the single identity-safe helper. Extra logger args are kept
+    // for backward compatibility but the helper owns DB/event transitions.
+    void profileLogger;
+    void logQueries;
+    return this.transitionProfileToStopped({ type: 'start_failure', profileId });
   }
 
   /**
@@ -82,12 +180,21 @@ class BrowserLifecycleService {
     const walletSetup = body.wallet_setup === true;
     const mmPort = context.mmPort || null;
 
-    const db = getDatabase();
-    const profileQueries = createProfileQueries(db);
-    const proxyQueries = createProxyQueries(db);
-    const logQueries = createLogQueries(db);
+    const hasInjectedQueries = !!(this._injectedProfileQueries && this._injectedLogQueries);
+    const db = hasInjectedQueries ? (this._injectedDb || null) : getDatabase();
+    const resolved = this._resolveQueries();
+    const profileQueries = resolved.profileQueries;
+    const logQueries = resolved.logQueries;
+    let proxyQueries = this._injectedProxyQueries || null;
+    if (!proxyQueries) {
+      try {
+        proxyQueries = createProxyQueries(db || getDatabase());
+      } catch {
+        proxyQueries = { getById: () => null, updateLastIp: () => {} };
+      }
+    }
     const profile = profileQueries.getById(profileId);
-    const profileLogger = createProfileLogger(profileId);
+    const profileLogger = this._serviceLogger || createProfileLogger(profileId);
 
     if (!profile) {
       throw new ProfileNotFoundError(profileId);
@@ -128,7 +235,7 @@ class BrowserLifecycleService {
         }
 
         proxyQueries.updateLastIp(profile.proxy_id, checkResult.ip);
-        if (checkResult.detectedType && checkResult.detectedType !== proxy.type) {
+        if (checkResult.detectedType && checkResult.detectedType !== proxy.type && db) {
           db.prepare('UPDATE proxies SET type = ? WHERE id = ?').run(checkResult.detectedType, profile.proxy_id);
         }
         logQueries.add(profileId, 'info', `Прокси проверен, IP: ${checkResult.ip}`);
@@ -252,9 +359,7 @@ class BrowserLifecycleService {
   async stop(context) {
     const { profileId } = context;
 
-    const db = getDatabase();
-    const profileQueries = createProfileQueries(db);
-    const logQueries = createLogQueries(db);
+    const { profileQueries } = this._resolveQueries();
     const profile = profileQueries.getById(profileId);
 
     if (!profile) {
@@ -269,15 +374,18 @@ class BrowserLifecycleService {
     const registry = this.runtime.getRegistry();
     const activeRecord = registry.findActiveByProfileId(profileId);
 
+    let stoppedInstanceId = activeRecord ? activeRecord.browserInstanceId : null;
     if (activeRecord) {
-      await this.runtime.stop(activeRecord.browserInstanceId);
+      const stopResult = await this.runtime.stop(activeRecord.browserInstanceId);
+      stoppedInstanceId = stopResult.browserInstanceId;
     }
 
-    // Update projection
-    profileQueries.updateStatus(profileId, 'stopped');
-    broadcastStatus(profileId, 'stopped');
-    profileQueries.updatePid(profileId, null);
-    logQueries.add(profileId, 'info', 'Профиль остановлен');
+    // Single lifecycle-owned transition (identity-safe, duplicate-safe).
+    this.transitionProfileToStopped({
+      type: 'normal_stop',
+      browserInstanceId: stoppedInstanceId,
+      profileId,
+    });
 
     return { status: 'stopped' };
   }
@@ -291,8 +399,7 @@ class BrowserLifecycleService {
   async getStatus(context) {
     const { profileId } = context;
 
-    const db = getDatabase();
-    const profileQueries = createProfileQueries(db);
+    const { profileQueries } = this._resolveQueries();
     const profile = profileQueries.getById(profileId);
 
     if (!profile) {

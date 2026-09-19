@@ -75,6 +75,29 @@ async function getBrowserPath() {
 
 // --- Routes ---
 
+function mapLifecycleError(err) {
+  if (!err) return null;
+  if (err.code === 'PROFILE_NOT_FOUND' || err.name === 'ProfileNotFoundError') {
+    return notFound('Профиль');
+  }
+  if (err.code === 'PROFILE_BUSY' || err.name === 'ProfileBusyError') {
+    return conflict('Профиль уже запущен');
+  }
+  if (err.code === 'PROFILE_DIR_NOT_FOUND' || err.name === 'ProfileDirNotFoundError') {
+    return badRequest('Директория профиля не найдена');
+  }
+  if (err.code === 'BROWSER_NOT_INSTALLED' || err.name === 'BrowserNotInstalledError') {
+    return badRequest('CloakBrowser не установлен');
+  }
+  if (err.code === 'BROWSER_START_FAILED' || err.name === 'BrowserStartFailedError') {
+    return badGateway('Ошибка запуска браузера', err.message);
+  }
+  if (err.code === 'RUNTIME_SHUTTING_DOWN' || err.name === 'RuntimeShuttingDownError') {
+    return serverError('Runtime завершает работу', err.message);
+  }
+  return null;
+}
+
 router.post('/:id/start', asyncHandler(async (req, res) => {
   const db = getDatabase();
   const profileQueries = createProfileQueries(db);
@@ -91,15 +114,20 @@ router.post('/:id/start', asyncHandler(async (req, res) => {
     profileTabs: getProfileTabsModule(),
   });
 
-  const result = await service.start({
-    profileId: req.params.id,
-    ownerType: 'manual',
-    body: req.body,
-    query: req.query,
-    mmPort: req.socket.localPort,
-  });
-
-  res.json(result);
+  try {
+    const result = await service.start({
+      profileId: req.params.id,
+      ownerType: 'manual',
+      body: req.body,
+      query: req.query,
+      mmPort: req.socket.localPort,
+    });
+    res.json(result);
+  } catch (err) {
+    const mapped = mapLifecycleError(err);
+    if (mapped) throw mapped;
+    throw err;
+  }
 }));
 
 router.post('/:id/stop', asyncHandler(async (req, res) => {
@@ -115,8 +143,14 @@ router.post('/:id/stop', asyncHandler(async (req, res) => {
 
 router.get('/:id/status', asyncHandler(async (req, res) => {
   const service = createBrowserLifecycleService();
-  const result = await service.getStatus({ profileId: req.params.id });
-  res.json(result);
+  try {
+    const result = await service.getStatus({ profileId: req.params.id });
+    res.json(result);
+  } catch (err) {
+    const mapped = mapLifecycleError(err);
+    if (mapped) throw mapped;
+    throw err;
+  }
 }));
 
 router.post('/:id/clean', asyncHandler(async (req, res) => {
