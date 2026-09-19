@@ -419,8 +419,11 @@ class BrowserLifecycleService {
   // --- Private methods ---
 
   _buildArgs(profile, proxyQueries, timezone, profileQueries, logQueries) {
+    // Application-owned launch args only. Infrastructure flags
+    // (--remote-debugging-port/address, --display, headful mode) are owned
+    // exclusively by the BrowserRuntime (LocalXvfbRuntime sanitizes and sets
+    // them per instance); the service never sets them here.
     const args = [
-      '--remote-debugging-port=0',
       '--fingerprint=' + profile.fingerprint_seed,
       '--resolution=' + profile.screen_resolution,
       '--cores=' + profile.hardware_cores,

@@ -43,6 +43,8 @@ const RuntimeErrorCode = Object.freeze({
   BROWSER_NOT_INSTALLED: 'BROWSER_NOT_INSTALLED',
   BROWSER_START_FAILED: 'BROWSER_START_FAILED',
   RUNTIME_SHUTTING_DOWN: 'RUNTIME_SHUTTING_DOWN',
+  RUNTIME_UNSUPPORTED_PLATFORM: 'RUNTIME_UNSUPPORTED_PLATFORM',
+  RUNTIME_RESOURCE_EXHAUSTED: 'RUNTIME_RESOURCE_EXHAUSTED',
   INSTANCE_NOT_FOUND: 'INSTANCE_NOT_FOUND',
   SPAWN_FAILED: 'SPAWN_FAILED',
   CDP_TIMEOUT: 'CDP_TIMEOUT',
@@ -127,6 +129,33 @@ class RuntimeShuttingDownError extends RuntimeError {
   constructor() {
     super(RuntimeErrorCode.RUNTIME_SHUTTING_DOWN, 'Runtime завершает работу, новые запуски заблокированы');
     this.name = 'RuntimeShuttingDownError';
+  }
+}
+
+/**
+ * Error thrown when the runtime does not support the current OS platform.
+ * LocalXvfbRuntime is Linux-only; other platforms fail before spawn.
+ */
+class RuntimeUnsupportedPlatformError extends RuntimeError {
+  constructor(platform) {
+    super(
+      RuntimeErrorCode.RUNTIME_UNSUPPORTED_PLATFORM,
+      `Browser runtime не поддерживается на платформе ${platform}`,
+    );
+    this.name = 'RuntimeUnsupportedPlatformError';
+    this.details = {};
+  }
+}
+
+/**
+ * Error thrown when display/port capacity is exhausted.
+ * No child process is spawned and no reservation leaks on this path.
+ */
+class RuntimeResourceExhaustedError extends RuntimeError {
+  constructor(message) {
+    super(RuntimeErrorCode.RUNTIME_RESOURCE_EXHAUSTED, message || 'Нет свободных display/ports для запуска браузера');
+    this.name = 'RuntimeResourceExhaustedError';
+    this.details = {};
   }
 }
 
@@ -315,6 +344,8 @@ module.exports = {
   BrowserNotInstalledError,
   BrowserStartFailedError,
   RuntimeShuttingDownError,
+  RuntimeUnsupportedPlatformError,
+  RuntimeResourceExhaustedError,
   InstanceNotFoundError,
   BrowserRuntime,
 };

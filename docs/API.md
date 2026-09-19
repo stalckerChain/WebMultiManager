@@ -64,6 +64,16 @@
 
 Trusted in-process CDP access выполняется через `runtime-provider.getCdpPort(profileId)` (для `profile-tabs`, `executor`, `internal`).
 
+### Browser runtime errors (WMM-20260919-01)
+
+Публичные browser DTO не изменились (`browser_instance_id` — opaque UUID
+или `null`, без PID/CDP/VNC/display/argv/путей). Добавлен наблюдаемый
+маппинг новых runtime-ошибок:
+
+- `RUNTIME_UNSUPPORTED_PLATFORM` → `503` (non-Linux, без silent fallback);
+- `RUNTIME_RESOURCE_EXHAUSTED` → `503` (исчерпаны display/ports, без spawn);
+- остальные маппинги (`404`/`409`/`400`/`502`) без изменений.
+
 ## Legacy API
 
 Старый desktop API сохранён в

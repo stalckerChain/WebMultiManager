@@ -3,22 +3,55 @@
 const { BrowserRuntime, BrowserInstanceState } = require('./browser-runtime');
 const { BrowserInstanceRegistry } = require('./registry');
 const { CurrentProcessBrowserRuntime } = require('./current-process-runtime');
+const { LocalXvfbRuntime } = require('./local-xvfb-runtime');
+const { resolveLocalXvfbConfig } = require('./local-xvfb-config');
+const { LocalXvfbAllocator } = require('./local-xvfb-allocator');
 
 /**
  * Create the production BrowserRuntime instance.
- * Uses CurrentProcessBrowserRuntime as the temporary adapter.
+ *
+ * Production Linux default is LocalXvfbRuntime (real Xvfb + headful
+ * CloakBrowser + loopback x11vnc/websockify chain).
+ * CurrentProcessBrowserRuntime remains exported only for compatibility
+ * and focused legacy tests; it is never a silent fallback.
+ *
  * @param {Object} [deps]
+ * @param {string} [deps.kind] - 'local' | 'current-process' (tests)
+ * @param {string} [deps.platform] - override for tests
  * @returns {BrowserRuntime}
  */
 function createBrowserRuntime(deps = {}) {
   const registry = deps.registry || new BrowserInstanceRegistry();
-  const cdpClient = deps.cdpClient || null;
+  const cdpClient = deps.cdpClient !== undefined
+    ? deps.cdpClient
+    : (() => { try { return require('../cdp/client'); } catch { return null; } })();
 
-  return new CurrentProcessBrowserRuntime({
+  if (deps.kind === 'current-process') {
+    return new CurrentProcessBrowserRuntime({
+      registry,
+      cdpClient,
+      cdpConfig: deps.cdpConfig || {},
+      onTerminalEvent: deps.onTerminalEvent || null,
+    });
+  }
+
+  const config = deps.config || resolveLocalXvfbConfig();
+  const allocator = deps.allocator || LocalXvfbAllocator.fromConfig(config, {
+    isDisplayTaken: deps.isDisplayTaken,
+    isPortTaken: deps.isPortTaken,
+  });
+
+  return new LocalXvfbRuntime({
     registry,
+    config,
+    allocator,
+    spawnFn: deps.spawnFn,
     cdpClient,
-    cdpConfig: deps.cdpConfig || {},
+    readiness: deps.readiness,
+    platform: deps.platform,
+    isExecutable: deps.isExecutable,
     onTerminalEvent: deps.onTerminalEvent || null,
+    logger: deps.logger,
   });
 }
 
@@ -48,6 +81,7 @@ module.exports = {
   BrowserInstanceState,
   BrowserInstanceRegistry,
   CurrentProcessBrowserRuntime,
+  LocalXvfbRuntime,
   createBrowserRuntime,
   getBrowserRuntime,
   resetBrowserRuntime,

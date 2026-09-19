@@ -6,6 +6,23 @@
 
 ## Unreleased
 
+### Added (WMM-20260919-01, BLOCKED: Linux smoke pending)
+
+- `src/runtime/local-xvfb-config.js` — `MM_XVFB_BIN`/`MM_X11VNC_BIN`/`MM_WEBSOCKIFY_BIN`, display range `99..199`, private TCP range `13000..13999`, screen `1280x800x24`, start/stop budgets; strict validation и preflight без spawn/reservation
+- `src/runtime/local-xvfb-allocator.js` — scoped display/port allocator с OS collision probes, bounded retry и typed `RUNTIME_RESOURCE_EXHAUSTED`
+- `src/runtime/local-xvfb-runtime.js` — `LocalXvfbRuntime`: `Xvfb -> CloakBrowser headful -> x11vnc -> websockify` только на loopback, `running` после 4 readiness probes, reverse scoped stop/crash/cleanup/shutdown, bounded terminal cache, sanitized env, `DISPLAY` только у browser/x11vnc
+- `tests/unit/local-xvfb-runtime.test.js` — 27 behavioral tests с injected doubles
+- `tests/integration/local-xvfb-runtime.smoke.test.js` — opt-in smoke только при `LOCAL_XVFB_RUNTIME_SMOKE=1`
+- `docs/LOCAL_XVFB_RUNTIME_RESULT.md` — отчёт с фактическими проверками
+
+### Changed
+
+- `src/runtime/index.js` — production default `LocalXvfbRuntime`; `CurrentProcessBrowserRuntime` только через явный `kind: 'current-process'`, без silent fallback
+- `src/runtime/browser-runtime.js` — коды `RUNTIME_UNSUPPORTED_PLATFORM` / `RUNTIME_RESOURCE_EXHAUSTED` и typed errors
+- `src/services/browser-lifecycle.js` — `_buildArgs` больше не задаёт `--remote-debugging-port=0`; infra-флаги принадлежат runtime
+- `src/api/errors.js`, `src/api/browser.js` — новые runtime-ошибки маппятся в безопасный `503`; публичные DTO без изменений
+- `docs/DEPLOY.md` — prerequisites и конфигурация runtime, явный запрет публичных CDP/VNC; `docs/API.md` — наблюдаемый `503` маппинг
+
 ### Changed
 
 - **BrowserRuntime boundary**: выделен контракт `BrowserRuntime` и browser lifecycle service; состояние процессов/CDP/health/stopping перенесено из HTTP router во временный runtime adapter (`CurrentProcessBrowserRuntime`); каждый start создаёт отдельный `browserInstanceId`; router стал thin wrapper, делегирующим lifecycle service и runtime provider; callers (`profile-tabs`, `executor/launcher`) теперь импортируют из `runtime-provider`, не из router; `src/index.ts` выполняет coordinated shutdown (runtime → scheduler → server → DB → exit)

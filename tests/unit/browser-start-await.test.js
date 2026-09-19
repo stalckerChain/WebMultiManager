@@ -59,11 +59,18 @@ describe('Browser start — anti-detect args (real _buildArgs)', () => {
       '--disable-features=CalculateNativeWinOcclusion',
       '--fingerprint-timezone=Asia/Bishkek',
       '--fingerprint-storage-quota=10240',
-      '--remote-debugging-port=0',
     ]) {
       expect(args).toContain(flag);
     }
     expect(args.some((a) => a.startsWith('--fingerprint-seed='))).toBe(false);
+  });
+
+  it('emits no runtime-owned infrastructure flags (LocalXvfbRuntime owns them)', () => {
+    const { service } = createServiceWithQueries();
+    const args = service._buildArgs(baseProfile(), { getById: () => null }, 'Asia/Bishkek', null, { add: vi.fn() });
+    for (const prefix of ['--remote-debugging-port', '--remote-debugging-address', '--display=', '--headless']) {
+      expect(args.some((a) => a.startsWith(prefix))).toBe(false);
+    }
   });
 
   it('falls back to Asia/Bishkek timezone (service start default)', () => {

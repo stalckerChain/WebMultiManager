@@ -379,4 +379,16 @@ describe('BrowserRuntime — singleton', () => {
   it('getRuntime returns singleton', () => {
     expect(getRuntime()).toBe(getRuntime());
   });
+
+  it('production default is LocalXvfbRuntime, legacy stays explicit', async () => {
+    const index = await import('../../src/runtime/index.js');
+    resetBrowserRuntime();
+    // Name comparison: ESM import vs CJS require may duplicate class identity.
+    expect(getRuntime().constructor.name).toBe('LocalXvfbRuntime');
+    resetBrowserRuntime();
+    const legacy = getRuntime({ kind: 'current-process' });
+    expect(legacy.constructor.name).toBe('CurrentProcessBrowserRuntime');
+    resetBrowserRuntime();
+    void index;
+  });
 });

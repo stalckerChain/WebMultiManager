@@ -14,7 +14,10 @@ describe('production composition — eager terminal wiring', () => {
     const runtimeIndex = requireCjs('../../src/runtime/index.js');
     const compositionModule = requireCjs('../../src/browser-composition.js');
     runtimeIndex.resetBrowserRuntime();
-    const runtime = runtimeIndex.getBrowserRuntime();
+    // Pin the legacy adapter explicitly: this test drives CurrentProcess
+    // internals through the singleton wiring path. Production default is
+    // LocalXvfbRuntime (covered in local-xvfb-runtime.test.js).
+    const runtime = runtimeIndex.getBrowserRuntime({ kind: 'current-process' });
     expect(runtime.onTerminalEvent).toBeNull();
 
     // Fake DB layer for the composition.

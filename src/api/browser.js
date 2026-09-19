@@ -8,7 +8,7 @@ const { getBrowserDataDir } = require('../core/profile-path');
 const { logger, createProfileLogger } = require('../logger');
 const { humanType } = require('../typing');
 const { validate, browserTypeSchema } = require('./validate');
-const { notFound, conflict, badGateway, badRequest, serverError, asyncHandler } = require('./errors');
+const { notFound, conflict, badGateway, badRequest, serviceUnavailable, serverError, asyncHandler } = require('./errors');
 const cdp = require('../cdp/client');
 const { getRuntime, getCdpPort, stopProfile } = require('../runtime-provider');
 const { createBrowserLifecycleService } = require('../browser-composition');
@@ -94,6 +94,12 @@ function mapLifecycleError(err) {
   }
   if (err.code === 'RUNTIME_SHUTTING_DOWN' || err.name === 'RuntimeShuttingDownError') {
     return serverError('Runtime завершает работу', err.message);
+  }
+  if (err.code === 'RUNTIME_UNSUPPORTED_PLATFORM' || err.name === 'RuntimeUnsupportedPlatformError') {
+    return serviceUnavailable('Browser runtime не поддерживается на этой платформе');
+  }
+  if (err.code === 'RUNTIME_RESOURCE_EXHAUSTED' || err.name === 'RuntimeResourceExhaustedError') {
+    return serviceUnavailable('Нет свободных ресурсов для запуска браузера');
   }
   return null;
 }

@@ -43,6 +43,43 @@ production-конфигурацией.
 - Graceful shutdown: блокировка новых starts → остановка managed instances → Promise.allSettled → очистка → DB close → exit
 - Secret storage: ключи шифрования вне БД и backup
 
+## LocalXvfbRuntime (production browser runtime, Linux-only)
+
+Задача `WMM-20260919-01`. Production composition по умолчанию использует
+`LocalXvfbRuntime`: один `start` создаёт изолированную цепочку
+`Xvfb (private display) -> CloakBrowser headful (тот же DISPLAY, private
+loopback CDP) -> x11vnc (только 127.0.0.1) -> websockify (только
+127.0.0.1:WS -> 127.0.0.1:VNC)`. `running` означает готовность всех четырёх
+компонентов. CDP/VNC/websockify endpoints являются внутренними:
+публичного CDP/VNC/noVNC endpoint, stream gateway и UI viewer в задаче нет,
+наружу они не публикуются.
+
+### Предпосылки
+
+- Linux, исполняемые `Xvfb`, `x11vnc`, `websockify` и CloakBrowser
+  (`~/.cloakbrowser/chromium-*/chrome`, резолвится lifecycle service);
+- непересекающиеся private диапазоны display и TCP-портов (см. ниже).
+
+### Конфигурация (только server deployment config, не UI)
+
+| Переменная | Назначение | Default |
+|---|---|---|
+| `MM_XVFB_BIN` | путь/имя Xvfb | `Xvfb` |
+| `MM_X11VNC_BIN` | путь/имя x11vnc | `x11vnc` |
+| `MM_WEBSOCKIFY_BIN` | путь/имя websockify | `websockify` |
+| `MM_XVFB_DISPLAY_MIN` / `MM_XVFB_DISPLAY_MAX` | включительный диапазон display | `99` / `199` |
+| `MM_RUNTIME_PORT_MIN` / `MM_RUNTIME_PORT_MAX` | включительный private TCP-диапазон (CDP/VNC/WS, 3 порта на instance) | `13000` / `13999` |
+| `MM_XVFB_SCREEN` | screen spec строго `WIDTHxHEIGHTxDEPTH` | `1280x800x24` |
+| `MM_RUNTIME_START_TIMEOUT_MS` | бюджет readiness | `30000` |
+| `MM_RUNTIME_STOP_TIMEOUT_MS` | бюджет stop | `15000` |
+
+Preflight до резервации проверяет платформу (только Linux, иначе
+`RUNTIME_UNSUPPORTED_PLATFORM` → HTTP `503`), конфигурацию, исполняемость
+бинарей и ёмкость диапазонов. Неуспех не создаёт процессов и резерваций.
+На не-Linux production `start()` завершается до spawn без silent fallback
+к временному `CurrentProcessBrowserRuntime` (он остаётся только для
+совместимости и legacy-тестов).
+
 ## Что будет добавлено реализацией
 
 Данные артефакты создаются отдельными задачами:
