@@ -1,153 +1,159 @@
-# TASK — окончательное завершение BrowserRuntime boundary
+# TASK — LocalXvfbRuntime: первый реальный browser vertical slice
 
 ## 1. Паспорт
 
 | Поле | Значение |
 |---|---|
-| Task ID | WMM-20260917-01 |
-| Редакция | 3 |
+| Task ID | WMM-20260919-01 |
+| Редакция | 1 |
 | Статус | Согласована, готова к выполнению |
 | Режим | Архитектор-координатор: [правила](docs/AGENTS_ARCHITECT_COORDINATOR.md) |
 | Ветка | `main` |
-| Исходный проверенный commit | `7fba36b` |
+| Исходный проверенный commit | `91097f8e607d90f355314cd76f8e7307020749a2` |
 | Репозиторий | `stalckerChain/WebMultiManager` |
-| Предыдущий result | `7fba36b` не принят: AC-03, AC-06 и AC-08 нарушены; остальные AC требуют повторной proof-level проверки |
 
-TASK SHA передаётся после публикации. Разрешены commit/push только реализации этой задачи в `origin/main`. Не включать чужие изменения, не менять scope/acceptance criteria, не начинать следующую задачу, не менять dependencies/lock files/version/schema и не выдавать заглушку за test.
+TASK SHA передаётся после публикации. Разрешены commit/push только реализации этой задачи в `origin/main`. Не включать чужие изменения, не менять dependencies/lock files/version/schema, не начинать следующую задачу и не выдавать mock за Linux smoke test.
 
-## 2. Итог, который должен быть получен
+## 2. Цель и пользовательский результат
 
-После выполнения должен существовать один проверяемый lifecycle contract для каждого `browserInstanceId`:
-
-```text
-start reservation -> running -> stopping -> stopped -> cleanup
-                      |                 |
-                      +-> failed -------+
-```
-
-`BrowserRuntime` владеет process child/listeners/timers/registry и не импортирует Express, DB или router. `BrowserLifecycleService` владеет legacy DB projection `profiles.status/pid`, safe WebSocket status events и public DTO. Router только адаптирует HTTP к service. Все manual, trusted automation, runtime crash и graceful shutdown используют один production composition root; нельзя иметь route-only wiring и отдельный lifecycle path в `runtime-provider`.
-
-На terminal path profile получает ровно безопасный итог: `status = stopped`, `pid = NULL`, event без PID/CDP/VNC/argv/path/stack. Event старого instance не должен менять state нового instance с тем же `profileId`. Runtime остаётся temporary `CurrentProcessBrowserRuntime`; LocalXvfb/noVNC, DB leases/instances, persistent process recovery, schema migrations, auth/TLS и executor redesign не входят в задачу.
-
-## 3. Подтверждённое состояние и дефекты `7fba36b`
-
-Сделано и должно быть сохранено:
-
-- `CurrentProcessBrowserRuntime` разделяет expected exit в `stopping` и unexpected exit;
-- CommonJS entry point обёрнут в async bootstrap и синтаксически корректен;
-- status route использует `BrowserLifecycleService.getStatus()` и возвращает actual active `browser_instance_id`;
-- terminal result cache введён для повторного runtime stop.
-
-Но задача не закрыта по следующим причинам.
-
-### 3.1. Production terminal-event wiring неполно и небезопасно
-
-`src/browser-composition.js` назначает `runtime.onTerminalEvent` только когда кто-то вызвал `createBrowserLifecycleService()`, то есть лениво через browser HTTP routes. Runtime singleton уже используется startup/shutdown и trusted callers через `runtime-provider`; нельзя предполагать, что HTTP route был вызван до crash. Callback должен быть назначен в едином production composition/bootstrap до первого runtime start и перед scheduler/server ready.
-
-Current handler получает `browserInstanceId`, но игнорирует его и сбрасывает profile только по `profileId`. Поздний event старого instance может остановить новый instance того же profile. Handler обязан перед mutation доказать, что event принадлежит current managed instance: active registry record для `profileId` существует и имеет такой же `browserInstanceId`, либо terminal event доставляется до удаления record и соответствует explicitly tracked terminal transition. Если identity не доказана, event логируется как stale и не меняет DB/event state.
-
-### 3.2. Normal stop и shutdown обходят lifecycle projection
-
-`runtime-provider.stopProfile()` напрямую вызывает runtime и обновляет DB без `broadcastStatus`; browser service `stop()` при этом не является единственным путём. `coordinatedShutdown()` в runtime завершает instances и очищает registry, но не передаёт lifecycle terminal transition, поэтому DB может остаться `running` до следующего restart reset.
-
-Нужно убрать split ownership. Выбрать и реализовать один путь:
-
-1. `BrowserLifecycleService.stop(profileId, owner)` выполняет runtime stop, затем единственный helper transition-to-stopped;
-2. `runtime-provider.stopProfile()` становится thin trusted adapter этого service, а не дублирует DB logic;
-3. router stop использует тот же service/adapter;
-4. graceful shutdown получает managed instance snapshot, останавливает их scoped runtime operations и вызывает lifecycle transition для каждого подтверждённо остановленного profile до `closeDatabase()`;
-5. expected normal stop event и explicit service transition не должны публиковать duplicate event или повторно менять state.
-
-Если используется общий terminal callback для normal stop/shutdown, его event type/contract должен быть явным, а callback должен вызываться до уничтожения identity record. Runtime не должен писать DB сам.
-
-### 3.3. Idempotency и terminal cache должны быть bounded и согласованы
-
-`terminalResults` нельзя оставлять неограниченной Map до завершения процесса. Нужна ограниченная policy: cache очищается explicit cleanup и shutdown, а также имеет bounded size/TTL либо другой доказанный bounded lifecycle. Повторный `runtime.stop(instanceId)` до cleanup возвращает одинаковый terminal result без нового signal. Повторный `runtime.cleanup(instanceId)` возвращает `{ cleaned: true }` без exception. После cleanup поведение повторного stop должно быть явно определено и протестировано; внешний HTTP stop stopped profile сохраняет совместимый `409`, если это current API contract.
-
-Normal stop с настоящим monitored child должен быть безопасен: child `exit` в state `stopping` удаляет listeners/health ownership, но не registry record, пока `stop()` не сформировал `StopResult`, записал terminal result и выполнил controlled cleanup. Cleanup/failure одного instance не трогает listeners, timer, record, projection или event другого.
-
-### 3.4. Startup и shutdown ordering
-
-CommonJS bootstrap должен оставаться единственным startup flow:
+Вместо временного `CurrentProcessBrowserRuntime` production composition на Linux использует `LocalXvfbRuntime`. При успешном `POST /api/browser/:id/start` один profile получает изолированный, headful экземпляр:
 
 ```text
-init DB/config/token
--> reset stale legacy projection
--> construct production browser composition and wire terminal handler
--> await runtime.reconcile()
--> start scheduler
--> create/listen HTTP server
+Xvfb (private display)
+  -> CloakBrowser (same DISPLAY, private CDP)
+  -> x11vnc (loopback-only VNC)
+  -> websockify (loopback-only WebSocket target)
 ```
 
-`reconcile()` обязан завершиться (resolve или policy-controlled reject) до scheduler start и `server.listen`; fire-and-forget promise запрещён. При допустимом in-memory reconcile failure нужно залогировать safe reason и продолжить только после catch; при fatal bootstrap failure server не начинает listen. SIGTERM/SIGINT остаётся single-flight и bounded: runtime cleanup/projection transitions завершаются до DB close/process exit; второй signal не запускает параллельный cleanup.
+`running` означает, что все четыре обязательных компонента действительно готовы: X display поднят, CloakBrowser отвечает по CDP, x11vnc жив, websockify слушает свой private endpoint. Runtime возвращает обычный opaque `browser_instance_id`; CDP/VNC/stream addresses, process IDs, display number, argv, profile paths и credentials не попадают в HTTP, WebSocket events, browser DTO, error details или обычные logs.
 
-## 4. Обязательная реализация
+`stop`, crash одного компонента и graceful shutdown затрагивают только process groups данного instance и сохраняют принятый в `WMM-20260917-01` lifecycle/projection contract. Persistent browser profile directory сохраняется. После задачи на целевой Linux-машине можно выполнить реальный opt-in smoke start/stop и убедиться, что внутренний stream target создан; публичный viewer/UI появится отдельной задачей.
 
-### 4.1. Контракты и composition
+## 3. Scope и строгий out of scope
 
-1. Ввести/уточнить explicit terminal-event contract runtime -> lifecycle: минимум `type`, `browserInstanceId`, `profileId`, `state`, safe `reason`; никаких PID/CDP/argv/credentials.
-2. Создать один production composition root, который создаёт или получает singleton runtime, назначает terminal handler до запуска browser/scheduler/server и создаёт lifecycle service с тем же runtime. Test injection должен позволять передать fake runtime, DB/profile queries, broadcaster, logger, scheduler и server factory.
-3. Убрать unused/parallel composition paths. `src/api/browser.js`, `src/runtime-provider.js`, shutdown и automation callers используют тот же composition/service boundary. Non-router production modules не импортируют `src/api/browser.js`.
-4. Terminal handler проверяет instance identity до DB mutation. Late/unknown/deleted/stale event не может остановить новый active profile; он только безопасно логируется. Проверка не зависит от PID.
+### В scope
 
-### 4.2. Runtime lifecycle
+1. Реальная Linux-only реализация `LocalXvfbRuntime` существующего `BrowserRuntime` contract.
+2. Изолированные private display, CDP, VNC и websockify endpoint на instance; lifecycle, bounded cleanup и terminal events.
+3. Явный preflight и безопасная конфигурация путей/binary/ranges/timeouts без DB migration.
+4. Behavioral tests с injected process/network/readiness doubles и opt-in real Linux smoke harness.
+5. Обновление текущих runtime/API/deployment/result документов и CHANGELOG с фактическими проверками.
 
-1. `stop(browserInstanceId)`:
-   - возвращает cached terminal result, если это допустимый repeat до cleanup;
-   - переводит active record в `stopping`;
-   - штатно закрывает только process group этого instance с existing bounded CDP -> TERM -> KILL fallback;
-   - expected `exit` при `stopping` не помечает failed и не удаляет record преждевременно;
-   - сохраняет `StopResult` до cleanup и только затем освобождает scoped listeners/registry resources;
-   - повторный stop не посылает второй signal и не выбрасывает `InstanceNotFoundError`.
-2. Unexpected error/exit:
-   - помечает только свой record failed;
-   - передаёт terminal event с instance identity до cleanup;
-   - освобождает только собственные listeners/timer/process resources;
-   - не оставляет stale active registry record и не создаёт unhandled rejection.
-3. `cleanup(instanceId)` идемпотентен для active, terminal и already-cleaned instance; cache policy bounded/documented/tested.
-4. `coordinatedShutdown()` блокирует new starts, берёт snapshot managed instances, выполняет bounded scoped stop/allSettled, инициирует lifecycle stopped transitions, очищает registry/timer/cache и безопасен при параллельных calls.
+### Явно не делать
 
-### 4.3. Lifecycle projection и API
+- stream gateway, stream ticket, noVNC HTTP endpoint, WebSocket proxy, UI viewer или UI login/token flow;
+- public exposure CDP/VNC/websockify, reverse proxy, TLS, web auth/session/CSRF;
+- Dockerfile, Compose, container image, systemd, Kubernetes или deployment automation;
+- DB `browser_instances`, profile leases, persistent OS-process recovery, orphan discovery beyond current in-memory reconcile;
+- executor/scheduler redesign, automation policy, resource quotas, metrics/monitoring, schema/version/dependency changes;
+- поддержку Windows/macOS runtime, удаление profile data или удаление Chromium `SingletonLock`;
+- запуск production credentials/proxies или реального CloakBrowser вне explicit opt-in Linux smoke.
 
-1. В lifecycle service создать один private/publicly injected helper `transitionProfileToStopped(event)` для start failure, unexpected failure, normal stop и shutdown.
-2. Helper выполняет identity guard, `updateStatus(profileId, 'stopped')`, `updatePid(profileId, null)`, one safe `broadcastStatus(profileId, 'stopped')` и safe log. Он tolerant к duplicate terminal notifications.
-3. `start()` при failure после `starting` обязан использовать helper; `stop()` также использует helper после подтверждённого runtime stop.
-4. `GET /api/browser/:id/status` возвращает только `{ id, status, browser_instance_id }`, где ID — actual active instance UUID или `null`. Public start/status/events не раскрывают PID/CDP/VNC/argv/path/stack. Сохранить stable mapped errors: missing profile, busy, stopped external stop contract, runtime shutting down.
+## 4. Подтверждённое исходное состояние
 
-## 5. Обязательные behavioral tests
+1. `src/runtime/current-process-runtime.js` — временный adapter. Он не создаёт Xvfb/x11vnc/websockify, а `getStreamTarget()` возвращает `null`.
+2. `src/runtime/browser-runtime.js` и `src/runtime/registry.js` уже являются обязательной границей и registry source of truth: state, internal `processIdentity`, `cdpEndpoint`, `streamTarget` не публичны.
+3. `src/browser-composition.js` и `src/bootstrap.js` уже создают единственный singleton runtime/lifecycle composition до scheduler/listen. Их terminal handler identity-safe; не создавать второй composition path.
+4. `src/services/browser-lifecycle.js` разрешает profile snapshot, browser path, persistent `getBrowserDataDir(profile)`, proxy/fingerprint/extensions/cookies и владеет DB/WebSocket projection. Runtime не импортирует Express, DB, router или lifecycle service.
+5. `src/runtime-provider.js` — trusted in-process CDP adapter. Он получает port только из active runtime record. Этот contract сохраняется.
+6. Phase 0 доказал на Linux цепочку CloakBrowser + Xvfb + x11vnc + noVNC/CDP. Его root Docker setup, port 9222/5900/6080 и старое удаление lock-файла — эксперимент, а не шаблон реализации. [TS.md](TS.md) имеет приоритет: не удалять active Chromium lock и не публиковать VNC/CDP.
 
-Запрещены `expect(true)`, source-text regex/read-file assertions и тесты, дублирующие implementation вместо запуска production modules. Любой заменённый legacy source test должен получить прямое behavioral покрытие или быть удален как нерелевантный.
+## 5. Архитектурное решение и точные контракты
 
-Добавить/переписать tests с injected doubles:
+### 5.1. Runtime selection и platform policy
 
-1. **Real stop/exit sequence:** fake child поддерживает `on`, `once`, `removeListener`, `emit`; fake liveness/CDP/signal path гарантированно эмитит `exit` именно пока `stop()` ожидает. Assert: no exception, state не failed, StopResult stable, cleanup exactly once.
-2. **Two instances:** normal stop, unexpected error, unexpected exit, cleanup и shutdown первого не меняют record/listeners/projection/events второго.
-3. **Idempotency:** second runtime stop before cleanup не шлёт signal; two cleanup calls safe; defined post-cleanup stop behavior; public stopped stop returns documented compatible result.
-4. **Start failure:** service переводит profile `starting -> stopped`, PID null, one safe event/log; no active registry record.
-5. **Production terminal wiring:** actual production composition/singleton runtime получает unexpected error/exit and invokes lifecycle transition. Не достаточно создать runtime с manually set callback в тесте.
-6. **Late event guard:** profile A instance-1 terminal event после появления instance-2/profile A не меняет DB/event for instance-2. Foreign profile event также не меняет profile B.
-7. **Normal stop/shutdown projection:** manual/trusted stop и graceful shutdown записывают `stopped`, PID null и event before DB close; duplicate notifications safe.
-8. **Bootstrap ordering:** test actual extracted bootstrap function/factory, не локальную копию pseudo-bootstrap. Deferred reconcile promise должна доказать отсутствие scheduler start/server listen до resolve/reject. Verify CommonJS parse and failure policy.
-9. **Public API:** exercise production router/service with injected dependencies or HTTP harness: actual opaque instance UUID, null after terminal state, no PID/CDP/VNC/argv/path/stack in response or event.
-10. **Existing behavior:** behavioral coverage browser args, CDP readiness, cookie injection order, proxy/autologin and trusted CDP remains valid; no test may merely assert that a source string exists.
+1. Добавить `src/runtime/local-xvfb-runtime.js`, наследующий `BrowserRuntime`; он использует тот же `BrowserInstanceRegistry`, terminal-event contract, bounded idempotency и shutdown semantics, что приняты в предыдущей задаче.
+2. `src/runtime/index.js` создаёт `LocalXvfbRuntime` по умолчанию для production Linux. `CurrentProcessBrowserRuntime` остаётся export только для совместимости и focused legacy tests, но не должен быть default production runtime.
+3. На `process.platform !== 'linux'` production `start()` завершается до spawn с явной typed runtime ошибкой `RUNTIME_UNSUPPORTED_PLATFORM`; API маппит её в безопасный `503`. Windows/macOS не получают silent fallback к `CurrentProcessBrowserRuntime`.
+4. Test injection (`runtime`, registry, spawn, allocator, readiness probes, clock/timers, configuration, logger) обязателен. Unit tests не зависят от реальных Xvfb/CloakBrowser/network ports.
 
-## 6. Файлы и порядок работы
+### 5.2. Configuration и preflight
 
-1. Inventory every `getRuntime`, `getBrowserRuntime`, `stopProfile`, `BrowserLifecycleService`, `coordinatedShutdown` caller and test. Fix all production paths, not only HTTP route.
-2. Update `src/runtime/browser-runtime.js`, `src/runtime/current-process-runtime.js` and `src/runtime/index.js` with terminal event/cache lifecycle only as needed.
-3. Update/replace `src/browser-composition.js` as the single production composition root; make dependencies injectable.
-4. Update `src/services/browser-lifecycle.js`, `src/runtime-provider.js`, `src/api/browser.js`, `src/index.js` so lifecycle owns every DB/event transition and bootstrap/shutdown ordering is explicit.
-5. Replace affected tests in `tests/unit/browser-runtime.test.js`, `browser-lifecycle.test.js`, `browser-cleanup.test.js`, `browser-start-await.test.js`, `cdp-port-capture.test.js`, `browser-shutdown.test.js`; add focused composition/bootstrap/API test files if needed.
-6. Update `docs/API.md` if observed contract changes, `docs/BROWSER_RUNTIME_BOUNDARY_RESULT.md` and `CHANGELOG.md`. Result report must use exact revision-3 TASK SHA, accepted result SHA only after commit, actual commands/exit codes/counts and known limitations. Do not invent SHA/test totals.
+Создать один runtime-specific config resolver (предпочтительно `src/runtime/local-xvfb-config.js`) с явными defaults и validation. Не читать произвольные user-controlled paths и не использовать shell interpolation.
 
-## 7. Checks
+| Параметр | Назначение | Требование |
+|---|---|---|
+| `MM_XVFB_BIN` | путь/имя Xvfb | default `Xvfb`; executable preflight |
+| `MM_X11VNC_BIN` | путь/имя x11vnc | default `x11vnc`; executable preflight |
+| `MM_WEBSOCKIFY_BIN` | путь/имя websockify | default `websockify`; executable preflight |
+| `MM_XVFB_DISPLAY_MIN`, `MM_XVFB_DISPLAY_MAX` | inclusive display range | integers, `1..65535`, min <= max; default documented in code/docs |
+| `MM_RUNTIME_PORT_MIN`, `MM_RUNTIME_PORT_MAX` | inclusive private TCP range for CDP/VNC/WS | integers, `1024..65535`, min <= max; enough for 3 ports per concurrent instance |
+| `MM_XVFB_SCREEN` | Xvfb screen spec | server config only; strict `WIDTHxHEIGHTxDEPTH`, no raw command fragment |
+| `MM_RUNTIME_START_TIMEOUT_MS`, `MM_RUNTIME_STOP_TIMEOUT_MS` | bounded readiness/stop budgets | positive bounded integers; defaults documented |
+
+Rules:
+
+- Browser binary remains server-resolved by current lifecycle service; it must be an existing executable on Linux. Runtime validates it again before spawn.
+- `getBrowserDataDir(profile)` remains the sole resolver for persistent profile data. Never call `rm`, `unlink`, `rmSync`, shell cleanup or remove `SingletonLock`.
+- Preflight occurs before registry reservation/spawn and verifies platform, configuration, executables and usable display/port capacity. Failure has no child process, no leaked reservation and maps to typed safe error.
+- No config value, resolved absolute path, process command, proxy credential, endpoint or token is exposed by public response/event/log. Safe logs may contain `profileId`, `browserInstanceId`, component name and error code only.
+
+### 5.3. Reservation, component start and readiness
+
+For every `start(startSpec)`:
+
+1. Reject during shutdown and duplicate active profile using existing error contracts. Create exactly one registry record in `starting` after preflight.
+2. Allocate one display plus distinct CDP/VNC/websockify ports from configured private ranges. Allocation is scoped per instance, never global fixed `:99`, `9222`, `5900`, `6080`. It must retry boundedly on actual address/display collision and release every reservation on every terminal path. Never select a port by blind `random`/`Math.random` without collision handling.
+3. Spawn children with `shell: false`, explicit argument arrays, `detached: true` (or an equally testable per-component process-group mechanism), loopback-only bindings and sanitized environment. `DISPLAY` is set only in env of components requiring it; do not mutate process-global `process.env.DISPLAY`.
+4. Start order is exactly: Xvfb -> wait display readiness -> CloakBrowser -> wait CDP readiness -> x11vnc -> wait listener readiness -> websockify -> wait listener readiness.
+5. CloakBrowser is headful. Preserve application-owned safe profile/fingerprint/proxy/extension args, but runtime owns infrastructure flags. Ensure exactly one effective `--remote-debugging-port=<allocated>` and `--remote-debugging-address=127.0.0.1`; remove/replace the legacy `--remote-debugging-port=0` before spawn. Add `--display` only through `DISPLAY` env or one documented argument, never both ambiguously. Do not add `--headless=false`, `--headless`, `--disable-gpu`, `--no-sandbox`, or arbitrary flags merely because Phase 0 used them.
+6. x11vnc listens only on `127.0.0.1:<allocated VNC port>` and connects only to this instance display. websockify listens only on `127.0.0.1:<allocated WS port>` and forwards only to this instance VNC endpoint. It is an internal WebSocket stream target, not a public noVNC web server.
+7. CDP readiness must use the existing trusted CDP client/probe against loopback and must complete before `running`; TCP listen alone is insufficient. Xvfb/x11vnc/websockify readiness uses bounded injected probes. A child exit/error while awaiting readiness is a component failure, never a hanging promise.
+8. Only after all readiness checks pass write `processIdentity` for all component group leaders, internal `cdpEndpoint` and internal `streamTarget`, then mark registry `running` and return the existing `StartResult`. `getCdpEndpoint()` and `getStreamTarget()` work only for a running record; terminal/stopped/failed records reject with the existing typed instance contract.
+
+### 5.4. Failure, crash, stop, cleanup and shutdown
+
+1. Any partial-start failure marks only that record `failed`, records a safe code/reason, tears down already started components in strict reverse order (`websockify`, `x11vnc`, browser, Xvfb), releases display/ports and emits exactly one identity-bearing terminal event before identity is discarded. Persistent profile data stays untouched.
+2. Monitor `error` and `exit` for every required child. Once `running`, unexpected exit/error of any component marks the one instance failed, triggers one reverse scoped cleanup and one safe terminal event. A second component exit during that cleanup is expected and must not create a duplicate event/unhandled rejection.
+3. `stop(instanceId)` follows the established transition `running -> stopping -> stopped`: first stop/close websockify and x11vnc, then try bounded CDP Browser.close for browser, then TERM/KILL only process groups belonging to this instance, then stop Xvfb. Do not use `pkill`, global `killall`, matching by browser name, global ports or another profile's PID.
+4. Repeat stop before explicit cleanup returns the same cached `StopResult` and sends no additional signal. `cleanup()` is idempotent, releases only this instance reservations/listeners/timers/cache and has the documented post-cleanup behavior. Reuse or port the prior bounded terminal cache policy; it cannot grow for process lifetime.
+5. `coordinatedShutdown()` blocks new starts, snapshots managed instances, runs scoped shutdowns with `allSettled`, preserves per-instance details for `bootstrap` lifecycle projection, clears allocator reservations/registry/timers/cache, and remains single-flight. It must not close DB or exit itself.
+6. Existing `BrowserLifecycleService.transitionProfileToStopped()` remains the exclusive owner of `profiles.status`, `pid` and safe status event. Do not add DB writes to runtime or duplicate broadcasts. Existing late-event identity guard must remain valid when Local runtime cleans records.
+
+### 5.5. Public/trusted boundary
+
+- Existing public browser start/status/stop DTOs and routes remain unchanged. `browser_instance_id` is opaque UUID; `GET status` is `null` after terminal state.
+- Public HTTP/WS never receives CDP/VNC/WS URL, ports, display, PID, command/argv, profile path, X auth data, proxy credentials, stack or raw child stderr.
+- `runtime-provider.getCdpPort(profileId)` remains available only to existing trusted in-process callers and derives the port from the active Local runtime record. Do not create public endpoint exposing it.
+- `getStreamTarget(instanceId)` is internal only. There is no new browser stream route, no direct noVNC URL and no GUI change in this task.
+
+## 6. Required files and work order
+
+1. Inventory all current `createBrowserRuntime`, `getBrowserRuntime`, `CurrentProcessBrowserRuntime`, `getCdpPort`, `getStreamTarget`, `coordinatedShutdown` and runtime test callers before changing code. Record all production callers in the result report.
+2. Add the config resolver/validator and Local runtime implementation under `src/runtime/`. Reuse `browser-runtime.js`, `registry.js`, CDP client and current terminal contract; do not copy lifecycle/DB logic.
+3. Update `src/runtime/index.js` selection/exports and only the minimal supporting contract/error-code definitions needed for Local runtime. Keep backward test injection explicit.
+4. Adjust `src/services/browser-lifecycle.js` only to remove conflicting infrastructure launch flags and pass immutable runtime input; preserve its profile validation, application-owned args, DB projection and post-start order.
+5. Adjust `src/runtime-provider.js`, `src/browser-composition.js`, `src/bootstrap.js` or `src/api/browser.js` only where needed to preserve singleton Local runtime, trusted CDP lookup and safe typed error mapping. Router must not learn Xvfb/process details.
+6. Add/replace focused tests. Do not use `expect(true)`, source-text regex/read-file assertions, a local copy of production orchestration, hard-coded global test ports, sleep-only readiness or real host binaries in unit suite.
+7. Update `docs/API.md` only if public observed contract changes (expected: no change); update `docs/DEPLOY.md` with runtime prerequisites/configuration and explicitly state no public CDP/VNC; update `docs/BROWSER_RUNTIME_BOUNDARY_RESULT.md`, add a Local runtime result report if clearer, and update `CHANGELOG.md`.
+
+Likely touched files: `src/runtime/browser-runtime.js`, `src/runtime/index.js`, new `src/runtime/local-xvfb-runtime.js`, new config/allocator helper(s), `src/services/browser-lifecycle.js`, `src/runtime-provider.js`, `src/browser-composition.js`, `src/bootstrap.js`, focused runtime/lifecycle/provider tests, `docs/DEPLOY.md`, `docs/API.md`, `CHANGELOG.md`. Do not change unrelated legacy modules.
+
+## 7. Required behavioral tests
+
+All unit tests execute the actual Local runtime module with injected fakes. Fakes model child `on/once/removeListener/kill/exit/error`, process groups, reservation, readiness and controlled time; assertions test effects and call order, not source text.
+
+1. **Happy path:** distinct display/CDP/VNC/WS reservations; exact component order/readiness; `running` only after all succeed; record has internal endpoints; public lifecycle DTO contains only allowed fields.
+2. **Two instances:** parallel profiles receive different resources; stop, crash, cleanup and shutdown of A do not signal, free, overwrite, remove listener from or alter endpoint/state of B.
+3. **Collision/exhaustion:** occupied display/port retries within bounds; exhausted range returns typed safe resource error; no child/record/reservation leak.
+4. **Partial start:** failure at each Xvfb/browser/CDP/x11vnc/websockify step performs reverse cleanup exactly once, emits one terminal event, leaves persistent profile and lock untouched, and leaves another running instance intact.
+5. **Crash:** unexpected error/exit from every required component after running transitions only its instance to failed, publishes one safe terminal event before cleanup, has no unhandled rejection and rejects internal endpoint reads after terminal state.
+6. **Stop/idempotency:** normal stop uses required reverse order and browser CDP fallback; no global kill; repeat stop has stable result/no second signal; cleanup twice is safe; post-cleanup behavior is explicit and consistent with existing HTTP `409` stopped-profile contract.
+7. **Shutdown:** new start is rejected, all managed Local instances are stopped with `allSettled`, per-instance terminal details reach lifecycle projection before DB close, duplicate signal is single-flight, reservations/timers/cache are empty afterward.
+8. **Boundary/security:** fake spawn receives `shell:false`, explicit args, loopback-only CDP/VNC/WS, per-instance `DISPLAY`; no prohibited headless/unsafe flags; test generated HTTP/WS payloads/log fields for forbidden process/endpoint/path/credential leakage.
+9. **Regression:** current browser lifecycle/composition/bootstrap, trusted CDP port, cookies/extensions/autologin ordering, executor queue and API/WebSocket suites still pass. Replace fragile CurrentProcess-specific tests only where Local runtime is now production; keep a minimal explicit compatibility suite if CurrentProcess remains exported.
+10. **Linux opt-in smoke:** add a separate test/script gated exactly by `LOCAL_XVFB_RUNTIME_SMOKE=1`. It fails closed with a clear skip/reason unless Linux and all configured binaries/CloakBrowser are present. With opt-in it creates disposable test profile data under a test-owned temporary root, starts one real instance, asserts CDP readiness and loopback stream target only, stops it, asserts no child/listener/reservation remains, and removes only that temporary root. It must never run in ordinary `npm test`, never contact external network/proxy and never print endpoints/credentials.
+
+## 8. Checks
+
+Run from clean checkout. Report each exact command, exit code and pass/fail/skip counts; do not claim developer output as an independent test.
 
 ```bash
 node --version
 npm --version
 npm ci --no-audit --no-fund
 npm --prefix gui ci --no-audit --no-fund
-npm test -- tests/unit/browser-runtime.test.js tests/unit/browser-lifecycle.test.js tests/unit/browser-cleanup.test.js tests/unit/browser-start-await.test.js tests/unit/cdp-port-capture.test.js tests/unit/browser-shutdown.test.js
+npm test -- tests/unit/browser-runtime.test.js tests/unit/browser-lifecycle.test.js tests/unit/browser-cleanup.test.js tests/unit/browser-shutdown.test.js tests/unit/browser-composition.test.js tests/unit/bootstrap-ordering.test.js
 npm test -- tests/unit/executor.test.js tests/unit/executor-queue.test.js tests/integration/profile-launch.test.js
 npm test -- tests/integration/api-real.test.js tests/integration/websocket.test.js
 npm --prefix gui run build
@@ -160,32 +166,42 @@ git diff --stat
 git status --short
 ```
 
-Не запускать production profiles/credentials, real CloakBrowser/Xvfb/VNC или migrations. Для каждой недоступной/падающей команды указать точную command, exit code, pass/fail/skip counts и baseline/environment explanation. `npm ci` не коммитит dependencies; generated reports/runtime data не коммитить.
+On the designated Linux integration machine, after ordinary checks and only with safe disposable configuration:
 
-## 8. Acceptance criteria / Definition of Done
+```bash
+LOCAL_XVFB_RUNTIME_SMOKE=1 npm test -- tests/integration/local-xvfb-runtime.smoke.test.js
+```
 
-- [ ] AC-01: actual fake-child normal stop/exit race returns stable StopResult; no failed state, premature record deletion or second signal; repeat stop/cleanup contract is deterministic and bounded.
-- [ ] AC-02: isolated instances remain isolated for normal stop, crash, cleanup and shutdown; listeners/timers/cache/process resources have no leak.
-- [ ] AC-03: every terminal path (start failure, unexpected error/exit, normal manual/trusted stop, shutdown) updates only its profile to `stopped`, clears PID and emits one safe event before DB close; production singleton terminal wiring is eager and identity-safe.
-- [ ] AC-04: public status/start/events return actual opaque instance ID or null and disclose no internal process/CDP/VNC/argv/path/stack data; router has no process lifecycle ownership.
-- [ ] AC-05: real CommonJS bootstrap awaits reconcile before scheduler/listen, follows tested failure policy; shutdown is bounded/single-flight and waits runtime/projection cleanup before DB close.
-- [ ] AC-06: all required scenarios are behavioral tests of production modules with injected doubles; no `expect(true)`, source-text reads/regexes, placeholder test or pseudo-bootstrap substitute remains in affected coverage.
-- [ ] AC-07: BrowserRuntime/service/router boundaries and temporary-runtime limitation remain intact; no DB schema, dependencies, version, LocalXvfb, lease, stream or auth scope expansion.
-- [ ] AC-08: docs/result/CHANGELOG contain exact task revision/TASK SHA/result SHA and factual verification; `git diff --check` clean; no secrets or runtime artifacts.
+The result must state OS, Node/npm versions, installed binary versions, whether the smoke ran, and its actual count. If the Linux machine/binaries are unavailable, unit tests may pass but AC-08 is not satisfied: report `BLOCKED`, do not fake the smoke and do not mark ready for acceptance.
 
-## 9. Риски и откат
+Known baseline: `npm run typecheck` currently exits non-zero with `TS18003` because the JS project has no TS inputs; lint has pre-existing warnings but no errors. Explain any deviation; do not suppress, reconfigure or “fix” those baselines in this task.
 
-| Риск | Required mitigation |
+## 9. Acceptance criteria
+
+- [ ] **AC-01 Runtime selection:** Linux production composition uses `LocalXvfbRuntime`; non-Linux start fails safe/typed; no silent CurrentProcess fallback; test injection works.
+- [ ] **AC-02 Start readiness:** each running instance has distinct private display/CDP/VNC/WS resources; all mandatory components/probes succeed before `running`; no unsafe headless or public bindings.
+- [ ] **AC-03 Isolation and lifecycle:** stop/crash/cleanup/shutdown are scoped to one instance's process groups/resources; idempotency, bounded cache, terminal event and lifecycle DB/event ownership from WMM-20260917-01 remain correct.
+- [ ] **AC-04 Failure safety:** every partial-start/crash path reverses started components, releases reservations, preserves persistent data/lock, has one safe terminal notification and no unhandled rejection.
+- [ ] **AC-05 Boundary/security:** runtime imports no Express/DB/router; public API/WS/logs leak none of PID/display/CDP/VNC/WS/argv/path/credential/stack data; trusted CDP contract remains internal.
+- [ ] **AC-06 Behavioral proof:** all listed runtime scenarios use production modules with injected doubles; no placeholder/source-text/sleep-only tests; regressions pass.
+- [ ] **AC-07 Scope discipline:** no stream gateway/UI, leases/recovery/schema/dependency/version/Docker/deployment scope expansion; no global kill or destructive profile/lock cleanup.
+- [ ] **AC-08 Linux evidence:** opt-in real Linux smoke passes against configured Xvfb/CloakBrowser/x11vnc/websockify with disposable data; report contains factual environment, exact command/counts and full SHAs.
+- [ ] **AC-09 Hygiene/docs:** docs/CHANGELOG/result report match actual contracts/checks, `git diff --check` is clean, no secrets, runtime data, binaries or generated artifacts are committed.
+
+## 10. Risks, decisions and rollback
+
+| Risk | Required mitigation |
 |---|---|
-| Late event stops a new browser | Compare event `browserInstanceId` to current active record before DB mutation; test it |
-| Another caller bypasses projection | Inventory callers; make provider/router/shutdown delegate one lifecycle composition |
-| Exit race only passes synthetic test | Fake child must emit exit while stop awaits, with controlled liveness/signal hooks |
-| Cache grows without bound | TTL/size/lifecycle cleanup policy and test |
-| Bootstrap test tests a copy, not app | Extract injectable bootstrap and invoke production implementation |
-| Result report overstates checks | Record real command outputs/counts and exact SHAs |
+| Port/display collision between starts | scoped allocator, actual collision retry, bounded exhaustion test; no fixed Phase-0 ports |
+| Child leak or one profile kills another | per-instance process groups, reverse scoped cleanup, two-instance tests, never `pkill`/`killall` |
+| Browser shown as running before usable | require all four readiness probes, fail/cleanup partial start |
+| Crash fan-out produces duplicate DB event | preserve single terminal event + lifecycle identity guard and test repeated child exits |
+| VNC/CDP becomes public | loopback binding only; no public route/gateway; payload/log leak tests |
+| Phase-0 workaround damages profile | never remove profile data or `SingletonLock`; preserve data on every failure |
+| Local mock hides Linux incompatibility | AC-08 requires actual opt-in Linux smoke, otherwise BLOCKED |
 
-Rollback only by a separately agreed `git revert` of result commit(s). No reset, force push or migration rollback is allowed.
+Rollback is a separately agreed `git revert` of only result commit(s). No `reset`, force push, profile deletion or migration rollback is allowed.
 
-## 10. Передача результата
+## 11. Передача результата
 
-`READY_FOR_REVIEW` must include: task ID/revision, full TASK SHA, branch, full result SHA, full file list, commands with exit code/counts, baseline delta, AC-01…AC-08 evidence, result report path and limitations. A report without executable behavioral evidence is not ready for acceptance.
+`READY_FOR_REVIEW` must include task ID/revision, full TASK SHA, branch, full result SHA, full changed-file list, production-caller inventory, AC-01…AC-09 evidence, each check with command/exit/count, Linux smoke environment/output summary, baseline deltas, result-report path and limitations. Absence of the real opt-in Linux smoke result is `BLOCKED`, not `READY_FOR_REVIEW`.
