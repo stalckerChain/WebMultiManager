@@ -40,24 +40,26 @@ MultiManager Server — Linux-only система для удалённого у
 ```text
 Web UI
   -> HTTPS REST API / WebSocket
-  -> application services
-  -> BrowserRuntime
-  -> LocalXvfbRuntime
-  -> CloakBrowser + Xvfb + x11vnc/noVNC
+  -> Control Plane: auth, authorization, routing, runtime lifecycle
+  -> отдельный Docker user runtime для каждого пользователя
+  -> WebMM + BrowserRuntime + LocalXvfbRuntime
+  -> CloakBrowser + Xvfb + x11vnc/noVNC внутри user runtime
 
-Executor
-  -> доверенный внешний automation process
-  -> внутренний CDP endpoint выбранного browser instance
+Shared trusted automation catalogue (read-only, versioned)
+  -> доступен во всех user runtime
+  -> доверенный automation process использует только profile/outputs своего пользователя
 ```
 
 Ключевые компоненты:
 
 - **Web UI** — Vue SPA ( browser-compatible renderer, не Electron)
-- **Server API/WebSocket** — аутентификация, validation, application layer
+- **Control plane** — аутентификация, authorization, routing и lifecycle user runtime
+- **User runtime container** — изолированная среда WebMM одного пользователя;
+  Docker обязателен, runtime не получает Docker socket
 - **BrowserRuntime** — обязательная граница между domain logic и размещением браузера
-- **LocalXvfbRuntime** — первая реализация runtime на Xvfb
+- **LocalXvfbRuntime** — первая реализация browser runtime на Xvfb внутри user container
 - **Profile lease** — единый механизм владения browser session (manual/automation)
-- **External trusted automation** — доверенный Python-процесс подключается через CDP
+- **Shared trusted automation** — операторский read-only каталог, одинаковый для всех пользователей
 
 MVP scope и инварианты зафиксированы в [TS.md](TS.md).
 
@@ -65,7 +67,7 @@ MVP scope и инварианты зафиксированы в [TS.md](TS.md).
 
 Первый целостный серверный продукт (подробнее в [TS.md](TS.md)):
 
-- Linux deployment, single-tenant, один логический server/worker
+- Docker-first Linux deployment: control plane и один изолированный runtime-контейнер на пользователя
 - web authentication
 - profiles, proxies, cookies, fingerprints, extensions
 - browser start/stop/status, persistent profile, noVNC stream
@@ -75,6 +77,7 @@ MVP scope и инварианты зафиксированы в [TS.md](TS.md).
 - realtime statuses, history, logs, health
 - SQLite + WAL + foreign keys
 - backup и graceful shutdown
+- private CDP/VNC/noVNC: stream только через авторизованный gateway своего пользователя
 
 ## Что не входит в продукт
 
@@ -86,8 +89,8 @@ MultiManager Server **не включает**:
 - OS input hooks
 - window arranger физических окон
 - system tray, portable installer, desktop installer
-- WebRTC, Kubernetes, PostgreSQL (в MVP)
-- горизонтально масштабируемый control plane (в MVP)
+- WebRTC, Kubernetes, PostgreSQL как обязательное хранилище (в MVP)
+- горизонтально масштабируемый/multi-host control plane (в MVP)
 - billing, autoscaling, публичный marketplace scripts
 - выполнение недоверенного пользовательского кода
 - mobile application

@@ -12,12 +12,12 @@
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))
 3. ~~Отделить browser-compatible Vue renderer от Electron~~ ✅ ([docs/WEB_RENDERER_SEPARATION_RESULT.md](docs/WEB_RENDERER_SEPARATION_RESULT.md))
 4. ~~Выделить `BrowserRuntime` boundary и browser lifecycle service~~ ✅ ([docs/BROWSER_RUNTIME_BOUNDARY_RESULT.md](docs/BROWSER_RUNTIME_BOUNDARY_RESULT.md))
-5. Реализовать `LocalXvfbRuntime` vertical slice
+5. Спроектировать и реализовать Docker-first control plane и user runtime boundary
 
 ## Browser runtime
 
 - Контракт `BrowserRuntime` (start/stop/getStatus/getCdpEndpoint/getStreamTarget/cleanup/reconcile)
-- `LocalXvfbRuntime` — Xvfb + CloakBrowser + x11vnc/websockify
+- `LocalXvfbRuntime` — Xvfb + CloakBrowser + x11vnc/websockify внутри user runtime container
 - Profile lease (manual/automation)
 - Persistent profile storage
 - Crash recovery и orphan cleanup
@@ -42,6 +42,11 @@
 
 ## Production hardening
 
+- Docker-first provisioning: один runtime container на пользователя
+- Restricted control-plane-to-Docker provisioning boundary; Docker socket недоступен user runtime
+- Persistent isolated per-user data/log volumes
+- Shared operator-approved automation catalogue, read-only и versioned
+- Authenticated routing API/WebSocket/stream только в runtime своего пользователя
 - TLS termination
 - Authentication (API, noVNC)
 - Web auth/session/CSRF
@@ -58,8 +63,8 @@
 
 - WebRTC streaming (вместо noVNC)
 - Distributed workers
-- PostgreSQL / control plane
-- Multi-tenant SaaS
+- PostgreSQL / multi-host control plane
+- Full SaaS tenancy, billing и self-service quotas
 - Billing
 - Untrusted automation sandbox
 - Autoscaling

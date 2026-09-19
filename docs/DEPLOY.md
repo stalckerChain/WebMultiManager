@@ -8,7 +8,8 @@
 ## Целевая платформа
 
 - Linux-only server
-- Single-tenant installation (MVP)
+- Docker-first deployment: Docker обязателен для production runtime
+- Один control plane и один изолированный user runtime container на каждого пользователя
 
 ## Подтверждённый spike
 
@@ -22,31 +23,46 @@ production-конфигурацией.
 
 ## Целевая deployment boundary
 
-- Один Linux server/worker deployment и SQLite
-- Каждый browser instance имеет отдельный X display, CDP endpoint,
-  VNC/stream target и process group
-- Persistent data (`/data`, `/logs`) переживает recreation disposable
-  runtime
-- `/config` — read-only deployment configuration
-- `/automation` — read-only automation projects
-- CDP/VNC не публикуются наружу
+- Первый MVP допускает один Linux host, но не общий runtime для всех
+  пользователей. На host располагаются control plane и отдельные Docker user
+  runtime containers.
+- Control plane аутентифицирует пользователя, authorizes request, выбирает
+  только его runtime и через ограниченный provisioning boundary создаёт,
+  проверяет, останавливает и восстанавливает user containers.
+- Каждый user runtime содержит WebMM, собственную SQLite data, Executor/
+  Scheduler, BrowserRuntime и browser instances этого пользователя.
+- Persistent user data (`/data`) и logs (`/logs`) принадлежат одному user
+  runtime и переживают recreation именно этого контейнера. Между пользователями
+  нельзя использовать общий writable mount/volume.
+- `/config` — read-only deployment configuration runtime image; `/automation`
+  — общий operator-approved versioned catalogue, также read-only. Automation
+  output, run state и user configuration хранятся только в user-specific data/log mounts.
+- Каждый browser instance имеет отдельный X display, CDP endpoint, VNC/stream
+  target и process group внутри user runtime.
+- CDP, VNC и websockify не публикуются наружу или на host. Stream проходит
+  только через authenticated gateway, который сопоставляет user с его runtime.
+- User runtime, browser и automation processes не получают Docker socket,
+  Docker credentials или capability управлять контейнерами. Полный Docker
+  socket не монтируется никуда без отдельного security decision.
 
 ## Требования production deployment
 
 - Reverse proxy с TLS termination
-- Authentication для noVNC/stream endpoint
+- Authentication/authorization для API, WebSocket и noVNC/stream endpoint
 - Non-root runtime для browser и automation processes
-- Resource limits (memory, CPU, disk)
+- Per-user container resource limits (memory, CPU, disk, PID и browser
+  concurrency); конкретные значения определяются отдельной policy/load task
 - CDP доступен только внутренней сети/runtime
 - Закрытый VNC port
 - Backup SQLite и persistent configuration
 - Graceful shutdown: блокировка новых starts → остановка managed instances → Promise.allSettled → очистка → DB close → exit
 - Secret storage: ключи шифрования вне БД и backup
 
-## LocalXvfbRuntime (production browser runtime, Linux-only)
+## LocalXvfbRuntime (внутренний browser runtime user container, Linux-only)
 
 Задача `WMM-20260919-01`. Production composition по умолчанию использует
-`LocalXvfbRuntime`: один `start` создаёт изолированную цепочку
+`LocalXvfbRuntime`: один `start` внутри user runtime container создаёт
+изолированную цепочку
 `Xvfb (private display) -> CloakBrowser headful (тот же DISPLAY, private
 loopback CDP) -> x11vnc (только 127.0.0.1) -> websockify (только
 127.0.0.1:WS -> 127.0.0.1:VNC)`. `running` означает готовность всех четырёх
@@ -54,7 +70,10 @@ loopback CDP) -> x11vnc (только 127.0.0.1) -> websockify (только
 публичного CDP/VNC/noVNC endpoint, stream gateway и UI viewer в задаче нет,
 наружу они не публикуются.
 
-### Предпосылки
+Этот component не образует самостоятельный host deployment contract: все его
+processes исполняются только внутри назначенного user runtime container.
+
+### Предпосылки внутри runtime image
 
 - Linux, исполняемые `Xvfb`, `x11vnc`, `websockify` и CloakBrowser
   (`~/.cloakbrowser/chromium-*/chrome`, резолвится lifecycle service);
@@ -94,7 +113,10 @@ Preflight до резервации проверяет платформу (то�
 
 Данные артефакты создаются отдельными задачами:
 
-- Dockerfile / docker-compose.yml
+- Control plane и ограниченный provisioning boundary
+- User runtime image и Docker lifecycle contract
+- Per-user volumes, labels, routing и reconcile policy
+- Shared read-only automation catalogue delivery/versioning
 - `.env.example`
 - Health checks
 - Backup/restore procedures

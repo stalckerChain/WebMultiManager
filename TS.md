@@ -82,10 +82,10 @@ Spike доказал параллельную работу двух экземп
 
 ### 4.1. Входит в MVP
 
-- Linux deployment;
-- single-tenant installation;
-- один логический server/worker deployment;
-- web authentication;
+- Docker-first Linux deployment;
+- один control plane и отдельный изолированный runtime-контейнер для каждого пользователя;
+- web authentication, идентификация пользователя и маршрутизация только в его runtime;
+- lifecycle provisioning/reconcile/cleanup пользовательских runtime-контейнеров;
 - Profiles;
 - Proxies;
 - Cookies;
@@ -97,6 +97,7 @@ Spike доказал параллельную работу двух экземп
 - несколько одновременно активных профилей;
 - единый profile lease для manual и automation;
 - trusted automation projects;
+- общий versioned каталог trusted automation projects, доступный всем runtime только на чтение;
 - Runs и Run Tasks;
 - configurable concurrency;
 - cancellation и timeout;
@@ -106,7 +107,7 @@ Spike доказал параллельную работу двух экземп
 - health/readiness;
 - backup SQLite и persistent configuration;
 - graceful shutdown;
-- базовые resource limits и observability.
+- базовые resource limits и observability, включая policy boundary для лимитов каждого runtime-контейнера.
 
 ### 4.2. Не входит в MVP
 
@@ -119,8 +120,8 @@ Spike доказал параллельную работу двух экземп
 - system tray, portable executable и desktop installer;
 - WebRTC;
 - Kubernetes;
-- PostgreSQL;
-- горизонтально масштабируемый control plane;
+- PostgreSQL как обязательное хранилище control plane;
+- горизонтально масштабируемый или multi-host control plane;
 - autoscaling;
 - billing;
 - публичный marketplace automation scripts;
@@ -130,7 +131,23 @@ Spike доказал параллельную работу двух экземп
 
 ## 5. Модель развёртывания MVP
 
-### 5.1. Логическая схема
+### 5.1. Обязательные инварианты
+
+Docker является обязательной production boundary с первого server MVP. Прямой
+запуск WebMM, `LocalXvfbRuntime` или CloakBrowser на host не является целевой
+моделью развёртывания и не заменяет её.
+
+- один пользователь соответствует одному runtime-контейнеру;
+- в runtime-контейнере находятся WebMM application/runtime, его SQLite data,
+  `LocalXvfbRuntime` и все browser processes данного пользователя;
+- control plane не запускает браузеры в собственном process namespace;
+- browser instances одного пользователя изолированы process groups, profiles,
+  displays и внутренними endpoints внутри его runtime-контейнера;
+- container-per-browser не является требованием MVP;
+- конкретные значения CPU, memory, disk, PID и browser concurrency limits пока
+  не утверждены, но механизм применения и учёта лимитов обязателен.
+
+### 5.2. Логическая схема
 
 ```text
 User Browser
@@ -141,24 +158,45 @@ Reverse Proxy / TLS termination
   |
   +--> Web UI
   |
-  +--> Server API + WebSocket
+  +--> Control Plane API + WebSocket
           |
-          +--> SQLite / persistent data
-          +--> Executor / Scheduler
-          +--> BrowserRuntime
-                   |
-                   +--> Browser instance A
-                   |      Xvfb + CloakBrowser + x11vnc/websockify
-                   |
-                   +--> Browser instance B
-                          Xvfb + CloakBrowser + x11vnc/websockify
+          +--> authentication, authorization, user routing
+          +--> runtime provisioning/status/reconcile boundary
+          |
+          +--> User A runtime container
+          |      WebMM + SQLite + Executor/Scheduler + BrowserRuntime
+          |      +--> Xvfb + CloakBrowser + x11vnc/websockify
+          |
+          +--> User B runtime container
+                 WebMM + SQLite + Executor/Scheduler + BrowserRuntime
+                 +--> Xvfb + CloakBrowser + x11vnc/websockify
+
+Shared trusted automation catalogue (read-only, versioned)
+  +--> mounted/available identically in every user runtime container
 ```
 
-### 5.2. Начальная deployment boundary
+### 5.3. Начальная deployment boundary
 
-MVP использует один Linux server/worker deployment и SQLite. Внутри него допускается несколько browser instances.
+Первый MVP может исполняться на одном Linux host, но это не означает один
+общий worker process для всех пользователей. На host разворачиваются control
+plane и набор отдельных user runtime containers. Их создание, остановка,
+обнаружение после restart и удаление принадлежат control plane/provisioning
+boundary. Runtime-контейнер не получает Docker socket, Docker credentials или
+способ создать/изменить другой контейнер.
 
-Каждый browser instance MUST иметь:
+Каждый user runtime MUST иметь:
+
+- устойчивую привязку к одному `userId`;
+- отдельные persistent data и log mounts, недоступные другим runtime;
+- собственную SQLite database и runtime metadata данного пользователя;
+- read-only доступ к одной утверждённой версии shared automation catalogue;
+- internal-only network endpoints; ни CDP, ни VNC, ни websockify не публикуются
+  на host или в public ingress;
+- non-root execution, explicit writable roots и container resource limits;
+- lifecycle state, доступный control plane без передачи Docker capability
+  пользователю.
+
+Каждый browser instance внутри runtime MUST иметь:
 
 - отдельный `browserInstanceId`;
 - отдельный `user-data-dir`;
@@ -169,11 +207,17 @@ MVP использует один Linux server/worker deployment и SQLite. Вн
 - отдельные runtime logs;
 - независимый lifecycle.
 
-Container-per-user, container-per-browser и remote workers не фиксируются как обязательные для MVP. Domain и API слои не должны зависеть от выбранной container topology.
+Container-per-user является обязательной topology MVP. Container-per-browser,
+remote workers, multi-host scheduling и autoscaling в MVP не входят. Domain
+контракты не должны раскрывать внутренние container IDs, ports или Docker API.
 
-### 5.3. Persistent mounts
+### 5.4. Persistent mounts
 
-Целевая файловая схема:
+`<user-runtime>` обозначает отдельный mount/volume, принадлежащий только одному
+пользовательскому контейнеру. Он не может быть тем же mount, что у другого
+пользователя.
+
+Целевая файловая схема user runtime:
 
 ```text
 /config                         read-only deployment configuration
@@ -181,7 +225,7 @@ Container-per-user, container-per-browser и remote workers не фиксиру�
 /data/profiles/<profileId>      browser user-data-dir
 /data/extensions               управляемое persistent extension storage
 /data/runtime                   только восстанавливаемые runtime metadata
-/automation                    доверенные automation projects, read-only
+/automation                    общий trusted catalogue, read-only, versioned
 /logs/application              application logs
 /logs/browser/<instanceId>      browser/runtime logs
 /logs/runs/<runId>/<profileId>  automation logs
@@ -189,20 +233,39 @@ Container-per-user, container-per-browser и remote workers не фиксиру�
 
 Правила:
 
-- `/data` и `/logs` MUST переживать recreation disposable runtime;
+- `/data` и `/logs` MUST переживать recreation disposable user runtime;
 - `/config` не используется для настроек, изменяемых через UI;
 - automation process MUST NOT изменять `/automation`;
+- пользователь не может загрузить code в `/automation`, изменить его или сделать
+  свой code видимым в другом runtime;
+- configuration, output и logs automation запускаются только в user-specific
+  `/data` и `/logs`, не в shared catalogue;
 - временные файлы создаются только в выделенном runtime/temp root;
 - profile path вычисляется сервером из `profileId`, а не принимается от клиента;
 - один профиль не может ссылаться на directory другого профиля.
 
 ## 6. Архитектурные компоненты
 
-### 6.1. Web UI
+### 6.1. Control plane
+
+Control plane является единственной внешней точкой управления service. Он
+аутентифицирует пользователя, определяет его runtime, authorizes operations,
+маршрутизирует API/WebSocket/stream requests и управляет lifecycle контейнера
+через отдельный минимально привилегированный provisioning boundary. Он не
+доверяет user runtime как security boundary и не запускает CloakBrowser в
+собственном контейнере.
+
+Доступ control plane к container runtime MUST быть ограничен только нужными
+операциями provisioning/status/reconcile, аудитируем и недоступен из user
+runtime. Точный механизм (например, ограниченный host agent или socket proxy)
+выбирается отдельной задачей; монтировать полный Docker socket в control plane
+или user runtime без отдельного security decision запрещено.
+
+### 6.2. Web UI
 
 Vue SPA отвечает за пользовательские сценарии, отображение состояния и отправку команд. UI не содержит Electron IPC, Node.js filesystem access или lifecycle logic.
 
-### 6.2. HTTP API
+### 6.3. HTTP API
 
 API:
 
@@ -213,29 +276,37 @@ API:
 - возвращает стабильные DTO и error codes;
 - не запускает Xvfb/CloakBrowser напрямую из router.
 
-### 6.3. WebSocket
+### 6.4. WebSocket
 
 WebSocket передаёт realtime events. REST остаётся источником snapshot state после reconnect.
 
-### 6.4. Application services
+### 6.5. Application services
 
 Application layer координирует profiles, leases, browser runtime, runs, scheduler и storage. Он не зависит от Express request/response объектов и конкретных Xvfb/process commands.
 
-### 6.5. BrowserRuntime
+### 6.6. BrowserRuntime
 
 `BrowserRuntime` — обязательная граница между domain/application logic и способом размещения браузера.
 
-Первая реализация — `LocalXvfbRuntime`.
+Первая реализация — `LocalXvfbRuntime`, работающий внутри user runtime
+container.
 
-### 6.6. Stream gateway
+### 6.7. Stream gateway
 
-Stream gateway связывает авторизованную browser session пользователя с внутренним noVNC/websockify target. Он не раскрывает пользователю прямой VNC или CDP endpoint.
+Stream gateway связывает авторизованную browser session пользователя только с
+внутренним noVNC/websockify target его runtime-контейнера. Он не раскрывает
+пользователю прямой VNC или CDP endpoint и не допускает выбор target по
+пользовательскому container ID, host или port.
 
-### 6.7. Executor
+### 6.8. Executor
 
-Executor создаёт run tasks, получает lease, запускает browser при необходимости, запускает доверенный Python process, собирает status/logs и освобождает ресурсы.
+Executor внутри user runtime создаёт run tasks, получает lease, запускает
+browser при необходимости, запускает доверенный Python process, собирает
+status/logs и освобождает ресурсы. Код проекта берётся только из общего
+read-only catalogue; process получает контекст и profile только данного
+пользователя.
 
-### 6.8. Scheduler
+### 6.9. Scheduler
 
 Scheduler вычисляет due occurrences и создаёт обычные Runs. После создания Run ручной и scheduled запуск проходят через один executor.
 
@@ -723,7 +794,12 @@ Retry допускается только для классифицирован�
 
 ### 17.1. MVP tenancy
 
-MVP — single-tenant installation. Минимальная роль — administrator/operator. Архитектура не должна заявлять изоляцию разных SaaS tenants до отдельной реализации и security review.
+MVP обслуживает несколько пользователей в одной installation, причём каждый
+пользователь имеет отдельный runtime-контейнер и отдельное persistent state.
+Это изоляция runtime/data внутри одной installation, а не обещание полного
+SaaS tenancy, billing или multi-host HA. Минимальные роли и модель управления
+пользователями уточняются отдельной задачей, но authorization MUST всегда
+связывать request с `userId` и запрещать cross-user access.
 
 ### 17.2. Web authentication
 
@@ -751,7 +827,10 @@ Production web deployment MUST использовать:
 
 ### 17.4. Authorization
 
-Каждая операция проверяет доступ к запрашиваемому profile, run, task, project, schedule и stream. Даже single-tenant MVP не должен полагаться только на скрытие UI.
+Каждая операция проверяет доступ к запрашиваемому profile, run, task, project,
+schedule и stream. Control plane не должен полагаться на скрытие UI, client-side
+user ID или container ID; принадлежность runtime определяется сервером по
+аутентифицированному `userId`.
 
 ## 18. HTTP API
 
@@ -931,7 +1010,10 @@ Password hashes не шифруются обратимо.
 
 - non-root runtime user;
 - no privileged mode;
-- no Docker socket в browser/automation container;
+- user runtime, browser и automation processes MUST NOT получать Docker socket,
+  Docker credentials или container-management API;
+- provisioning capability размещается вне user runtime, ограничивается
+  минимальным набором операций и не передаётся через mounts/env/logs;
 - минимальные capabilities;
 - read-only root filesystem, если совместимо;
 - writable mounts только для явно разрешённых roots;
@@ -955,7 +1037,12 @@ Password hashes не шифруются обратимо.
 
 ### 21.4. Browser boundary
 
-CloakBrowser обрабатывает недоверенный web-контент. Server не должен считать браузер доверенным процессом. Browser compromise не должен автоматически давать доступ к server secrets, Docker socket, automation sources других проектов или профилям других browser instances.
+CloakBrowser обрабатывает недоверенный web-контент. Server не должен считать
+браузер доверенным процессом. Browser compromise не должен автоматически давать
+доступ к control plane secrets, provisioning capability, Docker socket,
+persistent data другого пользователя, endpoints другого runtime или writable
+automation sources. Shared automation catalogue доступен только read-only и не
+содержит user secrets.
 
 ### 21.5. Audit
 
@@ -1254,12 +1341,14 @@ Domain model и external API не должны предполагать:
 - PID как global identity;
 - automation process в том же OS namespace;
 - публичный CDP;
-- container-per-user;
+- общие writable data/log mounts для разных пользователей;
 - SQLite при future multi-worker control plane.
 
-MVP не обязан реализовывать remote workers.
+MVP не обязан реализовывать remote workers или container-per-browser.
 
-До расширения deployment до нескольких одновременно выполняющих задачи Docker-контейнеров MUST быть проработано общее управление нагрузкой по §32.1. Локальный concurrency limit одного deployment не считается общим лимитом системы.
+До расширения deployment на несколько host, remote workers или autoscaling MUST
+быть проработано общее управление нагрузкой по §32.1. Локальный concurrency
+limit одного user runtime не считается общим лимитом системы.
 
 ### 27.4. Совместимость
 
@@ -1459,10 +1548,10 @@ MVP считается готовым, если выполнены все усл
 
 Следующие вопросы не блокируют первый server vertical slice и решаются отдельными задачами:
 
-- container-per-user, container-per-browser или shared worker;
+- container-per-browser или shared worker;
 - remote worker protocol;
 - PostgreSQL/control-plane DB;
-- multi-tenant SaaS isolation;
+- multi-host control plane и HA;
 - billing и quotas;
 - WebRTC вместо noVNC;
 - автоматический clipboard sync;
@@ -1478,13 +1567,19 @@ MVP считается готовым, если выполнены все усл
 
 ### 32.1. Обязательная проработка: внешний оркестратор задач и общее ограничение нагрузки
 
-**Статус:** идея требует отдельного подробного обсуждения; протокол и архитектура не согласованы. Проработка обязательна, реализация не входит автоматически в текущий single-deployment MVP.
+**Статус:** один host с несколькими user runtime containers входит в MVP.
+Распределённый внешний оркестратор для multi-host deployment требует отдельного
+подробного обсуждения и не входит автоматически в MVP.
 
 **Проблема:** если пользователи одновременно запустят задачи в нескольких Docker-контейнерах, независимые локальные очереди и concurrency limits могут суммарно перегрузить общие ресурсы. Система должна иметь согласованный механизм допуска задач к выполнению с учётом общей доступной мощности.
 
 Предварительное направление — внешний оркестратор задач. При обсуждении требуется выбрать модель: контейнеры передают задачи во внешнюю очередь/оркестратор, выполняют задачи по команде извне либо используют согласованную комбинацию этих подходов. Ни один из вариантов пока не утверждён. Единица управления (Run, RunTask или другая), границы контейнеров и размещение оркестратора также требуют решения.
 
-**Обязательная точка возврата:** до проектирования и реализации выполнения задач в нескольких Docker-контейнерах, в том числе пользовательских deployments на общих ресурсах, архитектор MUST вынести этот пункт на отдельное обсуждение с пользователем. Такой переход не считается готовым к реализации, пока решение не согласовано и не отражено в ТЗ и отдельной задаче. Пункт нельзя закрыть наличием только локальных лимитов executor из §15.4.
+**Обязательная точка возврата:** до перехода на несколько host, remote workers
+или внешний оркестратор архитектор MUST вынести этот пункт на отдельное
+обсуждение с пользователем. Такой переход не считается готовым к реализации,
+пока решение не согласовано и не отражено в ТЗ и отдельной задаче. Пункт нельзя
+закрыть наличием только локальных лимитов executor из §15.4.
 
 При проработке MUST определить:
 
