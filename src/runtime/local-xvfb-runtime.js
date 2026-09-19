@@ -33,22 +33,35 @@ const MAX_TERMINAL_RESULTS = 128;
 
 const COMPONENTS = Object.freeze(['xvfb', 'browser', 'x11vnc', 'websockify']);
 
+// Collision signals: an allocated display/port turned out to be taken by an
+// external process after our probe. Only these are retryable, and only
+// before `running`. Generic browser/CDP/config errors never retry.
+const COLLISION_MESSAGE_RE = /EADDRINUSE|already in use|address already in use|already active|server is already active|can't open display|cannot open display|display .* already/i;
+
 /**
- * Strip server secret keys from a spawned component environment.
- * Allowlisted base + explicit secret removal; DISPLAY is set per-component
- * by the caller and the global process.env.DISPLAY is never mutated.
+ * Strict allowlist for child process environments. Built from an empty
+ * object; process.env is never cloned.
+ *
+ * - PATH: binary lookup for Xvfb/x11vnc/websockify (spawned by name).
+ * - HOME: browser/fontconfig user-home resolution.
+ * - LANG/LC_ALL/LC_CTYPE: browser locale rendering.
+ * - TZ: browser timezone behavior.
+ * - XDG_RUNTIME_DIR: X/socket runtime directory.
+ * DISPLAY is never inherited; CloakBrowser and x11vnc receive the
+ * instance-private value explicitly. The global process.env is untouched.
  */
+const ALLOWED_ENV_KEYS = Object.freeze([
+  'PATH', 'HOME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'XDG_RUNTIME_DIR',
+]);
+
 function sanitizeEnv(extra = {}) {
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (/TOKEN|SECRET|PASSWORD|PRIVATE_KEY|SEED|COOKIE/i.test(key)) {
-      delete env[key];
+  const env = {};
+  for (const key of ALLOWED_ENV_KEYS) {
+    const value = process.env[key];
+    if (typeof value === 'string' && value.length > 0) {
+      env[key] = value;
     }
   }
-  delete env.API_TOKEN;
-  // DISPLAY is never inherited: each component that needs it receives the
-  // instance-private value explicitly; the global process.env is untouched.
-  delete env.DISPLAY;
   return { ...env, ...extra };
 }
 
@@ -70,6 +83,18 @@ function stripInfrastructureArgs(args) {
     if (a === '--no-sandbox' || a === '--disable-gpu') return false;
     return true;
   });
+}
+
+/**
+ * Decide whether a start failure is a retryable post-allocation resource
+ * collision (external race), as opposed to a generic browser/CDP/config
+ * error which must never retry.
+ */
+function isCollisionSignal(info) {
+  if (!info) return false;
+  if (info.code === 'EADDRINUSE' || info.code === 'RESOURCE_COLLISION') return true;
+  const message = info.message || info.reason || '';
+  return typeof message === 'string' && COLLISION_MESSAGE_RE.test(message);
 }
 
 /**
@@ -121,6 +146,7 @@ class LocalXvfbRuntime extends BrowserRuntime {
    * @param {Function} [deps.isPortTaken]
    * @param {Function} [deps.onTerminalEvent]
    * @param {Object} [deps.logger]
+   * @param {number} [deps.stopGraceMs] - natural-exit grace before SIGTERM
    */
   constructor(deps = {}) {
     super();
@@ -140,7 +166,12 @@ class LocalXvfbRuntime extends BrowserRuntime {
     this.stopGraceMs = deps.stopGraceMs !== undefined ? deps.stopGraceMs : 1000;
     this.shuttingDown = false;
     this.shutdownPromise = null;
-    /** @type {Map<string, {children: Map<string, Object>, timers: Set<Object>, terminal: boolean}>} */
+    /**
+     * @type {Map<string, {children: Map<string, Object>, exited: Set<Object>,
+     *   timers: Set<Object>, terminal: boolean, terminalPromise: Promise|null,
+     *   donePromise: Promise, resolveDone: Function, startFailed: Object|null,
+     *   earlyListeners: Array, crashListeners: Array}>}
+     */
     this.monitored = new Map();
     /** @type {Map<string, Object>} */
     this.terminalResults = new Map();
@@ -158,6 +189,24 @@ class LocalXvfbRuntime extends BrowserRuntime {
     return this.shuttingDown;
   }
 
+  /**
+   * Deterministic test seam: resolves when this instance's terminal
+   * transaction (crash cleanup) or lifecycle release fully settles.
+   * Resolves immediately when the instance is already gone.
+   * @param {string} browserInstanceId
+   * @returns {Promise<Object>}
+   */
+  whenTerminated(browserInstanceId) {
+    const entry = this.monitored.get(browserInstanceId);
+    if (!entry) {
+      return Promise.resolve({ settled: true });
+    }
+    if (entry.terminalPromise) {
+      return entry.terminalPromise;
+    }
+    return entry.donePromise;
+  }
+
   _cacheTerminalResult(browserInstanceId, result) {
     if (this.terminalResults.has(browserInstanceId)) {
       this.terminalResults.delete(browserInstanceId);
@@ -173,6 +222,23 @@ class LocalXvfbRuntime extends BrowserRuntime {
     if (this.serviceLogger && typeof this.serviceLogger[level] === 'function') {
       this.serviceLogger[level](obj, msg);
     }
+  }
+
+  _trackInstance(browserInstanceId) {
+    let resolveDone = null;
+    const donePromise = new Promise((resolve) => { resolveDone = resolve; });
+    this.monitored.set(browserInstanceId, {
+      children: new Map(),
+      exited: new Set(),
+      timers: new Set(),
+      terminal: false,
+      terminalPromise: null,
+      donePromise,
+      resolveDone,
+      startFailed: null,
+      earlyListeners: [],
+      crashListeners: [],
+    });
   }
 
   async start(startSpec) {
@@ -217,114 +283,175 @@ class LocalXvfbRuntime extends BrowserRuntime {
       ownerType: (startSpec && startSpec.ownerType) || null,
       ownerId: (startSpec && startSpec.ownerId) || null,
     });
-    this.monitored.set(browserInstanceId, {
-      children: new Map(),
-      timers: new Set(),
-      terminal: false,
-    });
-
-    const fail = async (message, cause) => {
-      await this._failStart(browserInstanceId, profileId, message);
-      throw new BrowserStartFailedError(message, cause);
-    };
-
-    let resources = null;
-    try {
-      resources = await this.allocator.allocate(browserInstanceId);
-    } catch (err) {
-      await this._failStart(browserInstanceId, profileId, 'No display/port capacity');
-      if (err && err.code === 'RUNTIME_RESOURCE_EXHAUSTED') {
-        throw new RuntimeResourceExhaustedError();
-      }
-      throw new RuntimeResourceExhaustedError();
-    }
+    this._trackInstance(browserInstanceId);
 
     const startTimeoutMs = (startSpec && startSpec.cdpReadyTimeoutMs)
       || this.config.startTimeoutMs;
-    const deadline = Date.now() + startTimeoutMs;
-    const displaySpec = `:${resources.display}`;
-    const displayEnv = { DISPLAY: displaySpec };
+    const maxChainAttempts = this.config.chainAttempts || 3;
     const appArgs = stripInfrastructureArgs(args);
 
-    try {
-      // 1. Xvfb -> wait display readiness.
-      this._spawnTracked(browserInstanceId, 'xvfb', this.config.xvfbBin, [
-        displaySpec, '-screen', '0', this.config.screen, '-nolisten', 'tcp',
-      ], { env: sanitizeEnv() });
-      const displayReady = await this._waitDisplay(resources.display, deadline, browserInstanceId);
-      if (!displayReady) {
-        await fail('Xvfb display readiness timeout');
+    let lastCollision = null;
+    for (let attempt = 1; attempt <= maxChainAttempts; attempt += 1) {
+      let resources = null;
+      try {
+        resources = await this.allocator.allocate(browserInstanceId);
+      } catch {
+        await this._failStart(browserInstanceId, profileId, 'No display/port capacity');
+        throw new RuntimeResourceExhaustedError();
       }
-
-      // 2. CloakBrowser headful -> wait CDP readiness.
-      const browserArgs = [
-        ...appArgs,
-        `--remote-debugging-port=${resources.cdpPort}`,
-        '--remote-debugging-address=127.0.0.1',
-      ];
-      const browser = this._spawnTracked(browserInstanceId, 'browser', browserPath, browserArgs, {
-        env: sanitizeEnv(displayEnv),
-      });
-      void browser;
-      const cdpReady = await this._waitCdp(resources.cdpPort, deadline, browserInstanceId);
-      if (!cdpReady) {
-        await fail('Browser CDP readiness timeout');
+      try {
+        const deadline = Date.now() + startTimeoutMs;
+        const result = await this._runChain(browserInstanceId, profileId, {
+          browserPath, appArgs, resources, deadline,
+        });
+        return result;
+      } catch (err) {
+        // Tear down this attempt's children only; never reuse them.
+        await this._abortAttempt(browserInstanceId);
+        if (err && err.retryableCollision && attempt < maxChainAttempts) {
+          lastCollision = err;
+          continue;
+        }
+        if (err && err.retryableCollision) {
+          await this._failStart(browserInstanceId, profileId, 'Display/port collision on every attempt');
+          throw new RuntimeResourceExhaustedError();
+        }
+        const message = (err && err.message) || 'Browser start failed';
+        await this._failStart(browserInstanceId, profileId, message);
+        throw new BrowserStartFailedError(message, err);
       }
-
-      // 3. x11vnc loopback-only -> wait listener readiness.
-      const vnc = this._spawnTracked(browserInstanceId, 'x11vnc', this.config.x11vncBin, [
-        '-display', displaySpec,
-        '-localhost',
-        '-rfbport', String(resources.vncPort),
-        '-forever',
-        '-shared',
-        '-nopw',
-      ], { env: sanitizeEnv(displayEnv) });
-      void vnc;
-      const vncReady = await this._waitListener(resources.vncPort, deadline, browserInstanceId);
-      if (!vncReady) {
-        await fail('x11vnc readiness timeout');
-      }
-
-      // 4. websockify loopback-only -> wait listener readiness.
-      const ws = this._spawnTracked(browserInstanceId, 'websockify', this.config.websockifyBin, [
-        `127.0.0.1:${resources.wsPort}`,
-        `127.0.0.1:${resources.vncPort}`,
-      ], { env: sanitizeEnv() });
-      void ws;
-      const wsReady = await this._waitListener(resources.wsPort, deadline, browserInstanceId);
-      if (!wsReady) {
-        await fail('websockify readiness timeout');
-      }
-
-      // All components ready: publish internal endpoints and mark running.
-      const pids = {};
-      for (const [name, child] of this.monitored.get(browserInstanceId).children.entries()) {
-        pids[name] = (child && child.pid) || null;
-      }
-      this.registry.setInternalData(browserInstanceId, {
-        processIdentity: { components: pids, display: resources.display },
-        cdpEndpoint: `http://127.0.0.1:${resources.cdpPort}`,
-        streamTarget: `ws://127.0.0.1:${resources.wsPort}`,
-      });
-      this._attachCrashMonitors(browserInstanceId, profileId);
-      this.registry.markRunning(browserInstanceId);
-
-      const record = this.registry.getInstance(browserInstanceId);
-      return {
-        browserInstanceId,
-        profileId,
-        state: BrowserInstanceState.RUNNING,
-        createdAt: record.createdAt,
-        startedAt: record.startedAt,
-      };
-    } catch (err) {
-      if (err instanceof BrowserStartFailedError || err instanceof RuntimeResourceExhaustedError) {
-        throw err;
-      }
-      await this._failStart(browserInstanceId, profileId, (err && err.message) || 'Browser start failed');
-      throw new BrowserStartFailedError((err && err.message) || 'Browser start failed', err);
     }
+    void lastCollision;
+    await this._failStart(browserInstanceId, profileId, 'Display/port collision on every attempt');
+    throw new RuntimeResourceExhaustedError();
+  }
+
+  /**
+   * Run one full chain attempt on an already-allocated tuple.
+   * Throws a plain Error on generic failure, or an Error flagged with
+   * `retryableCollision` on a concrete external resource race.
+   */
+  async _runChain(browserInstanceId, profileId, { browserPath, appArgs, resources, deadline }) {
+    const displaySpec = `:${resources.display}`;
+    const displayEnv = { DISPLAY: displaySpec };
+
+    const spawnComponent = (component, bin, componentArgs, env) => {
+      let child = null;
+      try {
+        child = this._spawnTracked(browserInstanceId, component, bin, componentArgs, { env });
+      } catch (err) {
+        throw this._asChainError(component, err);
+      }
+      return child;
+    };
+
+    // 1. Xvfb -> wait display readiness.
+    spawnComponent('xvfb', this.config.xvfbBin, [
+      displaySpec, '-screen', '0', this.config.screen, '-nolisten', 'tcp',
+    ], sanitizeEnv());
+    if (!await this._waitDisplay(resources.display, deadline, browserInstanceId)) {
+      throw this._chainFailure(browserInstanceId, 'Xvfb display readiness timeout');
+    }
+
+    // 2. CloakBrowser headful -> wait CDP readiness.
+    spawnComponent('browser', browserPath, [
+      ...appArgs,
+      `--remote-debugging-port=${resources.cdpPort}`,
+      '--remote-debugging-address=127.0.0.1',
+    ], sanitizeEnv(displayEnv));
+    if (!await this._waitCdp(resources.cdpPort, deadline, browserInstanceId)) {
+      throw this._chainFailure(browserInstanceId, 'Browser CDP readiness timeout');
+    }
+
+    // 3. x11vnc loopback-only -> wait listener readiness.
+    spawnComponent('x11vnc', this.config.x11vncBin, [
+      '-display', displaySpec,
+      '-localhost',
+      '-rfbport', String(resources.vncPort),
+      '-forever',
+      '-shared',
+      '-nopw',
+    ], sanitizeEnv(displayEnv));
+    if (!await this._waitListener(resources.vncPort, deadline, browserInstanceId)) {
+      throw this._chainFailure(browserInstanceId, 'x11vnc readiness timeout');
+    }
+
+    // 4. websockify loopback-only -> wait listener readiness.
+    spawnComponent('websockify', this.config.websockifyBin, [
+      `127.0.0.1:${resources.wsPort}`,
+      `127.0.0.1:${resources.vncPort}`,
+    ], sanitizeEnv());
+    if (!await this._waitListener(resources.wsPort, deadline, browserInstanceId)) {
+      throw this._chainFailure(browserInstanceId, 'websockify readiness timeout');
+    }
+
+    // All components ready: publish internal endpoints and mark running.
+    const pids = {};
+    for (const [name, child] of this.monitored.get(browserInstanceId).children.entries()) {
+      pids[name] = (child && child.pid) || null;
+    }
+    this.registry.setInternalData(browserInstanceId, {
+      processIdentity: { components: pids, display: resources.display },
+      cdpEndpoint: `http://127.0.0.1:${resources.cdpPort}`,
+      streamTarget: `ws://127.0.0.1:${resources.wsPort}`,
+    });
+    this._attachCrashMonitors(browserInstanceId);
+    this.registry.markRunning(browserInstanceId);
+
+    const record = this.registry.getInstance(browserInstanceId);
+    return {
+      browserInstanceId,
+      profileId,
+      state: BrowserInstanceState.RUNNING,
+      createdAt: record.createdAt,
+      startedAt: record.startedAt,
+    };
+  }
+
+  _asChainError(component, err) {
+    const collision = isCollisionSignal(err)
+      || isCollisionSignal({ message: `${component} spawn failed: ${(err && err.message) || ''}` });
+    const wrapped = new Error(`${component} spawn failed: ${(err && err.message) || 'unknown'}`);
+    if (collision) {
+      wrapped.retryableCollision = true;
+      wrapped.collisionComponent = component;
+    }
+    wrapped.cause = err;
+    return wrapped;
+  }
+
+  /**
+   * Build the chain error for a failed readiness wait, preserving any
+   * recorded early child failure (including its collision signal).
+   */
+  _chainFailure(browserInstanceId, fallbackMessage) {
+    const recorded = this._checkStartFailed(browserInstanceId);
+    const message = (recorded && recorded.message) || fallbackMessage;
+    const err = new Error(message);
+    if (recorded && isCollisionSignal(recorded)) {
+      err.retryableCollision = true;
+      err.collisionComponent = recorded.component;
+    }
+    return err;
+  }
+
+  /**
+   * Tear down one failed attempt silently: reverse-stop its children,
+   * drop their listeners/timers and release the allocator tuple.
+   * The registry record (STARTING) and monitored entry survive for retry.
+   */
+  async _abortAttempt(browserInstanceId) {
+    try {
+      await this._stopScoped(browserInstanceId, COMPONENT_STOP_TIMEOUT_MS);
+    } catch { /* per-attempt best effort */ }
+    const entry = this.monitored.get(browserInstanceId);
+    if (entry) {
+      this._removeEarlyListeners(browserInstanceId);
+      entry.children.clear();
+      entry.exited.clear();
+      entry.startFailed = null;
+    }
+    this.allocator.release(browserInstanceId);
   }
 
   /**
@@ -417,6 +544,7 @@ class LocalXvfbRuntime extends BrowserRuntime {
     if (!this.registry.hasInstance(browserInstanceId)) {
       this.terminalResults.delete(browserInstanceId);
       this.allocator.release(browserInstanceId);
+      this._resolveDone(browserInstanceId);
       this.monitored.delete(browserInstanceId);
       return { cleaned: true };
     }
@@ -511,25 +639,36 @@ class LocalXvfbRuntime extends BrowserRuntime {
     const entry = this.monitored.get(browserInstanceId);
     if (entry) {
       entry.children.set(component, child);
+      // Synchronous exit bookkeeping: the moment a child exits, teardown
+      // never waits for an `exit` event that already happened.
+      const markExited = () => {
+        entry.exited.add(child);
+      };
       // Early-start failure detection: while the record is STARTING, a child
-      // exit/error rejects the pending readiness wait instead of hanging.
-      const onEarlyExit = () => {
+      // exit/error is recorded (with its collision signal) for the pending
+      // readiness wait instead of hanging.
+      const onEarlyExit = (code, signal) => {
+        markExited();
         entry.startFailed = entry.startFailed || {
           component,
+          code: (typeof code === 'number') ? code : null,
+          signal: signal || null,
           message: `${component} exited before readiness`,
         };
       };
       const onEarlyError = (err) => {
+        markExited();
         entry.startFailed = entry.startFailed || {
           component,
+          code: (err && err.code) || null,
           message: `${component} error before readiness: ${(err && err.message) || 'unknown'}`,
         };
       };
       if (child && typeof child.once === 'function') {
+        child.once('exit', markExited);
         child.once('exit', onEarlyExit);
         child.once('error', onEarlyError);
-        entry.earlyListeners = entry.earlyListeners || [];
-        entry.earlyListeners.push({ child, onEarlyExit, onEarlyError });
+        entry.earlyListeners.push({ child, markExited, onEarlyExit, onEarlyError });
       }
     }
     return child;
@@ -538,9 +677,10 @@ class LocalXvfbRuntime extends BrowserRuntime {
   _removeEarlyListeners(browserInstanceId) {
     const entry = this.monitored.get(browserInstanceId);
     if (!entry || !entry.earlyListeners) return;
-    for (const { child, onEarlyExit, onEarlyError } of entry.earlyListeners) {
+    for (const { child, markExited, onEarlyExit, onEarlyError } of entry.earlyListeners) {
       try {
         if (child && typeof child.removeListener === 'function') {
+          child.removeListener('exit', markExited);
           child.removeListener('exit', onEarlyExit);
           child.removeListener('error', onEarlyError);
         }
@@ -554,10 +694,33 @@ class LocalXvfbRuntime extends BrowserRuntime {
     return (entry && entry.startFailed) || null;
   }
 
+  _resolveDone(browserInstanceId) {
+    const entry = this.monitored.get(browserInstanceId);
+    if (entry && entry.resolveDone) {
+      try {
+        entry.resolveDone({ settled: true });
+      } catch { /* ignore */ }
+    }
+  }
+
   async _waitDisplay(display, deadline, browserInstanceId) {
     if (this.readiness.waitDisplay) {
       return this._waitWithFailureRace(
-        () => this.readiness.waitDisplay(display, Math.max(0, deadline - Date.now())),
+        async (budgetMs) => {
+          try {
+            return await this.readiness.waitDisplay(display, budgetMs);
+          } catch (err) {
+            if (isCollisionSignal(err)) {
+              const entry = this.monitored.get(browserInstanceId);
+              if (entry) {
+                entry.startFailed = entry.startFailed || {
+                  component: 'xvfb', code: err.code || null, message: err.message,
+                };
+              }
+            }
+            throw err;
+          }
+        },
         browserInstanceId,
         deadline,
       );
@@ -577,7 +740,21 @@ class LocalXvfbRuntime extends BrowserRuntime {
   async _waitCdp(port, deadline, browserInstanceId) {
     if (this.readiness.waitCdp) {
       return this._waitWithFailureRace(
-        () => this.readiness.waitCdp(port, Math.max(0, deadline - Date.now())),
+        async (budgetMs) => {
+          try {
+            return await this.readiness.waitCdp(port, budgetMs);
+          } catch (err) {
+            if (isCollisionSignal(err)) {
+              const entry = this.monitored.get(browserInstanceId);
+              if (entry) {
+                entry.startFailed = entry.startFailed || {
+                  component: 'browser', code: err.code || null, message: err.message,
+                };
+              }
+            }
+            throw err;
+          }
+        },
         browserInstanceId,
         deadline,
       );
@@ -601,7 +778,21 @@ class LocalXvfbRuntime extends BrowserRuntime {
   async _waitListener(port, deadline, browserInstanceId) {
     if (this.readiness.waitListener) {
       return this._waitWithFailureRace(
-        () => this.readiness.waitListener(port, Math.max(0, deadline - Date.now())),
+        async (budgetMs) => {
+          try {
+            return await this.readiness.waitListener(port, budgetMs);
+          } catch (err) {
+            if (isCollisionSignal(err)) {
+              const entry = this.monitored.get(browserInstanceId);
+              if (entry) {
+                entry.startFailed = entry.startFailed || {
+                  component: 'listener', code: err.code || null, message: err.message,
+                };
+              }
+            }
+            throw err;
+          }
+        },
         browserInstanceId,
         deadline,
       );
@@ -639,24 +830,33 @@ class LocalXvfbRuntime extends BrowserRuntime {
     })();
     const probe = (async () => {
       try {
-        const ok = await probeFn();
+        const ok = await probeFn(Math.max(0, deadline - Date.now()));
         return ok ? 'ready' : 'timeout';
-      } catch {
+      } catch (err) {
+        if (isCollisionSignal(err)) {
+          return 'collision';
+        }
         return 'timeout';
       }
     })();
     const winner = await Promise.race([probe, failurePoll]);
     settled = true;
+    if (winner === 'collision') {
+      const recorded = this._checkStartFailed(browserInstanceId);
+      const err = new Error((recorded && recorded.message) || 'Resource collision during readiness');
+      err.retryableCollision = true;
+      throw err;
+    }
     return winner === 'ready' && !this._checkStartFailed(browserInstanceId);
   }
 
   /**
    * Attach permanent crash monitors after the instance is fully ready.
    * Unexpected exit/error of ANY component fails only its own instance,
-   * emits exactly one identity-bearing terminal event and performs scoped
-   * reverse cleanup. A second exit during cleanup is expected and ignored.
+   * emits exactly one identity-bearing terminal event and performs one
+   * deterministic scoped cleanup transaction (see `whenTerminated`).
    */
-  _attachCrashMonitors(browserInstanceId, profileId) {
+  _attachCrashMonitors(browserInstanceId) {
     this._removeEarlyListeners(browserInstanceId);
     const entry = this.monitored.get(browserInstanceId);
     if (!entry) return;
@@ -664,10 +864,10 @@ class LocalXvfbRuntime extends BrowserRuntime {
     for (const [component, child] of entry.children.entries()) {
       if (!child || typeof child.on !== 'function') continue;
       const onError = (err) => {
-        this._handleComponentCrash(browserInstanceId, profileId, component, 'error', err);
+        this._handleComponentCrash(browserInstanceId, component, 'error', err);
       };
       const onExit = (code, signal) => {
-        this._handleComponentCrash(browserInstanceId, profileId, component, 'exit', { code, signal });
+        this._handleComponentCrash(browserInstanceId, component, 'exit', { code, signal });
       };
       child.on('error', onError);
       child.on('exit', onExit);
@@ -675,7 +875,7 @@ class LocalXvfbRuntime extends BrowserRuntime {
     }
   }
 
-  _handleComponentCrash(browserInstanceId, profileId, component, kind, info) {
+  _handleComponentCrash(browserInstanceId, component, kind, info) {
     const entry = this.monitored.get(browserInstanceId);
     if (!entry || entry.terminal) {
       return;
@@ -696,6 +896,7 @@ class LocalXvfbRuntime extends BrowserRuntime {
       && record.state !== BrowserInstanceState.STARTING) {
       return;
     }
+    const profileId = record.profileId;
     entry.terminal = true;
     const safeReason = `Component ${component} failed`;
     try {
@@ -719,13 +920,15 @@ class LocalXvfbRuntime extends BrowserRuntime {
       } catch { /* handler must never break cleanup */ }
     }
     void info;
-    // Scoped reverse cleanup without blocking the event loop caller.
-    Promise.resolve()
-      .then(() => this._stopScoped(browserInstanceId, COMPONENT_STOP_TIMEOUT_MS))
-      .catch(() => {})
-      .then(() => {
-        this._releaseScoped(browserInstanceId, { keepReservation: false, removeRecord: true });
-      });
+    // Exactly one deterministic terminal transaction. Teardown exits are
+    // expected: the terminal flag suppresses any second event/cleanup.
+    entry.terminalPromise = (async () => {
+      try {
+        await this._stopScoped(browserInstanceId, COMPONENT_STOP_TIMEOUT_MS);
+      } catch { /* scoped best effort */ }
+      this._releaseScoped(browserInstanceId, { keepReservation: false, removeRecord: true });
+      return { settled: true };
+    })();
   }
 
   async _failStart(browserInstanceId, profileId, message) {
@@ -757,6 +960,7 @@ class LocalXvfbRuntime extends BrowserRuntime {
    * Stop components in strict reverse order: websockify, x11vnc, browser
    * (bounded CDP Browser.close first, then TERM/KILL of its group), Xvfb.
    * Only process groups tracked for this instance are signalled.
+   * Children already recorded as exited are never waited on.
    */
   async _stopScoped(browserInstanceId, timeoutMs) {
     const entry = this.monitored.get(browserInstanceId);
@@ -769,7 +973,7 @@ class LocalXvfbRuntime extends BrowserRuntime {
         if (component === 'browser') {
           await this._sendCdpBrowserClose(browserInstanceId);
         }
-        await this._terminateGroup(child, timeoutMs);
+        await this._terminateGroup(browserInstanceId, child, timeoutMs);
       } catch { /* per-component best effort */ }
     }
   }
@@ -802,21 +1006,27 @@ class LocalXvfbRuntime extends BrowserRuntime {
     } catch { /* CDP may already be gone — fall through to signals */ }
   }
 
-  _terminateGroup(child, timeoutMs) {
+  _terminateGroup(browserInstanceId, child, timeoutMs) {
     const pid = child && child.pid;
-    if (!pid || !this._isAlive(pid)) {
+    const entry = this.monitored.get(browserInstanceId);
+    if (!pid) {
+      return Promise.resolve();
+    }
+    // The emitting child was already recorded as exited: never wait for an
+    // `exit` event that already happened.
+    if ((entry && entry.exited.has(child)) || !this._isAlive(pid)) {
       return Promise.resolve();
     }
     return (async () => {
       // Brief grace for an already-initiated exit (e.g. after CDP close),
       // then SIGTERM promptly: auxiliaries never exit on their own.
-      const exitedFast = await this._waitForChildExit(child, Math.min(this.stopGraceMs, timeoutMs));
+      const exitedFast = await this._waitForChildExit(browserInstanceId, child, Math.min(this.stopGraceMs, timeoutMs));
       if (exitedFast || !this._isAlive(pid)) return;
       await this._sendSignal(pid, 'SIGTERM');
-      const exitedAfterTerm = await this._waitForChildExit(child, SIGNAL_FALLBACK_TIMEOUT_MS);
+      const exitedAfterTerm = await this._waitForChildExit(browserInstanceId, child, SIGNAL_FALLBACK_TIMEOUT_MS);
       if (exitedAfterTerm || !this._isAlive(pid)) return;
       await this._sendSignal(pid, 'SIGKILL');
-      await this._waitForChildExit(child, SIGNAL_FALLBACK_TIMEOUT_MS);
+      await this._waitForChildExit(browserInstanceId, child, SIGNAL_FALLBACK_TIMEOUT_MS);
     })();
   }
 
@@ -830,9 +1040,10 @@ class LocalXvfbRuntime extends BrowserRuntime {
     });
   }
 
-  _waitForChildExit(child, timeoutMs) {
+  _waitForChildExit(browserInstanceId, child, timeoutMs) {
+    const entry = this.monitored.get(browserInstanceId);
     return new Promise((resolve) => {
-      if (!child || !child.pid || !this._isAlive(child.pid)) {
+      if (!child || !child.pid || (entry && entry.exited.has(child)) || !this._isAlive(child.pid)) {
         resolve(true);
         return;
       }
@@ -844,12 +1055,13 @@ class LocalXvfbRuntime extends BrowserRuntime {
         }
       }, timeoutMs);
       if (timer.unref) timer.unref();
-      const tracked = this.monitoredTimer(timer);
       const onExit = () => {
+        if (entry) {
+          entry.exited.add(child);
+        }
         if (!settled) {
           settled = true;
           clearTimeout(timer);
-          this.untrackTimer(tracked);
           resolve(true);
         }
       };
@@ -860,14 +1072,6 @@ class LocalXvfbRuntime extends BrowserRuntime {
         resolve(true);
       }
     });
-  }
-
-  monitoredTimer(timer) {
-    return timer;
-  }
-
-  untrackTimer(timer) {
-    void timer;
   }
 
   _isAlive(pid) {
@@ -925,6 +1129,8 @@ class LocalXvfbRuntime extends BrowserRuntime {
         entry.timers.clear();
       }
       entry.children.clear();
+      entry.exited.clear();
+      this._resolveDone(browserInstanceId);
       this.monitored.delete(browserInstanceId);
     }
     this.allocator.release(browserInstanceId);
@@ -940,6 +1146,8 @@ module.exports = {
   LocalXvfbRuntime,
   MAX_TERMINAL_RESULTS,
   COMPONENTS,
+  ALLOWED_ENV_KEYS,
   sanitizeEnv,
   stripInfrastructureArgs,
+  isCollisionSignal,
 };

@@ -72,6 +72,16 @@ loopback CDP) -> x11vnc (только 127.0.0.1) -> websockify (только
 | `MM_XVFB_SCREEN` | screen spec строго `WIDTHxHEIGHTxDEPTH` | `1280x800x24` |
 | `MM_RUNTIME_START_TIMEOUT_MS` | бюджет readiness | `30000` |
 | `MM_RUNTIME_STOP_TIMEOUT_MS` | бюджет stop | `15000` |
+| `MM_RUNTIME_CHAIN_ATTEMPTS` | попыток полной цепочки при внешнем resource race (`1..10`) | `3` |
+
+Child-процессы получают строгий allowlist окружения (`PATH`, `HOME`,
+`LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, `XDG_RUNTIME_DIR` — только непустые) плюс
+приватный `DISPLAY` только для CloakBrowser и x11vnc. Никакие серверные
+секреты (`API_TOKEN`, `MM_*`, `AWS_*`, `DATABASE_URL`, прокси, `*_TOKEN` /
+`*_SECRET` / `*_PASSWORD` / `*_KEY` / `*_COOKIE`) детям не наследуются.
+При пост-аллокационном конфликте display/port (`EADDRINUSE` и эквиваленты)
+цепочка перезапускается целиком с новым кортежем ресурсов в пределах
+`MM_RUNTIME_CHAIN_ATTEMPTS`; generic-ошибки не повторяются.
 
 Preflight до резервации проверяет платформу (только Linux, иначе
 `RUNTIME_UNSUPPORTED_PLATFORM` → HTTP `503`), конфигурацию, исполняемость

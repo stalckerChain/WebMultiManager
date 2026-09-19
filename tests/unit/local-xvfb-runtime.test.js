@@ -1,11 +1,12 @@
 /**
  * Behavioral tests for LocalXvfbRuntime (production Linux module).
- * All tests exercise the real runtime with injected spawn/readiness doubles.
- * No expect(true), no source-text assertions, no real binaries/ports.
+ * Every test executes the real runtime with injected spawn/readiness doubles.
+ * No expect(true), no source-text assertions, no arbitrary sleeps: crash
+ * cleanup is awaited through the deterministic `whenTerminated` seam.
  */
 
 import { describe, it, expect, vi } from 'vitest';
-import { LocalXvfbRuntime, stripInfrastructureArgs } from '../../src/runtime/local-xvfb-runtime';
+import { LocalXvfbRuntime, stripInfrastructureArgs, ALLOWED_ENV_KEYS } from '../../src/runtime/local-xvfb-runtime';
 import { resolveLocalXvfbConfig, preflightLocalXvfb } from '../../src/runtime/local-xvfb-config';
 import { LocalXvfbAllocator } from '../../src/runtime/local-xvfb-allocator';
 import { BrowserInstanceState } from '../../src/runtime/browser-runtime';
@@ -56,7 +57,9 @@ function createFakeChild(pid) {
 
 /**
  * Build a runtime with fully injected doubles.
- * Returns { runtime, spawns, signals, readinessOrder, events, byPid, alive }.
+ * overrides.spawnPlan: per-spawn-call { throw: err } to script collisions.
+ * overrides.readinessCollisionAt: 'display' | 'cdp' | 'listener' to throw a
+ * RESOURCE_COLLISION from the matching probe once.
  */
 function makeHarness(overrides = {}) {
   const spawns = [];
@@ -66,8 +69,16 @@ function makeHarness(overrides = {}) {
   const byPid = new Map();
   const alive = new Set();
   let nextPid = 50000;
+  const spawnPlan = overrides.spawnPlan || [];
+  let collisionThrown = false;
+  let spawnCalls = 0;
 
   const spawnFn = vi.fn((bin, args, opts) => {
+    const planned = spawnPlan[spawnCalls];
+    spawnCalls += 1;
+    if (planned && planned.throw) {
+      throw planned.throw;
+    }
     const pid = nextPid++;
     const child = createFakeChild(pid);
     byPid.set(pid, child);
@@ -76,18 +87,36 @@ function makeHarness(overrides = {}) {
     return child;
   });
 
+  const collisionError = () => {
+    const err = new Error('listen EADDRINUSE: address already in use 127.0.0.1');
+    err.code = 'RESOURCE_COLLISION';
+    return err;
+  };
+
   const readiness = {
-    waitDisplay: vi.fn(async (display) => {
+    waitDisplay: vi.fn(async () => {
       readinessOrder.push('xvfb');
+      if (overrides.readinessCollisionAt === 'display' && !collisionThrown) {
+        collisionThrown = true;
+        throw collisionError();
+      }
       return overrides.waitDisplayResult !== undefined ? overrides.waitDisplayResult : true;
     }),
     waitCdp: vi.fn(async () => {
       readinessOrder.push('cdp');
+      if (overrides.readinessCollisionAt === 'cdp' && !collisionThrown) {
+        collisionThrown = true;
+        throw collisionError();
+      }
       return overrides.waitCdpResult !== undefined ? overrides.waitCdpResult : true;
     }),
     waitListener: vi.fn(async () => {
       const n = readinessOrder.filter((x) => x === 'x11vnc' || x === 'websockify').length;
       readinessOrder.push(n === 0 ? 'x11vnc' : 'websockify');
+      if (overrides.readinessCollisionAt === 'listener' && !collisionThrown) {
+        collisionThrown = true;
+        throw collisionError();
+      }
       if (overrides.failListenerAt && n + 1 >= overrides.failListenerAt) {
         return false;
       }
@@ -96,12 +125,15 @@ function makeHarness(overrides = {}) {
   };
 
   const runtime = new LocalXvfbRuntime({
-    config: resolveLocalXvfbConfig({}),
-    allocator: LocalXvfbAllocator.fromConfig(resolveLocalXvfbConfig({}), {
-      isDisplayTaken: async () => false,
-      isPortTaken: async () => false,
-      ...(overrides.allocatorProbes || {}),
-    }),
+    config: overrides.config || resolveLocalXvfbConfig({}),
+    allocator: overrides.allocator || LocalXvfbAllocator.fromConfig(
+      overrides.config || resolveLocalXvfbConfig({}),
+      {
+        isDisplayTaken: async () => false,
+        isPortTaken: async () => false,
+        ...(overrides.allocatorProbes || {}),
+      },
+    ),
     spawnFn,
     cdpClient: {
       discoverWsUrl: async () => 'ws://127.0.0.1:9/devtools/browser',
@@ -143,10 +175,17 @@ function childOf(harness, browserInstanceId, component) {
   return harness.runtime.monitored.get(browserInstanceId).children.get(component);
 }
 
+function eaddrInUse() {
+  const err = new Error('spawn EADDRINUSE');
+  err.code = 'EADDRINUSE';
+  return err;
+}
+
 describe('LocalXvfbRuntime — config and preflight', () => {
   it('resolves documented defaults and validates ranges', () => {
     const config = resolveLocalXvfbConfig({});
     expect(config.xvfbBin).toBe('Xvfb');
+    expect(config.chainAttempts).toBe(3);
     expect(config.displayMin).toBeLessThanOrEqual(config.displayMax);
     expect(config.portMin).toBeLessThanOrEqual(config.portMax);
     expect(config.portMax - config.portMin + 1).toBeGreaterThanOrEqual(3);
@@ -155,6 +194,8 @@ describe('LocalXvfbRuntime — config and preflight', () => {
       .toThrow();
     expect(() => resolveLocalXvfbConfig({ MM_XVFB_SCREEN: 'rm -rf /' })).toThrow();
     expect(() => resolveLocalXvfbConfig({ MM_XVFB_BIN: 'a;b' })).toThrow();
+    expect(() => resolveLocalXvfbConfig({ MM_RUNTIME_CHAIN_ATTEMPTS: '0' })).toThrow();
+    expect(() => resolveLocalXvfbConfig({ MM_RUNTIME_CHAIN_ATTEMPTS: '11' })).toThrow();
   });
 
   it('preflight rejects non-linux before any spawn', () => {
@@ -189,7 +230,6 @@ describe('LocalXvfbRuntime — happy path', () => {
     expect(h.readinessOrder).toEqual(['xvfb', 'cdp', 'x11vnc', 'websockify']);
 
     // Distinct private resources, never Phase-0 fixed ports.
-    const displayArg = xvfb.args[0];
     const cdpPort = Number(browser.args.find((a) => a.startsWith('--remote-debugging-port=')).split('=')[1]);
     const vncPort = Number(vnc.args[vnc.args.indexOf('-rfbport') + 1]);
     const wsPort = Number(String(ws.args[0]).split(':')[1]);
@@ -224,31 +264,50 @@ describe('LocalXvfbRuntime — happy path', () => {
     expect(result).not.toHaveProperty('pid');
   });
 
-  it('spawn uses shell:false, detached groups, per-component DISPLAY and sanitized env', async () => {
-    process.env.API_TOKEN = 'secret-token';
-    process.env.SOME_PASSWORD = 'secret';
-    const globalDisplay = process.env.DISPLAY;
-    const h = makeHarness();
-    await h.runtime.start(startSpec());
-    expect(h.spawns).toHaveLength(4);
-    const displayValues = new Set();
-    for (const s of h.spawns) {
-      expect(s.opts.shell).toBe(false);
-      expect(s.opts.detached).toBe(true);
-      expect(Array.isArray(s.args)).toBe(true);
-      expect(s.opts.env.API_TOKEN).toBeUndefined();
-      expect(s.opts.env.SOME_PASSWORD).toBeUndefined();
-      if (s.opts.env.DISPLAY) displayValues.add(s.opts.env.DISPLAY);
+  it('child env is a strict allowlist: exact keys, DISPLAY only for browser/x11vnc', async () => {
+    const seedKeys = ['API_TOKEN', 'MM_DEPLOY_SECRET', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY',
+      'DATABASE_URL', 'REDIS_URL', 'GITHUB_TOKEN', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
+      'SVC_TOKEN', 'SVC_SECRET', 'SVC_PASSWORD', 'SVC_KEY', 'SVC_COOKIE', 'MY_CUSTOM_UNLISTED'];
+    const saved = {};
+    for (const k of seedKeys) {
+      saved[k] = process.env[k];
+      process.env[k] = `sentinel-${k}`;
     }
-    const [xvfb, browser, vnc, ws] = h.spawns;
-    expect(xvfb.opts.env.DISPLAY).toBeUndefined();
-    expect(ws.opts.env.DISPLAY).toBeUndefined();
-    expect(browser.opts.env.DISPLAY).toMatch(/^:\d+$/);
-    expect(vnc.opts.env.DISPLAY).toBe(browser.opts.env.DISPLAY);
-    expect(displayValues.size).toBe(1);
-    expect(process.env.DISPLAY).toBe(globalDisplay);
-    delete process.env.API_TOKEN;
-    delete process.env.SOME_PASSWORD;
+    const savedDisplay = process.env.DISPLAY;
+    process.env.DISPLAY = ':0';
+    const h = makeHarness();
+    try {
+      await h.runtime.start(startSpec());
+      expect(h.spawns).toHaveLength(4);
+      const [xvfb, browser, vnc, ws] = h.spawns;
+      const expectedBase = ALLOWED_ENV_KEYS.filter(
+        (k) => typeof process.env[k] === 'string' && process.env[k].length > 0 && k !== 'DISPLAY',
+      ).sort();
+      for (const s of h.spawns) {
+        expect(s.opts.shell).toBe(false);
+        expect(s.opts.detached).toBe(true);
+        expect(Array.isArray(s.args)).toBe(true);
+        // No sentinel value may reach any child.
+        for (const value of Object.values(s.opts.env)) {
+          expect(String(value)).not.toMatch(/sentinel-/);
+        }
+      }
+      expect(Object.keys(xvfb.opts.env).sort()).toEqual(expectedBase);
+      expect(Object.keys(ws.opts.env).sort()).toEqual(expectedBase);
+      expect(Object.keys(browser.opts.env).sort()).toEqual([...expectedBase, 'DISPLAY'].sort());
+      expect(Object.keys(vnc.opts.env).sort()).toEqual([...expectedBase, 'DISPLAY'].sort());
+      expect(browser.opts.env.DISPLAY).toMatch(/^:\d+$/);
+      expect(vnc.opts.env.DISPLAY).toBe(browser.opts.env.DISPLAY);
+      // Global parent env untouched.
+      expect(process.env.DISPLAY).toBe(':0');
+    } finally {
+      for (const k of seedKeys) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+      if (savedDisplay === undefined) delete process.env.DISPLAY;
+      else process.env.DISPLAY = savedDisplay;
+    }
   });
 
   it('strips legacy infrastructure flags from application args', () => {
@@ -310,16 +369,18 @@ describe('LocalXvfbRuntime — two instances', () => {
     }
     await expect(h.runtime.getCdpEndpoint(b.browserInstanceId)).resolves.toBe(bCdp);
 
-    // Crash of B does not resurrect or alter A's terminal state.
+    // Crash of B settles deterministically and leaves no trace of B.
     childOf(h, b.browserInstanceId, 'browser').emit('exit', 1, null);
-    await new Promise((r) => setTimeout(r, 50));
+    await h.runtime.whenTerminated(b.browserInstanceId);
     expect(h.events.filter((e) => e.browserInstanceId === b.browserInstanceId)).toHaveLength(1);
     expect(h.runtime.getRegistry().hasInstance(a.browserInstanceId)).toBe(false);
+    expect(h.runtime.getRegistry().hasInstance(b.browserInstanceId)).toBe(false);
+    expect(h.runtime.monitored.has(b.browserInstanceId)).toBe(false);
     expect(h.runtime.allocator.stats().reservations).toBe(0);
   });
 });
 
-describe('LocalXvfbRuntime — collision and exhaustion', () => {
+describe('LocalXvfbRuntime — pre-allocation collision and exhaustion', () => {
   it('retries occupied ports within bounds and never uses fixed ports', async () => {
     const taken = new Set([13000]);
     const h = makeHarness({
@@ -356,6 +417,56 @@ describe('LocalXvfbRuntime — collision and exhaustion', () => {
     expect(h.spawns.length).toBe(spawnsBefore);
     expect(h.runtime.allocator.stats().reservations).toBe(1);
     expect(h.runtime.getRegistry().findActiveByProfileId('p2')).toBeNull();
+  });
+});
+
+describe('LocalXvfbRuntime — post-allocation race recovery', () => {
+  it('spawn EADDRINUSE on first tuple retries a fresh full chain from Xvfb', async () => {
+    const h = makeHarness({ spawnPlan: [{}, { throw: eaddrInUse() }] });
+    const result = await h.runtime.start(startSpec());
+    expect(result.state).toBe(BrowserInstanceState.RUNNING);
+    // Attempt 1: xvfb child + failed browser spawn (no child). Attempt 2: full fresh chain.
+    expect(h.spawns).toHaveLength(5);
+    expect(h.spawns[1].bin).toBe('Xvfb');
+    // Retried attempt emitted no terminal event; attempt-1 Xvfb was signalled.
+    expect(h.events).toHaveLength(0);
+    const firstXvfbPid = 50000;
+    expect(h.signals.map((s) => s.pid)).toContain(firstXvfbPid);
+    expect(h.runtime.allocator.stats().reservations).toBe(1);
+    expect(h.runtime.getRegistry().getManagedCount()).toBe(1);
+  });
+
+  it('readiness RESOURCE_COLLISION retries once and then runs', async () => {
+    const h = makeHarness({ readinessCollisionAt: 'cdp' });
+    const result = await h.runtime.start(startSpec());
+    expect(result.state).toBe(BrowserInstanceState.RUNNING);
+    expect(h.spawns).toHaveLength(6);
+    expect(h.spawns[2].bin).toBe('Xvfb');
+    expect(h.events).toHaveLength(0);
+    expect(h.runtime.allocator.stats().reservations).toBe(1);
+  });
+
+  it('collision on every attempt ends typed with no child, record or reservation leak', async () => {
+    const config = resolveLocalXvfbConfig({ MM_RUNTIME_CHAIN_ATTEMPTS: '2' });
+    const h = makeHarness({
+      config,
+      spawnPlan: [{}, { throw: eaddrInUse() }, {}, { throw: eaddrInUse() }],
+    });
+    await expect(h.runtime.start(startSpec())).rejects.toMatchObject({ code: 'RUNTIME_RESOURCE_EXHAUSTED' });
+    // Two attempts, each: one Xvfb child (terminated) + one failed browser spawn.
+    expect(h.spawns).toHaveLength(2);
+    expect(h.events).toHaveLength(1);
+    expect(h.runtime.getRegistry().getManagedCount()).toBe(0);
+    expect(h.runtime.monitored.size).toBe(0);
+    expect(h.runtime.allocator.stats()).toEqual({ displays: 0, ports: 0, reservations: 0 });
+  });
+
+  it('generic readiness failure never retries a second chain', async () => {
+    const h = makeHarness({ waitCdpResult: false });
+    await expect(h.runtime.start(startSpec())).rejects.toMatchObject({ code: 'BROWSER_START_FAILED' });
+    expect(h.spawns).toHaveLength(2);
+    expect(h.events).toHaveLength(1);
+    expect(h.runtime.allocator.stats().reservations).toBe(0);
   });
 });
 
@@ -411,11 +522,11 @@ describe('LocalXvfbRuntime — partial start failures', () => {
 });
 
 describe('LocalXvfbRuntime — crash', () => {
-  it.each(['xvfb', 'browser', 'x11vnc', 'websockify'])('unexpected exit of %s fails only its instance with one safe event', async (component) => {
+  it.each(['xvfb', 'browser', 'x11vnc', 'websockify'])('unexpected exit of %s settles one terminal transaction with no leftovers', async (component) => {
     const h = makeHarness();
     const result = await h.runtime.start(startSpec());
     childOf(h, result.browserInstanceId, component).emit('exit', 1, null);
-    await new Promise((r) => setTimeout(r, 50));
+    await h.runtime.whenTerminated(result.browserInstanceId);
     expect(h.events).toHaveLength(1);
     expect(h.events[0]).toMatchObject({
       browserInstanceId: result.browserInstanceId,
@@ -423,7 +534,8 @@ describe('LocalXvfbRuntime — crash', () => {
       state: BrowserInstanceState.FAILED,
     });
     expect(h.runtime.getRegistry().hasInstance(result.browserInstanceId)).toBe(false);
-    expect(h.runtime.allocator.stats().reservations).toBe(0);
+    expect(h.runtime.monitored.has(result.browserInstanceId)).toBe(false);
+    expect(h.runtime.allocator.stats()).toEqual({ displays: 0, ports: 0, reservations: 0 });
     await expect(h.runtime.getCdpEndpoint(result.browserInstanceId)).rejects.toMatchObject({ name: 'InstanceNotFoundError' });
     await expect(h.runtime.getStreamTarget(result.browserInstanceId)).rejects.toMatchObject({ name: 'InstanceNotFoundError' });
   });
@@ -435,9 +547,11 @@ describe('LocalXvfbRuntime — crash', () => {
     browser.emit('error', new Error('EPIPE'));
     browser.emit('exit', 1, null);
     childOf(h, result.browserInstanceId, 'xvfb').emit('exit', 1, null);
-    await new Promise((r) => setTimeout(r, 50));
+    await h.runtime.whenTerminated(result.browserInstanceId);
     expect(h.events).toHaveLength(1);
     expect(h.events[0].type).toBe('unexpected_error');
+    expect(h.runtime.getRegistry().hasInstance(result.browserInstanceId)).toBe(false);
+    expect(h.runtime.allocator.stats().reservations).toBe(0);
   });
 });
 
@@ -447,11 +561,11 @@ describe('LocalXvfbRuntime — stop and idempotency', () => {
     const result = await h.runtime.start(startSpec());
     const order = [];
     const origTerminate = h.runtime._terminateGroup.bind(h.runtime);
-    h.runtime._terminateGroup = async (child, timeout) => {
+    h.runtime._terminateGroup = async (instanceId, child, timeout) => {
       for (const [name, c] of h.runtime.monitored.get(result.browserInstanceId).children.entries()) {
         if (c === child) order.push(name);
       }
-      return origTerminate(child, timeout);
+      return origTerminate(instanceId, child, timeout);
     };
     const stopped = await h.runtime.stop(result.browserInstanceId);
     expect(stopped.state).toBe(BrowserInstanceState.STOPPED);
@@ -524,12 +638,37 @@ describe('LocalXvfbRuntime — production selection and boundary', () => {
     expect(h.spawns).toHaveLength(4);
   });
 
-  it('runtime imports no Express/DB/router', async () => {
-    const fs = await import('fs');
-    for (const file of ['local-xvfb-runtime.js', 'local-xvfb-config.js', 'local-xvfb-allocator.js']) {
-      const src = fs.readFileSync(`src/runtime/${file}`, 'utf8');
-      expect(src).not.toMatch(/require\(['"]express['"]\)/);
-      expect(src).not.toMatch(/require\(['"]\.\.\/(db|api|core)/);
-    }
+  it('proves boundaries through production composition with injected doubles', async () => {
+    const { createRequire } = await import('module');
+    const requireCjs = createRequire(import.meta.url);
+    // Production composition root and real Local runtime; no DB/router modules.
+    const compositionModule = requireCjs('../../src/browser-composition.js');
+    const h = makeHarness();
+    const store = new Map([['p1', { id: 'p1', status: 'running', pid: 4242 }]]);
+    const broadcasts = [];
+    const { service } = compositionModule.createProductionBrowserComposition({
+      runtime: h.runtime,
+      profileQueries: {
+        getById: (id) => store.get(id) || null,
+        updateStatus: vi.fn((id, status) => { store.get(id).status = status; }),
+        updatePid: vi.fn((id, pid) => { store.get(id).pid = pid; }),
+      },
+      logQueries: { add: vi.fn() },
+      broadcaster: vi.fn((profileId, status) => broadcasts.push([profileId, status])),
+      serviceLogger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    });
+
+    const started = await h.runtime.start(startSpec('p1'));
+    // Public status DTO is an exact key whitelist with opaque instance id.
+    const dto = await service.getStatus({ profileId: 'p1' });
+    expect(Object.keys(dto).sort()).toEqual(['browser_instance_id', 'id', 'status']);
+    expect(dto.browser_instance_id).toBe(started.browserInstanceId);
+    expect(JSON.stringify(dto)).not.toMatch(/127\.0\.0\.1|pid|display|argv|\/data\//i);
+
+    // Crash flows through the production terminal handler into one safe event.
+    childOf(h, started.browserInstanceId, 'x11vnc').emit('exit', 1, null);
+    await h.runtime.whenTerminated(started.browserInstanceId);
+    expect(broadcasts).toEqual([['p1', 'stopped']]);
+    expect(store.get('p1')).toMatchObject({ status: 'stopped', pid: null });
   });
 });

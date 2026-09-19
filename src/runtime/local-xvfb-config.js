@@ -14,6 +14,7 @@ const DEFAULTS = Object.freeze({
   screen: '1280x800x24',
   startTimeoutMs: 30000,
   stopTimeoutMs: 15000,
+  chainAttempts: 3,
 });
 
 const SCREEN_RE = /^(\d+)x(\d+)x(\d+)$/;
@@ -74,6 +75,7 @@ function resolveLocalXvfbConfig(env) {
   const screen = String(get('MM_XVFB_SCREEN') || DEFAULTS.screen);
   const startTimeoutMs = _parsePositiveIntEnv(get('MM_RUNTIME_START_TIMEOUT_MS'), DEFAULTS.startTimeoutMs);
   const stopTimeoutMs = _parsePositiveIntEnv(get('MM_RUNTIME_STOP_TIMEOUT_MS'), DEFAULTS.stopTimeoutMs);
+  const chainAttempts = _parsePositiveIntEnv(get('MM_RUNTIME_CHAIN_ATTEMPTS'), DEFAULTS.chainAttempts);
 
   for (const [name, v] of [
     ['MM_XVFB_DISPLAY_MIN', displayMin],
@@ -82,6 +84,7 @@ function resolveLocalXvfbConfig(env) {
     ['MM_RUNTIME_PORT_MAX', portMax],
     ['MM_RUNTIME_START_TIMEOUT_MS', startTimeoutMs],
     ['MM_RUNTIME_STOP_TIMEOUT_MS', stopTimeoutMs],
+    ['MM_RUNTIME_CHAIN_ATTEMPTS', chainAttempts],
   ]) {
     if (!Number.isInteger(v)) {
       throw new Error(`Invalid ${name}: expected integer`);
@@ -98,6 +101,9 @@ function resolveLocalXvfbConfig(env) {
   }
   if (stopTimeoutMs <= 0 || stopTimeoutMs > 120000) {
     throw new Error('Invalid MM_RUNTIME_STOP_TIMEOUT_MS: require 1..120000');
+  }
+  if (chainAttempts < 1 || chainAttempts > 10) {
+    throw new Error('Invalid MM_RUNTIME_CHAIN_ATTEMPTS: require 1..10');
   }
   const normalizedScreen = validateScreenSpec(screen);
   for (const [name, v] of [['MM_XVFB_BIN', xvfbBin], ['MM_X11VNC_BIN', x11vncBin], ['MM_WEBSOCKIFY_BIN', websockifyBin]]) {
@@ -120,6 +126,7 @@ function resolveLocalXvfbConfig(env) {
     screen: normalizedScreen,
     startTimeoutMs,
     stopTimeoutMs,
+    chainAttempts,
     maxAllocAttempts: MAX_ALLOC_ATTEMPTS,
   });
 }

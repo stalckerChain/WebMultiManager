@@ -6,6 +6,13 @@
 
 ## Unreleased
 
+### Fixed (WMM-20260919-01 revision 2, BLOCKED: Linux smoke pending)
+
+- `src/runtime/local-xvfb-runtime.js`: строгий env allowlist вместо denylist (`PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, `XDG_RUNTIME_DIR` + приватный `DISPLAY` только browser/x11vnc); синхронный exit bookkeeping; ровно одна детерминированная terminal-транзакция на crash (`whenTerminated()` seam); bounded post-allocation retry свежей цепочки при `EADDRINUSE`/display-busy (`MM_RUNTIME_CHAIN_ATTEMPTS`, default 3); generic-ошибки не повторяются
+- `src/runtime/local-xvfb-config.js`: `MM_RUNTIME_CHAIN_ATTEMPTS` (`1..10`)
+- `tests/unit/local-xvfb-runtime.test.js`: 31 behavioral test без source-text assertions и sleeps; allowlist с restore окружения; race recovery; boundary через production composition
+- `docs/DEPLOY.md`, `docs/LOCAL_XVFB_RUNTIME_RESULT.md`: allowlist, chain attempts, фактические проверки rev 2
+
 ### Added (WMM-20260919-01, BLOCKED: Linux smoke pending)
 
 - `src/runtime/local-xvfb-config.js` — `MM_XVFB_BIN`/`MM_X11VNC_BIN`/`MM_WEBSOCKIFY_BIN`, display range `99..199`, private TCP range `13000..13999`, screen `1280x800x24`, start/stop budgets; strict validation и preflight без spawn/reservation
