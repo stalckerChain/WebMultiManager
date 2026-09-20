@@ -6,6 +6,18 @@
 
 ## Unreleased
 
+### Added (WMM-20260919-03, READY_FOR_REVIEW: smoke 19/19)
+
+- User runtime container: `Dockerfile` (pinned `node:22.21.0-bookworm-slim` — Node 22 обязателен из-за `engines: node>=22` у `better-sqlite3@13`; `cloakbrowser@0.5.10` → Chromium `146.0.7680.177.5` при сборке; non-root `multimanager` 10001; только backend API наружу), `.dockerignore`, `scripts/container-entrypoint.sh` (`set -eu`, проверки бинарей/CloakBrowser/writable roots, отказ от root, `exec node src/index.js`)
+- `docker-compose.user-runtime.yml` — harness ровно одного `user-runtime`: loopback-only API, отдельные `/data`/`/logs` volumes, `:ro` mounts, read-only root + tmpfs, CPU/mem/PID/shm limits, `cap_drop`, `no-new-privileges`, custom seccomp v2, healthcheck существующего `/health`
+- `seccomp/webmm-user-runtime-v2.json` — versioned профиль от Docker default: CLONE_NEWUSER-gated `unshare`/`clone`, CLONE_NEWPID-gated `clone`, `chroot` для песочницы Chromium; без `--no-sandbox`/`unconfined` (запрещены решением)
+- `scripts/user-runtime-docker-smoke.sh` — 19-пунктовый Linux Docker smoke (build/health/API/sandboxed browser/CDP-proof/stop/persistence/RO-каталог/scoped teardown), PASS 19/19
+- `docs/USER_RUNTIME_CONTAINER_RESULT.md`, `seccomp/README.md`, `.env.example`, `config/` + `automation/` safe placeholders
+
+### Changed (WMM-20260919-03)
+
+- `src/bootstrap.js` — listen host `deps.host ?? MM_LISTEN_HOST ?? '127.0.0.1'` (дефолт host-запуска неизменен; контейнер ставит `0.0.0.0` против DNAT на eth0); CDP/VNC-биндинги не тронуты
+
 ### Fixed (WMM-20260919-01 revision 2, BLOCKED: Linux smoke pending)
 
 - `src/runtime/local-xvfb-runtime.js`: строгий env allowlist вместо denylist (`PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, `XDG_RUNTIME_DIR` + приватный `DISPLAY` только browser/x11vnc); синхронный exit bookkeeping; ровно одна детерминированная terminal-транзакция на crash (`whenTerminated()` seam); bounded post-allocation retry свежей цепочки при `EADDRINUSE`/display-busy (`MM_RUNTIME_CHAIN_ATTEMPTS`, default 3); generic-ошибки не повторяются

@@ -48,6 +48,11 @@ async function runBootstrap(deps = {}) {
   const createServer = deps.createServer || null;
   const listenServer = deps.listenServer || null;
   const port = deps.port != null ? deps.port : (process.env.PORT || 3000);
+  // Bind host for container networks: default loopback (host-run posture
+  // unchanged); the user runtime container sets MM_LISTEN_HOST=0.0.0.0 so the
+  // published host-loopback port can reach the server. CDP/VNC/websockify
+  // bindings are owned by LocalXvfbRuntime and stay 127.0.0.1 regardless.
+  const host = deps.host != null ? deps.host : (process.env.MM_LISTEN_HOST || '127.0.0.1');
 
   initDatabase();
 
@@ -155,9 +160,9 @@ async function runBootstrap(deps = {}) {
     server = http.createServer(app);
     setupWebSocket(server);
     await new Promise((resolve) => {
-      server.listen(port, '127.0.0.1', () => {
-        logger.info(`Core-движок запущен на http://127.0.0.1:${port}`);
-        logger.info(`WebSocket доступен на ws://127.0.0.1:${port}/ws`);
+      server.listen(port, host, () => {
+        logger.info(`Core-движок запущен на http://${host}:${port}`);
+        logger.info(`WebSocket доступен на ws://${host}:${port}/ws`);
         resolve();
       });
     });

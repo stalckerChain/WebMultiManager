@@ -19,6 +19,7 @@ gui/src/proxy/
 gui/src/typing/
 tmp/
 build/
+.smoke-reports/
 .opencode/
 .mimocode/
 _dream_inspect.js

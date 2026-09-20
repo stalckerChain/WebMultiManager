@@ -109,15 +109,106 @@ Preflight до резервации проверяет платформу (то�
 к временному `CurrentProcessBrowserRuntime` (он остаётся только для
 совместимости и legacy-тестов).
 
-## Что будет добавлено реализацией
+## User runtime container (задача `WMM-20260919-03`, статус: принят, smoke 19/19)
+
+Одноразовый изолированный user runtime container ровно одного будущего
+пользователя: WebMM backend, его SQLite data, executor/scheduler и
+`LocalXvfbRuntime` внутри; control plane, provisioning нескольких
+контейнеров, stream gateway и UI viewer в задачу не входят.
+
+Артефакты:
+
+- `Dockerfile` — reproducible image из pinned
+  `node:22.21.0-bookworm-slim` (Node 22 обязателен: `better-sqlite3@13`
+  из lock-файла объявляет `engines: node>=22`, его prebuilt binding
+  падает с segfault на Node 20 — проверено). Production-зависимости
+  ставятся из lock-файла через `npm ci --omit=dev`; нативные модули
+  собираются в builder-stage (финальный image без компиляторов).
+  CloakBrowser ставится при сборке image pinned launcher
+  `cloakbrowser@0.5.10` (Chromium `146.0.7680.177.5`) в
+  HOME-совместимый `~/.cloakbrowser`, резолвится неизменённым lifecycle
+  resolver. OS-пакеты: `Xvfb`, `x11vnc`, `websockify`, `python3`,
+  `ca-certificates`, `procps` (`ps` обязателен production-зависимости
+  `tree-kill` для scoped сигналов — без него первый сигнал роняет
+  сервер с `spawn ps ENOENT`, проверено) и shared libraries headful
+  Chromium (на bookworm ALSA — `libasound2`, не `libasound2t64`).
+  Final runtime — непривилегированный `multimanager` (UID/GID `10001`),
+  без sudo и root fallback (entrypoint отказывается от UID 0).
+  Публикуется только backend API (`EXPOSE 3000`); CDP/VNC/websockify
+  остаются `127.0.0.1` внутри контейнера.
+- `.dockerignore` — `.git`, `node_modules`, DB, profiles, logs, `.env*`,
+  test output и generated artifacts не попадают в image.
+- `scripts/container-entrypoint.sh` — `set -eu`, без `eval` и фоновой
+  оркестрации: проверяет бинари, HOME-совместимый CloakBrowser,
+  writability только разрешённых `/data`, `/logs`, `/tmp` (включая
+  X11/runtime socket roots), присутствие `/config` и `/automation`,
+  затем `exec node src/index.js`. Xvfb/browser стартует только
+  `LocalXvfbRuntime`, не entrypoint.
+- `docker-compose.user-runtime.yml` — harness ровно одного `user-runtime`
+  (не shared server): API только на host loopback, CDP/VNC/websockify/X11
+  не публикуются; отдельные named volumes `/data` и `/logs`; read-only
+  `./config:/config:ro` и `./automation:/automation:ro`;
+  read-only root (совместим: доказано, что CloakBrowser требует
+  writable `~/.config` — добавлен tmpfs) + tmpfs `/tmp`,
+  `~/.cache`, `~/.config`; smoke-limits CPU `2.0` / memory `4g` / PIDs
+  `1024` / `shm_size 256m` (не доказанная density; PIDs подняты с 256:
+  измерено ~110 kernel tasks на chain, при 229/256 старт падает); `cap_drop: ALL`,
+  `no-new-privileges:true`, без host сети/привилегий/Docker socket;
+  bounded healthcheck существующего `/health` (за auth по тестируемому
+  контракту — check переиспользует операторский токен окружения, новых
+  auth/gateway-механизмов нет); labels `webmm.*` для будущего control plane.
+- `.env.example` — имена и safe defaults без секретов; smoke генерирует
+  disposable `WEBMM_API_TOKEN` вне Git.
+- `scripts/user-runtime-docker-smoke.sh` — см. раздел smoke ниже.
+- `config/README.md`, `automation/README.md` + `VERSION` — только
+  безопасные примеры; секретов и user data в репозитории нет.
+
+Переменные окружения контейнера: `HOME=/home/multimanager`,
+`MULTIMANAGER_DATA_DIR=/data`, `PORT=3000`,
+`MM_LISTEN_HOST=0.0.0.0` (bind внутри netns контейнера: опубликованный
+host-loopback порт DNAT'ится на eth0 контейнера, который
+`127.0.0.1`-listener отбрасывает; дефолт кода — `127.0.0.1`, поведение
+host-запуска не изменилось), `API_TOKEN` (disposable операторский токен),
+остальные `MM_*` — дефолты `LocalXvfbRuntime`.
+
+### Custom seccomp profile, option C (статус: принят и доказан smoke 19/19)
+
+Дефолтный seccomp-профиль Docker запрещает непривилегированным процессам
+`unshare`/`setns`/`clone3` и `clone` с namespace-флагами, а `chroot` —
+без `CAP_SYS_CHROOT`. Без этого песочница Chromium не стартует
+(`FATAL: ... No usable sandbox!`). Ослабления запрещены решением задачи:
+`seccomp=unconfined`, `--no-sandbox`, `--disable-namespace-sandbox`,
+`--disable-setuid-sandbox` — нигде в репозитории нет knob/fallback для их
+включения, smoke это проверяет.
+
+`seccomp/webmm-user-runtime-v2.json` (SHA-256 `714509dc…01f3`, v1
+`128c33…e36` сохранён как superseded audit trail) = Docker default
+(`moby/moby@8acb5b54…`, SHA `536529b6…ca98`) + 6 вставленных блоков,
+доказанных strace минимально необходимыми:
+
+- `unshare` / `clone` (обе arch-вариантности) с gate
+  `(flags & CLONE_NEWUSER) == CLONE_NEWUSER` — создание user namespace;
+- `clone` с gate `(flags & CLONE_NEWPID) == CLONE_NEWPID` — fork
+  sandboxed-детей зиготы (`Zygote could not fork` без него);
+- `chroot` при отсутствии `CAP_SYS_CHROOT` — требует upstream
+  `ChrootToSafeEmptyDir` (`sandbox/linux/services/credentials.cc`,
+  Chromium 146): песочница chroot'ит helper в мёртвый fdinfo-каталог как
+  filesystem-confinement примитив; по пути отфильтровать невозможно
+  (указатель), а для процесса без caps это не даёт эскалации — конфайнмент
+  обеспечивает сама песочница.
+
+Намеренно вне профиля: `clone3` (struct-указатель, доказать нельзя;
+`ENOSYS`-fallback glibc работает — проверено), `setns`, `pivot_root`,
+`mount`, `bpf`. Привилегированные пути и дефолтный `ERRNO` не тронуты.
+Детали, пины и evidence — в [seccomp/README.md](../seccomp/README.md).
+
+## Что будет добавлено следующими задачами
 
 Данные артефакты создаются отдельными задачами:
 
 - Control plane и ограниченный provisioning boundary
-- User runtime image и Docker lifecycle contract
 - Per-user volumes, labels, routing и reconcile policy
 - Shared read-only automation catalogue delivery/versioning
-- `.env.example`
 - Health checks
 - Backup/restore procedures
 - Deployment scripts

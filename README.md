@@ -102,6 +102,12 @@ MultiManager Server **не включает**:
 - Legacy-модули (OS hooks, window arranger) частично удалены; оставшиеся будут удаляться отдельными задачами
 - Multi-Control полностью удалён (см. [docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))
 - GUI теперь — самостоятельное Vue SPA на Vite (см. [gui/README.md](gui/README.md))
+- User runtime container: `Dockerfile`, `docker-compose.user-runtime.yml`
+  (custom seccomp v2, песочница браузера сохранена), entrypoint и Docker
+  smoke-harness одного пользователя готовы, smoke 19/19
+  (см. [docs/DEPLOY.md](docs/DEPLOY.md) и
+  [docs/USER_RUNTIME_CONTAINER_RESULT.md](docs/USER_RUNTIME_CONTAINER_RESULT.md));
+  control plane и многопользовательский deployment — следующие задачи
 - Server quick start пока отсутствует
 - Документация отделена: текущая — в корне и `docs/`, legacy — в `docs/legacy/`
 

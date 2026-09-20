@@ -1,0 +1,108 @@
+# WebMM user runtime harness — exactly ONE future user (Task WMM-20260919-03).
+#
+# This file is a Linux Docker smoke harness, NOT a production topology and NOT
+# a shared server/control plane. The single `user-runtime` service represents
+# one disposable user runtime container; the next task separately implements
+# `userId -> exactly one user runtime container` (provisioning, routing).
+#
+# Boundaries enforced here:
+# - backend API published on host loopback only; runtime ranges, CDP/VNC,
+#   websockify and X11 are never published and never declared public EXPOSE;
+# - separate named volumes for /data and /logs (per-user isolation is owned
+#   by whoever creates the volumes — here, the unique compose project);
+# - read-only bind mounts for operator ./config and the shared trusted
+#   ./automation catalogue (repo holds only safe examples/readme there);
+# - read-only root filesystem (where compatible with real CloakBrowser) with
+#   explicit tmpfs for /tmp and the fontconfig cache;
+# - explicit smoke CPU/memory/PID limits (smoke limits, NOT proven density);
+# - no host networking, no privileged mode, no host PID/IPC namespace, no
+#   extra Linux capabilities, no Docker socket, no Docker API client.
+services:
+  user-runtime:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        NODE_BASE: ${NODE_BASE:-node:22.21.0-bookworm-slim}
+        CLOAKBROWSER_LAUNCHER_VERSION: ${CLOAKBROWSER_LAUNCHER_VERSION:-0.5.10}
+    image: webmm/user-runtime:${WEBMM_IMAGE_TAG:-wmm-20260919-03}
+    init: true
+    read_only: true
+    # Proven minimal writable set for real CloakBrowser under a read-only
+    # root: /tmp (X11 sockets, browser temp), ~/.cache (fontconfig) and
+    # ~/.config (browser config; without it Chrome dies with SIGTRAP even
+    # headless --no-sandbox — verified by bisection).
+    tmpfs:
+      - /tmp
+      - /home/multimanager/.cache
+      - /home/multimanager/.config
+    # Chromium needs adequate /dev/shm; the 64MB Docker default is a known
+    # renderer-crash source. Smoke sizing only, not proven density.
+    shm_size: 256m
+    volumes:
+      - user-data:/data
+      - user-logs:/logs
+      - ./config:/config:ro
+      - ./automation:/automation:ro
+    ports:
+      - "127.0.0.1:${WEBMM_HOST_PORT:-3100}:3000"
+    environment:
+      PORT: "3000"
+      # All-interfaces bind INSIDE the container netns is required: with
+      # bridged networking the published host-loopback port is DNAT'd to the
+      # container eth0, which a 127.0.0.1-only listener drops. External
+      # exposure is still host-loopback-only (see ports:); CDP/VNC/websockify
+      # stay 127.0.0.1 via LocalXvfbRuntime.
+      MM_LISTEN_HOST: "0.0.0.0"
+      HOME: /home/multimanager
+      MULTIMANAGER_DATA_DIR: /data
+      API_TOKEN: ${WEBMM_API_TOKEN:?WEBMM_API_TOKEN is required — generate a disposable operator token, never commit it}
+      WEBMM_USER_ID: ${WEBMM_USER_ID:-disposable-smoke-user}
+    stop_grace_period: 60s
+    cpus: "2.0"
+    mem_limit: 4g
+    # Measured: one sandboxed CloakBrowser chain holds ~110 kernel tasks
+    # steady-state (threads dominate) with higher startup bursts; 256 starves
+    # even a single start ("browser exited before readiness" at 229/256).
+    # 1024 still bounds fork-bombs while fitting real chains; proven density
+    # is a separate load-task decision, not this number.
+    pids_limit: 1024
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      # Versioned custom seccomp profile (option C): Docker default plus the
+      # proven-minimal namespace-sandbox enablement (CLONE_NEWUSER-gated
+      # unshare/clone, CLONE_NEWPID-gated clone, chroot for Chromium's
+      # ChrootToSafeEmptyDir). Full filtering stays on; unconfined and every
+      # sandbox-disabling flag are forbidden.
+      # See seccomp/README.md for derivation, pins and SHA.
+      - seccomp=./seccomp/webmm-user-runtime-v2.json
+    healthcheck:
+      # Existing safe endpoint: no browser start, no internet, no new
+      # auth/gateway code. /health is intentionally behind auth (tested 401
+      # contract), so the check reuses the operator token already present in
+      # the container environment; the token never appears in the command.
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3000/health',{headers:{authorization:'Bearer '+process.env.API_TOKEN}}).then(function(r){process.exit(r.ok?0:1)}).catch(function(){process.exit(1)})\""]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    labels:
+      webmm.component: "user-runtime"
+      webmm.scope: "one-user-runtime"
+      webmm.task: "WMM-20260919-03"
+      webmm.managed-by: "future-control-plane"
+      webmm.user-id: "${WEBMM_USER_ID:-disposable-smoke-user}"
+
+volumes:
+  user-data:
+    labels:
+      webmm.volume-role: "user-data"
+      webmm.scope: "one-user-runtime"
+      webmm.managed-by: "future-control-plane"
+  user-logs:
+    labels:
+      webmm.volume-role: "user-logs"
+      webmm.scope: "one-user-runtime"
+      webmm.managed-by: "future-control-plane"
