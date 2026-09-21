@@ -1014,6 +1014,12 @@ Password hashes не шифруются обратимо.
   Docker credentials или container-management API;
 - provisioning capability размещается вне user runtime, ограничивается
   минимальным набором операций и не передаётся через mounts/env/logs;
+- sandbox CloakBrowser (Chromium engine) MUST оставаться включённым в user
+  runtime. Если Docker default seccomp блокирует необходимые user-namespace
+  syscalls, deployment использует versioned custom profile, производный от
+  Docker default и расширенный только доказанно необходимыми syscall/flag
+  rules. `seccomp=unconfined`, `--no-sandbox`,
+  `--disable-namespace-sandbox` и `--disable-setuid-sandbox` запрещены;
 - минимальные capabilities;
 - read-only root filesystem, если совместимо;
 - writable mounts только для явно разрешённых roots;

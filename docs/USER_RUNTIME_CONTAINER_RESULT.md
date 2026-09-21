@@ -3,17 +3,17 @@
 | Field | Value |
 |---|---|
 | Task ID | WMM-20260919-03 |
-| Revision | 1 |
-| TASK SHA | `5a91ef059a5e276e7b6e73b6590420f59ade7f6f` |
+| Revision | 2 |
+| Implementation task SHA | `5a91ef059a5e276e7b6e73b6590420f59ade7f6f` |
 | Branch | `main` |
 | Base commit | `5a91ef0` (кодовая база включает проверенный `18e5b28`) |
 | Environment | Linux localai 7.1.9-arch1-2 x86_64 / Node v26.8.1 / npm 11.19.0 / Docker 29.7.2 / Compose 5.5.0 |
 | Base image | `node:22.21.0-bookworm-slim` |
 | CloakBrowser | launcher `cloakbrowser@0.5.10` → Stealth Chromium `146.0.7680.177.5` (скачан при сборке image, проверено) |
 | Seccomp profile | `seccomp/webmm-user-runtime-v2.json`, SHA-256 `714509dc48bd55cdae9999d0e93cd4d0fbf3c228d1b29a3013ca8977ed3c5d0a` |
-| Smoke | `19/19 PASS` на финальном result SHA (`.smoke-reports/smoke-20260920-000516-*.log`) |
-| Result status | `READY_FOR_REVIEW` |
-| Result SHA | `244f5e58f39f08ee24235f51ce151642c685f1f6` (`feat(runtime): user runtime container image vertical slice (WMM-20260919-03)`; push в `origin/main` отклонён доступом — коммит только локально, см. §7) |
+| Smoke | `19/19 PASS`; sanitized evidence: `.smoke-reports/smoke-20260920-000516-*.log` |
+| Result status | `ACCEPTED` |
+| Published implementation SHA | `63a23df9ce10a88e951d1636c5ca774aee31c225` (`feat(runtime): user runtime container image vertical slice (WMM-20260919-03)`) |
 
 ## 1. Цель и граница
 
@@ -225,17 +225,17 @@ DNAT (→ `MM_LISTEN_HOST`), writable `~/.config` для read-only root,
 | AC-06 | done | Smoke доказал: запись в `/automation` невозможна, каталог нетронут |
 | AC-07 | done | §6 выше: unit/regression/build/config зелёные кроме baseline; runtime-покрытие без регрессий |
 | AC-08 | done | Real final-SHA Linux Docker smoke 19/19: build, health, API, browser start/stop с песочницей, no orphans, `/data` persistence, `/automation` RO, scoped teardown |
-| AC-09 | done | Docs описывают one-user image/harness, не control plane; SHAs/counts/env точные; `git diff --check` clean; секретов/артефактов нет |
+| AC-09 | done | Docs описывают one-user image/harness, не control plane; counts/env зафиксированы; `git diff --check` clean; секретов/артефактов нет |
 
 ## 7. Handoff
 
-- Task/revision: `WMM-20260919-03` / 1;
-  TASK SHA: `5a91ef059a5e276e7b6e73b6590420f59ade7f6f`;
-  result SHA: `244f5e58f39f08ee24235f51ce151642c685f1f6` (20 файлов, +4129/−6;
-  чужой пустой `config/config.json` и `cookies.txt`, `~/` не коммитились
-  и не трогались).
+- Task/revision: `WMM-20260919-03` / 2;
+  исходный task SHA, по которому выполнена реализация:
+  `5a91ef059a5e276e7b6e73b6590420f59ade7f6f`;
+  published implementation SHA:
+  `63a23df9ce10a88e951d1636c5ca774aee31c225` (20 файлов, +4129/−6).
 - Docker/Compose/Linux: `29.7.2` / `5.5.0` / `localai 7.1.9-arch1-2`;
-  финальный smoke-отчёт (sanitized, 19/19 на result SHA): в `.smoke-reports/`,
+  финальный smoke-отчёт (sanitized, 19/19 на implementation source): в `.smoke-reports/`,
   точное имя файла — в handoff-репорте.
 - PIDs: измерено ~110 kernel tasks на chain steady-state (~229/256 при двух
   chain'ах — старт третьего падал); лимит harness `1024` (см. DEPLOY).
@@ -246,11 +246,8 @@ DNAT (→ `MM_LISTEN_HOST`), writable `~/.config` для read-only root,
 - Seccomp: default SHA `536529b6…ca98`, v1 `128c33…e36` (superseded),
   v2 `714509dc…01f3`; минимальный diff — 6 блоков (§3).
 - `CHANGELOG.md` обновлён (acceptance достигнут).
-- Rollback: `git revert 244f5e5` (после push — по согласованию);
+- Rollback: `git revert 63a23df` (по согласованию);
   образы/ресурсы smoke удалены scoped teardown.
-- Git: коммит создан локально по разрешению TASK
-  («commit/push только этой задачи в `origin/main`»);
-  **push отклонён**: `Please make sure you have the correct access rights
-  and the repository exists` — требуется действие владельца доступа.
-  До push результат существует только локально как `244f5e5`.
-- Статус: **READY_FOR_REVIEW** — AC-01…AC-09 закрыты.
+- Git: implementation опубликована в `origin/main` как `63a23df`.
+- Статус: **ACCEPTED** — AC-01…AC-09 закрыты; policy sandbox C
+  дополнительно зафиксирована task revision 2.
