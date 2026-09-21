@@ -1,36 +1,56 @@
-# WebMM control-plane compose (WMM-20260921-01).
+# WebMM control-plane compose (WMM-20260921-01 rev 2).
 #
-# Repository-owned deployment wiring: a non-root control plane with NO
-# Docker socket, talking to the host-side `webmm-provisioner` only through its
+# Production deployment wiring: a non-root control plane with NO Docker
+# socket, talking to the host-side `webmm-provisioner` only through its
 # private Unix socket. User runtime containers are created exclusively by the
 # provisioner; this file never grants Docker Engine access to the control
 # plane or to any runtime.
 #
+# Reproducibility: the control plane runs from a self-contained BUILT image
+# (`Dockerfile.control-plane`: pinned base, `npm ci --omit=dev` inside the
+# build). Repository sources are NEVER bind-mounted here — a clean server
+# runs this without any host node_modules or checkout.
+#
+# Socket permission model: the provisioner owns its socket as
+# `webmm-prov:<shared-group>` mode 0770 (`WEBMM_PROVISIONER_SOCKET_GID`,
+# default 12000; see deploy/ for group setup). This service reaches it ONLY
+# through that supplementary group (`group_add`). Any other UID/GID gets
+# EACCES — there is no token-only fallback over an illegal channel.
+#
+# Required operator configuration (never committed; export in shell or a
+# gitignored `.env` next to this file):
+#   WEBMM_PROVISIONER_TOKEN           deployment token for the provisioner socket
+#   WEBMM_BOOTSTRAP_ADMIN_LOGIN / _PASSWORD (first boot on empty DB only)
+#   WEBMM_SOCKET_GID                  shared socket group GID (default 12000)
+#   WEBMM_CP_HOST_PORT                host-loopback publish port (default 3101)
+#
 # The provisioner itself runs as a host systemd service
 # (deploy/webmm-provisioner.service), NOT as a compose service.
-#
-# Required operator secrets (never committed; export in shell or gitignored
-# `.env` next to this file):
-#   WEBMM_PROVISIONER_TOKEN       deployment token for the provisioner socket
-#   WEBMM_BOOTSTRAP_ADMIN_LOGIN / _PASSWORD (first boot on empty DB only)
 name: webmm-control-plane
 
 services:
   control-plane:
-    image: node:22.21.0-bookworm-slim
-    working_dir: /app
-    command: ["node", "scripts/webmm-control-plane.js"]
+    build:
+      context: .
+      dockerfile: Dockerfile.control-plane
+      args:
+        NODE_BASE: ${NODE_BASE:-node:22.21.0-bookworm-slim}
+    image: webmm/control-plane:${WEBMM_CP_IMAGE_TAG:-wmm-20260921-01}
+    init: true
+    # Supplementary socket group ONLY — no Docker group, no root, no extra caps.
+    group_add:
+      - "${WEBMM_SOCKET_GID:-12000}"
+    user: "10001:10001"
     volumes:
-      - type: bind
-        source: .
-        target: /app
-        read_only: true
       - control-plane-data:/var/lib/webmm
       - type: bind
         source: /run/webmm/provisioner.sock
         target: /run/webmm/provisioner.sock
     environment:
       WEBMM_CP_DB_PATH: /var/lib/webmm/control-plane.db
+      # Logger/scratch root (the image is read-only; /tmp is tmpfs).
+      # The control-plane DB above stays on its named volume.
+      MULTIMANAGER_DATA_DIR: /tmp/mm-data
       WEBMM_CP_PORT: "3101"
       # Bind inside the container netns: the published host-loopback port is
       # DNAT'd to the container eth0, which a 127.0.0.1-only listener drops.
@@ -54,7 +74,13 @@ services:
     read_only: true
     tmpfs:
       - /tmp
-    user: "10001:10001"
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3101/health').then(function(r){process.exit(r.ok?0:1)}).catch(function(){process.exit(1)})\""]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
 
 volumes:
   control-plane-data:

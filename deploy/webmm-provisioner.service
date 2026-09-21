@@ -16,12 +16,18 @@ PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/run/webmm /var/lib/webmm
-# Environment file holds deployment secrets (never committed):
-#   WEBMM_PROVISIONER_TOKEN=<min 16 chars random>
-#   WEBMM_RUNTIME_IMAGE=webmm/user-runtime:wmm-20260919-03
-#   WEBMM_AUTOMATION_ROOT=/opt/webmm/automation
-#   WEBMM_CONFIG_ROOT=/etc/webmm/users (optional)
-#   WEBMM_SECCOMP_PROFILE=/opt/webmm/seccomp/webmm-user-runtime-v2.json
+# Socket permission model: the provisioner chowns its socket to
+# webmm-prov:<shared-group> mode 0770 at startup
+# (WEBMM_PROVISIONER_SOCKET_GID, default 12000). The control plane reaches
+# it ONLY through that group (compose `group_add`, host supplementary
+# group). Host install (as root, once):
+#   groupadd -r -g 12000 webmm-plane
+#   useradd -r -m -s /usr/sbin/nologin webmm-prov
+#   usermod -aG docker webmm-prov
+#   usermod -aG webmm-plane webmm-prov
+#   install -m 0644 deploy/webmm-provisioner-tmpfiles.conf /etc/tmpfiles.d/webmm-provisioner.conf
+#   systemd-tmpfiles --create
+# Startup fails closed if the socket group cannot be applied.
 EnvironmentFile=/etc/webmm/provisioner.env
 ExecStart=/usr/bin/node /opt/webmm/scripts/webmm-provisioner.js
 Restart=on-failure

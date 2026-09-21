@@ -1,0 +1,69 @@
+# WebMM control-plane image — reproducible, self-contained (WMM-20260921-01).
+#
+# This image is the production control plane: web login/sessions and the
+# "my runtime" API. It talks to the host-side `webmm-provisioner` ONLY
+# through its private Unix socket; it NEVER gets the Docker socket, Docker
+# credentials or container-management API.
+#
+# Reproducibility contract (review P1):
+# - pinned Linux Node base; production dependencies installed from the
+#   existing lock file via `npm ci --omit=dev` INSIDE the build;
+# - NO bind-mount of repository sources at runtime: the image carries its
+#   own code + node_modules. A clean server runs it without any host
+#   node_modules or repository checkout;
+# - final runtime is non-root `multimanager` (fixed UID/GID 10001), no sudo.
+#
+# What is NOT in this image: user runtime browser chain (Xvfb/CloakBrowser),
+# the provisioner (host systemd service), GUI sources, tests, docs.
+
+ARG NODE_BASE=node:22.21.0-bookworm-slim
+
+# ---------------------------------------------------------------------------
+# Stage 1 (build, root): production Node dependencies from the lock file.
+# ---------------------------------------------------------------------------
+FROM ${NODE_BASE} AS deps
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 make g++ \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund
+
+# ---------------------------------------------------------------------------
+# Stage 2 (final). No compilers, no sources bind-mounted at runtime.
+# ---------------------------------------------------------------------------
+FROM ${NODE_BASE} AS final
+
+ARG NODE_BASE
+
+ENV WEBMM_CP_HOST=0.0.0.0 \
+    WEBMM_CP_PORT=3101 \
+    WEBMM_CP_DB_PATH=/var/lib/webmm/control-plane.db \
+    WEBMM_PROVISIONER_SOCKET=/run/webmm/provisioner.sock \
+    NODE_ENV=production
+
+LABEL org.opencontainers.image.title="webmm-control-plane" \
+      org.opencontainers.image.description="WebMM control plane: web identity and my-runtime lifecycle (no Docker socket)"
+
+RUN groupadd -r -g 10001 multimanager \
+    && useradd -r -m -u 10001 -g multimanager -d /home/multimanager -s /usr/sbin/nologin multimanager \
+    && mkdir -p /app /var/lib/webmm /run/webmm \
+    && chown -R multimanager:multimanager /app /home/multimanager /var/lib/webmm
+
+WORKDIR /app
+
+COPY --chown=multimanager:multimanager package.json package-lock.json ./
+COPY --from=deps --chown=multimanager:multimanager /app/node_modules ./node_modules
+COPY --chown=multimanager:multimanager src ./src
+COPY --chown=multimanager:multimanager scripts/webmm-control-plane.js ./scripts/webmm-control-plane.js
+COPY --chown=multimanager:multimanager scripts/webmm-operator.js ./scripts/webmm-operator.js
+
+USER multimanager
+
+# Control-plane API (loopback-published by compose for the TLS reverse proxy).
+EXPOSE 3101
+
+ENTRYPOINT ["node", "scripts/webmm-control-plane.js"]

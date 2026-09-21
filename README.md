@@ -56,7 +56,7 @@ Shared trusted automation catalogue (read-only, versioned)
 - **Control plane** — аутентификация, authorization, routing и lifecycle user runtime
   (первый slice `WMM-20260921-01`: web login/sessions, `POST /api/v1/runtime/ensure|stop`,
   `GET /api/v1/runtime`, host-side `webmm-provisioner` с restricted Unix socket;
-  детали и smoke 31/31 — в [docs/CONTROL_PLANE_PROVISIONING_RESULT.md](docs/CONTROL_PLANE_PROVISIONING_RESULT.md),
+  детали и smoke 42/42 — в [docs/CONTROL_PLANE_PROVISIONING_RESULT.md](docs/CONTROL_PLANE_PROVISIONING_RESULT.md),
   развёртывание — в [docs/DEPLOY.md](docs/DEPLOY.md))
 - **User runtime container** — изолированная среда WebMM одного пользователя;
   Docker обязателен, runtime не получает Docker socket

@@ -9,7 +9,7 @@
 | Environment | Linux localai 7.1.9-arch1-2 x86_64 / Node v26.8.1 / npm 11.19.0 / Docker 29.7.2 / Compose 5.5.0 |
 | Runtime image | `webmm/user-runtime:wmm-20260919-03` (тег на проверенной сборке из того же Dockerfile; digest `sha256:61b175125c58ed46dc04c4ad562bbd10a68dcf312ff79555f4f206c39b9b4dbb`) |
 | Seccomp profile | `seccomp/webmm-user-runtime-v2.json`, SHA-256 `714509dc48bd55cdae9999d0e93cd4d0fbf3c228d1b29a3013ca8977ed3c5d0a` |
-| Smoke | `33/33 PASS`; sanitized evidence: см. §4 |
+| Smoke | `42/42 PASS`; sanitized evidence: см. §4 |
 | Result status | `READY_FOR_REVIEW` (rev 2: три P1-блокера ревью устранены, см. §7) |
 
 ## 1. Цель и граница
@@ -85,38 +85,45 @@ Linux host
 
 ### Wiring и deployment
 
-- `src/core/app.js` — control-plane v1 router до legacy Bearer auth
-  (две независимые auth-домены; существующие тесты не затронуты).
+- `src/core/app.js` — control-plane код УБРАН (rev 2): этот файл исполняется
+  внутри каждого user runtime, поэтому v1 API и его SQLite существуют только
+  в `scripts/webmm-control-plane.js` (отдельный Express app, отдельная БД).
 - `scripts/webmm-provisioner.js`, `scripts/webmm-control-plane.js`
   (loopback, boot bootstrap + reconcile), `scripts/webmm-operator.js`
-  (bootstrap/create/disable/list) — repository-owned, executable.
-- `deploy/webmm-provisioner.service` — systemd unit для host-сервиса
-  (dedicated user, только он в `docker` group, secrets из `/etc/webmm/provisioner.env`).
-- `compose.yaml` — минимальный deployment wiring control plane
-  (non-root, read-only, БЕЗ Docker socket, только mount provisioner socket);
+  (bootstrap/create/disable/remove-runtime/list — последний с registry-check
+  через `src/control-plane/runtime-remove.js`) — repository-owned, executable.
+- `deploy/webmm-provisioner.service` + `deploy/webmm-provisioner-tmpfiles.conf` —
+  host-сервис (dedicated user, только он в `docker` group, secrets из
+  `/etc/webmm/provisioner.env`; shared socket group `webmm-plane` 12000).
+- `Dockerfile.control-plane` — воспроизводимый образ (pinned base,
+  `npm ci --omit=dev` внутри, non-root 10001, без bind-mount исходников).
+- `compose.yaml` — production deployment из собранного образа (non-root +
+  только supplementary socket group, read-only, БЕЗ Docker socket, только
+  mount provisioner socket, loopback ingress, обязательный токен, healthcheck);
   `docker compose config --quiet` зелёный.
-- `scripts/control-plane-provisioning-smoke.sh` — executable, 31 проверка
-  (§5.1–5.10), вне Linux/Docker — `BLOCKED` без side effects.
+- `scripts/control-plane-provisioning-smoke.sh` — executable, 42 проверки
+  (§5.1–5.10 + socket 0770/group NEG-POS + containerized image + in-image
+  operator remove), вне Linux/Docker — `BLOCKED` без side effects.
 
-### Тесты (33 новых, без real Docker кроме smoke)
+### Тесты (48 новых, без real Docker кроме smoke)
 
-- `tests/unit/control-plane-{password,users,sessions,protocol}.test.js` (22):
-  scrypt-параметры/verify/соль/границы; bootstrap fail-closed/idempotency;
-  disable→revoke сессий без удаления runtime; cookie-атрибуты; строгий userId;
-  allowlist протокола; Origin-проверки.
-- `tests/integration/control-plane-{runtime,provisioner,ratelimit}.test.js` (11):
-  конкурентный ensure без дубликатов; только public state; невозможность
-  escape через body/query/header userId; `PROVISIONER_UNAVAILABLE` mapping;
-  reconcile без дубликатов и с orphan-диагностикой; disable→revoke;
-  fake-Docker-Engine: singularity, hardening-контракт созданных контейнеров,
-  scoped remove, auth/invalid-id/unknown-field fail-closed; лимит логина 429.
+- `tests/unit/control-plane-{password,users,sessions,protocol}.test.js` (22) +
+  `tests/unit/provisioner-socket.test.js` (3): scrypt; bootstrap fail-closed/
+  idempotency; disable→revoke; cookie-атрибуты; строгий userId; allowlist;
+  Origin; socket GID resolve/apply/fail-closed.
+- `tests/integration/control-plane-{runtime,provisioner,ratelimit,boundary,remove}.test.js` (23):
+  конкурентный ensure; только public state; ownership через сессию;
+  `PROVISIONER_UNAVAILABLE`; reconcile; disable→revoke; fake-Docker:
+  singularity, hardening, exact-label ownership (ensure/remove/foreign),
+  auth fail-closed, rate limit 429; runtime-backend boundary (нет /api/v1
+  и БД); compose deployment-контракт; registry-checked remove.
 
 ## 3. Проверки §6 (фактические)
 
 ```
 npm test -- 7 файлов (runtime группа)        # 7 passed, 86 passed (baseline)
 npm test -- 7 файлов (exec/api группа)       # 7 passed, 114 passed, 6 skipped (baseline)
-npm test -- 8 новых (4 unit + 4 integration) # 8 passed, 42 passed
+npm test -- 10 новых (5 unit + 5 integration) # 10 passed, 48 passed
 npm --prefix gui run build                   # exit 0
 npm run lint                                 # 0 errors, 73 warnings (baseline)
 npm run typecheck                            # TS18003 (baseline, без входов)
@@ -125,7 +132,7 @@ docker compose config --quiet                # OK (с токеном; без т�
 git diff --check                             # clean
 ```
 
-## 4. Smoke §5 (фактический, эта машина): 33/33 PASS
+## 4. Smoke §5 (фактический, эта машина): 42/42 PASS
 
 Доказано на финальном коде: изолированная БД + bootstrap + 2 пользователя
 через operator CLI; real login обоих, cookie-атрибуты, rate-limit 429,
@@ -157,7 +164,7 @@ smoke 90s) и poll вместо однократных проверок удал
 | AC-06 | done | Per-user data/log volumes и private network различны; общий только `/automation:ro` (доказан RO) |
 | AC-07 | done | stop/remove/reconcile bounded+idempotent+ownership-scoped; чужие ресурсы недостижимы |
 | AC-08 | done | §6 выше: новые 33 + существующие без регрессий |
-| AC-09 | done | Final Linux Docker smoke 31/31: две сессии, изоляция, cross-user denial, idempotency, restart/reconcile, fail-closed, scoped teardown |
+| AC-09 | done | Final Linux Docker smoke 42/42: две сессии, изоляция, cross-user denial, idempotency, restart/reconcile, fail-closed, disable, registry+label-scoped remove, socket-group NEG/POS, containerized image, scoped teardown |
 | AC-10 | done | DEPLOY/README/ToDo/RESULT/CHANGELOG описывают реальную границу; артефактов/секретов/ресурсов smoke в Git нет |
 
 ## 6. P1-блокеры ревью (rev 2, устранены)
@@ -183,7 +190,7 @@ smoke 90s) и poll вместо однократных проверок удал
    слой-владелец registry: smoke trusted cleanup проверяет строку registry
    перед вызовом remove (метки provisioner и registry выводятся из одного
    canonical userId). Покрыто 4 новыми ownership-тестами на fake Docker Engine
-   и 2 registry-check в smoke (итого smoke 33/33).
+   , 2 registry-check, проверкой socket 0770 и контейнерным stage (NEG/POS) — итого smoke 42/42.
 
 ## 7. Handoff
 
@@ -191,7 +198,9 @@ smoke 90s) и poll вместо однократных проверок удал
 - Изменённые файлы: `src/control-plane/*` (11), `src/provisioner/*` (3),
   `src/core/app.js`, `scripts/webmm-{provisioner,control-plane,operator}.js`,
   `scripts/control-plane-provisioning-smoke.sh`, `deploy/webmm-provisioner.service`,
-  `compose.yaml`, `tests/unit/control-plane-*.test.js` (4),
+  `Dockerfile.control-plane`, `compose.yaml`, `deploy/webmm-provisioner-tmpfiles.conf`,
+  `src/control-plane/runtime-remove.js`, `tests/unit/control-plane-*.test.js` (5),
+  `tests/unit/provisioner-socket.test.js`,
   `tests/integration/control-plane-*.test.js` (3), docs (`DEPLOY.md`,
   `README.md`, `ToDo.md`, `CHANGELOG.md`, `CONTROL_PLANE_PROVISIONING_RESULT.md`),
   `.env.example`.

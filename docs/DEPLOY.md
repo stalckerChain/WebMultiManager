@@ -202,7 +202,7 @@ host-запуска не изменилось), `API_TOKEN` (disposable опер
 `mount`, `bpf`. Привилегированные пути и дефолтный `ERRNO` не тронуты.
 Детали, пины и evidence — в [seccomp/README.md](../seccomp/README.md).
 
-## Control plane и ограниченный provisioning boundary (задача `WMM-20260921-01`, smoke 31/31)
+## Control plane и ограниченный provisioning boundary (задача `WMM-20260921-01` rev 3, smoke 42/42)
 
 Первый lifecycle vertical slice: control plane обеспечивает ровно один Docker
 user runtime на внутренний `userId` через host-side `webmm-provisioner`.
@@ -216,8 +216,17 @@ user runtime на внутренний `userId` через host-side `webmm-prov
   Control plane и user runtime НЕ получают Docker socket, Docker credentials,
   Docker CLI или container-management API (доказано smoke: fd/env/inspect).
 - Provisioner слушает только приватный Unix socket
-  (`WEBMM_PROVISIONER_SOCKET`, default `/run/webmm/provisioner.sock`,
-  режим `0770`, родительский каталог не world-writable). TCP-слушателя нет.
+  (`WEBMM_PROVISIONER_SOCKET`, default `/run/webmm/provisioner.sock`).
+  Socket создаётся как `webmm-prov:<shared-group>` с режимом `0770`
+  (`WEBMM_SOCKET_GID`, production default `12000`): control plane достаёт
+  его ТОЛЬКО через эту supplementary group (compose `group_add`, host
+  secondary group), любой другой UID/GID получает `EACCES`. Невозможность
+  применить ownership роняет старт provisioner (fail closed), а не оставляет
+  недоступный/избыточно открытый socket. TCP-слушателя нет.
+  Host install: `groupadd -r -g 12000 webmm-plane`,
+  `usermod -aG docker,webmm-plane webmm-prov`,
+  `deploy/webmm-provisioner-tmpfiles.conf` → `/etc/tmpfiles.d/`
+  (`d /run/webmm 0755`, не world-writable).
   Каждый запрос дополнительно несёт deployment `WEBMM_PROVISIONER_TOKEN`
   (min 16 символов, только из окружения/`/etc/webmm/provisioner.env`, никогда
   в Git/логах).
@@ -245,11 +254,15 @@ user runtime на внутренний `userId` через host-side `webmm-prov
   `WEBMM_BOOTSTRAP_ADMIN_LOGIN/_PASSWORD` (пароль от 12 символов; без них —
   fail closed). Повторное использование пароль НЕ сбрасывает. Операторский
   CLI: `node scripts/webmm-operator.js bootstrap|create|disable|list`.
-- `compose.yaml` — deployment wiring control plane (non-root, read-only,
-  БЕЗ Docker socket; монтируется только provisioner socket; слушает `0.0.0.0`
-  внутри своей netns, наружу — только host-loopback `127.0.0.1:3101` для
-  TLS-терминирующего reverse proxy; `WEBMM_PROVISIONER_TOKEN` обязателен —
-  без него `docker compose config` fails closed с понятной ошибкой).
+- `compose.yaml` — production deployment control plane из СОБРАННОГО
+  образа (`Dockerfile.control-plane`: pinned `node:22.21.0-bookworm-slim`,
+  `npm ci --omit=dev` внутри сборки; bind-mount исходников НЕТ — чистый
+  сервер работает без host node_modules/checkout; non-root `multimanager`
+  10001 + только supplementary socket group; БЕЗ Docker socket; монтируется
+  только provisioner socket; слушает `0.0.0.0` внутри своей netns, наружу —
+  только host-loopback `127.0.0.1:3101` для TLS-терминирующего reverse proxy;
+  `WEBMM_PROVISIONER_TOKEN` обязателен — без него `docker compose config`
+  fails closed с понятной ошибкой; bounded healthcheck `/health`).
   Сам provisioner запускается как host-сервис, НЕ как compose-сервис.
   Граница: control-plane v1 API и его SQLite существуют ТОЛЬКО в этом
   deployment — `src/core/app.js` (код внутри каждого user runtime) их
@@ -257,8 +270,11 @@ user runtime на внутренний `userId` через host-side `webmm-prov
 - Ownership cleanup: provisioner сверяет точное совпадение всех `webmm.*`
   labels перед reuse/mount/delete каждого volume/network (чужой или
   неразмеченный same-named ресурс → `RUNTIME_CONFLICT`, трогать запрещено);
-  trusted cleanup подтверждает запись registry перед вызовом remove.
-- Smoke: `scripts/control-plane-provisioning-smoke.sh` (33 проверки:
+  удаление Docker-ресурсов идёт только через production путь
+  `removeUserRuntime` (registry-запись обязательна — без неё provisioner
+  вообще не вызывается) + label-match provisioner; операторский CLI
+  `remove-runtime` — единственный trusted cleanup.
+- Smoke: `scripts/control-plane-provisioning-smoke.sh` (42 проверки:
   два пользователя, изоляция, cross-user denial, hardening, `/automation` RO,
   restart/reconcile, fail-closed, disable, registry-подтверждение,
   scoped teardown). Вне Linux/Docker — `BLOCKED` без side effects.

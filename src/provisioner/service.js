@@ -6,8 +6,12 @@
  * - Alone opens the Docker Engine Unix socket. The socket is never mounted
  *   into control plane / user runtime.
  * - Listens on a private Unix socket (e.g. /run/webmm/provisioner.sock).
- *   No TCP listener, no public HTTP port. Socket dir must not be writable by
- *   untrusted users; socket mode restricts to the control-plane identity.
+ *   No TCP listener, no public HTTP port. Socket is owned by the provisioner
+ *   UID, grouped to the dedicated shared group (`WEBMM_PROVISIONER_SOCKET_GID`,
+ *   default: provisioner primary group), mode 0770 — the control-plane
+ *   identity reaches it ONLY through that group; its parent directory is not
+ *   writable by untrusted users. Ownership that cannot be applied fails
+ *   startup closed.
  *   Every request additionally presents a deployment `authToken` compared in
  *   constant time (deployment boundary, not a Docker parameter).
  * - Allowlist service: only the 5 protocol methods; params are `{ userId }`
@@ -72,6 +76,47 @@ function checkSocketDir(sockPath) {
   if ((st.mode & 0o002) !== 0) {
     throw new Error(`Provisioner socket directory is world-writable: ${dir}`);
   }
+}
+
+/**
+ * Resolve the Unix socket group ownership.
+ *
+ * Deployment model: the socket is owned by the provisioner UID and grouped
+ * to a dedicated shared group (default: the provisioner's own primary
+ * group). The control-plane identity reaches the socket ONLY through that
+ * group (container `group_add`, host supplementary group). Mode stays 0770:
+ * no "other" access, ever. If the configured GID cannot be applied (group
+ * missing, not a member), startup fails closed instead of silently leaving
+ * an unreachable — or worse, over-permissive — socket.
+ */
+function resolveSocketGroup() {
+  const raw = process.env.WEBMM_SOCKET_GID !== undefined && process.env.WEBMM_SOCKET_GID !== ''
+    ? process.env.WEBMM_SOCKET_GID
+    : process.env.WEBMM_PROVISIONER_SOCKET_GID;
+  if (raw === undefined || raw === '') {
+    return (typeof process.getegid === 'function') ? process.getegid() : -1;
+  }
+  const gid = Number(raw);
+  if (!Number.isSafeInteger(gid) || gid < 0) {
+    throw new Error(`WEBMM_SOCKET_GID must be a non-negative integer, received: "${raw}"`);
+  }
+  return gid;
+}
+
+function applySocketOwnership(sockPath) {
+  const gid = resolveSocketGroup();
+  const uid = (typeof process.getuid === 'function') ? process.getuid() : -1;
+  try {
+    if (uid >= 0 && gid >= 0) fs.chownSync(sockPath, uid, gid);
+    fs.chmodSync(sockPath, 0o770);
+  } catch (err) {
+    throw new Error(`Cannot apply socket ownership (WEBMM_SOCKET_GID=${gid}): ${err.message}. Create the shared group and add the provisioner user to it, then restart.`);
+  }
+  const st = fs.statSync(sockPath);
+  if ((st.mode & 0o777) !== 0o770) {
+    throw new Error(`Refusing to serve: socket mode is not 0770 (${(st.mode & 0o777).toString(8)})`);
+  }
+  return { uid: st.uid, gid: st.gid, mode: (st.mode & 0o777).toString(8) };
 }
 
 /**
@@ -518,8 +563,12 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
       server.on('error', reject);
       server.listen(provisionerSocket, () => {
         try {
-          fs.chmodSync(provisionerSocket, 0o770);
-        } catch { /* ignore */ }
+          const applied = applySocketOwnership(provisionerSocket);
+          try { logger.info({ component: 'provisioner', gid: applied.gid, mode: applied.mode }, 'Provisioner socket ready'); } catch { /* ignore */ }
+        } catch (err) {
+          server.close(() => reject(err));
+          return;
+        }
         resolve(server);
       });
     });
@@ -528,4 +577,4 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
   return { start, handleRequest, ensureRuntime, getRuntimeStatus, stopRuntime, removeRuntime, reconcileRuntimes, buildContainerConfig };
 }
 
-module.exports = { createProvisioner, buildContainerConfig, webmmLabelsMatch, expectedVolumeLabels, expectedNetworkLabels, RUNTIME_IMAGE, PROTOCOL_VERSION };
+module.exports = { createProvisioner, buildContainerConfig, webmmLabelsMatch, expectedVolumeLabels, expectedNetworkLabels, resolveSocketGroup, applySocketOwnership, RUNTIME_IMAGE, PROTOCOL_VERSION };

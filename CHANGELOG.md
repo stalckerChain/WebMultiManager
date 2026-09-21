@@ -6,18 +6,19 @@
 
 ## Unreleased
 
-### Fixed (WMM-20260921-01 rev 2, три P1-блокера ревью)
+### Fixed (WMM-20260921-01 rev 3, блокеры ревью второго круга)
 
-- `src/core/app.js` больше не монтирует control-plane `/api/v1` и не создаёт control-plane SQLite (этот код исполняется внутри каждого user runtime); control plane живёт только в `scripts/webmm-control-plane.js` с отдельным Express app и отдельной БД
-- `compose.yaml`: in-container listen `0.0.0.0:3101` + host-loopback ingress `127.0.0.1:3101` для reverse proxy; обязательный `WEBMM_PROVISIONER_TOKEN` (fail closed без него); проброс bootstrap env
-- Ownership-scoped volumes/networks: exact `webmm.*` label match перед reuse/mount/delete (`RUNTIME_CONFLICT` вместо чужого доступа); registry-подтверждение в trusted cleanup; smoke 33/33
+- Socket permission model: provisioner создаёт socket как `webmm-prov:<shared-group>` mode `0770` (`WEBMM_SOCKET_GID`, default `12000`, fail closed); control plane достаёт его ТОЛЬКО через supplementary group (compose `group_add`); любой другой UID/GID — `EACCES` → `PROVISIONER_UNAVAILABLE`. `deploy/webmm-provisioner.service` + `deploy/webmm-provisioner-tmpfiles.conf` с install-инструкцией
+- Воспроизводимый образ control plane: `Dockerfile.control-plane` (pinned base, `npm ci --omit=dev` внутри сборки, non-root 10001, без bind-mount исходников); `compose.yaml` собирает его (проверено без кэша, login/ensure работают из образа)
+- Registry-match в удалении: `src/control-plane/runtime-remove.js` (без записи registry provisioner не вызывается) + `remove-runtime` в operator CLI (единственный production trusted cleanup); provisioner дополнительно сверяет exact labels
+- Плюс rev 2: `src/core/app.js` без control-plane кода; `compose.yaml` с loopback ingress и обязательным токеном; ownership-scoped volumes/networks; smoke 42/42
 
-### Added (WMM-20260921-01, READY_FOR_REVIEW: provisioning smoke 33/33)
+### Added (WMM-20260921-01, READY_FOR_REVIEW: provisioning smoke 42/42)
 
 - Control-plane lifecycle slice: `src/control-plane/` — отдельная SQLite (users/sessions/registry), `crypto.scrypt` (`N=16384,r=8,p=1,k=64`), server-side сессии (cookie `HttpOnly+Secure+SameSite=Lax+Path=/`, CSRF/Origin, login rate limit 20/15min), bootstrap admin (fail closed на пустой БД), только `POST /api/v1/auth/login|logout`, `GET /api/v1/auth/me`, `POST /api/v1/runtime/ensure`, `GET /api/v1/runtime`, `POST /api/v1/runtime/stop` + узкий admin `POST /api/v1/operator/users`; `userId` только из сессии, ответы runtime — только public state
 - Restricted provisioner: `src/provisioner/` — host-side allowlist-сервис на приватном Unix socket (5 методов, params `{userId}` строгого формата, без Docker-параметров от вызывающего), Docker Engine клиент на Node built-ins; server-owned контракт контейнера (UID 10001, RO root, tmpfs, shm/CPU/mem/PID limits, `cap_drop: ALL`, `no-new-privileges`, seccomp v2, per-user сеть/volumes, `/automation:ro`); idempotent ensure/remove, scoped cleanup, reconcile-диагностика
-- `scripts/webmm-provisioner.js`, `scripts/webmm-control-plane.js` (loopback, boot bootstrap+reconcile), `scripts/webmm-operator.js` (bootstrap/create/disable/list), `deploy/webmm-provisioner.service`, `compose.yaml` (control plane без Docker socket), `scripts/control-plane-provisioning-smoke.sh` (31 проверка, PASS 31/31)
-- Тесты: 4 unit (22) + 3 integration (11) — scrypt, bootstrap, сессии, CSRF/Origin, allowlist, registry/concurrency, fake-Docker hardening, rate limit
+- `scripts/webmm-provisioner.js`, `scripts/webmm-control-plane.js` (loopback, boot bootstrap+reconcile), `scripts/webmm-operator.js` (bootstrap/create/disable/remove-runtime/list), `deploy/webmm-provisioner.service` + `deploy/webmm-provisioner-tmpfiles.conf`, `Dockerfile.control-plane`, `compose.yaml` (сборка образа, без bind-mount, без Docker socket), `scripts/control-plane-provisioning-smoke.sh` (42 проверки, PASS 42/42)
+- Тесты: 5 unit + 5 integration (48) — scrypt, bootstrap, сессии, CSRF/Origin, allowlist, registry/concurrency/remove, socket ownership, fake-Docker hardening+ownership, rate limit, runtime-backend boundary, compose deployment
 - Docs: `docs/CONTROL_PLANE_PROVISIONING_RESULT.md`, `docs/DEPLOY.md` (provisioning boundary), `README.md`, `ToDo.md`, `TS.md` (§6.1: реализованный механизм), `.env.example` (без секретов)
 
 ### Added (WMM-20260919-03, READY_FOR_REVIEW: smoke 19/19)

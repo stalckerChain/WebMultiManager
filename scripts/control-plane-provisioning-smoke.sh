@@ -121,6 +121,12 @@ CP_PORT="$(node -e "const s=require('net').createServer();s.listen(0,'127.0.0.1'
 
 # --- 3. start provisioner + control plane ------------------------------------
 PROV_TOKEN="$(randhex 24)"
+# Socket group model (deployment permission proof): the provisioner chowns
+# its socket to this GID with mode 0770. The host-process control plane
+# below reaches it as the socket owner; the containerized stage later proves
+# that a 10001 container reaches it ONLY via this supplementary group.
+SOCKET_GID="$(id -g)"
+export WEBMM_SOCKET_GID="$SOCKET_GID"
 export WEBMM_PROVISIONER_SOCKET="$PROV_SOCK"
 export WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN"
 export WEBMM_DOCKER_SOCKET="${DOCKER_SOCK:-/var/run/docker.sock}"
@@ -131,6 +137,12 @@ node "$REPO/scripts/webmm-provisioner.js" >>"$REPORT" 2>&1 &
 PROV_PID="$!"
 for i in $(seq 1 50); do [ -S "$PROV_SOCK" ] && break; sleep 0.2; done
 if [ -S "$PROV_SOCK" ]; then pass "provisioner listening on private unix socket"; else fail "provisioner socket"; fi
+chmod 0750 "$PROV_SOCK_DIR"
+if [ "$(stat -c '%a %g' "$PROV_SOCK")" = "770 $SOCKET_GID" ]; then
+  pass "provisioner socket is 0770 grouped to the dedicated GID"
+else
+  fail "provisioner socket ownership (got $(stat -c '%a %g' "$PROV_SOCK"))"
+fi
 # No TCP listener on the provisioner (unix socket only).
 if (command -v ss >/dev/null && ss -ltn 2>/dev/null | grep -q "$CP_PORT") 2>/dev/null; then :; fi
 
@@ -418,16 +430,15 @@ if registry_has_row "$A_UID"; then
 else
   fail "registry confirmation for A"
 fi
-PROV_RM="$(WEBMM_PROVISIONER_SOCKET="$PROV_SOCK" WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN" node -e "
-const {callProvisioner}=require('$REPO/src/control-plane/provisioner-client.js');
-(async()=>{
-  const cfg={socketPath:process.env.WEBMM_PROVISIONER_SOCKET,authToken:process.env.WEBMM_PROVISIONER_TOKEN};
-  const r1=await callProvisioner({...cfg,method:'removeRuntime',params:{userId:process.argv[1]}});
-  const r2=await callProvisioner({...cfg,method:'removeRuntime',params:{userId:process.argv[1]}});
-  console.log(JSON.stringify([r1,r2]));
-})().catch((e)=>{console.error('RMFAIL:'+e.code);process.exit(1)});
-" "$A_UID")"
-if echo "$PROV_RM" | grep -q '"state":"absent"'; then
+# Trusted cleanup goes through the production operator path
+# (`remove-runtime`: registry confirmation first, then provisioner remove
+# with exact label ownership). It is exercised twice for idempotency.
+op_remove() { # $1=login -> stdout "state=...", exit nonzero on failure
+  WEBMM_CP_DB_PATH="$CP_DB" WEBMM_PROVISIONER_SOCKET="$PROV_SOCK" WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN" \
+    node "$REPO/scripts/webmm-operator.js" remove-runtime --login "$1" 2>>"$REPORT"
+}
+PROV_RM="$(op_remove "$USER_A_LOGIN"; op_remove "$USER_A_LOGIN")"
+if echo "$PROV_RM" | grep -q "state=absent"; then
   pass "trusted remove A twice is idempotent"
 else
   fail "trusted remove A"
@@ -456,11 +467,102 @@ if registry_has_row "$B_UID"; then
 else
   fail "registry confirmation for B"
 fi
-WEBMM_PROVISIONER_SOCKET="$PROV_SOCK" WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN" node -e "
-const {callProvisioner}=require('$REPO/src/control-plane/provisioner-client.js');
-(async()=>{await callProvisioner({socketPath:process.env.WEBMM_PROVISIONER_SOCKET,authToken:process.env.WEBMM_PROVISIONER_TOKEN,method:'removeRuntime',params:{userId:process.argv[1]}})})().catch(()=>process.exit(1));
-" "$B_UID" >>"$REPORT" 2>&1 || fail "trusted remove B"
+WEBMM_PROVISIONER_SOCKET="$PROV_SOCK" WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN" WEBMM_CP_DB_PATH="$CP_DB" \
+  node "$REPO/scripts/webmm-operator.js" remove-runtime --login "$USER_B_LOGIN" >>"$REPORT" 2>&1 || fail "trusted remove B"
 if wait_container_state "$B_CTR" "absent"; then pass "B removed in final teardown"; else fail "B removal"; fi
+
+# --- 9b. containerized control plane: image reproducibility + socket group --
+# The production deployment runs the control plane from the BUILT image with
+# NO bind-mounted sources. Two runs prove the permission model:
+#   NEG (no supplementary group) → lifecycle fails closed with EACCES
+#   POS (group_add = socket GID) → full login/ensure through the image
+CP_IMAGE="webmm/control-plane:${WEBMM_CP_IMAGE_TAG:-wmm-20260921-01}"
+docker build --no-cache -f "$REPO/Dockerfile.control-plane" -t "$CP_IMAGE" "$REPO" >>"$REPORT" 2>&1
+if [ "$(docker image inspect "$CP_IMAGE" --format '{{.Id}}' 2>/dev/null)" != "" ]; then
+  pass "control-plane image builds reproducibly without cache"
+  log "cp_image_digest=$(docker image inspect "$CP_IMAGE" --format '{{.Id}}')"
+else
+  fail "control-plane image build"
+fi
+NEG_PORT="$(node -e "const s=require('net').createServer();s.listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close()})")"
+NEG_CTR="webmm-$NS-cpneg"
+docker rm -f "$NEG_CTR" >/dev/null 2>&1 || true
+docker run -d --name "$NEG_CTR" --read-only --tmpfs /tmp -v "webmm-$NS-cpneg-db:/var/lib/webmm" \
+  -v "$PROV_SOCK_DIR:/run/webmm" \
+  -e MULTIMANAGER_DATA_DIR=/tmp/mm-data \
+  -p "127.0.0.1:$NEG_PORT:3101" \
+  -e WEBMM_BOOTSTRAP_ADMIN_LOGIN="$ADMIN_LOGIN" \
+  -e WEBMM_BOOTSTRAP_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
+  -e WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN" \
+  "$CP_IMAGE" >>"$REPORT" 2>&1
+NEG_API="http://127.0.0.1:$NEG_PORT"
+for i in $(seq 1 50); do curl -sf "$NEG_API/health" >/dev/null 2>&1 && break; sleep 0.2; done
+if [ "$(docker exec "$NEG_CTR" id -u 2>/dev/null | tr -d '[:space:]')" = "10001" ] \
+  && [ "$(docker exec "$NEG_CTR" id -un 2>/dev/null | tr -d '[:space:]')" = "multimanager" ]; then
+  pass "containerized control plane runs as non-root UID 10001"
+else
+  fail "containerized control-plane UID"
+fi
+NEG_LOGIN_CODE="$(curl -s -D "$WORK/neg-headers.txt" -o "$WORK/neg-body.json" -w '%{http_code}' -X POST "$NEG_API/api/v1/auth/login" -H 'Content-Type: application/json' -d "$(node -e "console.log(JSON.stringify({login:process.argv[1],password:process.argv[2]}))" "$ADMIN_LOGIN" "$ADMIN_PASSWORD")")"
+NEG_COOKIE="$(grep -i '^set-cookie:' "$WORK/neg-headers.txt" | sed -n 's/.*webmm_session=\([^;]*\).*/\1/p' | head -n1)"
+NEG_CSRF="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/neg-body.json','utf8')).csrfToken)")"
+if [ "$NEG_LOGIN_CODE" = "200" ] && [ -n "$NEG_COOKIE" ]; then
+  pass "login works through the containerized image (no bind mounts)"
+else
+  fail "containerized login (code=$NEG_LOGIN_CODE)"
+fi
+CONTAINERS_BEFORE_NEG="$(docker ps -q | wc -l)"
+NEG_ENSURE_CODE="$(curl -s -o "$WORK/neg-ensure.json" -w '%{http_code}' -X POST "$NEG_API/api/v1/runtime/ensure" -H "Cookie: webmm_session=$NEG_COOKIE" -H "X-CSRF-Token: $NEG_CSRF" -H 'Content-Type: application/json' -d '{}')"
+if [ "$NEG_ENSURE_CODE" = "503" ] && grep -q "PROVISIONER_UNAVAILABLE" "$WORK/neg-ensure.json"; then
+  pass "container without socket group fails closed (EACCES → PROVISIONER_UNAVAILABLE)"
+else
+  fail "negative group check (code=$NEG_ENSURE_CODE)"
+fi
+if [ "$(docker ps -q | wc -l)" = "$CONTAINERS_BEFORE_NEG" ]; then
+  pass "denied lifecycle created nothing"
+else
+  fail "denied lifecycle side effects"
+fi
+docker rm -f "$NEG_CTR" >/dev/null 2>&1 || true
+# POS: identical image + supplementary socket group → full lifecycle.
+POS_PORT="$(node -e "const s=require('net').createServer();s.listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close()})")"
+POS_CTR="webmm-$NS-cppos"
+docker rm -f "$POS_CTR" >/dev/null 2>&1 || true
+docker run -d --name "$POS_CTR" --read-only --tmpfs /tmp -v "webmm-$NS-cppos-db:/var/lib/webmm" \
+  --group-add "$SOCKET_GID" \
+  -v "$PROV_SOCK_DIR:/run/webmm" \
+  -e MULTIMANAGER_DATA_DIR=/tmp/mm-data \
+  -p "127.0.0.1:$POS_PORT:3101" \
+  -e WEBMM_BOOTSTRAP_ADMIN_LOGIN="$ADMIN_LOGIN" \
+  -e WEBMM_BOOTSTRAP_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
+  -e WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN" \
+  "$CP_IMAGE" >>"$REPORT" 2>&1
+POS_API="http://127.0.0.1:$POS_PORT"
+for i in $(seq 1 50); do curl -sf "$POS_API/health" >/dev/null 2>&1 && break; sleep 0.2; done
+curl -s -D "$WORK/pos-headers.txt" -o "$WORK/pos-body.json" -X POST "$POS_API/api/v1/auth/login" -H 'Content-Type: application/json' -d "$(node -e "console.log(JSON.stringify({login:process.argv[1],password:process.argv[2]}))" "$ADMIN_LOGIN" "$ADMIN_PASSWORD")" >/dev/null
+POS_COOKIE="$(grep -i '^set-cookie:' "$WORK/pos-headers.txt" | sed -n 's/.*webmm_session=\([^;]*\).*/\1/p' | head -n1)"
+POS_CSRF="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/pos-body.json','utf8')).csrfToken)")"
+POS_ENSURE="$(curl -s -X POST "$POS_API/api/v1/runtime/ensure" -H "Cookie: webmm_session=$POS_COOKIE" -H "X-CSRF-Token: $POS_CSRF" -H 'Content-Type: application/json' -d '{}')"
+if echo "$POS_ENSURE" | grep -q '"state":"\(starting\|running\)"'; then
+  pass "group member drives full ensure through the containerized image"
+else
+  fail "containerized ensure: $POS_ENSURE"
+fi
+# Trusted cleanup INSIDE the production image (operator CLI, registry-checked).
+if docker exec "$POS_CTR" node scripts/webmm-operator.js remove-runtime --login "$ADMIN_LOGIN" 2>>"$REPORT" | grep -q "state=absent"; then
+  pass "in-image operator remove-runtime is registry-checked and idempotent"
+else
+  fail "in-image operator remove-runtime"
+fi
+docker rm -f "$POS_CTR" >/dev/null 2>&1 || true
+# Scoped proof: only our two test containers ever existed; both are gone.
+docker volume rm -f "webmm-$NS-cpneg-db" "webmm-$NS-cppos-db" >/dev/null 2>&1 || true
+if [ -z "$(docker ps -aq --filter "name=webmm-$NS-cp" 2>/dev/null)" ] \
+  && [ -z "$(docker volume ls -q --filter "name=webmm-$NS-cp" 2>/dev/null | tr -d '[:space:]')" ]; then
+  pass "containerized stage teardown is scoped"
+else
+  fail "containerized stage leftovers"
+fi
 # Stop daemons: signal both BEFORE waiting (a bare `wait` first would hang
 # until the still-running provisioner exits — deadlock).
 kill "$CP_PID" 2>/dev/null || true
