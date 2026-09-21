@@ -1,13 +1,18 @@
 # WebMM control-plane compose (WMM-20260921-01).
 #
-# Minimal repository-owned deployment wiring: a non-root control plane with NO
+# Repository-owned deployment wiring: a non-root control plane with NO
 # Docker socket, talking to the host-side `webmm-provisioner` only through its
-# private Unix socket (`provisioner-sock`). User runtime containers are created
-# exclusively by the provisioner; this file never grants Docker Engine access
-# to the control plane or to any runtime.
+# private Unix socket. User runtime containers are created exclusively by the
+# provisioner; this file never grants Docker Engine access to the control
+# plane or to any runtime.
 #
 # The provisioner itself runs as a host systemd service
 # (deploy/webmm-provisioner.service), NOT as a compose service.
+#
+# Required operator secrets (never committed; export in shell or gitignored
+# `.env` next to this file):
+#   WEBMM_PROVISIONER_TOKEN       deployment token for the provisioner socket
+#   WEBMM_BOOTSTRAP_ADMIN_LOGIN / _PASSWORD (first boot on empty DB only)
 name: webmm-control-plane
 
 services:
@@ -27,12 +32,21 @@ services:
     environment:
       WEBMM_CP_DB_PATH: /var/lib/webmm/control-plane.db
       WEBMM_CP_PORT: "3101"
-      WEBMM_CP_HOST: 127.0.0.1
+      # Bind inside the container netns: the published host-loopback port is
+      # DNAT'd to the container eth0, which a 127.0.0.1-only listener drops.
+      # External exposure stays host-loopback-only (see ports:); TLS
+      # terminates at the operator's reverse proxy, never here.
+      WEBMM_CP_HOST: 0.0.0.0
       WEBMM_PROVISIONER_SOCKET: /run/webmm/provisioner.sock
+      WEBMM_PROVISIONER_TOKEN: ${WEBMM_PROVISIONER_TOKEN:?WEBMM_PROVISIONER_TOKEN is required — export a per-deployment token, never commit it}
+      WEBMM_BOOTSTRAP_ADMIN_LOGIN: ${WEBMM_BOOTSTRAP_ADMIN_LOGIN:-}
+      WEBMM_BOOTSTRAP_ADMIN_PASSWORD: ${WEBMM_BOOTSTRAP_ADMIN_PASSWORD:-}
       NODE_ENV: production
-    # No Docker socket here. No published ports by default; terminate TLS and
-    # publish loopback-only ports in the operator's reverse proxy.
-    ports: []
+    # No Docker socket here. Host-loopback-only ingress for the operator's
+    # TLS-terminating reverse proxy (same pattern as the user-runtime
+    # harness). Provisioned user runtimes NEVER get published ports.
+    ports:
+      - "127.0.0.1:${WEBMM_CP_HOST_PORT:-3101}:3101"
     cap_drop:
       - ALL
     security_opt:

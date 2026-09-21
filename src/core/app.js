@@ -36,22 +36,12 @@ const apiLimiter = rateLimit({
 });
 
 app.use('/api/', apiLimiter);
-// Control-plane v1 identity + my-runtime API (WMM-20260921-01): session
-// cookie auth, mounted BEFORE the legacy Bearer authMiddleware so the two
-// auth domains stay independent. No Docker parameters are accepted here.
-try {
-  const { createControlPlaneRouter } = require('../control-plane/routes');
-  try {
-    // Tables only; bootstrap-admin enforcement lives in the dedicated
-    // control-plane entry (fails closed on empty DB there).
-    require('../control-plane/db').initControlPlaneDb();
-  } catch (err) {
-    logger.warn({ err: err.message }, 'Control-plane DB unavailable');
-  }
-  app.use('/api/v1', createControlPlaneRouter());
-} catch (err) {
-  logger.warn({ err: err.message }, 'Control-plane v1 router unavailable');
-}
+// NOTE (WMM-20260921-01 boundary): the control-plane v1 API and its SQLite
+// database MUST NOT exist inside a user runtime container. This file boots
+// inside every user runtime (src/index.js), so it mounts only the legacy
+// per-user Bearer-token API. The control plane runs from its own entry
+// (scripts/webmm-control-plane.js) with a separate Express app and a
+// separate database that is never mounted into a runtime.
 // Публичный локальный endpoint (loopback-only) подключается до общего
 // authMiddleware: он предназначен только для локального браузера MultiManager.
 app.use('/profile-info', profileInfoRouter);

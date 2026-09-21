@@ -9,8 +9,8 @@
 | Environment | Linux localai 7.1.9-arch1-2 x86_64 / Node v26.8.1 / npm 11.19.0 / Docker 29.7.2 / Compose 5.5.0 |
 | Runtime image | `webmm/user-runtime:wmm-20260919-03` (тег на проверенной сборке из того же Dockerfile; digest `sha256:61b175125c58ed46dc04c4ad562bbd10a68dcf312ff79555f4f206c39b9b4dbb`) |
 | Seccomp profile | `seccomp/webmm-user-runtime-v2.json`, SHA-256 `714509dc48bd55cdae9999d0e93cd4d0fbf3c228d1b29a3013ca8977ed3c5d0a` |
-| Smoke | `31/31 PASS`; sanitized evidence: `.smoke-reports/control-plane-cp-smoke-20260921-195659-2662465.log` |
-| Result status | `READY_FOR_REVIEW` |
+| Smoke | `33/33 PASS`; sanitized evidence: см. §4 |
+| Result status | `READY_FOR_REVIEW` (rev 2: три P1-блокера ревью устранены, см. §7) |
 
 ## 1. Цель и граница
 
@@ -116,17 +116,16 @@ Linux host
 ```
 npm test -- 7 файлов (runtime группа)        # 7 passed, 86 passed (baseline)
 npm test -- 7 файлов (exec/api группа)       # 7 passed, 114 passed, 6 skipped (baseline)
-npm test -- 4 новых unit                     # 4 passed, 22 passed
-npm test -- 3 новых integration              # 3 passed, 11 passed
+npm test -- 8 новых (4 unit + 4 integration) # 8 passed, 42 passed
 npm --prefix gui run build                   # exit 0
 npm run lint                                 # 0 errors, 73 warnings (baseline)
 npm run typecheck                            # TS18003 (baseline, без входов)
 node --check src/index.js                    # OK
-docker compose config --quiet                # OK
+docker compose config --quiet                # OK (с токеном; без токена — fail closed)
 git diff --check                             # clean
 ```
 
-## 4. Smoke §5 (фактический, эта машина): 31/31 PASS
+## 4. Smoke §5 (фактический, эта машина): 33/33 PASS
 
 Доказано на финальном коде: изолированная БД + bootstrap + 2 пользователя
 через operator CLI; real login обоих, cookie-атрибуты, rate-limit 429,
@@ -161,7 +160,32 @@ smoke 90s) и poll вместо однократных проверок удал
 | AC-09 | done | Final Linux Docker smoke 31/31: две сессии, изоляция, cross-user denial, idempotency, restart/reconcile, fail-closed, scoped teardown |
 | AC-10 | done | DEPLOY/README/ToDo/RESULT/CHANGELOG описывают реальную границу; артефактов/секретов/ресурсов smoke в Git нет |
 
-## 6. Handoff
+## 6. P1-блокеры ревью (rev 2, устранены)
+
+1. **Control plane в user runtime.** `src/core/app.js` больше не монтирует
+   `/api/v1` и не создаёт control-plane SQLite (этот файл исполняется внутри
+   каждого user runtime). Остался только boundary-комментарий. Control plane
+   живёт исключительно в `scripts/webmm-control-plane.js` с отдельным Express
+   app и отдельной БД. Покрыто `tests/integration/control-plane-boundary.test.js`
+   (нет endpoint + нет файла БД).
+2. **Production Compose.** `compose.yaml`: внутри-контейнерный listen
+   `0.0.0.0:3101`, наружу — host-loopback `127.0.0.1:${WEBMM_CP_HOST_PORT:-3101}:3101`
+   для TLS-терминирующего reverse proxy; `WEBMM_PROVISIONER_TOKEN` обязателен
+   (`config` fails closed без него); bootstrap env проброшены опционально.
+   Проверено `docker compose config` (с токеном — OK, без — понятная ошибка).
+3. **Ownership-scoped cleanup.** `webmmLabelsMatch` — точное совпадение всех
+   `webmm.*` labels; `ensureVolume/ensureNetwork` переиспользуют существующий
+   ресурс только при exact match (чужой/немаркированный → `RUNTIME_CONFLICT`,
+   монтировать запрещено); `removeRuntime` инспектирует каждый volume/network
+   и удаляет только при exact match (иначе пропускает и завершается
+   `RUNTIME_CONFLICT`); контейнер сверяется так же строго (включая
+   `component` и отсутствие лишних `webmm.*`). Registry-подтверждение делает
+   слой-владелец registry: smoke trusted cleanup проверяет строку registry
+   перед вызовом remove (метки provisioner и registry выводятся из одного
+   canonical userId). Покрыто 4 новыми ownership-тестами на fake Docker Engine
+   и 2 registry-check в smoke (итого smoke 33/33).
+
+## 7. Handoff
 
 - Task/revision: `WMM-20260921-01` / 1; task SHA сообщается после публикации.
 - Изменённые файлы: `src/control-plane/*` (11), `src/provisioner/*` (3),

@@ -406,6 +406,18 @@ else
   fail "B affected by A disable"
 fi
 # Trusted cleanup: provisioner removeRuntime directly (host-side seam).
+# Registry confirmation first: the control plane owns the registry, so the
+# trusted operator path asserts the user's registry row exists before asking
+# the provisioner to delete. The provisioner then enforces exact webmm.*
+# label ownership on every resource before touching it.
+registry_has_row() {
+  [ "$(WEBMM_CP_DB_PATH="$CP_DB" node -e "const D=require('$REPO/node_modules/better-sqlite3')(process.env.WEBMM_CP_DB_PATH,{readonly:true});console.log(D.prepare('SELECT COUNT(*) AS c FROM cp_runtime_registry WHERE user_id=?').get(process.argv[1]).c)" "$1")" = "1" ]
+}
+if registry_has_row "$A_UID"; then
+  pass "registry confirms A runtime identity before trusted remove"
+else
+  fail "registry confirmation for A"
+fi
 PROV_RM="$(WEBMM_PROVISIONER_SOCKET="$PROV_SOCK" WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN" node -e "
 const {callProvisioner}=require('$REPO/src/control-plane/provisioner-client.js');
 (async()=>{
@@ -438,7 +450,12 @@ else
   log "verify-legs-final: A_state=$(ctr_state "$A_CTR") B_state=$(ctr_state "$B_CTR")"
   fail "scoped removal verification"
 fi
-# Final: remove B + stop daemons; scoped teardown of smoke resources.
+# Final: confirm registry row, remove B + stop daemons; scoped teardown of smoke resources.
+if registry_has_row "$B_UID"; then
+  pass "registry confirms B runtime identity before trusted remove"
+else
+  fail "registry confirmation for B"
+fi
 WEBMM_PROVISIONER_SOCKET="$PROV_SOCK" WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN" node -e "
 const {callProvisioner}=require('$REPO/src/control-plane/provisioner-client.js');
 (async()=>{await callProvisioner({socketPath:process.env.WEBMM_PROVISIONER_SOCKET,authToken:process.env.WEBMM_PROVISIONER_TOKEN,method:'removeRuntime',params:{userId:process.argv[1]}})})().catch(()=>process.exit(1));

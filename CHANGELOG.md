@@ -6,7 +6,13 @@
 
 ## Unreleased
 
-### Added (WMM-20260921-01, READY_FOR_REVIEW: provisioning smoke 31/31)
+### Fixed (WMM-20260921-01 rev 2, три P1-блокера ревью)
+
+- `src/core/app.js` больше не монтирует control-plane `/api/v1` и не создаёт control-plane SQLite (этот код исполняется внутри каждого user runtime); control plane живёт только в `scripts/webmm-control-plane.js` с отдельным Express app и отдельной БД
+- `compose.yaml`: in-container listen `0.0.0.0:3101` + host-loopback ingress `127.0.0.1:3101` для reverse proxy; обязательный `WEBMM_PROVISIONER_TOKEN` (fail closed без него); проброс bootstrap env
+- Ownership-scoped volumes/networks: exact `webmm.*` label match перед reuse/mount/delete (`RUNTIME_CONFLICT` вместо чужого доступа); registry-подтверждение в trusted cleanup; smoke 33/33
+
+### Added (WMM-20260921-01, READY_FOR_REVIEW: provisioning smoke 33/33)
 
 - Control-plane lifecycle slice: `src/control-plane/` — отдельная SQLite (users/sessions/registry), `crypto.scrypt` (`N=16384,r=8,p=1,k=64`), server-side сессии (cookie `HttpOnly+Secure+SameSite=Lax+Path=/`, CSRF/Origin, login rate limit 20/15min), bootstrap admin (fail closed на пустой БД), только `POST /api/v1/auth/login|logout`, `GET /api/v1/auth/me`, `POST /api/v1/runtime/ensure`, `GET /api/v1/runtime`, `POST /api/v1/runtime/stop` + узкий admin `POST /api/v1/operator/users`; `userId` только из сессии, ответы runtime — только public state
 - Restricted provisioner: `src/provisioner/` — host-side allowlist-сервис на приватном Unix socket (5 методов, params `{userId}` строгого формата, без Docker-параметров от вызывающего), Docker Engine клиент на Node built-ins; server-owned контракт контейнера (UID 10001, RO root, tmpfs, shm/CPU/mem/PID limits, `cap_drop: ALL`, `no-new-privileges`, seccomp v2, per-user сеть/volumes, `/automation:ro`); idempotent ensure/remove, scoped cleanup, reconcile-диагностика

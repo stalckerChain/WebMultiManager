@@ -245,13 +245,23 @@ user runtime на внутренний `userId` через host-side `webmm-prov
   `WEBMM_BOOTSTRAP_ADMIN_LOGIN/_PASSWORD` (пароль от 12 символов; без них —
   fail closed). Повторное использование пароль НЕ сбрасывает. Операторский
   CLI: `node scripts/webmm-operator.js bootstrap|create|disable|list`.
-- `compose.yaml` — минимальный wiring control plane (non-root, read-only,
-  монтируется только provisioner socket). Сам provisioner запускается как
-  host-сервис, НЕ как compose-сервис.
-- Smoke: `scripts/control-plane-provisioning-smoke.sh` (31 проверка:
+- `compose.yaml` — deployment wiring control plane (non-root, read-only,
+  БЕЗ Docker socket; монтируется только provisioner socket; слушает `0.0.0.0`
+  внутри своей netns, наружу — только host-loopback `127.0.0.1:3101` для
+  TLS-терминирующего reverse proxy; `WEBMM_PROVISIONER_TOKEN` обязателен —
+  без него `docker compose config` fails closed с понятной ошибкой).
+  Сам provisioner запускается как host-сервис, НЕ как compose-сервис.
+  Граница: control-plane v1 API и его SQLite существуют ТОЛЬКО в этом
+  deployment — `src/core/app.js` (код внутри каждого user runtime) их
+  не монтирует и базу не создаёт.
+- Ownership cleanup: provisioner сверяет точное совпадение всех `webmm.*`
+  labels перед reuse/mount/delete каждого volume/network (чужой или
+  неразмеченный same-named ресурс → `RUNTIME_CONFLICT`, трогать запрещено);
+  trusted cleanup подтверждает запись registry перед вызовом remove.
+- Smoke: `scripts/control-plane-provisioning-smoke.sh` (33 проверки:
   два пользователя, изоляция, cross-user denial, hardening, `/automation` RO,
-  restart/reconcile, fail-closed, disable, scoped teardown). Вне Linux/Docker —
-  `BLOCKED` без side effects.
+  restart/reconcile, fail-closed, disable, registry-подтверждение,
+  scoped teardown). Вне Linux/Docker — `BLOCKED` без side effects.
 
 ## Что будет добавлено следующими задачами
 

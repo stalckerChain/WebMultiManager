@@ -75,6 +75,46 @@ function checkSocketDir(sockPath) {
 }
 
 /**
+ * Expected ownership labels for per-user volumes/networks.
+ */
+function expectedVolumeLabels(role, suffix) {
+  return {
+    'webmm.managed-by': 'webmm-provisioner',
+    'webmm.volume-role': role,
+    'webmm.scope': `user-${suffix}`,
+  };
+}
+
+function expectedNetworkLabels(suffix) {
+  return {
+    'webmm.managed-by': 'webmm-provisioner',
+    'webmm.component': 'user-runtime',
+    'webmm.scope': `user-${suffix}`,
+  };
+}
+
+/**
+ * Exact ownership match over the `webmm.*` label namespace: every `webmm.*`
+ * key present on either side must be equal. A resource without our labels,
+ * or with any divergent `webmm.*` value, is foreign: it must never be
+ * reused, mounted, or deleted. Name equality alone proves nothing.
+ */
+function webmmLabelsMatch(actual, expected) {
+  const a = actual || {};
+  const keys = new Set(
+    [...Object.keys(a), ...Object.keys(expected)].filter((k) => k.startsWith('webmm.'))
+  );
+  for (const k of keys) {
+    if (a[k] !== expected[k]) return false;
+  }
+  return true;
+}
+
+function ownershipConflict(what) {
+  return Object.assign(new Error(`Ownership conflict: ${what} is not this user's labelled resource`), { code: 'RUNTIME_CONFLICT' });
+}
+
+/**
  * Server-owned container configuration. No caller field reaches this object.
  */
 function buildContainerConfig({ names, labels, seccompJson, configBind, automationBind }) {
@@ -159,13 +199,12 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
   }
 
   async function findContainer(names, labels) {
-    // Scoped lookup: exact name inspect + label check (never prefix/global).
+    // Scoped lookup: exact name inspect + EXACT webmm.* label match
+    // (never name prefix alone, never global list).
     try {
       const info = await inspectContainer(dockerSocket, names.containerName);
       const cLabels = (info && info.Config && info.Config.Labels) || {};
-      if (cLabels['webmm.user-id'] !== labels['webmm.user-id']
-        || cLabels['webmm.runtime-id'] !== labels['webmm.runtime-id']
-        || cLabels['webmm.managed-by'] !== 'webmm-provisioner') {
+      if (!webmmLabelsMatch(cLabels, labels)) {
         return null; // name collision with foreign resource → treat as absent, never touch
       }
       return info;
@@ -186,12 +225,28 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
     return 'absent';
   }
 
+  async function inspectVolumeLabels(name) {
+    const res = await docker('GET', `/volumes/${encodeURIComponent(name)}`, undefined);
+    if (res.status === 404) return null; // absent → idempotent skip
+    if (res.status !== 200) throw mapDockerError('volume inspect', res);
+    const body = res.body || {};
+    return body.Labels || ((body.Volume || {}).Labels) || {};
+  }
+
+  async function inspectNetworkLabels(name) {
+    const res = await docker('GET', `/networks/${encodeURIComponent(name)}`, undefined);
+    if (res.status === 404) return null; // absent → idempotent skip
+    if (res.status !== 200) throw mapDockerError('network inspect', res);
+    return (res.body && res.body.Labels) || {};
+  }
+
   async function ensureNetwork(names) {
     const res = await docker('GET', `/networks/${encodeURIComponent(names.networkName)}`, undefined);
     if (res.status === 200) {
-      const labels = (res.body && res.body.Labels) || {};
-      if (labels['webmm.managed-by'] !== 'webmm-provisioner') {
-        throw Object.assign(new Error('Network label mismatch'), { code: 'RUNTIME_CONFLICT' });
+      // Existing network is reused ONLY on exact ownership match; a foreign
+      // or unlabeled same-named network fails closed instead of being joined.
+      if (!webmmLabelsMatch((res.body && res.body.Labels) || {}, expectedNetworkLabels(names.suffix))) {
+        throw ownershipConflict(`network ${names.networkName}`);
       }
       return { created: false };
     }
@@ -201,7 +256,7 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
       Driver: 'bridge',
       Internal: false,
       Attachable: false,
-      Labels: { 'webmm.managed-by': 'webmm-provisioner', 'webmm.component': 'user-runtime', 'webmm.scope': `user-${names.suffix}` },
+      Labels: expectedNetworkLabels(names.suffix),
     });
     if (create.status !== 201) throw mapDockerError('network create', create);
     return { created: true };
@@ -211,14 +266,17 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
     const res = await docker('GET', `/volumes/${encodeURIComponent(name)}`, undefined);
     if (res.status === 200) {
       const labels = ((res.body && res.body.Volume) || res.body || {}).Labels || (res.body && res.body.Labels) || {};
-      if (labels['webmm.managed-by'] && labels['webmm.managed-by'] !== 'webmm-provisioner') {
-        throw Object.assign(new Error('Volume label mismatch'), { code: 'RUNTIME_CONFLICT' });
+      // Existing volume is reused ONLY on exact ownership match; a foreign
+      // or unlabeled same-named volume fails closed instead of being mounted
+      // into the runtime (that would leak another party's data).
+      if (!webmmLabelsMatch(labels, expectedVolumeLabels(role, suffix))) {
+        throw ownershipConflict(`volume ${name}`);
       }
       return { created: false };
     }
     const create = await docker('POST', '/volumes/create', {
       Name: name,
-      Labels: { 'webmm.managed-by': 'webmm-provisioner', 'webmm.volume-role': role, 'webmm.scope': `user-${suffix}` },
+      Labels: expectedVolumeLabels(role, suffix),
     });
     if (create.status !== 201) throw mapDockerError('volume create', create);
     return { created: true };
@@ -341,10 +399,35 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
       if (info) {
         await docker('DELETE', `/containers/${encodeURIComponent(names.containerName)}?force=1`, undefined).catch(() => {});
       }
-      // Remove ONLY its labelled data/logs volumes + private network.
-      await docker('DELETE', `/volumes/${encodeURIComponent(names.dataVolume)}`, undefined).catch(() => {});
-      await docker('DELETE', `/volumes/${encodeURIComponent(names.logsVolume)}`, undefined).catch(() => {});
-      await docker('DELETE', `/networks/${encodeURIComponent(names.networkName)}`, undefined).catch(() => {});
+      // Ownership-scoped deletion: every volume/network is inspected first
+      // and removed ONLY on exact webmm.* label match with this user's
+      // expected labels (which are the registry identity: both derive from
+      // the same canonical userId). A same-named foreign or unlabeled
+      // resource is never touched; the call then fails closed with
+      // RUNTIME_CONFLICT instead of reporting a false success.
+      let skipped = 0;
+      const targets = [
+        { kind: 'volume', name: names.dataVolume, expected: expectedVolumeLabels('user-data', names.suffix) },
+        { kind: 'volume', name: names.logsVolume, expected: expectedVolumeLabels('user-logs', names.suffix) },
+        { kind: 'network', name: names.networkName, expected: expectedNetworkLabels(names.suffix) },
+      ];
+      for (const t of targets) {
+        const actual = t.kind === 'volume'
+          ? await inspectVolumeLabels(t.name)
+          : await inspectNetworkLabels(t.name);
+        if (actual === null) continue; // already absent → idempotent skip
+        if (!webmmLabelsMatch(actual, t.expected)) {
+          try { logger.warn({ component: 'provisioner', kind: t.kind }, 'Remove skipped foreign resource'); } catch { /* ignore */ }
+          skipped += 1;
+          continue;
+        }
+        if (t.kind === 'volume') {
+          await docker('DELETE', `/volumes/${encodeURIComponent(t.name)}`, undefined).catch(() => {});
+        } else {
+          await docker('DELETE', `/networks/${encodeURIComponent(t.name)}`, undefined).catch(() => {});
+        }
+      }
+      if (skipped > 0) throw ownershipConflict('stale resource');
       return { runtimeId: names.runtimeId, state: 'absent' };
     });
   }
@@ -445,4 +528,4 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
   return { start, handleRequest, ensureRuntime, getRuntimeStatus, stopRuntime, removeRuntime, reconcileRuntimes, buildContainerConfig };
 }
 
-module.exports = { createProvisioner, buildContainerConfig, RUNTIME_IMAGE, PROTOCOL_VERSION };
+module.exports = { createProvisioner, buildContainerConfig, webmmLabelsMatch, expectedVolumeLabels, expectedNetworkLabels, RUNTIME_IMAGE, PROTOCOL_VERSION };
