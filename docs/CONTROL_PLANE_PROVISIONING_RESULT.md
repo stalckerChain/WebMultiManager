@@ -10,7 +10,7 @@
 | Runtime image | `webmm/user-runtime:wmm-20260919-03` (тег на проверенной сборке из того же Dockerfile; digest `sha256:61b175125c58ed46dc04c4ad562bbd10a68dcf312ff79555f4f206c39b9b4dbb`) |
 | Seccomp profile | `seccomp/webmm-user-runtime-v2.json`, SHA-256 `714509dc48bd55cdae9999d0e93cd4d0fbf3c228d1b29a3013ca8977ed3c5d0a` |
 | Smoke | `42/42 PASS`; sanitized evidence: см. §4 |
-| Result status | `READY_FOR_REVIEW` (rev 2: три P1-блокера ревью устранены, см. §7) |
+| Result status | `ACCEPTED` (архитектор: проверочный прогон smoke на финальном SHA — 42/42 PASS, принимается без доработок) |
 
 ## 1. Цель и граница
 
@@ -152,6 +152,12 @@ scoped teardown. Отчёт санитизирован (секретов/endpoin
 `kill` второго демона (deadlock); таймауты stop/drain (service 45s, client 60s,
 smoke 90s) и poll вместо однократных проверок удаления.
 
+Финальный проверочный прогон архитектора на чистом checkout финального SHA:
+`.smoke-reports/control-plane-cp-smoke-20260921-220543-2723297.log` —
+`SMOKE RESULT: PASS (42 passes)`, санитизирован (cookie/сессий/паролей/токенов
+нет; только публичные digest'ы и audit userId). Дерево после прогона чистое:
+0 webmm-контейнеров/volumes/networks, чужие ресурсы не тронуты.
+
 ## 5. Acceptance criteria
 
 | AC | Статус | Доказательство |
@@ -194,14 +200,15 @@ smoke 90s) и poll вместо однократных проверок удал
 
 ## 7. Handoff
 
-- Task/revision: `WMM-20260921-01` / 1; task SHA сообщается после публикации.
-- Изменённые файлы: `src/control-plane/*` (11), `src/provisioner/*` (3),
+- Task/revision: `WMM-20260921-01` / 1; task SHA `867dce1`;
+  result SHAs `4e40f6b` → `f8cf616` → `aeff141` (все в `origin/main`).
+- Изменённые файлы: `src/control-plane/*` (12), `src/provisioner/*` (3),
   `src/core/app.js`, `scripts/webmm-{provisioner,control-plane,operator}.js`,
   `scripts/control-plane-provisioning-smoke.sh`, `deploy/webmm-provisioner.service`,
   `Dockerfile.control-plane`, `compose.yaml`, `deploy/webmm-provisioner-tmpfiles.conf`,
-  `src/control-plane/runtime-remove.js`, `tests/unit/control-plane-*.test.js` (5),
+  `tests/unit/control-plane-*.test.js` (5),
   `tests/unit/provisioner-socket.test.js`,
-  `tests/integration/control-plane-*.test.js` (3), docs (`DEPLOY.md`,
+  `tests/integration/control-plane-*.test.js` (5), docs (`DEPLOY.md`,
   `README.md`, `ToDo.md`, `CHANGELOG.md`, `CONTROL_PLANE_PROVISIONING_RESULT.md`),
   `.env.example`.
 - Ограничения: GUI, проброс profile/browser API в runtime, stream gateway,
@@ -210,4 +217,4 @@ smoke 90s) и poll вместо однократных проверок удал
   capacity/density не доказывались.
 - Rollback: `git revert` по согласованию; reset/force-push/global Docker
   cleanup запрещены.
-- Статус: **READY_FOR_REVIEW**.
+- Статус: **ACCEPTED**.
