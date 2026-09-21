@@ -1,312 +1,191 @@
-# TASK — Control plane and restricted user-runtime provisioner vertical slice
+# TASK - Authenticated user-runtime REST gateway vertical slice
 
 ## 1. Passport
 
 | Field | Value |
 |---|---|
-| Task ID | WMM-20260921-01 |
+| Task ID | WMM-20260922-01 |
 | Revision | 1 |
 | Status | Approved, ready for implementation |
 | Branch | `main` |
-| Verified base commit | `b83423e` |
-| Required predecessor | `WMM-20260919-03` accepted: image `webmm/user-runtime`, Docker smoke and custom seccomp v2 exist |
+| Verified base commit | `7df86598d048944950bf24fff7e19083cbe4f51c` |
+| Required predecessor | `WMM-20260921-01` accepted: authenticated control plane, restricted host provisioner, one isolated runtime per user, Linux Docker smoke `42/42 PASS` |
 
-TASK SHA is reported after publication. Commit/push only this task to `origin/main`.
-Do not change dependencies, lock files, DB schema used by user runtime, GUI,
-stream gateway, browser runtime chain, scheduler/executor, Kubernetes, remote
-workers, billing, quotas or user self-service beyond the explicit login/session
-and "my runtime" API in this task.
+Commit and push only this task's implementation to `origin/main`. Do not change dependencies, lock files, GUI, profiles/proxies/browser CRUD semantics, BrowserRuntime, LocalXvfbRuntime, stream/noVNC, WebSocket, scheduler, executor, resource-limit policy, TLS/reverse proxy, database encryption, Kubernetes, remote workers, billing or user self-service administration.
 
 ## 2. Goal
 
-Implement the first **control-plane lifecycle vertical slice**: a trusted
-control-plane component can ensure, inspect, stop, remove and reconcile exactly
-one Docker user runtime for an internal `userId`.
+Close the missing connection between a logged-in web user and the WebMM backend inside that same user's Docker runtime container.
 
-The task includes a minimum web identity path: a user from the control-plane
-database logs in and may operate only **their** runtime. It does not include
-GUI screens, profile/browser API routing into the runtime, noVNC routing or
-full user-administration product flows.
+The completed vertical slice exposes exactly one routed operation:
 
 ```text
-Linux host
-  -> webmm-provisioner (host-side, the only component with Docker socket)
-      -> restricted Unix socket API
-          -> control plane (non-root, no Docker socket)
-              -> registry: userId -> one runtime identity/state
-                  -> Docker user runtime container
-                     -> WebMM + LocalXvfbRuntime + per-user volumes
+GET /api/v1/runtime/health
 ```
 
-## 3. Mandatory architectural decisions
+It requires a valid control-plane web session. Control plane derives the user only from that session, reaches only the matching runtime through its private Docker network, authenticates with a per-runtime credential, and returns a small stable DTO. A web client must be unable to select another user, container, network, hostname, port, URL, method, request header or runtime API path.
 
-1. Docker is mandatory. One `userId` maps to at most one active user runtime
-   container. A browser does not receive its own container.
-2. User runtime, browser and automation processes never receive Docker socket,
-   Docker credentials, Docker CLI or container-management API.
-3. The control plane also does **not** receive the full Docker socket. Only the
-   host-side `webmm-provisioner` talks to Docker Engine.
-4. Provisioner exposes only a Unix-domain socket, for example
-   `/run/webmm/provisioner.sock`. No TCP listener, no public HTTP port.
-   Socket owner/group/mode permit only the dedicated control-plane identity;
-   its parent directory is not writable by untrusted users.
-5. Provisioner is an allowlist service, not a generic Docker proxy. It accepts
-   no caller-supplied image, command, environment, mount, port, network,
-   capability, security option or Docker API path.
-6. Provisioner uses the exact accepted user-runtime image contract:
-   non-root image, read-only root, `cap_drop: ALL`,
-   `no-new-privileges`, custom seccomp v2, no privileged/host PID/IPC/
-   network, no Docker socket, no published CDP/VNC/websockify/X11.
-7. The public backend API port is not published for provisioned runtime
-   containers. They receive a dedicated private bridge network per user;
-   browser egress remains possible, but containers of different users do not
-   share a user-runtime network.
-8. Per-user Docker resources must be identified by both a validated stable
-   `userId` representation and fixed `webmm.*` labels. Destructive
-   actions require those labels and the registry match; never use name prefix
-   alone, global list/delete, `prune` or arbitrary Docker filters.
-9. The only shared mount is the operator-approved `/automation:ro`
-   catalogue. `/data` and `/logs` are unique writable named volumes
-   per user. `/config` is read-only and validated from an operator root.
-10. Docker Engine API calls use Node built-ins or existing dependencies. Adding
-    Docker client packages or changing lock files is forbidden.
+This is a gateway foundation, not a generic reverse proxy and not profile/browser functionality. The next task may use this proven channel for profile APIs.
 
-## 4. Required implementation
+## 3. Current verified state
 
-### 4.1 Web users, sessions and "my runtime" API
+1. `scripts/webmm-control-plane.js` and `src/control-plane/routes.js` own web login/session/CSRF and lifecycle endpoints. `req.cpUser.user_id` is the only web identity source.
+2. `src/provisioner/service.js` is the sole Docker Engine client. It creates one named runtime, data/log volumes and private bridge network per canonical `userId`; it never publishes a runtime port. Runtime HTTP binds `0.0.0.0:3000` only inside its container network namespace.
+3. A provisioned runtime has only itself on `webmm-net-<suffix>`, therefore control plane cannot currently reach its API.
+4. Runtime backend (`src/core/app.js`) protects `/health` and legacy per-user APIs with `Authorization: Bearer <API_TOKEN>`. Provisioner-created containers currently lack a control-plane-readable per-runtime credential.
+5. Control-plane registry stores no Docker credentials or browser secrets. Do not add plaintext runtime tokens, Docker inspect output, IP addresses, hostnames or ports to SQLite, labels, logs, browser responses or CLI output.
 
-Control plane owns a separate persistent SQLite database for users, sessions
-and runtime registry. It is not a user runtime database and is never mounted
-into a user runtime container.
+## 4. Mandatory architecture
 
-1. Add a `users` table with opaque immutable `userId`, normalized unique login,
-   password hash, role, created/disabled timestamps. A user ID is generated by
-   the server; it is not accepted from a browser client.
-2. Passwords use Node `crypto.scrypt` with explicit current parameters, random
-   per-password salt and constant-time verification. Plaintext password never
-   enters DB, logs, errors, audit events or response DTO. No dependency/lock
-   change is permitted for password hashing.
-3. Create exactly one bootstrap administrator on empty control-plane DB from
-   deployment secret values `WEBMM_BOOTSTRAP_ADMIN_LOGIN` and
-   `WEBMM_BOOTSTRAP_ADMIN_PASSWORD`. They are required only until bootstrap
-   succeeds, are never put in image, `.env.example`, smoke report or logs, and
-   reusing them must not reset an existing password. Missing/unsafe bootstrap
-   configuration fails closed on an empty DB.
-4. Implement only the following public control-plane endpoints:
-   - `POST /api/v1/auth/login` with login/password;
-   - `POST /api/v1/auth/logout`;
-   - `GET /api/v1/auth/me`;
-   - `POST /api/v1/runtime/ensure`;
-   - `GET /api/v1/runtime`;
-   - `POST /api/v1/runtime/stop`.
-   There is no request field, query parameter or header that selects `userId`,
-   image, Docker option or another user's runtime.
-5. Login creates a random server-side session. Store only a hash of the session
-   identifier with user ID, creation/expiry/revocation metadata. Send the raw
-   identifier only in an `HttpOnly`, `Secure`, `SameSite=Lax`, path-scoped
-   cookie. Production requires HTTPS. State-changing endpoints require CSRF
-   protection and Origin validation; login is rate-limited. Logout immediately
-   revokes the session.
-6. `ensure`, `status` and `stop` derive `userId` exclusively from the verified
-   session. They return stable public runtime state only (`absent`, `starting`,
-   `running`, `stopping`, `failed`); never Docker/container IDs, hostnames,
-   ports, labels, mounts, internal errors or provisioner responses.
-7. Bootstrap admin may create/disable a user only through a narrow operator
-   endpoint or repository-owned operator CLI protected by the same deployment
-   boundary. This task does not implement a user-management GUI or arbitrary
-   role editor. A disabled user loses new runtime access and all sessions are
-   revoked; automatic deletion of their existing runtime is forbidden.
-8. Audit login success/failure, logout, user disable, runtime ensure/stop and
-   provisioner failure with user ID/correlation ID only. Never audit passwords,
-   cookie/session identifiers, Docker output or secrets.
+### 4.1 Network topology
 
-### 4.2 Host-side restricted provisioner
+For every user retain one private bridge network:
 
-Create a production module/service and Linux service definition/install
-documentation for `webmm-provisioner`. The exact file layout may follow
-repository conventions, but it must be repository-owned and testable.
+```text
+web user -> HTTPS -> control-plane
+                       |
+                       v
+             webmm-net-<user hash>
+                 |- control-plane singleton (trusted member)
+                 `- matching user runtime (alias: runtime)
+```
 
-1. It alone opens `/var/run/docker.sock` (or configured Docker Engine Unix
-   socket). The socket is never mounted into control plane/user runtime.
-2. It listens on its private Unix socket and validates peer access before every
-   request. Requests and responses are JSON with a versioned, explicit method
-   contract; unknown fields/methods fail closed.
-3. Supported methods only:
-   - `ensureRuntime({ userId })`
-   - `getRuntimeStatus({ userId })`
-   - `stopRuntime({ userId })`
-   - `removeRuntime({ userId })`
-   - `reconcileRuntimes()`
-4. `userId` has a strict canonical format and length bound. It is never
-   concatenated directly into a Docker name, host path, shell command or label
-   value. Derive deterministic safe resource names from a validated ID plus a
-   stable hash.
-5. `ensureRuntime` is idempotent and concurrency-safe. Two simultaneous
-   requests for one user return the same runtime identity; they cannot create
-   two containers, volume pairs or networks.
-6. Created container configuration is entirely server-owned: fixed image digest
-   or accepted pinned image reference, fixed entrypoint, internal backend
-   listen host, required data/log/config/automation mounts, selected seccomp
-   profile, fixed resource limits, non-root UID, labels and private per-user
-   network. The caller cannot override any field.
-7. The provisioner must not log API tokens, Docker socket paths from request
-   data, internal runtime addresses, full environment, browser arguments,
-   profile data or automation contents.
-8. It never executes a shell assembled from input. Docker calls have bounded
-   timeouts and structured error mapping. A failed create cleans up only the
-   exact newly-created labelled resources; an existing healthy runtime is not
-   deleted on an unrelated failure.
-9. `removeRuntime` is idempotent. It first stops the matching container,
-   then removes only its labelled container/network/`data`/`logs` volumes.
-   It never removes shared `/automation`, operator `/config`, image layers,
-   another user resource or unlabelled resource.
+Control plane joins every managed per-user network. A runtime joins only its own network. No two user runtimes share a network and no runtime port is published on host. Joining/disconnecting networks remains an allowlisted host-provisioner action; control plane never receives Docker socket.
 
-### 4.3 Control-plane registry and client
+Compose must assign the control-plane singleton fixed Docker name `webmm-control-plane` and exact labels:
 
-Create a minimal internal control-plane service/module with its own persistent
-registry. This is not the existing per-user WebMM SQLite database.
+```text
+webmm.component=control-plane
+webmm.managed-by=operator
+webmm.gateway-contract=v1
+```
 
-1. Registry persists `userId`, derived runtime ID, expected Docker labels,
-   lifecycle state, timestamps, last error code and an operation generation/
-   idempotency value. Do not store Docker socket credentials or browser secrets.
-2. Registry uses a unique `userId` constraint and serializes lifecycle
-   operations per user. Restart/reconcile cannot resurrect a deleted user or
-   duplicate a running runtime.
-3. The client reaches provisioner only through the private Unix socket. It has
-   a bounded timeout, request correlation ID and explicit error codes:
-   `INVALID_USER_ID`, `RUNTIME_NOT_FOUND`, `RUNTIME_CONFLICT`,
-   `PROVISIONER_UNAVAILABLE`, `PROVISIONING_FAILED`.
-4. The only public control-plane runtime endpoints are the authenticated
-   "my runtime" endpoints from §4.1. They receive no Docker parameters and
-   cannot address another user. Test-only/operator seams are not public.
-5. On control-plane boot `reconcileRuntimes` compares its registry only with
-   exact matching labelled Docker resources and records truthful state. Orphans
-   are reported as bounded safe diagnostics; automatic deletion requires an
-   exact registry/label ownership match.
+Provisioner may inspect only that fixed name and must require those labels before connecting/disconnecting it. A same-named foreign or unlabelled container is `RUNTIME_CONFLICT` and must never join a user network. Browser input never contains a control-plane container identifier.
 
-### 4.4 Runtime topology and resources
+Every v1 runtime must have existing exact ownership labels plus:
 
-1. Every provisioned runtime gets unique named volumes for `/data` and `/logs`
-   and one user-private bridge network. No host port mapping exists.
-2. `/automation` is mounted from the approved catalogue as read-only; a smoke
-   must prove it remains read-only. `/config` may be absent only when the
-   accepted runtime image explicitly tolerates it; no arbitrary host bind mount.
-3. Apply `seccomp/webmm-user-runtime-v2.json`, read-only root, explicit tmpfs,
-   `shm_size`, CPU/memory/PID limits, `cap_drop: ALL` and
-   `no-new-privileges:true` exactly as the accepted runtime contract.
-   No sandbox-disabling browser flags, `seccomp=unconfined` or privilege
-   escape fallback may be introduced.
-4. The provisioner creates only the resources for the requested user and
-   returns opaque runtime IDs/statuses. It does not expose container IDs,
-   hostnames, ports, CDP/VNC endpoint or Docker inspect output to callers.
+```text
+webmm.gateway-contract=v1
+```
 
-## 5. Mandatory Linux Docker smoke
+Its endpoint alias is literal `runtime`. Control plane reaches fixed `http://runtime:3000` only through the current user's network. It must not use Docker IP, host port, externally supplied hostname, browser DNS value or runtime container name.
 
-Add `scripts/control-plane-provisioning-smoke.sh`. It runs only on a Linux
-Docker host and fails closed with `BLOCKED: Linux Docker host required`
-elsewhere. It starts the host provisioner and minimal control plane using the
-repository-owned deployment instructions; it does not use an existing user's
-Docker resources.
+### 4.2 Per-runtime service credential
 
-On a clean final checkout it must:
+Add required deployment secret `WEBMM_RUNTIME_AUTH_KEY`.
 
-1. create an isolated smoke control-plane DB, bootstrap administrator secret
-   and two ordinary users through the allowed operator path; never reuse
-   users, containers, volumes or networks outside this smoke namespace;
-2. login both ordinary users through the real web login endpoint and prove
-   session cookie properties, failed-login rate limiting and that public
-   runtime responses contain no internal Docker/runtime fields;
-3. start provisioner and control plane, prove neither control-plane nor user
-   runtime mount Docker socket or contain Docker CLI credentials;
-4. from user A's session call `ensure` twice, including concurrent calls, and prove one runtime,
-   one data volume, one log volume and one private network exist for A;
-5. from user B's independent session call `ensure` and prove it has different
-   container/volumes/network and no public host ports; prove no runtime network
-   is shared between A and B. A must receive no status/control over B after
-   replacing any body/query/header user identifier with B's value;
-6. inspect only trusted host-side evidence to prove runtime hardening:
-   non-root, read-only root, `cap_drop: ALL`, no-new-privileges, seccomp v2,
-   no privileged/host namespaces and no sandbox-disabling browser flags;
-7. prove `/automation` is read-only in both runtime containers; no output is
-   written there;
-8. stop/restart control plane, run reconcile and prove registry retains exactly
-   A/B without duplicates; provisioner unavailability returns bounded
-   `PROVISIONER_UNAVAILABLE` and creates nothing;
-9. disable A through the allowed operator path, prove its sessions are revoked
-   and it cannot ensure/start a new runtime; B remains unaffected. Remove A
-   twice through trusted cleanup, prove only A's exact labelled resources were
-   removed and B remains intact; finally remove B and scoped teardown all smoke
-   resources;
-10. record sanitized final-SHA evidence: Docker/Compose/Linux versions, image
-   reference/digest, seccomp profile SHA, pass/fail counts and no secret,
-   endpoint, browser argv or raw Docker inspect output.
+- It is operator-generated with at least 32 bytes entropy. It exists only in `/etc/webmm/provisioner.env` and ignored Compose environment for control plane. It is never committed or sent to a browser.
+- Provisioner and control plane independently derive a runtime API token with Node `crypto` HMAC-SHA-256:
 
-A fake Docker client/unit-only proof does not close this task. No global Docker
-cleanup, `docker system prune`, wildcard deletion or destructive operation
-outside the generated smoke namespace is allowed.
+  ```text
+  HMAC-SHA256(WEBMM_RUNTIME_AUTH_KEY, "webmm-runtime-api-v1\\0" + canonical userId)
+  ```
 
-## 6. Tests and required checks
+  Encode the 32-byte result as lowercase hex. There is no fallback, random generation, shared token, database record, label or log. Missing/invalid/too-short key fails startup/ensure closed.
+- Provisioner puts only this derived token into matching runtime `API_TOKEN`. Existing `src/api/auth.js` remains verifier; no web-session cookie is forwarded to runtime.
+- Control plane derives it only in memory for the current session user and sends it only as `Authorization: Bearer <token>` privately. Never return, log, persist, use in argv, label or smoke report.
+- A runtime can learn only its own token; it cannot derive another token and cannot reach another runtime network.
 
-Add focused unit/integration coverage for password hashing/constant-time
-verification, bootstrap idempotency, session expiry/revocation, CSRF/Origin,
-login rate limiting, session-derived ownership, strict ID validation, request
-allowlist, registry uniqueness/concurrency, failure cleanup, ownership checks,
-reconcile and remove idempotency. Tests must not call real Docker except the
-Linux smoke.
+Use constant-time comparison where credentials are compared. A small shared trusted derivation module is permitted; it has no Express/Docker dependency and is not browser code.
 
-```bash
-npm test -- tests/unit/local-xvfb-runtime.test.js tests/unit/browser-runtime.test.js tests/unit/browser-lifecycle.test.js tests/unit/browser-cleanup.test.js tests/unit/browser-shutdown.test.js tests/unit/browser-composition.test.js tests/unit/bootstrap-ordering.test.js
-npm test -- tests/unit/browser-start-await.test.js tests/unit/cdp-port-capture.test.js tests/unit/executor.test.js tests/unit/executor-queue.test.js tests/integration/profile-launch.test.js tests/integration/api-real.test.js tests/integration/websocket.test.js
-npm --prefix gui run build
+### 4.3 Restricted gateway contract
+
+Add only `GET /api/v1/runtime/health` to the control-plane router.
+
+1. `requireSession` is mandatory. There is no `userId` input in parameter/query/header/body. This GET is read-only and needs no CSRF.
+2. Read registry first. Missing row or state other than `running` returns `409`:
+
+   ```json
+   { "error": { "code": "RUNTIME_NOT_READY", "message": "Runtime is not running" } }
+   ```
+
+   It must not create/start/stop/reconcile a runtime.
+3. Target is fixed: HTTP `GET`, hostname `runtime`, port `3000`, path `/health`, timeout five seconds. No path parameter, wildcard, generic proxy, redirect, arbitrary method/body/header forwarding, upgrade or WebSocket support.
+4. Use Node built-in `http`. Bound response body to 16 KiB. Accept only a successful JSON object with `status === "ok"`; never relay upstream headers/body/errors verbatim.
+5. Success is exactly `200 { "status": "ok" }`, with no endpoint, IP, port, container/runtime ID, labels or credential.
+6. DNS/connect/timeout/malformed/oversized/non-2xx upstream maps to `503`:
+
+   ```json
+   { "error": { "code": "RUNTIME_UNAVAILABLE", "message": "Runtime service is unavailable" } }
+   ```
+
+   Audit only event, user ID, correlation ID and stable result code.
+7. User A cannot target B by changing any input. Disabled/expired/absent session is rejected before any internal connection.
+
+Do not expose legacy `/api/profiles`, `/api/browser`, proxies, cookies, extensions, logs, `/profile-info`, WebSocket, CDP, VNC or websockify. Do not change GUI/API client.
+
+### 4.4 Provisioner lifecycle changes
+
+Extend the existing allowlisted provisioner; do not expose raw Docker API or caller-supplied network/container target.
+
+1. Under existing per-user lock, `ensureRuntime(userId)` must verify/create exact network/volumes, verify exact control-plane singleton, create/start exact v1 runtime with alias `runtime` and derived `API_TOKEN`, then connect singleton to that network. Repeated call, including already-connected case, is idempotent. Failure cleans only resources created by this call.
+2. `reconcileRuntimes()` never creates/removes runtimes. For each exact existing managed runtime it may restore control-plane attachment to its exact labelled network after control-plane replacement/restart. Missing/foreign singleton fails closed; it cannot attach another container.
+3. `removeRuntime(userId)` disconnects exact verified singleton from exact user network before deleting it. Existing label/registry safeguards remain and operation is idempotent. Never disconnect a foreign network.
+4. Existing WMM-20260921-01 runtimes are v0 (no `webmm.gateway-contract=v1`, no derived explicit token). On next `ensureRuntime` for registry-owned user, safely migrate only an exact v0-owned container: retain exact data/log volumes and network, stop/remove only its container, create v1 container, attach singleton. Foreign/unlabelled/divergent collision is `RUNTIME_CONFLICT`; no automatic recreation. Persistent profile data survives.
+5. Protocol remains an allowlist: no TCP listener, generic `connectNetwork`, `inspect`, `proxy`, `exec`, arbitrary Docker method or client-controlled params. Retain five existing request methods and strict schemas.
+
+## 5. Deployment and configuration
+
+1. `compose.yaml` remains self-contained, non-root and without source bind/Docker socket. Add `WEBMM_RUNTIME_AUTH_KEY` as required, singleton labels and `container_name: webmm-control-plane`; retain read-only root, `cap_drop: ALL`, `no-new-privileges`, loopback ingress and socket group.
+2. `/etc/webmm/provisioner.env`, `.env.example`, service comments and `docs/DEPLOY.md` document the key name only, never a value. Missing key has clear fail-closed startup/ensure behavior.
+3. Update `Dockerfile.control-plane` only if needed to ship trusted source. No runtime build dependency or source bind mount.
+4. Never publish runtime `3000`, CDP, VNC, websockify or X11. The single-user compose file remains only a harness.
+
+## 6. Data migration and rollback
+
+- No control-plane SQLite schema change for runtime tokens. Registry remains lifecycle-only.
+- v0-to-v1 recreation preserves verified data/log volumes and network, but intentionally replaces old arbitrary runtime API token.
+- Rollback is code/image rollback after stopping affected v1 containers. Never use global cleanup, `prune`, wildcard deletion or delete per-user volumes. Pre-v1 image cannot route until recreated by approved lifecycle path.
+
+## 7. Tests and Linux Docker smoke
+
+Add focused tests using existing patterns. No source-text assertions, placeholder tests, `expect(true)`, real Docker in unit/integration tests or secrets in fixtures/logs.
+
+### 7.1 Required automated coverage
+
+1. HMAC derivation: deterministic per user, different across users, rejects missing/short key; values never enter registry/public DTOs.
+2. Gateway: valid session only; fixed `runtime:3000/health`; derived bearer; success DTO only; no user/path/target input accepted.
+3. Missing/not-running registry returns `RUNTIME_NOT_READY` with no upstream call. Upstream timeout/DNS/non-2xx/malformed/oversized returns `RUNTIME_UNAVAILABLE` only.
+4. User A cannot reach B; disabled/revoked/no session has no upstream connection; existing CSRF behavior remains intact.
+5. Fake Docker: exact singleton label/name validation, v1 runtime env/alias/label, idempotent connect, reconnect after replacement, scoped disconnect-before-delete, foreign resources untouched.
+6. v0 migration retains two volumes/network, creates v1 env/alias/labels and rejects foreign collision.
+
+Run relevant WMM-20260921-01 control-plane/provisioner/runtime tests plus:
+
+```text
+npm test -- <new gateway tests and WMM-20260921-01 tests>
 npm run lint
-npm run typecheck
-node --check src/index.js
+node --check scripts/webmm-control-plane.js
+node --check scripts/webmm-provisioner.js
 docker compose config --quiet
 git diff --check
-git diff --stat
-git status --short
 ```
 
-Run the provisioning smoke after all applicable checks. Existing `typecheck`
-TS18003 and lint warnings are known baselines; any new error, failed test or
-missing real Linux smoke blocks acceptance.
+Record factual pass/fail/skip results. A new unexplained failure blocks task.
 
-## 7. Acceptance criteria
+### 7.2 Mandatory final Linux Docker smoke
 
-- [ ] AC-01: a host-side restricted provisioner owns Docker Engine access; no
-  control-plane/user-runtime Docker socket, Docker credential or generic Docker proxy exists.
-- [ ] AC-02: private Unix socket protocol is allowlisted, peer-restricted,
-  versioned and validates canonical `userId`; arbitrary Docker parameters are impossible.
-- [ ] AC-03: web user authentication uses a memory-hard password hash, server-side
-  revocable session, secure cookie, CSRF/Origin protection and rate-limited login;
-  runtime identity is derived only from the authenticated session.
-- [ ] AC-04: registry gives a unique, restart-safe `userId -> runtime` mapping;
-  concurrent ensure and reconcile never duplicate user resources.
-- [ ] AC-05: provisioned runtime uses accepted image hardening, seccomp v2,
-  non-root, private endpoints, no public ports and no sandbox workaround.
-- [ ] AC-06: per-user data/log volumes and private network are distinct; only
-  shared automation catalogue is mounted read-only.
-- [ ] AC-07: stop/remove/reconcile are bounded, idempotent and ownership-scoped;
-  no foreign Docker resource can be listed, altered or deleted.
-- [ ] AC-08: focused tests and existing regression/build checks pass with factual results.
-- [ ] AC-09: final Linux Docker smoke proves two authenticated web-user sessions,
-  two-user isolation, cross-user denial, one-runtime
-  idempotency, restart/reconcile, unavailable-provisioner fail-closed behavior
-  and scoped teardown.
-- [ ] AC-10: deployment/security docs, result report and CHANGELOG describe the
-  actual restricted boundary; no generated artifacts, credentials or smoke
-  resources are committed.
+Extend `scripts/control-plane-provisioning-smoke.sh`. It runs only on target Linux Docker host; elsewhere stays `BLOCKED: Linux Docker host required` without side effects. On final SHA preserve prior `42` checks and prove:
 
-## 8. Handoff
+1. Exact labelled singleton belongs to A and B private networks; each runtime belongs only to its own network.
+2. No provisioned runtime has host port; control plane/runtime have no Docker socket/CLI.
+3. Both logged-in users receive only `200 {"status":"ok"}` through `/api/v1/runtime/health`.
+4. Direct host runtime API access fails; no response reveals IP, port, container ID, labels, runtime token or master key.
+5. Attempts to inject user/path/host/port via header/query/body cannot change upstream or target B.
+6. Stop A: health A returns `409 RUNTIME_NOT_READY` without auto-start. Ensure/recreate A restores route and data marker persists; B stays healthy.
+7. Replace/restart control-plane, reconcile, then both existing runtimes route again with no duplicate networks/containers.
+8. Exercise v0 migration only inside generated smoke namespace; data/log volumes survive and foreign collision is rejected untouched.
+9. Sanitized report has final SHA, Linux/Docker/Compose versions, image refs/digests, seccomp SHA, totals, and no token/cookie/password/endpoint/raw inspect/browser argv.
 
-Update [TS.md](TS.md), [docs/DEPLOY.md](docs/DEPLOY.md), [README.md](README.md),
-[ToDo.md](ToDo.md), [CHANGELOG.md](CHANGELOG.md) after acceptance, and create
-`docs/CONTROL_PLANE_PROVISIONING_RESULT.md`. Do not claim full multi-user
-product readiness: GUI, profile/browser API routing to runtime, stream gateway
-and user self-service administration are explicitly later tasks.
+Inspect may be used internally but output only booleans/counts/approved identifiers. Teardown stays scoped; no global Docker cleanup.
 
-`READY_FOR_REVIEW` requires task/revision/TASK SHA/result SHA, changed files,
-factual command results, exact Linux Docker smoke evidence, security/mount/
-network evidence and known limitations. No Linux smoke means `BLOCKED`.
-Rollback only by separately agreed `git revert`; reset, force push and global
-Docker cleanup are prohibited.
+## 8. Documentation and Definition of Done
+
+After implementation update factual documents:
+
+- `docs/API.md`: endpoint, stable DTOs/errors, explicit non-generic gateway boundary;
+- `docs/DEPLOY.md`, `.env.example`, `README.md`: topology, required secret name, no host runtime ports;
+- `docs/CONTROL_PLANE_PROVISIONING_RESULT.md`: new evidence revision, status `READY_FOR_REVIEW`, never invented architect acceptance;
+- `CHANGELOG.md` and `ToDo.md`: implemented boundary and remaining profile API/CRUD, browser lifecycle, stream/UI work.
+
+Done means all requirements above are implemented; no generic proxy, Docker leak, public runtime port, stored token or cross-user route exists; tests and final Linux smoke pass; tree is clean; no secrets/smoke artefacts/unrelated refactors are committed; result report carries task SHA, result SHA and factual checks.
