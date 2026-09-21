@@ -13,7 +13,7 @@
 - Registry-match в удалении: `src/control-plane/runtime-remove.js` (без записи registry provisioner не вызывается) + `remove-runtime` в operator CLI (единственный production trusted cleanup); provisioner дополнительно сверяет exact labels
 - Плюс rev 2: `src/core/app.js` без control-plane кода; `compose.yaml` с loopback ingress и обязательным токеном; ownership-scoped volumes/networks; smoke 42/42
 
-### Added (WMM-20260921-01, ACCEPTED: provisioning smoke 42/42)
+### Added (WMM-20260921-01, READY_FOR_REVIEW: provisioning smoke 42/42)
 
 - Control-plane lifecycle slice: `src/control-plane/` — отдельная SQLite (users/sessions/registry), `crypto.scrypt` (`N=16384,r=8,p=1,k=64`), server-side сессии (cookie `HttpOnly+Secure+SameSite=Lax+Path=/`, CSRF/Origin, login rate limit 20/15min), bootstrap admin (fail closed на пустой БД), только `POST /api/v1/auth/login|logout`, `GET /api/v1/auth/me`, `POST /api/v1/runtime/ensure`, `GET /api/v1/runtime`, `POST /api/v1/runtime/stop` + узкий admin `POST /api/v1/operator/users`; `userId` только из сессии, ответы runtime — только public state
 - Restricted provisioner: `src/provisioner/` — host-side allowlist-сервис на приватном Unix socket (5 методов, params `{userId}` строгого формата, без Docker-параметров от вызывающего), Docker Engine клиент на Node built-ins; server-owned контракт контейнера (UID 10001, RO root, tmpfs, shm/CPU/mem/PID limits, `cap_drop: ALL`, `no-new-privileges`, seccomp v2, per-user сеть/volumes, `/automation:ro`); idempotent ensure/remove, scoped cleanup, reconcile-диагностика
