@@ -1,165 +1,312 @@
-# TASK — User Runtime Container image vertical slice
+# TASK — Control plane and restricted user-runtime provisioner vertical slice
 
-## 1. Паспорт
+## 1. Passport
 
-| Поле | Значение |
+| Field | Value |
 |---|---|
-| Task ID | WMM-20260919-03 |
-| Редакция | 2 |
-| Статус | Выполнена и принята |
-| Режим | Архитектор-координатор: [правила](docs/AGENTS_ARCHITECT_COORDINATOR.md) |
-| Ветка | `main` |
-| Исходный проверенный commit | `69658c1` |
-| Предыдущая постановка | `WMM-20260919-02` отменена: один общий server/worker container противоречит утверждённой container-per-user архитектуре |
+| Task ID | WMM-20260921-01 |
+| Revision | 1 |
+| Status | Approved, ready for implementation |
+| Branch | `main` |
+| Verified base commit | `b83423e` |
+| Required predecessor | `WMM-20260919-03` accepted: image `webmm/user-runtime`, Docker smoke and custom seccomp v2 exist |
 
-TASK SHA сообщается после публикации. Разрешены commit/push только этой задачи в `origin/main`. Не менять dependencies, lock files, version или DB schema. Не реализовывать control plane, user/role/auth UI, provisioning нескольких контейнеров, Docker socket integration, stream gateway/UI viewer, remote workers, Kubernetes, billing или container-per-browser.
+TASK SHA is reported after publication. Commit/push only this task to `origin/main`.
+Do not change dependencies, lock files, DB schema used by user runtime, GUI,
+stream gateway, browser runtime chain, scheduler/executor, Kubernetes, remote
+workers, billing, quotas or user self-service beyond the explicit login/session
+and "my runtime" API in this task.
 
-## 2. Цель и граница
+## 2. Goal
 
-Создать воспроизводимый Docker image **одного user runtime container**. Это будущая изолированная среда ровно одного пользователя: WebMM backend, его SQLite data, executor/scheduler и `LocalXvfbRuntime` с browser instances находятся внутри контейнера.
+Implement the first **control-plane lifecycle vertical slice**: a trusted
+control-plane component can ensure, inspect, stop, remove and reconcile exactly
+one Docker user runtime for an internal `userId`.
+
+The task includes a minimum web identity path: a user from the control-plane
+database logs in and may operate only **their** runtime. It does not include
+GUI screens, profile/browser API routing into the runtime, noVNC routing or
+full user-administration product flows.
 
 ```text
 Linux host
-  -> Docker engine
-      -> one disposable user runtime container
-          -> WebMM backend + SQLite in /data
-          -> LocalXvfbRuntime
-              -> Xvfb -> CloakBrowser -> x11vnc -> websockify
-          -> shared trusted automation catalogue at /automation:ro
-          -> per-user persistent /data and /logs
+  -> webmm-provisioner (host-side, the only component with Docker socket)
+      -> restricted Unix socket API
+          -> control plane (non-root, no Docker socket)
+              -> registry: userId -> one runtime identity/state
+                  -> Docker user runtime container
+                     -> WebMM + LocalXvfbRuntime + per-user volumes
 ```
 
-Задача доказывает реальную browser chain внутри Docker на Linux. Она **не** создаёт production control plane и не объявляет compose harness готовым многопользовательским deployment. Следующая задача отдельно реализует `userId -> ровно один user runtime container`.
+## 3. Mandatory architectural decisions
 
-## 3. Обязательная основа
+1. Docker is mandatory. One `userId` maps to at most one active user runtime
+   container. A browser does not receive its own container.
+2. User runtime, browser and automation processes never receive Docker socket,
+   Docker credentials, Docker CLI or container-management API.
+3. The control plane also does **not** receive the full Docker socket. Only the
+   host-side `webmm-provisioner` talks to Docker Engine.
+4. Provisioner exposes only a Unix-domain socket, for example
+   `/run/webmm/provisioner.sock`. No TCP listener, no public HTTP port.
+   Socket owner/group/mode permit only the dedicated control-plane identity;
+   its parent directory is not writable by untrusted users.
+5. Provisioner is an allowlist service, not a generic Docker proxy. It accepts
+   no caller-supplied image, command, environment, mount, port, network,
+   capability, security option or Docker API path.
+6. Provisioner uses the exact accepted user-runtime image contract:
+   non-root image, read-only root, `cap_drop: ALL`,
+   `no-new-privileges`, custom seccomp v2, no privileged/host PID/IPC/
+   network, no Docker socket, no published CDP/VNC/websockify/X11.
+7. The public backend API port is not published for provisioned runtime
+   containers. They receive a dedicated private bridge network per user;
+   browser egress remains possible, but containers of different users do not
+   share a user-runtime network.
+8. Per-user Docker resources must be identified by both a validated stable
+   `userId` representation and fixed `webmm.*` labels. Destructive
+   actions require those labels and the registry match; never use name prefix
+   alone, global list/delete, `prune` or arbitrary Docker filters.
+9. The only shared mount is the operator-approved `/automation:ro`
+   catalogue. `/data` and `/logs` are unique writable named volumes
+   per user. `/config` is read-only and validated from an operator root.
+10. Docker Engine API calls use Node built-ins or existing dependencies. Adding
+    Docker client packages or changing lock files is forbidden.
 
-- [TS.md](TS.md): Docker обязателен, один пользователь соответствует одному user runtime container.
-- `18e5b28`: проверенный `LocalXvfbRuntime` с strict child-env allowlist, scoped cleanup, retry allocation conflicts и private loopback CDP/VNC/websockify. Его lifecycle семантику не переписывать.
-- `69658c1`: `LocalXvfbRuntime` — внутренний component user runtime container, не host deployment.
-- Phase 0 доказывает Docker + Xvfb + CloakBrowser + x11vnc + websockify. Его root user, открытые ports, wildcard origins и отсутствие auth копировать запрещено.
-- `MULTIMANAGER_DATA_DIR` обязан быть `/data`, чтобы SQLite, profiles и extensions были в per-user persistent volume.
+## 4. Required implementation
 
-## 4. Требуемая реализация
+### 4.1 Web users, sessions and "my runtime" API
 
-### 4.1. User runtime image
+Control plane owns a separate persistent SQLite database for users, sessions
+and runtime registry. It is not a user runtime database and is never mounted
+into a user runtime container.
 
-Создать root `Dockerfile`, `.dockerignore` и `scripts/container-entrypoint.sh`.
+1. Add a `users` table with opaque immutable `userId`, normalized unique login,
+   password hash, role, created/disabled timestamps. A user ID is generated by
+   the server; it is not accepted from a browser client.
+2. Passwords use Node `crypto.scrypt` with explicit current parameters, random
+   per-password salt and constant-time verification. Plaintext password never
+   enters DB, logs, errors, audit events or response DTO. No dependency/lock
+   change is permitted for password hashing.
+3. Create exactly one bootstrap administrator on empty control-plane DB from
+   deployment secret values `WEBMM_BOOTSTRAP_ADMIN_LOGIN` and
+   `WEBMM_BOOTSTRAP_ADMIN_PASSWORD`. They are required only until bootstrap
+   succeeds, are never put in image, `.env.example`, smoke report or logs, and
+   reusing them must not reset an existing password. Missing/unsafe bootstrap
+   configuration fails closed on an empty DB.
+4. Implement only the following public control-plane endpoints:
+   - `POST /api/v1/auth/login` with login/password;
+   - `POST /api/v1/auth/logout`;
+   - `GET /api/v1/auth/me`;
+   - `POST /api/v1/runtime/ensure`;
+   - `GET /api/v1/runtime`;
+   - `POST /api/v1/runtime/stop`.
+   There is no request field, query parameter or header that selects `userId`,
+   image, Docker option or another user's runtime.
+5. Login creates a random server-side session. Store only a hash of the session
+   identifier with user ID, creation/expiry/revocation metadata. Send the raw
+   identifier only in an `HttpOnly`, `Secure`, `SameSite=Lax`, path-scoped
+   cookie. Production requires HTTPS. State-changing endpoints require CSRF
+   protection and Origin validation; login is rate-limited. Logout immediately
+   revokes the session.
+6. `ensure`, `status` and `stop` derive `userId` exclusively from the verified
+   session. They return stable public runtime state only (`absent`, `starting`,
+   `running`, `stopping`, `failed`); never Docker/container IDs, hostnames,
+   ports, labels, mounts, internal errors or provisioner responses.
+7. Bootstrap admin may create/disable a user only through a narrow operator
+   endpoint or repository-owned operator CLI protected by the same deployment
+   boundary. This task does not implement a user-management GUI or arbitrary
+   role editor. A disabled user loses new runtime access and all sessions are
+   revoked; automatic deletion of their existing runtime is forbidden.
+8. Audit login success/failure, logout, user disable, runtime ensure/stop and
+   provisioner failure with user ID/correlation ID only. Never audit passwords,
+   cookie/session identifiers, Docker output or secrets.
 
-1. Использовать конкретный pinned Linux Node base image; указать точный base tag и CloakBrowser version в документации.
-2. Root допустим только на build stage. Final runtime работает от непривилегированного `multimanager` с фиксированным UID/GID: без sudo, privileged mode и root fallback.
-3. Final image содержит production Node dependencies, `Xvfb`, `x11vnc`, `websockify` и реально нужные Linux libraries pinned CloakBrowser. CloakBrowser устанавливается на image build, не при start, исполняем `multimanager` и обнаруживается текущим lifecycle resolver через HOME-compatible `.cloakbrowser` path.
-4. Production dependencies ставятся из имеющегося lock file через `npm ci --omit=dev` или эквивалент. Package manifests/lock files не менять.
-5. `.dockerignore` исключает минимум `.git`, `node_modules`, `gui/node_modules`, DB, profiles, logs, `.env*`, secrets, test output и generated artifacts. Local runtime data/credentials не попадают в image.
-6. Entrypoint: `set -eu`, без `eval` и background orchestration, затем `exec node src/index.js`. Xvfb/browser запускает только `LocalXvfbRuntime`, не entrypoint/router. Entrypoint создаёт/проверяет только явно разрешённые writable paths и понятно падает при bad permissions/missing binary.
-7. Image задаёт `HOME=/home/multimanager`, `MULTIMANAGER_DATA_DIR=/data` и backend port. API token/proxy credentials не находятся в Dockerfile/image и не попадают browser children через current child-env allowlist.
+### 4.2 Host-side restricted provisioner
 
-### 4.2. Filesystem и network contract
+Create a production module/service and Linux service definition/install
+documentation for `webmm-provisioner`. The exact file layout may follow
+repository conventions, but it must be repository-owned and testable.
 
-Контейнер запускается с read-only root filesystem, если это совместимо с реальным CloakBrowser. Writable paths только:
+1. It alone opens `/var/run/docker.sock` (or configured Docker Engine Unix
+   socket). The socket is never mounted into control plane/user runtime.
+2. It listens on its private Unix socket and validates peer access before every
+   request. Requests and responses are JSON with a versioned, explicit method
+   contract; unknown fields/methods fail closed.
+3. Supported methods only:
+   - `ensureRuntime({ userId })`
+   - `getRuntimeStatus({ userId })`
+   - `stopRuntime({ userId })`
+   - `removeRuntime({ userId })`
+   - `reconcileRuntimes()`
+4. `userId` has a strict canonical format and length bound. It is never
+   concatenated directly into a Docker name, host path, shell command or label
+   value. Derive deterministic safe resource names from a validated ID plus a
+   stable hash.
+5. `ensureRuntime` is idempotent and concurrency-safe. Two simultaneous
+   requests for one user return the same runtime identity; they cannot create
+   two containers, volume pairs or networks.
+6. Created container configuration is entirely server-owned: fixed image digest
+   or accepted pinned image reference, fixed entrypoint, internal backend
+   listen host, required data/log/config/automation mounts, selected seccomp
+   profile, fixed resource limits, non-root UID, labels and private per-user
+   network. The caller cannot override any field.
+7. The provisioner must not log API tokens, Docker socket paths from request
+   data, internal runtime addresses, full environment, browser arguments,
+   profile data or automation contents.
+8. It never executes a shell assembled from input. Docker calls have bounded
+   timeouts and structured error mapping. A failed create cleans up only the
+   exact newly-created labelled resources; an existing healthy runtime is not
+   deleted on an unrelated failure.
+9. `removeRuntime` is idempotent. It first stops the matching container,
+   then removes only its labelled container/network/`data`/`logs` volumes.
+   It never removes shared `/automation`, operator `/config`, image layers,
+   another user resource or unlabelled resource.
 
-| Path | Тип | Назначение |
-|---|---|---|
-| `/data` | отдельный named volume пользователя | SQLite, profiles, extensions, recoverable runtime state |
-| `/logs` | отдельный named volume пользователя | application/browser/run logs |
-| `/tmp` и runtime socket root | explicit `tmpfs` | temporary files, X11/browser sockets |
-| `/config` | read-only mount | operator configuration |
-| `/automation` | read-only mount | shared trusted versioned automation catalogue |
+### 4.3 Control-plane registry and client
 
-1. `/data` и `/logs` переживают recreation этого контейнера. Разные user runtime не используют один writable volume/mount.
-2. `/automation` не принадлежит пользователю: automation не изменяет code, а output/configuration/run state туда не пишутся.
-3. Не монтировать source tree, host user home/profiles, host X11/Wayland sockets, Docker socket, Docker config или arbitrary host paths.
-4. CDP, VNC и websockify bind только `127.0.0.1` внутри контейнера. Docker их не публикует; UI viewer и stream gateway не создавать.
-5. Sandbox CloakBrowser (Chromium engine) обязателен. При блокировке Docker
-   default seccomp используется versioned custom seccomp profile, производный
-   от Docker default и расширенный только syscall/flag rules, доказанно
-   необходимыми для user-namespace sandbox. Профиль задаётся через Compose
-   `security_opt`; изменять daemon default profile запрещено.
-6. Запрещены `--no-sandbox`, `--disable-namespace-sandbox`,
-   `--disable-setuid-sandbox`, `seccomp=unconfined` и любой config/env
-   fallback для их включения. При невозможности запустить CloakBrowser с
-   sandbox задача должна была остаться `BLOCKED` с syscall evidence.
-7. Для smoke разрешена только loopback publication backend API. Запрещены
-   `network_mode: host`, `privileged`, host PID/IPC namespace, extra Linux
-   capabilities и Docker API client.
-8. Harness задаёт explicit CPU, memory и PID limits, достаточные для одного
-   browser chain. Это smoke limits, не доказанная production density.
+Create a minimal internal control-plane service/module with its own persistent
+registry. This is not the existing per-user WebMM SQLite database.
 
-### 4.3. Compose smoke harness
+1. Registry persists `userId`, derived runtime ID, expected Docker labels,
+   lifecycle state, timestamps, last error code and an operation generation/
+   idempotency value. Do not store Docker socket credentials or browser secrets.
+2. Registry uses a unique `userId` constraint and serializes lifecycle
+   operations per user. Restart/reconcile cannot resurrect a deleted user or
+   duplicate a running runtime.
+3. The client reaches provisioner only through the private Unix socket. It has
+   a bounded timeout, request correlation ID and explicit error codes:
+   `INVALID_USER_ID`, `RUNTIME_NOT_FOUND`, `RUNTIME_CONFLICT`,
+   `PROVISIONER_UNAVAILABLE`, `PROVISIONING_FAILED`.
+4. The only public control-plane runtime endpoints are the authenticated
+   "my runtime" endpoints from §4.1. They receive no Docker parameters and
+   cannot address another user. Test-only/operator seams are not public.
+5. On control-plane boot `reconcileRuntimes` compares its registry only with
+   exact matching labelled Docker resources and records truthful state. Orphans
+   are reported as bounded safe diagnostics; automatic deletion requires an
+   exact registry/label ownership match.
 
-Создать `docker-compose.user-runtime.yml` и `.env.example`. Это Linux Docker harness, не конечная production topology.
+### 4.4 Runtime topology and resources
 
-1. В compose ровно один service `user-runtime`, собранный root Dockerfile. Он представляет одного будущего пользователя, не shared server/control plane.
-2. API публикуется только на host loopback. Runtime ranges, CDP/VNC/websockify/X11 не публикуются и не объявляются public `EXPOSE`. Compose применяет versioned custom seccomp profile, а не `unconfined`.
-3. Отдельные named volumes для `/data` и `/logs`; read-only mounts только `./config:/config:ro` и `./automation:/automation:ro`. В репозитории там только безопасные examples/readme, без credentials/user data.
-4. Добавить bounded healthcheck к existing safe health endpoint; он не ждёт browser start/интернет и не требует auth/gateway code.
-5. `.env.example` содержит имена/safe defaults, без real token. Smoke генерирует disposable credential вне Git и не печатает его.
-6. Добавить labels/variables для будущего control plane, чтобы отличить runtime image/per-user resources. Docker provisioning API и authorization не реализовывать.
+1. Every provisioned runtime gets unique named volumes for `/data` and `/logs`
+   and one user-private bridge network. No host port mapping exists.
+2. `/automation` is mounted from the approved catalogue as read-only; a smoke
+   must prove it remains read-only. `/config` may be absent only when the
+   accepted runtime image explicitly tolerates it; no arbitrary host bind mount.
+3. Apply `seccomp/webmm-user-runtime-v2.json`, read-only root, explicit tmpfs,
+   `shm_size`, CPU/memory/PID limits, `cap_drop: ALL` and
+   `no-new-privileges:true` exactly as the accepted runtime contract.
+   No sandbox-disabling browser flags, `seccomp=unconfined` or privilege
+   escape fallback may be introduced.
+4. The provisioner creates only the resources for the requested user and
+   returns opaque runtime IDs/statuses. It does not expose container IDs,
+   hostnames, ports, CDP/VNC endpoint or Docker inspect output to callers.
 
-### 4.4. Runtime compatibility
+## 5. Mandatory Linux Docker smoke
 
-1. `LocalXvfbRuntime` остаётся default и запускается только текущим lifecycle/application path. Direct spawn из router, Compose command или entrypoint запрещён.
-2. В контейнере от non-root user работают `MM_XVFB_BIN`, `MM_X11VNC_BIN`, `MM_WEBSOCKIFY_BIN`, private display и private port ranges. Launch args CloakBrowser не содержат sandbox-disabling flags.
-3. Profile data только в `/data/profiles/<profileId>/BrowserData`. Нельзя удалять `SingletonLock`, profile data или lock file ради smoke.
-4. `SIGTERM` использует текущий graceful shutdown: no new starts, stop managed instances, cleanup, DB close. После stop process group instance не остаётся.
-5. Logs bounded и только в allowed roots; без token, proxy credentials, browser argv, environment dump или внутренних endpoint addresses.
+Add `scripts/control-plane-provisioning-smoke.sh`. It runs only on a Linux
+Docker host and fails closed with `BLOCKED: Linux Docker host required`
+elsewhere. It starts the host provisioner and minimal control plane using the
+repository-owned deployment instructions; it does not use an existing user's
+Docker resources.
 
-## 5. Обязательный Linux Docker smoke
+On a clean final checkout it must:
 
-Добавить executable `scripts/user-runtime-docker-smoke.sh` (или равноценный repository-owned script). Без Linux/Docker/Compose v2 он завершается без side effects с `BLOCKED: Linux Docker host required`. Unit fake не заменяет smoke.
+1. create an isolated smoke control-plane DB, bootstrap administrator secret
+   and two ordinary users through the allowed operator path; never reuse
+   users, containers, volumes or networks outside this smoke namespace;
+2. login both ordinary users through the real web login endpoint and prove
+   session cookie properties, failed-login rate limiting and that public
+   runtime responses contain no internal Docker/runtime fields;
+3. start provisioner and control plane, prove neither control-plane nor user
+   runtime mount Docker socket or contain Docker CLI credentials;
+4. from user A's session call `ensure` twice, including concurrent calls, and prove one runtime,
+   one data volume, one log volume and one private network exist for A;
+5. from user B's independent session call `ensure` and prove it has different
+   container/volumes/network and no public host ports; prove no runtime network
+   is shared between A and B. A must receive no status/control over B after
+   replacing any body/query/header user identifier with B's value;
+6. inspect only trusted host-side evidence to prove runtime hardening:
+   non-root, read-only root, `cap_drop: ALL`, no-new-privileges, seccomp v2,
+   no privileged/host namespaces and no sandbox-disabling browser flags;
+7. prove `/automation` is read-only in both runtime containers; no output is
+   written there;
+8. stop/restart control plane, run reconcile and prove registry retains exactly
+   A/B without duplicates; provisioner unavailability returns bounded
+   `PROVISIONER_UNAVAILABLE` and creates nothing;
+9. disable A through the allowed operator path, prove its sessions are revoked
+   and it cannot ensure/start a new runtime; B remains unaffected. Remove A
+   twice through trusted cleanup, prove only A's exact labelled resources were
+   removed and B remains intact; finally remove B and scoped teardown all smoke
+   resources;
+10. record sanitized final-SHA evidence: Docker/Compose/Linux versions, image
+   reference/digest, seccomp profile SHA, pass/fail counts and no secret,
+   endpoint, browser argv or raw Docker inspect output.
 
-На чистом checkout и final SHA скрипт обязан:
+A fake Docker client/unit-only proof does not close this task. No global Docker
+cleanup, `docker system prune`, wildcard deletion or destructive operation
+outside the generated smoke namespace is allowed.
 
-1. Проверить prerequisites, создать unique compose project, temporary work directory и disposable operator token. Не затрагивать existing containers, volumes, profiles или user `.env`.
-2. Build final image без cache, `up -d`, bounded wait health. Зафиксировать image ID, Docker, Compose и Linux versions, SHA custom seccomp profile и факт его применения без secrets.
-3. Через published loopback API создать disposable profile, вызвать реальный `POST /api/browser/:id/start`, дождаться `running` и проверять только public DTO fields.
-4. Внутри `user-runtime` через trusted/runtime test seam подтвердить loopback CDP и stream target, а также отсутствие sandbox-disabling flags в launch args. Не печатать addresses/ports и не публиковать их.
-5. Выполнить real stop. Проверить stopped/PID null и отсутствие stale Xvfb, CloakBrowser, x11vnc, websockify только для disposable instance. Никаких global kill/проверок чужого container.
-6. Создать безопасный persistence marker через штатный allowed path, выполнить `down`, затем `up -d` без `-v`, доказать persistence `/data` и read-only `/automation`. Output в catalogue не оставлять.
-7. Teardown удаляет только resources unique project name после assertions. Запрещены `docker system prune`, global destructive commands, чужой `down -v` и deletion arbitrary host paths.
-8. Сохранить sanitized result report: commands, SHA, pass/fail count, versions, image ID, health, API/browser start-stop, persistence и teardown evidence. Нет successful real smoke на target Linux Docker machine — `BLOCKED`, не `READY_FOR_REVIEW`.
+## 6. Tests and required checks
 
-## 6. Проверки до handoff
-
-Выполнить и сообщить factual results final task SHA:
+Add focused unit/integration coverage for password hashing/constant-time
+verification, bootstrap idempotency, session expiry/revocation, CSRF/Origin,
+login rate limiting, session-derived ownership, strict ID validation, request
+allowlist, registry uniqueness/concurrency, failure cleanup, ownership checks,
+reconcile and remove idempotency. Tests must not call real Docker except the
+Linux smoke.
 
 ```bash
-node --version
-npm --version
-npm ci --no-audit --no-fund
 npm test -- tests/unit/local-xvfb-runtime.test.js tests/unit/browser-runtime.test.js tests/unit/browser-lifecycle.test.js tests/unit/browser-cleanup.test.js tests/unit/browser-shutdown.test.js tests/unit/browser-composition.test.js tests/unit/bootstrap-ordering.test.js
 npm test -- tests/unit/browser-start-await.test.js tests/unit/cdp-port-capture.test.js tests/unit/executor.test.js tests/unit/executor-queue.test.js tests/integration/profile-launch.test.js tests/integration/api-real.test.js tests/integration/websocket.test.js
-npm --prefix gui ci --no-audit --no-fund
 npm --prefix gui run build
 npm run lint
 npm run typecheck
 node --check src/index.js
-docker compose -f docker-compose.user-runtime.yml config --quiet
+docker compose config --quiet
 git diff --check
 git diff --stat
 git status --short
 ```
 
-Затем выполнить smoke из §5 на target Linux Docker machine. `typecheck` baseline допускает TS18003; lint baseline допускает warnings, но не errors. Любая другая ошибка или пропуск mandatory Docker smoke блокирует принятие.
+Run the provisioning smoke after all applicable checks. Existing `typecheck`
+TS18003 and lint warnings are known baselines; any new error, failed test or
+missing real Linux smoke blocks acceptance.
 
 ## 7. Acceptance criteria
 
-- [x] AC-01: final image reproducibly builds from pinned base и содержит production Node runtime, pinned executable CloakBrowser, Xvfb, x11vnc, websockify; backend/browser chain работают от non-root `multimanager`.
-- [x] AC-02: contract использует `/data`, `/logs`, `/config:ro`, `/automation:ro` и explicit temp roots; writable data/log mounts user-isolated.
-- [x] AC-03: harness имеет ровно один `user-runtime`, loopback-only API, read-only root where compatible, explicit limits/healthcheck и не даёт Docker socket, host privileges или Docker API client.
-- [x] AC-03a: CloakBrowser запускается с включённым sandbox через versioned minimal custom seccomp profile `seccomp/webmm-user-runtime-v2.json`, производный от Docker default; `unconfined` и sandbox-disabling flags отсутствуют.
-- [x] AC-04: CDP/VNC/websockify/X11 private внутри runtime; UI viewer/stream gateway не добавлены.
-- [x] AC-05: `LocalXvfbRuntime` сохраняет strict child env, private allocation, process-group cleanup и graceful shutdown; data/locks не удаляются ради smoke.
-- [x] AC-06: shared `/automation` доказан read-only; output/state/logs не пишутся туда и не включают secrets.
-- [x] AC-07: applicable unit/regression/build/config checks проходят с factual results и без regression runtime coverage.
-- [x] AC-08: real Linux Docker smoke доказывает build, health, API, browser start/stop, no orphan processes, `/data` persistence, `/automation` read-only и scoped teardown.
-- [x] AC-09: docs описывают one-user runtime image/harness, не общий server container и не готовый control plane; generated artifacts/secrets отсутствуют.
+- [ ] AC-01: a host-side restricted provisioner owns Docker Engine access; no
+  control-plane/user-runtime Docker socket, Docker credential or generic Docker proxy exists.
+- [ ] AC-02: private Unix socket protocol is allowlisted, peer-restricted,
+  versioned and validates canonical `userId`; arbitrary Docker parameters are impossible.
+- [ ] AC-03: web user authentication uses a memory-hard password hash, server-side
+  revocable session, secure cookie, CSRF/Origin protection and rate-limited login;
+  runtime identity is derived only from the authenticated session.
+- [ ] AC-04: registry gives a unique, restart-safe `userId -> runtime` mapping;
+  concurrent ensure and reconcile never duplicate user resources.
+- [ ] AC-05: provisioned runtime uses accepted image hardening, seccomp v2,
+  non-root, private endpoints, no public ports and no sandbox workaround.
+- [ ] AC-06: per-user data/log volumes and private network are distinct; only
+  shared automation catalogue is mounted read-only.
+- [ ] AC-07: stop/remove/reconcile are bounded, idempotent and ownership-scoped;
+  no foreign Docker resource can be listed, altered or deleted.
+- [ ] AC-08: focused tests and existing regression/build checks pass with factual results.
+- [ ] AC-09: final Linux Docker smoke proves two authenticated web-user sessions,
+  two-user isolation, cross-user denial, one-runtime
+  idempotency, restart/reconcile, unavailable-provisioner fail-closed behavior
+  and scoped teardown.
+- [ ] AC-10: deployment/security docs, result report and CHANGELOG describe the
+  actual restricted boundary; no generated artifacts, credentials or smoke
+  resources are committed.
 
-## 8. Документация и handoff
+## 8. Handoff
 
-Обновить [docs/DEPLOY.md](docs/DEPLOY.md), [README.md](README.md), `.env.example` и создать `docs/USER_RUNTIME_CONTAINER_RESULT.md` с observed result. `CHANGELOG.md` обновить только после successful acceptance. `TS.md` не менять, кроме фактического противоречия, сначала сообщённого архитектору.
+Update [TS.md](TS.md), [docs/DEPLOY.md](docs/DEPLOY.md), [README.md](README.md),
+[ToDo.md](ToDo.md), [CHANGELOG.md](CHANGELOG.md) after acceptance, and create
+`docs/CONTROL_PLANE_PROVISIONING_RESULT.md`. Do not claim full multi-user
+product readiness: GUI, profile/browser API routing to runtime, stream gateway
+and user self-service administration are explicitly later tasks.
 
-Результат принят: Linux Docker smoke прошёл 19/19, а реализация опубликована
-коммитом `63a23df9ce10a88e951d1636c5ca774aee31c225`. Детали image, seccomp,
-smoke и ограничения находятся в `docs/USER_RUNTIME_CONTAINER_RESULT.md`.
-
-Rollback только separately agreed `git revert`. Запрещены reset, force push, global Docker cleanup и удаление ресурсов вне generated smoke project.
+`READY_FOR_REVIEW` requires task/revision/TASK SHA/result SHA, changed files,
+factual command results, exact Linux Docker smoke evidence, security/mount/
+network evidence and known limitations. No Linux smoke means `BLOCKED`.
+Rollback only by separately agreed `git revert`; reset, force push and global
+Docker cleanup are prohibited.
