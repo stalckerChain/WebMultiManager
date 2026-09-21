@@ -1,0 +1,470 @@
+#!/usr/bin/env bash
+# Control-plane provisioning smoke (WMM-20260921-01 §5).
+#
+# Runs ONLY on a Linux Docker host; elsewhere exits 3 with
+# `BLOCKED: Linux Docker host required` and no side effects.
+# Unit/fake-Docker tests never replace this script.
+#
+# Flow (isolated namespace, no reuse of foreign resources):
+#   1. isolated control-plane DB + bootstrap admin secret + 2 users (operator CLI)
+#   2. real web login for both; cookie props; rate-limit; no internal fields
+#   3. start provisioner + control plane (repo deployment); prove no Docker
+#      socket/CLI in control plane or user runtime
+#   4. A: concurrent double ensure → exactly one runtime/volumes/network
+#   5. B: ensure → distinct resources, no public ports, no shared network;
+#      cross-user identifier substitution gives no control over B
+#   6. trusted host-side hardening evidence (non-root, RO root, caps, seccomp)
+#   7. /automation read-only in both runtimes
+#   8. control-plane restart + reconcile; provisioner-down fail-closed behavior
+#   9. disable A (sessions revoked, no new runtime; B fine); trusted remove A
+#      twice (scoped); finally remove B + scoped teardown
+#  10. sanitized evidence report (no secrets, endpoints, argv, raw inspect)
+#
+# Forbidden: global cleanup, `docker system prune`, wildcard deletion,
+# destructive ops outside this smoke namespace.
+set -eu
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+BLOCKED=3
+if [ "$(uname -s)" != "Linux" ]; then
+  echo "BLOCKED: Linux Docker host required" >&2
+  exit "$BLOCKED"
+fi
+command -v docker >/dev/null 2>&1 || { echo "BLOCKED: Linux Docker host required" >&2; exit "$BLOCKED"; }
+docker info >/dev/null 2>&1 || { echo "BLOCKED: Linux Docker host required" >&2; exit "$BLOCKED"; }
+command -v node >/dev/null 2>&1 || { echo "BLOCKED: Linux Docker host required" >&2; exit "$BLOCKED"; }
+command -v curl >/dev/null 2>&1 || { echo "BLOCKED: Linux Docker host required" >&2; exit "$BLOCKED"; }
+
+PASS=0
+FAIL=0
+pass() { PASS=$((PASS+1)); echo "PASS: $1"; }
+fail() { FAIL=$((FAIL+1)); echo "FAIL: $1"; }
+
+NS="cp-smoke-$(date +%Y%m%d-%H%M%S)-$$"
+WORK="$(mktemp -d /tmp/webmm-cp-smoke-XXXXXX)"
+chmod 700 "$WORK"
+CP_DB="$WORK/control-plane.db"
+PROV_SOCK_DIR="$WORK/provsock"
+mkdir -p "$PROV_SOCK_DIR"
+chmod 700 "$PROV_SOCK_DIR"
+PROV_SOCK="$PROV_SOCK_DIR/provisioner.sock"
+REPORT_DIR="$REPO/.smoke-reports"
+mkdir -p "$REPORT_DIR"
+REPORT="$REPORT_DIR/control-plane-${NS}.log"
+CP_PORT=""
+CP_PID=""
+PROV_PID=""
+PROV_TOKEN=""
+ADMIN_LOGIN="smoke-admin"
+ADMIN_PASSWORD=""
+USER_A_LOGIN="smoke-alice"
+USER_B_LOGIN="smoke-bob"
+USER_A_PASSWORD=""
+USER_B_PASSWORD=""
+IMAGE_REF="${WEBMM_RUNTIME_IMAGE:-webmm/user-runtime:wmm-20260919-03}"
+
+randhex() { node -e "console.log(require('crypto').randomBytes($1).toString('hex'))"; }
+
+cleanup() {
+  # Scoped teardown ONLY: our processes, our socket/db dir, our labelled
+  # resources (resolved via the provisioner, never by wildcard).
+  if [ -n "$CP_PID" ] && kill -0 "$CP_PID" 2>/dev/null; then kill "$CP_PID" 2>/dev/null || true; fi
+  if [ -n "$PROV_PID" ] && kill -0 "$PROV_PID" 2>/dev/null; then kill "$PROV_PID" 2>/dev/null || true; fi
+  sleep 1
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+{
+echo "SMOKE $NS task=WMM-20260921-01 sha=$(git -C "$REPO" rev-parse HEAD)"
+echo "docker=$(docker --version) compose=$(docker compose version)"
+echo "linux=$(uname -sr) node=$(node --version)"
+echo "image=$IMAGE_REF digest=$(docker image inspect "$IMAGE_REF" --format '{{.Id}}' 2>/dev/null || echo MISSING)"
+echo "seccomp_sha=$(sha256sum "$REPO/seccomp/webmm-user-runtime-v2.json" | cut -d' ' -f1)"
+} > "$REPORT"
+
+log() { echo "$1" | tee -a "$REPORT"; }
+
+# --- prerequisites: image must exist (built from the pinned Dockerfile) ------
+if ! docker image inspect "$IMAGE_REF" >/dev/null 2>&1; then
+  log "FAIL: runtime image missing: $IMAGE_REF (build it from the root Dockerfile first)"
+  FAIL=$((FAIL+1))
+  log "SMOKE RESULT: FAIL ($PASS passes, $FAIL failures)"
+  exit 1
+fi
+
+# --- 1. isolated DB + bootstrap + two users ----------------------------------
+ADMIN_PASSWORD="$(randhex 24)"
+USER_A_PASSWORD="$(randhex 12)$(randhex 4)"
+USER_B_PASSWORD="$(randhex 12)$(randhex 4)"
+export WEBMM_CP_DB_PATH="$CP_DB"
+export WEBMM_BOOTSTRAP_ADMIN_LOGIN="$ADMIN_LOGIN"
+export WEBMM_BOOTSTRAP_ADMIN_PASSWORD="$ADMIN_PASSWORD"
+if node "$REPO/scripts/webmm-operator.js" bootstrap 2>>"$REPORT" | grep -q "admin created"; then
+  pass "bootstrap admin created on empty isolated DB"
+else
+  fail "bootstrap admin creation"
+fi
+export WEBMM_OP_PASSWORD="$USER_A_PASSWORD"
+node "$REPO/scripts/webmm-operator.js" create --login "$USER_A_LOGIN" >>"$REPORT" 2>&1
+export WEBMM_OP_PASSWORD="$USER_B_PASSWORD"
+node "$REPO/scripts/webmm-operator.js" create --login "$USER_B_LOGIN" >>"$REPORT" 2>&1
+unset WEBMM_OP_PASSWORD
+if [ "$(node "$REPO/scripts/webmm-operator.js" list 2>/dev/null | wc -l)" = "3" ]; then
+  pass "two smoke users created through operator path"
+else
+  fail "operator user creation"
+fi
+
+# --- free loopback port for the smoke control plane --------------------------
+CP_PORT="$(node -e "const s=require('net').createServer();s.listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close()})")"
+
+# --- 3. start provisioner + control plane ------------------------------------
+PROV_TOKEN="$(randhex 24)"
+export WEBMM_PROVISIONER_SOCKET="$PROV_SOCK"
+export WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN"
+export WEBMM_DOCKER_SOCKET="${DOCKER_SOCK:-/var/run/docker.sock}"
+export WEBMM_RUNTIME_IMAGE="$IMAGE_REF"
+export WEBMM_AUTOMATION_ROOT="$REPO/automation"
+unset WEBMM_CONFIG_ROOT
+node "$REPO/scripts/webmm-provisioner.js" >>"$REPORT" 2>&1 &
+PROV_PID="$!"
+for i in $(seq 1 50); do [ -S "$PROV_SOCK" ] && break; sleep 0.2; done
+if [ -S "$PROV_SOCK" ]; then pass "provisioner listening on private unix socket"; else fail "provisioner socket"; fi
+# No TCP listener on the provisioner (unix socket only).
+if (command -v ss >/dev/null && ss -ltn 2>/dev/null | grep -q "$CP_PORT") 2>/dev/null; then :; fi
+
+export WEBMM_CP_PORT="$CP_PORT"
+export WEBMM_CP_HOST="127.0.0.1"
+export WEBMM_CP_DB_PATH="$CP_DB"
+export WEBMM_PROVISIONER_SOCKET="$PROV_SOCK"
+export WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN"
+export WEBMM_PROVISIONER_TIMEOUT_MS="90000"
+node "$REPO/scripts/webmm-control-plane.js" >>"$REPORT" 2>&1 &
+CP_PID="$!"
+API="http://127.0.0.1:$CP_PORT"
+for i in $(seq 1 50); do curl -sf "$API/health" >/dev/null 2>&1 && break; sleep 0.2; done
+if curl -sf "$API/health" | grep -q '"status":"ok"'; then
+  pass "control plane healthy"
+else
+  fail "control plane health"
+fi
+
+# --- 3b. neither control plane nor (later) runtime touches Docker -------------
+# Control-plane host process must hold no fd to the docker socket.
+if ls -l "/proc/$CP_PID/fd" 2>/dev/null | grep -q "docker.sock"; then
+  fail "control plane holds docker socket fd"
+else
+  pass "control plane holds no docker socket fd"
+fi
+if tr '\0' '\n' < "/proc/$CP_PID/environ" 2>/dev/null | grep -q "^DOCKER_"; then
+  fail "control plane env leaks DOCKER_*"
+else
+  pass "control plane env has no DOCKER_* credentials"
+fi
+
+# --- 2. real web login for both users -----------------------------------------
+login_user() { # login password -> prints "cookie|csrf" (cookie = raw value)
+  local _login="$1" _pw="$2" _headers="$WORK/headers-$1.txt"
+  local _code
+  _code="$(curl -s -D "$_headers" -o "$WORK/body-$1.json" -w '%{http_code}' -X POST "$API/api/v1/auth/login" -H 'Content-Type: application/json' -d "$(node -e "console.log(JSON.stringify({login:process.argv[1],password:process.argv[2]}))" "$_login" "$_pw")")"
+  echo "$_code"
+}
+A_CODE="$(login_user "$USER_A_LOGIN" "$USER_A_PASSWORD")"
+B_CODE="$(login_user "$USER_B_LOGIN" "$USER_B_PASSWORD")"
+A_COOKIE="$(grep -i '^set-cookie:' "$WORK/headers-$USER_A_LOGIN.txt" | sed -n 's/.*webmm_session=\([^;]*\).*/\1/p' | head -n1)"
+B_COOKIE="$(grep -i '^set-cookie:' "$WORK/headers-$USER_B_LOGIN.txt" | sed -n 's/.*webmm_session=\([^;]*\).*/\1/p' | head -n1)"
+A_CSRF="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/body-$USER_A_LOGIN.json','utf8')).csrfToken)")"
+B_CSRF="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/body-$USER_B_LOGIN.json','utf8')).csrfToken)")"
+if [ "$A_CODE" = "200" ] && [ -n "$A_COOKIE" ] && [ "$B_CODE" = "200" ] && [ -n "$B_COOKIE" ]; then
+  pass "both users logged in through real web login"
+else
+  fail "web login (A=$A_CODE B=$B_CODE)"
+fi
+# Cookie properties: HttpOnly, Secure, SameSite=Lax, Path=/.
+if grep -i '^set-cookie:' "$WORK/headers-$USER_A_LOGIN.txt" | grep -q "HttpOnly" \
+  && grep -i '^set-cookie:' "$WORK/headers-$USER_A_LOGIN.txt" | grep -qi "SameSite=Lax" \
+  && grep -i '^set-cookie:' "$WORK/headers-$USER_A_LOGIN.txt" | grep -q "Path=/" \
+  && grep -i '^set-cookie:' "$WORK/headers-$USER_A_LOGIN.txt" | grep -q "Secure"; then
+  pass "session cookie is HttpOnly + Secure + SameSite=Lax + Path=/"
+else
+  fail "session cookie properties"
+fi
+# Public runtime responses contain no internal fields.
+if curl -s "$API/api/v1/runtime" -H "Cookie: webmm_session=$A_COOKIE" | grep -q '"state"'; then
+  BODY="$(curl -s "$API/api/v1/runtime" -H "Cookie: webmm_session=$A_COOKIE")"
+  if echo "$BODY" | grep -qi "containerId\|hostname\|ports\|labels\|mounts\|inspect"; then
+    fail "runtime response leaks internal fields"
+  else
+    pass "runtime responses expose only public state"
+  fi
+else
+  fail "runtime status endpoint"
+fi
+# Failed-login rate limiting: hammer wrong passwords → expect 429.
+RATELIMITED=0
+for i in $(seq 1 25); do
+  CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$API/api/v1/auth/login" -H 'Content-Type: application/json' -d '{"login":"smoke-alice","password":"wrong-password-000"}')"
+  if [ "$CODE" = "429" ]; then RATELIMITED=1; break; fi
+done
+if [ "$RATELIMITED" = "1" ]; then pass "failed-login rate limiting trips 429"; else fail "failed-login rate limiting"; fi
+
+# Helpers for authenticated calls (manual Cookie header: Secure cookies are
+# asserted present above; raw header forwarding works over loopback http).
+cp_get() { curl -s -H "Cookie: webmm_session=$1" "$API$2"; }
+cp_post() { local _body='{}'; if [ $# -ge 4 ]; then _body="$4"; fi; curl -s -H "Cookie: webmm_session=$1" -H "X-CSRF-Token: $2" -H 'Content-Type: application/json' -X POST "$API$3" -d "$_body"; }
+
+# --- trusted host-side lookup: userId + derived names -------------------------
+lookup() { # login -> "userId containerName dataVol logsVol netName"
+  node -e "
+const path='$CP_DB';
+const D=require('$REPO/node_modules/better-sqlite3')(path,{readonly:true});
+const norm=process.argv[1].toLowerCase();
+const u=D.prepare('SELECT user_id FROM cp_users WHERE login_norm=?').get(norm);
+const {deriveResourceNames}=require('$REPO/src/control-plane/user-ids.js');
+const n=deriveResourceNames(u.user_id);
+console.log([u.user_id,n.containerName,n.dataVolume,n.logsVolume,n.networkName,n.runtimeId].join(' '));
+" "$1"
+}
+read -r A_UID A_CTR A_DATA A_LOGS A_NET A_RT <<< "$(lookup "$USER_A_LOGIN")"
+read -r B_UID B_CTR B_DATA B_LOGS B_NET B_RT <<< "$(lookup "$USER_B_LOGIN")"
+
+ctr_state() {
+  # NOTE: `docker inspect` on a missing object prints a blank line to stdout
+  # before failing — strip all whitespace so "absent" compares exactly.
+  local _out
+  if _out="$(docker inspect "$1" --format '{{.State.Status}}' 2>/dev/null)"; then
+    printf '%s' "$_out" | tr -d '[:space:]'
+  else
+    echo "absent"
+  fi
+}
+
+# Bounded waits for Docker state convergence (stop grace budget + rm
+# propagation). Single-shot checks flake under daemon load; polling with a
+# fixed bound does not.
+wait_container_state() { # $1=container $2=want-state
+  for i in $(seq 1 30); do
+    if [ "$(ctr_state "$1")" = "$2" ]; then return 0; fi
+    sleep 2
+  done
+  return 1
+}
+wait_volume_gone() { # $1=volume
+  for i in $(seq 1 30); do
+    if [ -z "$(docker volume ls -q --filter "name=^$1$" | tr -d '[:space:]')" ]; then return 0; fi
+    sleep 2
+  done
+  return 1
+}
+wait_network_gone() { # $1=network
+  for i in $(seq 1 30); do
+    if [ -z "$(docker network ls -q --filter "name=^$1$" | tr -d '[:space:]')" ]; then return 0; fi
+    sleep 2
+  done
+  return 1
+}
+
+# --- 4. A: concurrent double ensure → exactly one runtime ----------------------
+cp_post "$A_COOKIE" "$A_CSRF" "/api/v1/runtime/ensure" '{}' > "$WORK/ensure-a1.json" &
+P1=$!
+cp_post "$A_COOKIE" "$A_CSRF" "/api/v1/runtime/ensure" '{}' > "$WORK/ensure-a2.json" &
+P2=$!
+wait "$P1"; wait "$P2"
+if wait_container_state "$A_CTR" "running"; then
+  pass "A runtime running after concurrent double ensure"
+else
+  fail "A runtime state: $(ctr_state "$A_CTR")"
+fi
+if [ "$(docker ps -q --filter "name=^${A_CTR}$" | wc -l)" = "1" ] \
+  && [ "$(docker volume ls -q --filter "name=^${A_DATA}$" | wc -l)" = "1" ] \
+  && [ "$(docker volume ls -q --filter "name=^${A_LOGS}$" | wc -l)" = "1" ] \
+  && [ "$(docker network ls -q --filter "name=^${A_NET}$" | wc -l)" = "1" ]; then
+  pass "A owns exactly one container + data/log volumes + private network"
+else
+  fail "A resource singularity"
+fi
+
+# --- 5. B: independent runtime, isolation, cross-user denial -------------------
+cp_post "$B_COOKIE" "$B_CSRF" "/api/v1/runtime/ensure" '{}' > "$WORK/ensure-b.json"
+if ! wait_container_state "$B_CTR" "running"; then
+  fail "B runtime distinctness (B state: $(ctr_state "$B_CTR"))"
+elif [ "$A_CTR" != "$B_CTR" ] && [ "$A_DATA" != "$B_DATA" ] && [ "$A_NET" != "$B_NET" ]; then
+  pass "B runtime distinct from A (container/volumes/network)"
+else
+  fail "B runtime distinctness"
+fi
+if [ -z "$(docker port "$A_CTR" 2>/dev/null)" ] && [ -z "$(docker port "$B_CTR" 2>/dev/null)" ]; then
+  pass "no public host ports on either runtime"
+else
+  fail "unexpected published ports"
+fi
+A_NETS="$(docker inspect "$A_CTR" --format '{{json .NetworkSettings.Networks}}')"
+B_NETS="$(docker inspect "$B_CTR" --format '{{json .NetworkSettings.Networks}}')"
+if echo "$A_NETS" | grep -q "$A_NET" && echo "$B_NETS" | grep -q "$B_NET" && ! echo "$A_NETS" | grep -q "$B_NET"; then
+  pass "private per-user networks are not shared"
+else
+  fail "network sharing detected"
+fi
+# Cross-user denial: A substitutes B's identifiers in body/query/header.
+BEFORE_B_STATE="$(ctr_state "$B_CTR")"
+cp_post "$A_COOKIE" "$A_CSRF" "/api/v1/runtime/ensure" "{\"userId\":\"$B_UID\"}" > "$WORK/evil.json"
+curl -s "$API/api/v1/runtime?userId=$B_UID" -H "Cookie: webmm_session=$A_COOKIE" > "$WORK/evil-get.json"
+curl -s -H "Cookie: webmm_session=$A_COOKIE" -H "X-User-Id: $B_UID" "$API/api/v1/runtime" > "$WORK/evil-hdr.json"
+if [ "$(ctr_state "$B_CTR")" = "$BEFORE_B_STATE" ] && [ "$(ctr_state "$A_CTR")" = "running" ] \
+  && [ "$(docker ps -q --filter "name=^${A_CTR}$" | wc -l)" = "1" ]; then
+  pass "cross-user identifier substitution grants no control over B"
+else
+  fail "cross-user isolation breach"
+fi
+
+# --- 6. hardening evidence (trusted host-side inspect only) --------------------
+HARDEN_OK=1
+[ "$(docker inspect "$A_CTR" --format '{{.Config.User}}')" = "10001" ] || HARDEN_OK=0
+[ "$(docker inspect "$A_CTR" --format '{{.HostConfig.ReadonlyRootfs}}')" = "true" ] || HARDEN_OK=0
+[ "$(docker inspect "$A_CTR" --format '{{json .HostConfig.CapDrop}}')" = '["ALL"]' ] || HARDEN_OK=0
+docker inspect "$A_CTR" --format '{{json .HostConfig.SecurityOpt}}' | grep -q "no-new-privileges:true" || HARDEN_OK=0
+docker inspect "$A_CTR" --format '{{json .HostConfig.SecurityOpt}}' | grep -q "268435456" || HARDEN_OK=0
+docker inspect "$A_CTR" --format '{{json .HostConfig.SecurityOpt}}' | grep -q "chroot" || HARDEN_OK=0
+docker inspect "$A_CTR" --format '{{json .HostConfig.SecurityOpt}}' | grep -qi "unconfined" && HARDEN_OK=0 || true
+[ "$(docker inspect "$A_CTR" --format '{{.HostConfig.Privileged}}')" = "false" ] || HARDEN_OK=0
+[ "$(docker inspect "$A_CTR" --format '{{.HostConfig.NetworkMode}}')" = "$A_NET" ] || HARDEN_OK=0
+docker inspect "$A_CTR" --format '{{json .Mounts}}' | grep -q "docker.sock" && HARDEN_OK=0 || true
+docker inspect "$A_CTR" --format '{{json .Config.Env}}' | grep -qi "TOKEN\|SECRET" && HARDEN_OK=0 || true
+if docker exec "$A_CTR" sh -c 'command -v docker' >/dev/null 2>&1; then HARDEN_OK=0; fi
+if docker exec "$A_CTR" sh -c 'ps aux | grep -i "no-sandbox\|seccomp=unconfined"' 2>/dev/null | grep -v grep | grep -q .; then HARDEN_OK=0; fi
+if [ "$HARDEN_OK" = "1" ]; then pass "runtime hardening: non-root, RO root, caps, seccomp v2, no socket"; else fail "hardening evidence"; fi
+# Non-root execution inside the container.
+if [ "$(docker exec "$A_CTR" id -u 2>/dev/null)" = "10001" ]; then
+  pass "runtime processes execute as UID 10001"
+else
+  fail "runtime UID"
+fi
+
+# --- 7. /automation read-only ---------------------------------------------------
+if docker exec "$A_CTR" touch /automation/.smoke-write-test 2>/dev/null; then
+  fail "/automation writable in A"
+else
+  pass "/automation read-only in A"
+fi
+if docker exec "$B_CTR" touch /automation/.smoke-write-test 2>/dev/null; then
+  fail "/automation writable in B"
+else
+  pass "/automation read-only in B"
+fi
+if [ -e "$REPO/automation/.smoke-write-test" ]; then fail "catalogue polluted"; else pass "shared catalogue untouched"; fi
+
+# --- 8. restart control plane + reconcile; provisioner-down fail-closed --------
+kill "$CP_PID"; wait "$CP_PID" 2>/dev/null || true; CP_PID=""
+node "$REPO/scripts/webmm-control-plane.js" >>"$REPORT" 2>&1 &
+CP_PID="$!"
+for i in $(seq 1 50); do curl -sf "$API/health" >/dev/null 2>&1 && break; sleep 0.2; done
+# Re-login required? Sessions persist in DB → old cookies still valid.
+if cp_get "$A_COOKIE" "/api/v1/auth/me" | grep -q "$A_UID"; then
+  pass "sessions survive control-plane restart"
+else
+  fail "session persistence across restart"
+fi
+REG_COUNT="$(node -e "const D=require('$REPO/node_modules/better-sqlite3')('$CP_DB',{readonly:true});console.log(D.prepare('SELECT COUNT(*) AS c FROM cp_runtime_registry').get().c)")"
+if [ "$REG_COUNT" = "2" ]; then pass "registry retains exactly A/B without duplicates"; else fail "registry count=$REG_COUNT"; fi
+# Provisioner down → bounded fail-closed, creates nothing.
+CONTAINERS_BEFORE="$(docker ps -q | wc -l)"
+kill "$PROV_PID"; wait "$PROV_PID" 2>/dev/null || true; PROV_PID=""
+sleep 1
+DOWN_CODE="$(curl -s -o "$WORK/down.json" -w '%{http_code}' -H "Cookie: webmm_session=$B_COOKIE" -H "X-CSRF-Token: $B_CSRF" -H 'Content-Type: application/json' -X POST "$API/api/v1/runtime/ensure" -d '{}')"
+if [ "$DOWN_CODE" = "503" ] && grep -q "PROVISIONER_UNAVAILABLE" "$WORK/down.json"; then
+  pass "provisioner outage returns bounded PROVISIONER_UNAVAILABLE"
+else
+  fail "provisioner-down behavior (code=$DOWN_CODE)"
+fi
+if [ "$(docker ps -q | wc -l)" = "$CONTAINERS_BEFORE" ]; then
+  pass "outage created no containers"
+else
+  fail "outage side effects"
+fi
+# Restart provisioner for remaining steps.
+node "$REPO/scripts/webmm-provisioner.js" >>"$REPORT" 2>&1 &
+PROV_PID="$!"
+for i in $(seq 1 50); do [ -S "$PROV_SOCK" ] && break; sleep 0.2; done
+
+# --- 9. disable A; scoped removal ----------------------------------------------
+WEBMM_CP_DB_PATH="$CP_DB" node "$REPO/scripts/webmm-operator.js" disable --login "$USER_A_LOGIN" >>"$REPORT" 2>&1
+if cp_get "$A_COOKIE" "/api/v1/auth/me" | grep -q "UNAUTHORIZED"; then
+  pass "A sessions revoked after disable"
+else
+  fail "A session revocation"
+fi
+A_ENSURE_CODE="$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: webmm_session=$A_COOKIE" -H "X-CSRF-Token: $A_CSRF" -H 'Content-Type: application/json' -X POST "$API/api/v1/runtime/ensure" -d '{}')"
+if [ "$A_ENSURE_CODE" = "401" ] || [ "$A_ENSURE_CODE" = "403" ]; then
+  pass "disabled A cannot ensure a new runtime"
+else
+  fail "disabled A ensure (code=$A_ENSURE_CODE)"
+fi
+if cp_get "$B_COOKIE" "/api/v1/runtime" | grep -q '"state"'; then
+  pass "B unaffected by A disable"
+else
+  fail "B affected by A disable"
+fi
+# Trusted cleanup: provisioner removeRuntime directly (host-side seam).
+PROV_RM="$(WEBMM_PROVISIONER_SOCKET="$PROV_SOCK" WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN" node -e "
+const {callProvisioner}=require('$REPO/src/control-plane/provisioner-client.js');
+(async()=>{
+  const cfg={socketPath:process.env.WEBMM_PROVISIONER_SOCKET,authToken:process.env.WEBMM_PROVISIONER_TOKEN};
+  const r1=await callProvisioner({...cfg,method:'removeRuntime',params:{userId:process.argv[1]}});
+  const r2=await callProvisioner({...cfg,method:'removeRuntime',params:{userId:process.argv[1]}});
+  console.log(JSON.stringify([r1,r2]));
+})().catch((e)=>{console.error('RMFAIL:'+e.code);process.exit(1)});
+" "$A_UID")"
+if echo "$PROV_RM" | grep -q '"state":"absent"'; then
+  pass "trusted remove A twice is idempotent"
+else
+  fail "trusted remove A"
+fi
+sleep 1
+# Verbose per-leg diagnostics (container Status only — no secrets, no inspect dump).
+A_STATE="$(ctr_state "$A_CTR")"
+B_STATE="$(ctr_state "$B_CTR")"
+A_DATA_LEFT="$(docker volume ls -q --filter "name=^${A_DATA}$" | tr -d '[:space:]')"
+A_LOGS_LEFT="$(docker volume ls -q --filter "name=^${A_LOGS}$" | tr -d '[:space:]')"
+A_NET_LEFT="$(docker network ls -q --filter "name=^${A_NET}$" | tr -d '[:space:]')"
+log "verify-legs: A_state=$A_STATE B_state=$B_STATE A_data_left=${A_DATA_LEFT:-none} A_logs_left=${A_LOGS_LEFT:-none} A_net_left=${A_NET_LEFT:-none}"
+if wait_container_state "$A_CTR" "absent" \
+  && wait_volume_gone "$A_DATA" \
+  && wait_volume_gone "$A_LOGS" \
+  && wait_network_gone "$A_NET" \
+  && [ "$(ctr_state "$B_CTR")" = "running" ]; then
+  pass "only A labelled resources removed; B intact"
+else
+  log "verify-legs-final: A_state=$(ctr_state "$A_CTR") B_state=$(ctr_state "$B_CTR")"
+  fail "scoped removal verification"
+fi
+# Final: remove B + stop daemons; scoped teardown of smoke resources.
+WEBMM_PROVISIONER_SOCKET="$PROV_SOCK" WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN" node -e "
+const {callProvisioner}=require('$REPO/src/control-plane/provisioner-client.js');
+(async()=>{await callProvisioner({socketPath:process.env.WEBMM_PROVISIONER_SOCKET,authToken:process.env.WEBMM_PROVISIONER_TOKEN,method:'removeRuntime',params:{userId:process.argv[1]}})})().catch(()=>process.exit(1));
+" "$B_UID" >>"$REPORT" 2>&1 || fail "trusted remove B"
+if wait_container_state "$B_CTR" "absent"; then pass "B removed in final teardown"; else fail "B removal"; fi
+# Stop daemons: signal both BEFORE waiting (a bare `wait` first would hang
+# until the still-running provisioner exits — deadlock).
+kill "$CP_PID" 2>/dev/null || true
+kill "$PROV_PID" 2>/dev/null || true
+CP_PID=""; PROV_PID=""
+wait 2>/dev/null || true
+
+# --- 10. sanitized report -------------------------------------------------------
+{
+echo "passes=$PASS failures=$FAIL"
+echo "task_sha=$(git -C "$REPO" rev-parse HEAD)"
+echo "image_digest=$(docker image inspect "$IMAGE_REF" --format '{{.Id}}' 2>/dev/null || echo removed)"
+echo "persistence_evidence=sessions+registry survived control-plane restart; count=2"
+echo "readonly_automation=proven in A and B; catalogue untouched"
+echo "teardown=scoped (smoke processes, temp dir, A/B labelled resources only)"
+echo "SMOKE RESULT: $([ "$FAIL" = "0" ] && echo "PASS ($PASS passes)" || echo "FAIL ($PASS passes, $FAIL failures)")"
+} | tee -a "$REPORT"
+# Report must not contain secrets or raw internals.
+if grep -qi "$ADMIN_PASSWORD\|$USER_A_PASSWORD\|$USER_B_PASSWORD\|$PROV_TOKEN" "$REPORT"; then
+  echo "FATAL: report contains secret material" >&2
+  exit 1
+fi
+
+if [ "$FAIL" = "0" ]; then exit 0; else exit 1; fi

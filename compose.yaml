@@ -1,0 +1,49 @@
+# WebMM control-plane compose (WMM-20260921-01).
+#
+# Minimal repository-owned deployment wiring: a non-root control plane with NO
+# Docker socket, talking to the host-side `webmm-provisioner` only through its
+# private Unix socket (`provisioner-sock`). User runtime containers are created
+# exclusively by the provisioner; this file never grants Docker Engine access
+# to the control plane or to any runtime.
+#
+# The provisioner itself runs as a host systemd service
+# (deploy/webmm-provisioner.service), NOT as a compose service.
+name: webmm-control-plane
+
+services:
+  control-plane:
+    image: node:22.21.0-bookworm-slim
+    working_dir: /app
+    command: ["node", "scripts/webmm-control-plane.js"]
+    volumes:
+      - type: bind
+        source: .
+        target: /app
+        read_only: true
+      - control-plane-data:/var/lib/webmm
+      - type: bind
+        source: /run/webmm/provisioner.sock
+        target: /run/webmm/provisioner.sock
+    environment:
+      WEBMM_CP_DB_PATH: /var/lib/webmm/control-plane.db
+      WEBMM_CP_PORT: "3101"
+      WEBMM_CP_HOST: 127.0.0.1
+      WEBMM_PROVISIONER_SOCKET: /run/webmm/provisioner.sock
+      NODE_ENV: production
+    # No Docker socket here. No published ports by default; terminate TLS and
+    # publish loopback-only ports in the operator's reverse proxy.
+    ports: []
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    user: "10001:10001"
+
+volumes:
+  control-plane-data:
+    labels:
+      webmm.component: "control-plane"
+      webmm.managed-by: "operator"

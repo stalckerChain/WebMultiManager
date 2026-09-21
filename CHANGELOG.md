@@ -6,6 +6,14 @@
 
 ## Unreleased
 
+### Added (WMM-20260921-01, READY_FOR_REVIEW: provisioning smoke 31/31)
+
+- Control-plane lifecycle slice: `src/control-plane/` — отдельная SQLite (users/sessions/registry), `crypto.scrypt` (`N=16384,r=8,p=1,k=64`), server-side сессии (cookie `HttpOnly+Secure+SameSite=Lax+Path=/`, CSRF/Origin, login rate limit 20/15min), bootstrap admin (fail closed на пустой БД), только `POST /api/v1/auth/login|logout`, `GET /api/v1/auth/me`, `POST /api/v1/runtime/ensure`, `GET /api/v1/runtime`, `POST /api/v1/runtime/stop` + узкий admin `POST /api/v1/operator/users`; `userId` только из сессии, ответы runtime — только public state
+- Restricted provisioner: `src/provisioner/` — host-side allowlist-сервис на приватном Unix socket (5 методов, params `{userId}` строгого формата, без Docker-параметров от вызывающего), Docker Engine клиент на Node built-ins; server-owned контракт контейнера (UID 10001, RO root, tmpfs, shm/CPU/mem/PID limits, `cap_drop: ALL`, `no-new-privileges`, seccomp v2, per-user сеть/volumes, `/automation:ro`); idempotent ensure/remove, scoped cleanup, reconcile-диагностика
+- `scripts/webmm-provisioner.js`, `scripts/webmm-control-plane.js` (loopback, boot bootstrap+reconcile), `scripts/webmm-operator.js` (bootstrap/create/disable/list), `deploy/webmm-provisioner.service`, `compose.yaml` (control plane без Docker socket), `scripts/control-plane-provisioning-smoke.sh` (31 проверка, PASS 31/31)
+- Тесты: 4 unit (22) + 3 integration (11) — scrypt, bootstrap, сессии, CSRF/Origin, allowlist, registry/concurrency, fake-Docker hardening, rate limit
+- Docs: `docs/CONTROL_PLANE_PROVISIONING_RESULT.md`, `docs/DEPLOY.md` (provisioning boundary), `README.md`, `ToDo.md`, `TS.md` (§6.1: реализованный механизм), `.env.example` (без секретов)
+
 ### Added (WMM-20260919-03, READY_FOR_REVIEW: smoke 19/19)
 
 - User runtime container: `Dockerfile` (pinned `node:22.21.0-bookworm-slim` — Node 22 обязателен из-за `engines: node>=22` у `better-sqlite3@13`; `cloakbrowser@0.5.10` → Chromium `146.0.7680.177.5` при сборке; non-root `multimanager` 10001; только backend API наружу), `.dockerignore`, `scripts/container-entrypoint.sh` (`set -eu`, проверки бинарей/CloakBrowser/writable roots, отказ от root, `exec node src/index.js`)

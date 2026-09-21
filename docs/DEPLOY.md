@@ -202,12 +202,66 @@ host-запуска не изменилось), `API_TOKEN` (disposable опер
 `mount`, `bpf`. Привилегированные пути и дефолтный `ERRNO` не тронуты.
 Детали, пины и evidence — в [seccomp/README.md](../seccomp/README.md).
 
+## Control plane и ограниченный provisioning boundary (задача `WMM-20260921-01`, smoke 31/31)
+
+Первый lifecycle vertical slice: control plane обеспечивает ровно один Docker
+user runtime на внутренний `userId` через host-side `webmm-provisioner`.
+Детали и фактические проверки — в
+[CONTROL_PLANE_PROVISIONING_RESULT.md](CONTROL_PLANE_PROVISIONING_RESULT.md).
+
+Граница (обязательна):
+
+- Docker socket открывает ТОЛЬКО `webmm-provisioner` (host systemd service,
+  `deploy/webmm-provisioner.service`, dedicated user в группе `docker`).
+  Control plane и user runtime НЕ получают Docker socket, Docker credentials,
+  Docker CLI или container-management API (доказано smoke: fd/env/inspect).
+- Provisioner слушает только приватный Unix socket
+  (`WEBMM_PROVISIONER_SOCKET`, default `/run/webmm/provisioner.sock`,
+  режим `0770`, родительский каталог не world-writable). TCP-слушателя нет.
+  Каждый запрос дополнительно несёт deployment `WEBMM_PROVISIONER_TOKEN`
+  (min 16 символов, только из окружения/`/etc/webmm/provisioner.env`, никогда
+  в Git/логах).
+- Provisioner — allowlist-сервис: `ensureRuntime/getRuntimeStatus/stopRuntime/
+  removeRuntime/reconcileRuntimes` с params `{userId}` строгого формата
+  (`^[0-9a-f]{16,64}$`). Image, command, env, mounts, ports, networks,
+  capabilities и security options задаёт только сервер (контракт принятого
+  runtime image: UID 10001, read-only root, tmpfs, shm 256m, CPU 2.0/mem 4g/
+  PID 1024, `cap_drop: ALL`, `no-new-privileges`, встроенный seccomp v2,
+  per-user bridge network, volumes data/logs, `/automation:ro`,
+  `/config:ro` только из operator root `WEBMM_CONFIG_ROOT`, без публикации
+  портов). Вызывающий ничего из этого переопределить не может.
+- Control plane (`scripts/webmm-control-plane.js`, loopback
+  `WEBMM_CP_HOST:WEBMM_CP_PORT`, non-root, БЕЗ Docker socket) владеет
+  ОТДЕЛЬНОЙ SQLite (`WEBMM_CP_DB_PATH` либо `<dataDir>/control-plane.db`):
+  users/sessions/registry. Публичный API только `POST /api/v1/auth/login|
+  logout`, `GET /api/v1/auth/me`, `POST /api/v1/runtime/ensure`,
+  `GET /api/v1/runtime`, `POST /api/v1/runtime/stop` (+ узкий admin
+  `POST /api/v1/operator/users` `create|disable`). Пароли — `crypto.scrypt`
+  (`N=16384,r=8,p=1,k=64`); сессии server-side (cookie `HttpOnly+Secure+
+  SameSite=Lax+Path=/`); мутации требуют `X-CSRF-Token` + Origin-check;
+  login rate-limited 20/15min; production — только за HTTPS reverse proxy
+  (TLS termination), напрямую CP извне не публикуется.
+- Bootstrap admin создаётся ОДИН раз на пустой БД из
+  `WEBMM_BOOTSTRAP_ADMIN_LOGIN/_PASSWORD` (пароль от 12 символов; без них —
+  fail closed). Повторное использование пароль НЕ сбрасывает. Операторский
+  CLI: `node scripts/webmm-operator.js bootstrap|create|disable|list`.
+- `compose.yaml` — минимальный wiring control plane (non-root, read-only,
+  монтируется только provisioner socket). Сам provisioner запускается как
+  host-сервис, НЕ как compose-сервис.
+- Smoke: `scripts/control-plane-provisioning-smoke.sh` (31 проверка:
+  два пользователя, изоляция, cross-user denial, hardening, `/automation` RO,
+  restart/reconcile, fail-closed, disable, scoped teardown). Вне Linux/Docker —
+  `BLOCKED` без side effects.
+
 ## Что будет добавлено следующими задачами
 
 Данные артефакты создаются отдельными задачами:
 
-- Control plane и ограниченный provisioning boundary
-- Per-user volumes, labels, routing и reconcile policy
+- ~~Control plane и ограниченный provisioning boundary~~ ✅ (первый slice выше)
+- ~~Per-user volumes, labels, routing и reconcile policy~~ ✅ (первый slice выше)
+- Profile/browser API routing в runtime пользователя
+- Stream gateway и noVNC-маршрутизация
+- GUI-экраны и self-service администрация пользователей
 - Shared read-only automation catalogue delivery/versioning
 - Health checks
 - Backup/restore procedures

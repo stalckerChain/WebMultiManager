@@ -1,0 +1,82 @@
+'use strict';
+
+/**
+ * Minimal control-plane server entry (WMM-20260921-01 §4.1/§4.3).
+ *
+ * Non-root, no Docker socket. Exposes only the task's public endpoints via
+ * /api/v1 (login/logout/me, my runtime ensure/status/stop, narrow operator
+ * users). Runs boot bootstrap + reconcile, then listens on loopback.
+ *
+ * Env:
+ *   WEBMM_CP_PORT / PORT            default 3101
+ *   WEBMM_CP_DB_PATH                control-plane DB file
+ *   WEBMM_BOOTSTRAP_ADMIN_LOGIN / _PASSWORD (first boot on empty DB only)
+ *   WEBMM_PROVISIONER_SOCKET / _TOKEN / _TIMEOUT_MS
+ */
+
+const express = require('express');
+const http = require('http');
+const { initControlPlaneDb } = require('../src/control-plane/db');
+const { ensureBootstrapAdmin } = require('../src/control-plane/users');
+const { createControlPlaneRouter } = require('../src/control-plane/routes');
+const { reconcileOnBoot } = require('../src/control-plane/reconcile');
+const registry = require('../src/control-plane/registry');
+const { callProvisioner, provisionerConfigFromEnv } = require('../src/control-plane/provisioner-client');
+
+function getLogger() {
+  try { return require('../src/logger').logger; } catch { return console; }
+}
+
+async function main() {
+  const logger = getLogger();
+  const port = Number(process.env.WEBMM_CP_PORT || process.env.PORT || 3101);
+  const host = process.env.WEBMM_CP_HOST || '127.0.0.1';
+  const database = initControlPlaneDb();
+  try {
+    const boot = ensureBootstrapAdmin(database, process.env);
+    if (boot.created) logger.info({ component: 'control-plane' }, 'Bootstrap administrator created');
+  } catch (err) {
+    logger.error({ component: 'control-plane', code: err.code }, 'Bootstrap failed (fails closed on empty DB)');
+    process.exit(1);
+  }
+  const provisionerConfig = provisionerConfigFromEnv(process.env);
+  const provisionerCall = (method, params) => callProvisioner({
+    socketPath: provisionerConfig.socketPath,
+    authToken: provisionerConfig.authToken,
+    method,
+    params,
+    timeoutMs: provisionerConfig.timeoutMs,
+  });
+  try {
+    await reconcileOnBoot({ database, provisionerCall, listEntries: registry.listEntries, setState: registry.setState });
+  } catch { /* reconcile already logs; boot continues with registry truth */ }
+
+  const app = express();
+  app.use(express.json({ limit: '64kb' }));
+  app.get('/health', (req, res) => res.json({ status: 'ok', component: 'control-plane' }));
+  app.use('/api/v1', createControlPlaneRouter({ provisioner: provisionerConfig }));
+  // eslint-disable-next-line no-unused-vars
+  app.use((err, req, res, next) => {
+    logger.error({ component: 'control-plane', err: err.message, method: req.method, url: req.url, contentType: req.get('content-type'), contentLength: req.get('content-length') }, 'Unhandled control-plane error');
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Internal error' } });
+  });
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(port, host, resolve));
+  logger.info(`control-plane listening on http://${host}:${port}`);
+  const shutdown = () => {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+  return { app, server, database };
+}
+
+if (require.main === module) {
+  main().catch((err) => {
+    process.stderr.write(`webmm-control-plane failed: ${err.message}\n`);
+    process.exit(1);
+  });
+}
+
+module.exports = { main };

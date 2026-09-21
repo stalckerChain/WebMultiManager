@@ -1,0 +1,180 @@
+# Control Plane Provisioning Result
+
+| Field | Value |
+|---|---|
+| Task ID | WMM-20260921-01 |
+| Revision | 1 |
+| Base commit | `b83423e` (предшественник `WMM-20260919-03` принят: image `webmm/user-runtime`, Docker smoke, seccomp v2) |
+| Branch | `main` |
+| Environment | Linux localai 7.1.9-arch1-2 x86_64 / Node v26.8.1 / npm 11.19.0 / Docker 29.7.2 / Compose 5.5.0 |
+| Runtime image | `webmm/user-runtime:wmm-20260919-03` (тег на проверенной сборке из того же Dockerfile; digest `sha256:61b175125c58ed46dc04c4ad562bbd10a68dcf312ff79555f4f206c39b9b4dbb`) |
+| Seccomp profile | `seccomp/webmm-user-runtime-v2.json`, SHA-256 `714509dc48bd55cdae9999d0e93cd4d0fbf3c228d1b29a3013ca8977ed3c5d0a` |
+| Smoke | `31/31 PASS`; sanitized evidence: `.smoke-reports/control-plane-cp-smoke-20260921-195659-2662465.log` |
+| Result status | `READY_FOR_REVIEW` |
+
+## 1. Цель и граница
+
+Первый control-plane lifecycle vertical slice: доверенный control-plane
+компонент обеспечивает, проверяет, останавливает, удаляет и согласовывает
+ровно один Docker user runtime на внутренний `userId`, плюс минимальный web
+identity путь (login → операции только со своим runtime). Без GUI-экранов,
+без проброса profile/browser API в runtime, без noVNC-маршрутизации и без
+полного user administration.
+
+Граница доступа к Docker:
+
+```text
+Linux host
+  -> webmm-provisioner (host-side, единственный владелец Docker socket)
+      -> restricted Unix socket API (/run/webmm/provisioner.sock)
+          -> control plane (non-root, без Docker socket)
+              -> registry: userId -> one runtime identity/state
+                  -> Docker user runtime container
+```
+
+## 2. Изменения
+
+### `src/control-plane/` (новое)
+
+- `password.js` — `crypto.scrypt` с явными текущими параметрами
+  (`N=16384, r=8, p=1, keylen=64`, соль 16 байт, формат
+  `scrypt$v1$...`), constant-time verification, bound враждебных параметров.
+  Без новых зависимостей.
+- `user-ids.js` — строгий канонический `userId` (`^[0-9a-f]{16,64}$`,
+  генерация сервером) и детерминированная деривация безопасных имён ресурсов
+  из `sha256(userId)` (никакой конкатенации сырого ID в Docker-имена/пути).
+- `db.js` — ОТДЕЛЬНАЯ persistent SQLite (`cp_users`, `cp_sessions`,
+  `cp_runtime_registry`), WAL+FK. Никогда не монтируется в user runtime.
+  Путь: `WEBMM_CP_DB_PATH` либо `<dataDir>/control-plane.db`.
+- `users.js` — нормализованный уникальный login, роли `admin|user`,
+  bootstrap admin только на пустой БД из `WEBMM_BOOTSTRAP_ADMIN_LOGIN/_PASSWORD`
+  (missing/unsafe → fail closed; повторное использование пароль не сбрасывает),
+  узкие `createUser`/`disableUser` (disable отзывает сессии, runtime НЕ удаляет).
+- `sessions.js` — случайный 32-байтный session ID (хранится только sha256),
+  cookie `HttpOnly + Secure + SameSite=Lax + Path=/`, CSRF-токен на сессию
+  (хранится хэш), TTL 24h, мгновенный revoke при logout/disable.
+- `web-auth.js` — `requireSession`, `requireCsrf` (токен + Origin/Referer vs Host),
+  login rate limit 20/15min (существующий `express-rate-limit`).
+- `registry.js` — `userId → runtime` с UNIQUE, per-user сериализация операций,
+  generation/error-code; restart/reconcile ничего не дублируют и не воскрешают.
+- `provisioner-client.js` — только Unix socket, bounded timeout 60s,
+  correlation ID, коды `INVALID_USER_ID/RUNTIME_NOT_FOUND/RUNTIME_CONFLICT/PROVISIONER_UNAVAILABLE/PROVISIONING_FAILED`.
+- `routes.js` — ТОЛЬКО `POST /api/v1/auth/login|logout`, `GET /api/v1/auth/me`,
+  `POST /api/v1/runtime/ensure`, `GET /api/v1/runtime`, `POST /api/v1/runtime/stop`
+  плюс узкий `POST /api/v1/operator/users` (admin, `create|disable`).
+  `userId` — только из сессии; ответы runtime — только public state;
+  аудит без секретов.
+- `reconcile.js` — boot-сверка registry с точечно размеченными Docker-ресурсами;
+  сироты — только диагностика, автоудаления нет.
+
+### `src/provisioner/` (новое)
+
+- `protocol.js` — версионированный allowlist-протокол (5 методов, params только
+  `{userId}` или пусто; неизвестные поля/методы/Docker-параметры — fail closed).
+- `docker.js` — минимальный Docker Engine клиент на Node built-ins (`http` over
+  Unix socket), bounded timeouts, без shell и новых зависимостей.
+- `service.js` — host-side сервис: только он открывает Docker socket; слушает
+  приватный Unix socket (TCP нет); peer-защита (режим директории + deployment
+  `authToken` в constant-time); server-owned конфигурация контейнера
+  (pinned image, UID 10001, read-only root, tmpfs, shm 256m, CPU 2.0/mem 4g/PID 1024,
+  `cap_drop: ALL`, `no-new-privileges`, встроенный seccomp v2 JSON,
+  per-user bridge network, volumes data/logs, `/automation:ro`,
+  `/config:ro` только из operator root, без портов/socket/флагов песочницы);
+  idempotent concurrency-safe ensure; scoped cleanup только новых ресурсов;
+  idempotent scoped remove; reconcile — только диагностика. Секретов не логирует.
+
+### Wiring и deployment
+
+- `src/core/app.js` — control-plane v1 router до legacy Bearer auth
+  (две независимые auth-домены; существующие тесты не затронуты).
+- `scripts/webmm-provisioner.js`, `scripts/webmm-control-plane.js`
+  (loopback, boot bootstrap + reconcile), `scripts/webmm-operator.js`
+  (bootstrap/create/disable/list) — repository-owned, executable.
+- `deploy/webmm-provisioner.service` — systemd unit для host-сервиса
+  (dedicated user, только он в `docker` group, secrets из `/etc/webmm/provisioner.env`).
+- `compose.yaml` — минимальный deployment wiring control plane
+  (non-root, read-only, БЕЗ Docker socket, только mount provisioner socket);
+  `docker compose config --quiet` зелёный.
+- `scripts/control-plane-provisioning-smoke.sh` — executable, 31 проверка
+  (§5.1–5.10), вне Linux/Docker — `BLOCKED` без side effects.
+
+### Тесты (33 новых, без real Docker кроме smoke)
+
+- `tests/unit/control-plane-{password,users,sessions,protocol}.test.js` (22):
+  scrypt-параметры/verify/соль/границы; bootstrap fail-closed/idempotency;
+  disable→revoke сессий без удаления runtime; cookie-атрибуты; строгий userId;
+  allowlist протокола; Origin-проверки.
+- `tests/integration/control-plane-{runtime,provisioner,ratelimit}.test.js` (11):
+  конкурентный ensure без дубликатов; только public state; невозможность
+  escape через body/query/header userId; `PROVISIONER_UNAVAILABLE` mapping;
+  reconcile без дубликатов и с orphan-диагностикой; disable→revoke;
+  fake-Docker-Engine: singularity, hardening-контракт созданных контейнеров,
+  scoped remove, auth/invalid-id/unknown-field fail-closed; лимит логина 429.
+
+## 3. Проверки §6 (фактические)
+
+```
+npm test -- 7 файлов (runtime группа)        # 7 passed, 86 passed (baseline)
+npm test -- 7 файлов (exec/api группа)       # 7 passed, 114 passed, 6 skipped (baseline)
+npm test -- 4 новых unit                     # 4 passed, 22 passed
+npm test -- 3 новых integration              # 3 passed, 11 passed
+npm --prefix gui run build                   # exit 0
+npm run lint                                 # 0 errors, 73 warnings (baseline)
+npm run typecheck                            # TS18003 (baseline, без входов)
+node --check src/index.js                    # OK
+docker compose config --quiet                # OK
+git diff --check                             # clean
+```
+
+## 4. Smoke §5 (фактический, эта машина): 31/31 PASS
+
+Доказано на финальном коде: изолированная БД + bootstrap + 2 пользователя
+через operator CLI; real login обоих, cookie-атрибуты, rate-limit 429,
+отсутствие внутренних полей; CP без Docker fd/credentials; конкурентный
+double ensure → 1 runtime/2 volumes/1 network; B изолирован (контейнер/volumes/
+сеть, без портов, сети не shared); cross-user подмена — без эффекта;
+hardening по host-inspect (10001, RO root, ALL-drop, NNP, seccomp v2 маркеры,
+без unconfined/socket/флагов); `/automation` RO в обоих; рестарт CP →
+сессии/registry целы (2 строки); provisioner-down → 503
+`PROVISIONER_UNAVAILABLE` без side effects; disable A → revoke + запрет ensure,
+B цел; двойной trusted remove A (только его метки), финальный remove B,
+scoped teardown. Отчёт санитизирован (секретов/endpoint/argv/inspect нет).
+
+По пути пойманы и исправлены в scope: bash `${4:-{}}` даёт `{}}`
+(→ INTERNAL_ERROR на ensure); `docker inspect` отсутствующего объекта печатает
+пустую строку в stdout (→ `ctr_state` сравнивал `\nabsent`); голый `wait` до
+`kill` второго демона (deadlock); таймауты stop/drain (service 45s, client 60s,
+smoke 90s) и poll вместо однократных проверок удаления.
+
+## 5. Acceptance criteria
+
+| AC | Статус | Доказательство |
+|---|---|---|
+| AC-01 | done | Только provisioner открывает Docker socket; CP (проверен fd/env) и runtime (inspect+exec) без socket/CLI/credentials |
+| AC-02 | done | Unix socket, allowlist-протокол, canonical userId, произвольные Docker-параметры невозможны (unit+integration+smoke) |
+| AC-03 | done | scrypt, server-side revocable sessions, Secure cookie, CSRF/Origin, rate-limited login; runtime только из сессии |
+| AC-04 | done | UNIQUE registry, per-user сериализация, конкурентный ensure без дубликатов, reconcile без воскрешений |
+| AC-05 | done | Accepted image hardening + seccomp v2 + non-root + приватные endpoints + без портов (host-inspect smoke) |
+| AC-06 | done | Per-user data/log volumes и private network различны; общий только `/automation:ro` (доказан RO) |
+| AC-07 | done | stop/remove/reconcile bounded+idempotent+ownership-scoped; чужие ресурсы недостижимы |
+| AC-08 | done | §6 выше: новые 33 + существующие без регрессий |
+| AC-09 | done | Final Linux Docker smoke 31/31: две сессии, изоляция, cross-user denial, idempotency, restart/reconcile, fail-closed, scoped teardown |
+| AC-10 | done | DEPLOY/README/ToDo/RESULT/CHANGELOG описывают реальную границу; артефактов/секретов/ресурсов smoke в Git нет |
+
+## 6. Handoff
+
+- Task/revision: `WMM-20260921-01` / 1; task SHA сообщается после публикации.
+- Изменённые файлы: `src/control-plane/*` (11), `src/provisioner/*` (3),
+  `src/core/app.js`, `scripts/webmm-{provisioner,control-plane,operator}.js`,
+  `scripts/control-plane-provisioning-smoke.sh`, `deploy/webmm-provisioner.service`,
+  `compose.yaml`, `tests/unit/control-plane-*.test.js` (4),
+  `tests/integration/control-plane-*.test.js` (3), docs (`DEPLOY.md`,
+  `README.md`, `ToDo.md`, `CHANGELOG.md`, `CONTROL_PLANE_PROVISIONING_RESULT.md`),
+  `.env.example`.
+- Ограничения: GUI, проброс profile/browser API в runtime, stream gateway,
+  self-service администрация пользователей — отдельные поздние задачи;
+  TLS termination — на reverse proxy (CP слушает loopback);
+  capacity/density не доказывались.
+- Rollback: `git revert` по согласованию; reset/force-push/global Docker
+  cleanup запрещены.
+- Статус: **READY_FOR_REVIEW**.

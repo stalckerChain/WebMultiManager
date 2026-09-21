@@ -257,8 +257,11 @@ Control plane является единственной внешней точк�
 
 Доступ control plane к container runtime MUST быть ограничен только нужными
 операциями provisioning/status/reconcile, аудитируем и недоступен из user
-runtime. Точный механизм (например, ограниченный host agent или socket proxy)
-выбирается отдельной задачей; монтировать полный Docker socket в control plane
+runtime. Первый реализованный slice (`WMM-20260921-01`): host-side
+`webmm-provisioner` — единственный владелец Docker socket — принимает только
+allowlist-методы по приватному Unix socket, а control plane (без Docker
+socket, со своей SQLite users/sessions/registry) выводит `userId` исключительно
+из аутентифицированной сессии. Монтировать полный Docker socket в control plane
 или user runtime без отдельного security decision запрещено.
 
 ### 6.2. Web UI

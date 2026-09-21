@@ -12,7 +12,7 @@
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))
 3. ~~Отделить browser-compatible Vue renderer от Electron~~ ✅ ([docs/WEB_RENDERER_SEPARATION_RESULT.md](docs/WEB_RENDERER_SEPARATION_RESULT.md))
 4. ~~Выделить `BrowserRuntime` boundary и browser lifecycle service~~ ✅ ([docs/BROWSER_RUNTIME_BOUNDARY_RESULT.md](docs/BROWSER_RUNTIME_BOUNDARY_RESULT.md))
-5. Спроектировать и реализовать Docker-first control plane и user runtime boundary
+5. ~~Docker-first control plane: первый lifecycle slice (auth/sessions, restricted provisioner, per-user volumes/networks, reconcile)~~ ✅ ([docs/CONTROL_PLANE_PROVISIONING_RESULT.md](docs/CONTROL_PLANE_PROVISIONING_RESULT.md)) — далее: profile/browser API routing в runtime, stream gateway, GUI, self-service users
 
 ## Browser runtime
 
