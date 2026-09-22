@@ -169,8 +169,14 @@ function ownershipConflict(what) {
 
 /**
  * Server-owned container configuration. No caller field reaches this object.
- * v1 contract (WMM-20260922-01): exact v1 labels, derived API_TOKEN env,
- * endpoint alias `runtime` on the private per-user network.
+ * v1 contract (WMM-20260922-01 + P1 alias fix): exact v1 labels, derived
+ * API_TOKEN env, deterministic unique DNS alias `runtime-<suffix>` (derived
+ * server-side from the validated userId via names.suffix) on the private
+ * per-user network. The shared alias `runtime` is intentionally NOT used:
+ * with the multi-homed singleton attached to several user networks at once
+ * Docker DNS for a shared alias returns a single ambiguous IP, so user A
+ * could hit runtime B (token mismatch → 503). Unique per-user aliases keep
+ * simultaneous multi-user routing deterministic.
  */
 function buildContainerConfig({ names, labels, seccompJson, configBind, automationBind, apiToken }) {
   const binds = [
@@ -214,7 +220,7 @@ function buildContainerConfig({ names, labels, seccompJson, configBind, automati
         AutoRemove: false,
       },
       NetworkingConfig: {
-        EndpointsConfig: { [names.networkName]: { Aliases: ['runtime'] } },
+        EndpointsConfig: { [names.networkName]: { Aliases: [`runtime-${names.suffix}`] } },
       },
     },
   };
@@ -712,25 +718,25 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
   }
 
   async function reconcileRuntimes() {
-    // Bounded safe diagnostics: list provisioner-labelled runtime containers
-    // and report their exact user/runtime mapping. No creation/removal and
-    // NO network attachment changes here — deletion requires an exact
-    // registry/label ownership match (done by the control plane via
-    // removeRuntime), and singleton joins happen only inside ensureRuntime
-    // for the registry-owned user being ensured.
+    // Bounded diagnostics + safe singleton re-attachment (P1 fix).
+    // Never creates/removes runtimes; deletion stays behind the exact
+    // registry/label ownership match in removeRuntime. For every exact v1
+    // managed runtime (exact webmm.* labels + derived container/network names
+    // matching the userId in labels) the singleton attachment to its exact
+    // labelled network is restored (idempotent) — this is what heals routing
+    // after a control-plane replacement/restart. Missing/foreign singleton
+    // fails closed: no other container is ever attached. Foreign, unlabelled
+    // or divergent resources are never listed as owned and never touched.
+    // v0 runtimes are listed for diagnostics but not joined (no gateway use;
+    // migration via ensureRuntime joins after recreation).
     //
-    // Rationale (DNS determinism): the singleton resolves `runtime` via
-    // Docker embedded DNS. If reconcile auto-joined it to EVERY labelled
-    // network — including orphans from previous namespaces/runs whose userIds
-    // are not in this control-plane DB — `runtime` would resolve ambiguously
-    // (single IP, last-joined) and gateway requests would hit the wrong
-    // runtime (per-user token mismatch → 503) even for single-user flows.
-    // Attachment restore after a control-plane replacement/restart is
-    // achieved by re-calling ensureRuntime for registry-owned users
-    // (idempotent join), never by a global side effect here.
+    // DNS note: with unique per-user aliases (`runtime-<suffix>`) simultaneous
+    // attachment to many user networks is deterministic — each network carries
+    // a distinct alias, so re-attaching everywhere cannot misroute.
     const res = await docker('GET', `/containers/json?all=1&filters=${encodeURIComponent(JSON.stringify({ label: ['webmm.managed-by=webmm-provisioner'] }))}`, undefined);
     if (res.status !== 200) throw mapDockerError('reconcile list', res);
     const items = [];
+    const ownedV1 = [];
     for (const c of res.body || []) {
       const labels = c.Labels || {};
       if (labels['webmm.component'] !== 'user-runtime' || !labels['webmm.user-id'] || !labels['webmm.runtime-id']) continue;
@@ -751,6 +757,23 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
       const cNames = Array.isArray(c.Names) ? c.Names.map((n) => String(n).replace(/^\//, '')) : [];
       if (cNames.length > 0 && !cNames.includes(names.containerName)) continue;
       items.push({ userId: labels['webmm.user-id'], runtimeId: labels['webmm.runtime-id'], state: c.State || null });
+      if (isV1) ownedV1.push(names);
+    }
+    // Restore singleton attachment to every exact v1 network (best-effort,
+    // scoped, idempotent). Missing/foreign singleton → fail closed with
+    // diagnostics only.
+    try {
+      await verifyControlPlaneSingleton();
+    } catch {
+      return { runtimes: items };
+    }
+    for (const names of ownedV1) {
+      try {
+        const detail = await inspectNetworkDetail(names.networkName);
+        if (!detail) continue;
+        if (!webmmLabelsMatch(detail.Labels || {}, expectedNetworkLabels(names.suffix))) continue;
+        await ensureSingletonConnected(names.networkName);
+      } catch { /* per-network best effort; diagnostics still returned */ }
     }
     return { runtimes: items };
   }

@@ -227,7 +227,12 @@ describe('provisioner service (fake Docker Engine)', () => {
     expect(tokenEntries).toHaveLength(1);
     expect(tokenEntries[0].slice('API_TOKEN='.length)).toMatch(/^[0-9a-f]{64}$/);
     expect(JSON.stringify(body.Env)).not.toMatch(/SECRET|PASSWORD/i);
-    expect(body.NetworkingConfig.EndpointsConfig[body.HostConfig.NetworkMode].Aliases).toContain('runtime');
+    // Unique per-user DNS alias (never the shared bare `runtime`).
+    const { runtimeAliasForUser } = require('../../src/control-plane/user-ids.js');
+    const { deriveResourceNames: deriveNames } = require('../../src/control-plane/user-ids.js');
+    const aliasNames = deriveNames(USER_A);
+    expect(body.NetworkingConfig.EndpointsConfig[body.HostConfig.NetworkMode].Aliases).toEqual([runtimeAliasForUser(USER_A)]);
+    expect(runtimeAliasForUser(USER_A)).toBe(`runtime-${aliasNames.suffix}`);
   });
 
   it('two users get distinct resources; remove is idempotent and scoped', async () => {

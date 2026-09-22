@@ -436,11 +436,15 @@ else
 fi
 if [ -e "$REPO/automation/.smoke-write-test" ]; then fail "catalogue polluted"; else pass "shared catalogue untouched"; fi
 
-# --- 7b. authenticated gateway (WMM-20260922-01 §7.2) ---------------------------
-# Uses the singleton API (the only member that can reach `http://runtime:3000`
-# through per-user networks). Two gateway users are created INSIDE the
-# singleton DB (isolated namespace, never outside). Host A/B runtimes above
-# stay intact; the singleton joins their networks too (item 1).
+# --- 7b. authenticated gateway (WMM-20260922-01 §7.2 + P1 unique alias) --------
+# Uses the singleton API (attached to all user nets simultaneously — no
+# detach/attach anywhere in this section). Each runtime carries a unique
+# server-derived DNS alias `runtime-<suffix>`, so the multi-homed singleton
+# routes A→A and B→B deterministically (the shared alias `runtime` is NOT
+# used: Docker DNS for it is ambiguous across networks). Two gateway users
+# are created INSIDE the singleton DB (isolated namespace, never outside).
+# Host A/B runtimes above stay intact; the singleton joins their networks
+# too (item 1).
 GW_PASSWORD_A="$(randhex 12)$(randhex 4)"
 GW_PASSWORD_B="$(randhex 12)$(randhex 4)"
 # webmm-operator reads WEBMM_OP_PASSWORD from env; pass via docker exec env.
@@ -481,11 +485,10 @@ wait_gw_healthy() { # $1=cookie -> 0 when 200 {status:ok}
   done
   return 1
 }
-# Resolve GW userIds/nets early (trusted singleton DB lookup, no secrets logged).
+# Resolve GW userIds (trusted singleton DB lookup, no secrets logged) for the
+# alias-coincidence invariant below.
 GW_A_UID_EARLY="$(docker exec "$SINGLETON_CTR" node -e "const D=require('/app/node_modules/better-sqlite3')('/var/lib/webmm/control-plane.db',{readonly:true});const r=D.prepare('SELECT user_id FROM cp_users WHERE login_norm=?').get(process.argv[1]);console.log(r?r.user_id:'')" "$(echo "$GW_LOGIN_A" | tr 'A-Z' 'a-z')" 2>/dev/null | tr -d '[:space:]')"
 GW_B_UID_EARLY="$(docker exec "$SINGLETON_CTR" node -e "const D=require('/app/node_modules/better-sqlite3')('/var/lib/webmm/control-plane.db',{readonly:true});const r=D.prepare('SELECT user_id FROM cp_users WHERE login_norm=?').get(process.argv[1]);console.log(r?r.user_id:'')" "$(echo "$GW_LOGIN_B" | tr 'A-Z' 'a-z')" 2>/dev/null | tr -d '[:space:]')"
-GW_A_NET_EARLY="$(node -e "console.log(require('$REPO/src/control-plane/user-ids.js').deriveResourceNames(process.argv[1]).networkName)" "$GW_A_UID_EARLY")"
-GW_B_NET_EARLY="$(node -e "console.log(require('$REPO/src/control-plane/user-ids.js').deriveResourceNames(process.argv[1]).networkName)" "$GW_B_UID_EARLY")"
 gw_ensure_retry() { # $1=cookie $2=csrf $3=outfile -> retries idempotent ensure up to 4x
   local _c="$1" _t="$2" _o="$3" _i
   for _i in 1 2 3 4; do
@@ -501,60 +504,56 @@ gw_ensure_retry "$GW_B_COOKIE" "$GW_B_CSRF" "$WORK/gw-ensure-b.json"
 # Sanitized ensure evidence (state/error code only, no secrets).
 log "gw-ensure-a=http:$GW_A_ENSURE_HTTP body=$(node -e "try{const j=require('fs').readFileSync('$WORK/gw-ensure-a.json','utf8');const o=JSON.parse(j);console.log(o.state||((o.error||{}).code||'unknown'))}catch(e){console.log('unparseable')}")"
 log "gw-ensure-b=$(node -e "try{const j=require('fs').readFileSync('$WORK/gw-ensure-b.json','utf8');const o=JSON.parse(j);console.log(o.state||((o.error||{}).code||'unknown'))}catch(e){console.log('unparseable')}")"
-# Item 1: singleton belongs to host A/B networks; each runtime only its own.
-# Checked BEFORE isolation below (isolation is required afterwards because
-# Docker DNS for the shared alias `runtime` is ambiguous when the singleton
-# is attached to several user networks at once: it returns a single IP
-# (last-joined), so per-user routing is proven sequentially isolated).
+# Item 1: singleton belongs to host A/B networks simultaneously; each runtime
+# only its own network. No detach/attach anywhere in this gateway section:
+# unique per-user aliases (`runtime-<suffix>`) keep multi-homed DNS
+# deterministic, so both users are proven while attached at once.
 if docker network inspect "$A_NET" --format '{{json .Containers}}' 2>/dev/null | grep -q "webmm-control-plane" \
   && docker network inspect "$B_NET" --format '{{json .Containers}}' 2>/dev/null | grep -q "webmm-control-plane"; then
   pass "singleton belongs to A and B private networks"
 else
   fail "singleton network membership"
 fi
-# Isolate for deterministic `runtime` DNS: detach singleton from host nets
-# (scoped, trusted; host runtimes stay running, later remove stays scoped).
-docker network disconnect "$A_NET" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
-docker network disconnect "$B_NET" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
-# Sequential GW_A then GW_B (detach the peer so `runtime` resolves deterministically).
-docker network disconnect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
-log "gw-dns-a-nets=$(docker network ls -q --filter "name=webmm-net-" | wc -l | tr -d '[:space:]')"
-log "gw-dns-a-runtime-lines=$(docker exec "$SINGLETON_CTR" getent hosts runtime 2>/dev/null | wc -l | tr -d '[:space:]')"
+# Alias-coincidence invariant (trusted host-side evidence, boolean only —
+# never log the alias values themselves): A and B aliases must differ and
+# neither may be the bare shared `runtime`.
+GW_ALIAS_CHECK="$(node -e "const {runtimeAliasForUser}=require('$REPO/src/control-plane/user-ids.js');const a=runtimeAliasForUser(process.argv[1]);const b=runtimeAliasForUser(process.argv[2]);console.log(a===b?'EQUAL':(a==='runtime'||b==='runtime'?'SHARED':'OK'))" "$GW_A_UID_EARLY" "$GW_B_UID_EARLY")"
+if [ "$GW_ALIAS_CHECK" = "OK" ]; then
+  pass "per-user gateway aliases are distinct (no shared alias)"
+else
+  fail "gateway alias coincidence ($GW_ALIAS_CHECK)"
+fi
 GW_A_READY=0; wait_gw_healthy "$GW_A_COOKIE" && GW_A_READY=1
-docker network connect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
-docker network disconnect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
 GW_B_READY=0; wait_gw_healthy "$GW_B_COOKIE" && GW_B_READY=1
-# Rejoin both for subsequent checks (injection test uses GW_A session; DNS
-# ambiguity is then covered by asserting GW_A still routes to own runtime
-# after rejoin when GW_B is detached again below).
-docker network connect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
-docker network disconnect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
 if [ -z "$(docker port "$A_CTR" 2>/dev/null)" ] && [ -z "$(docker port "$B_CTR" 2>/dev/null)" ]; then
   pass "gateway runtimes expose no host ports"
 else
   fail "gateway host ports"
 fi
 # Item 3: both users receive exactly 200 {"status":"ok"} via gateway
-# (proven sequentially isolated; see DNS note above).
+# simultaneously (singleton attached to both nets; no membership change).
+# A parallel round proves no serialization trick hides cross-routing.
 GW_A_HEALTH="$(gw_get "$GW_A_COOKIE" "/api/v1/runtime/health")"
-# Re-isolate GW_B for its DTO (singleton currently only in GW_A).
-docker network connect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
-docker network disconnect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
 GW_B_HEALTH="$(gw_get "$GW_B_COOKIE" "/api/v1/runtime/health")"
-# Restore GW_A isolation for the following injection/stop steps.
-docker network connect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
-docker network disconnect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+gw_get "$GW_A_COOKIE" "/api/v1/runtime/health" > "$WORK/gw-par-a.json" &
+PA=$!
+gw_get "$GW_B_COOKIE" "/api/v1/runtime/health" > "$WORK/gw-par-b.json" &
+PB=$!
+wait "$PA"; wait "$PB"
+GW_PAR_A="$(cat "$WORK/gw-par-a.json")"
+GW_PAR_B="$(cat "$WORK/gw-par-b.json")"
 if [ "$GW_A_READY" = "1" ] && [ "$GW_B_READY" = "1" ] \
   && [ "$(echo "$GW_A_HEALTH" | tr -d '[:space:]')" = '{"status":"ok"}' ] \
-  && [ "$(echo "$GW_B_HEALTH" | tr -d '[:space:]')" = '{"status":"ok"}' ]; then
-  pass "both gateway users receive 200 {status:ok}"
+  && [ "$(echo "$GW_B_HEALTH" | tr -d '[:space:]')" = '{"status":"ok"}' ] \
+  && [ "$(echo "$GW_PAR_A" | tr -d '[:space:]')" = '{"status":"ok"}' ] \
+  && [ "$(echo "$GW_PAR_B" | tr -d '[:space:]')" = '{"status":"ok"}' ]; then
+  pass "both gateway users receive 200 {status:ok} (sequential + parallel)"
 else
   fail "gateway health DTO (A_ready=$GW_A_READY B_ready=$GW_B_READY)"
-  log "gw-debug-b-status=$(gw_get "$GW_B_COOKIE" "/api/v1/runtime" | head -c 200)"
-  log "gw-debug-b-health=$(gw_get "$GW_B_COOKIE" "/api/v1/runtime/health" | head -c 200)"
-  GW_B_CTR_DBG="$(node -e "const {deriveResourceNames}=require('$REPO/src/control-plane/user-ids.js');console.log(deriveResourceNames(process.argv[1]).containerName)" "$GW_B_UID_EARLY" 2>/dev/null)"
-  log "gw-debug-b-ctr-state=$(docker inspect "$GW_B_CTR_DBG" --format '{{.State.Status}}' 2>/dev/null || echo missing)"
-  log "gw-debug-b-logs=$(docker logs "$GW_B_CTR_DBG" 2>&1 | tail -n 3 | tr '\n' ';' | head -c 400)"
+  log "gw-debug-status-a=$(gw_get "$GW_A_COOKIE" "/api/v1/runtime" | head -c 200)"
+  log "gw-debug-status-b=$(gw_get "$GW_B_COOKIE" "/api/v1/runtime" | head -c 200)"
+  log "gw-debug-health-a=$(echo "$GW_A_HEALTH" | head -c 200)"
+  log "gw-debug-health-b=$(echo "$GW_B_HEALTH" | head -c 200)"
 fi
 # Item 4: no internal fields leak; direct host runtime access fails.
 if echo "$GW_A_HEALTH$GW_B_HEALTH" | grep -qi "containerId\|container_id\|192\.168\|10\.\|172\.\|labels\|API_TOKEN\|$RUNTIME_AUTH_KEY"; then
@@ -601,12 +600,9 @@ if wait_gw_healthy "$GW_A_COOKIE"; then
 else
   GW_A_RECREATED=0
 fi
-# Peer GW_B stays healthy (isolated check).
-docker network connect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
-docker network disconnect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+# Peer GW_B stays healthy while attached simultaneously (unique aliases:
+# stopping A must not affect B's route).
 GW_B_PEER=0; wait_gw_healthy "$GW_B_COOKIE" && GW_B_PEER=1
-docker network connect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
-docker network disconnect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
 if [ "$GW_A_RECREATED" = "1" ] && [ "$GW_B_PEER" = "1" ]; then
   pass "recreate restores gateway route; peer stays healthy"
 else
@@ -623,14 +619,10 @@ CTRS_BEFORE="$(docker ps -q --filter "name=webmm-runtime-" | wc -l)"
 docker restart "$SINGLETON_CTR" >/dev/null 2>&1
 for i in $(seq 1 50); do curl -sf "$SINGLETON_API/health" >/dev/null 2>&1 && break; sleep 0.2; done
 # Gateway sessions persist in the singleton DB volume across restart.
-# Sequential isolated checks (DNS note above).
-docker network disconnect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
-docker network connect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+# Both users route simultaneously after boot reconcile re-attaches the
+# singleton to all exact v1 networks (no per-user switching).
 GW_A_AFTER=0; wait_gw_healthy "$GW_A_COOKIE" && GW_A_AFTER=1
-docker network connect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
-docker network disconnect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
 GW_B_AFTER=0; wait_gw_healthy "$GW_B_COOKIE" && GW_B_AFTER=1
-docker network connect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
 if [ "$GW_A_AFTER" = "1" ] && [ "$GW_B_AFTER" = "1" ]; then
   pass "gateway routes survive singleton restart/reconcile"
 else
@@ -659,9 +651,7 @@ docker run --rm -v "$GW_V0_DATA:/data" alpine sh -c 'echo v0-marker > /data/v0-m
 GW_V0_CODE="$(gw_login "$GW_V0_LOGIN" "$GW_V0_PASSWORD")"
 GW_V0_COOKIE="$(grep -i '^set-cookie:' "$WORK/gw-headers-$GW_V0_LOGIN.txt" | sed -n 's/.*webmm_session=\([^;]*\).*/\1/p' | head -n1)"
 GW_V0_CSRF="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/gw-body-$GW_V0_LOGIN.json','utf8')).csrfToken)")"
-# Isolate v0 network for deterministic `runtime` DNS.
-docker network disconnect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
-docker network disconnect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+# Unique per-user alias keeps routing deterministic with all nets attached.
 gw_post "$GW_V0_COOKIE" "$GW_V0_CSRF" "/api/v1/runtime/ensure" '{}' > "$WORK/gw-ensure-v0.json"
 gw_post "$GW_V0_COOKIE" "$GW_V0_CSRF" "/api/v1/runtime/ensure" '{}' > "$WORK/gw-ensure-v0.json"
 if wait_gw_healthy "$GW_V0_COOKIE"; then
@@ -671,8 +661,9 @@ else
 fi
 if docker inspect "$GW_V0_CTR" --format '{{json .Config.Labels}}' 2>/dev/null | grep -q '"webmm.gateway-contract":"v1"' \
   && docker volume ls -q --filter "name=^${GW_V0_DATA}$" | grep -q . \
-  && docker volume ls -q --filter "name=^${GW_V0_LOGS}$" | grep -q .; then
-  pass "v0 migration retains volumes and creates v1"
+  && docker volume ls -q --filter "name=^${GW_V0_LOGS}$" | grep -q . \
+  && [ "$(node -e "console.log(require('$REPO/src/control-plane/user-ids.js').runtimeAliasForUser(process.argv[1]))" "$GW_V0_UID")" != "runtime" ]; then
+  pass "v0 migration retains volumes and creates v1 with unique alias"
 else
   fail "v0 migration"
 fi
@@ -695,14 +686,17 @@ if [ "$GW_F_ENSURE_CODE" = "409" ] && grep -q "RUNTIME_CONFLICT" "$WORK/gw-ensur
 else
   fail "foreign collision handling (code=$GW_F_ENSURE_CODE)"
 fi
-# Scoped cleanup of v0/foreign namespace resources (trusted host-side).
+# Scoped cleanup of v0/foreign namespace resources: production operator path
+# first (registry-checked provisioner remove disconnects the singleton and
+# deletes exact labelled resources), raw host-side removal only as a
+# best-effort fallback for the hand-built v0/foreign fixtures.
+docker exec "$SINGLETON_CTR" node scripts/webmm-operator.js remove-runtime --login "$GW_V0_LOGIN" >>"$REPORT" 2>&1 || true
 docker rm -f "$GW_V0_CTR" "$GW_F_CTR" >/dev/null 2>&1 || true
 docker volume rm -f "$GW_V0_DATA" "$GW_V0_LOGS" >/dev/null 2>&1 || true
 docker network rm -f "$GW_V0_NET" >/dev/null 2>&1 || true
 # Remove gateway users' runtimes via singleton operator (registry-checked).
 docker exec "$SINGLETON_CTR" node scripts/webmm-operator.js remove-runtime --login "$GW_LOGIN_A" >>"$REPORT" 2>&1 || true
 docker exec "$SINGLETON_CTR" node scripts/webmm-operator.js remove-runtime --login "$GW_LOGIN_B" >>"$REPORT" 2>&1 || true
-docker exec "$SINGLETON_CTR" node scripts/webmm-operator.js remove-runtime --login "$GW_V0_LOGIN" >>"$REPORT" 2>&1 || true
 
 # --- 8. restart control plane + reconcile; provisioner-down fail-closed --------
 kill "$CP_PID"; wait "$CP_PID" 2>/dev/null || true; CP_PID=""

@@ -196,23 +196,48 @@ describe('provisioner gateway contract (fake Docker)', () => {
     return callProvisioner({ socketPath: provSock, authToken: AUTH, method, params });
   }
 
-  it('creates v1 runtime with derived API_TOKEN, alias and labels, joins singleton', async () => {
+  it('creates v1 runtime with derived API_TOKEN, unique alias and labels, joins singleton', async () => {
     await startProv();
     const r = await call('ensureRuntime', { userId: USER_A });
     expect(r.state).toBe('starting');
     expect(fake.state.containerBodies).toHaveLength(1);
     const body = fake.state.containerBodies[0];
     const names = deriveResourceNames(USER_A);
+    const { runtimeAliasForUser } = require('../../src/control-plane/user-ids.js');
+    const aliasA = runtimeAliasForUser(USER_A);
+    const aliasB = runtimeAliasForUser(USER_B);
+    expect(aliasA).toMatch(/^runtime-[0-9a-f]{12}$/);
+    expect(aliasA).not.toBe('runtime');
+    expect(aliasA).not.toBe(aliasB);
     expect(body.Labels).toMatchObject(expectedLabels(USER_A, names.runtimeId));
     expect(body.Labels['webmm.gateway-contract']).toBe('v1');
     const envToken = (body.Env.find((e) => e.startsWith('API_TOKEN=')) || '').slice('API_TOKEN='.length);
     expect(envToken).toBe(deriveRuntimeApiToken(USER_A, MASTER_KEY));
-    expect(body.NetworkingConfig.EndpointsConfig[names.networkName].Aliases).toContain('runtime');
+    expect(body.NetworkingConfig.EndpointsConfig[names.networkName].Aliases).toEqual([aliasA]);
     // Singleton joined exactly this network, idempotent on second ensure.
     await call('ensureRuntime', { userId: USER_A });
     const net = fake.state.networks.get(names.networkName);
     expect(Object.keys(net.Containers || {})).toHaveLength(1);
     expect(fake.state.connects.filter((c) => c.network === names.networkName)).toHaveLength(1);
+  });
+
+  it('two users get distinct aliases; singleton attached to both simultaneously', async () => {
+    await startProv();
+    await call('ensureRuntime', { userId: USER_A });
+    await call('ensureRuntime', { userId: USER_B });
+    const { runtimeAliasForUser } = require('../../src/control-plane/user-ids.js');
+    const namesA = deriveResourceNames(USER_A);
+    const namesB = deriveResourceNames(USER_B);
+    const bodies = fake.state.containerBodies;
+    expect(bodies).toHaveLength(2);
+    const aliasA = bodies[0].NetworkingConfig.EndpointsConfig[namesA.networkName].Aliases;
+    const aliasB = bodies[1].NetworkingConfig.EndpointsConfig[namesB.networkName].Aliases;
+    expect(aliasA).toEqual([runtimeAliasForUser(USER_A)]);
+    expect(aliasB).toEqual([runtimeAliasForUser(USER_B)]);
+    expect(aliasA).not.toEqual(aliasB);
+    // Singleton member of both networks at once — no switching needed.
+    expect(Object.keys(fake.state.networks.get(namesA.networkName).Containers || {})).toHaveLength(1);
+    expect(Object.keys(fake.state.networks.get(namesB.networkName).Containers || {})).toHaveLength(1);
   });
 
   it('rejects foreign singleton and never joins it', async () => {
@@ -223,22 +248,29 @@ describe('provisioner gateway contract (fake Docker)', () => {
     expect(fake.state.connects).toHaveLength(0);
   });
 
-  it('reconcile is diagnostics-only: never joins networks, re-ensure restores attachment', async () => {
+  it('reconcile restores singleton attachment to all exact v1 nets without duplicates', async () => {
     await startProv();
     await call('ensureRuntime', { userId: USER_A });
-    const names = deriveResourceNames(USER_A);
-    // Simulate control-plane replacement: drop membership.
-    fake.state.networks.get(names.networkName).Containers = {};
+    await call('ensureRuntime', { userId: USER_B });
+    const namesA = deriveResourceNames(USER_A);
+    const namesB = deriveResourceNames(USER_B);
+    // Simulate control-plane replacement: drop both memberships.
+    fake.state.networks.get(namesA.networkName).Containers = {};
+    fake.state.networks.get(namesB.networkName).Containers = {};
     // Simulate singleton replacement: new Id, same labels.
     fake.state.containers.get(CONTROL_PLANE_CONTAINER_NAME).info.Id = 'id-webmm-control-plane-v2';
     const out = await call('reconcileRuntimes', {});
     expect(out.runtimes.some((r) => r.userId === USER_A)).toBe(true);
-    // No side effects: membership still empty (DNS determinism; orphans from
-    // other namespaces must never be joined here).
-    expect(Object.keys(fake.state.networks.get(names.networkName).Containers || {})).toHaveLength(0);
-    // Re-ensure (idempotent) restores the attachment for the registry-owned user.
-    await call('ensureRuntime', { userId: USER_A });
-    expect(Object.keys(fake.state.networks.get(names.networkName).Containers || {})).toHaveLength(1);
+    expect(out.runtimes.some((r) => r.userId === USER_B)).toBe(true);
+    // Both re-attached simultaneously — unique aliases keep DNS deterministic.
+    expect(Object.keys(fake.state.networks.get(namesA.networkName).Containers || {})).toHaveLength(1);
+    expect(Object.keys(fake.state.networks.get(namesB.networkName).Containers || {})).toHaveLength(1);
+    // Foreign same-named network is never joined.
+    const namesF = deriveResourceNames('c'.repeat(32));
+    fake.state.networks.set(namesF.networkName, { Labels: { 'webmm.managed-by': 'someone-else' }, Containers: {} });
+    const out2 = await call('reconcileRuntimes', {});
+    expect(Object.keys(fake.state.networks.get(namesF.networkName).Containers || {})).toHaveLength(0);
+    expect(out2.runtimes.some((r) => r.userId === 'c'.repeat(32))).toBe(false);
   });
 
   it('remove disconnects singleton before deleting its network (scoped)', async () => {

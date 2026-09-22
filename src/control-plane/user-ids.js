@@ -91,6 +91,32 @@ const CONTROL_PLANE_EXPECTED_LABELS = Object.freeze({
   'webmm.gateway-contract': 'v1',
 });
 
+/**
+ * Deterministic unique runtime DNS alias for one validated userId
+ * (P1 fix WMM-20260922-01: the shared alias `runtime` is DNS-ambiguous when
+ * the multi-homed control plane is attached to several user networks at
+ * once — Docker returns a single IP and user A can hit runtime B (token
+ * mismatch → 503). `runtime-<suffix>` is unique per user (same stable
+ * sha256 suffix as all other derived names), derived server-side only from
+ * the already-validated session userId. No browser input ever reaches it.
+ */
+const RUNTIME_ALIAS_PREFIX = 'runtime-';
+const RUNTIME_ALIAS_RE = /^runtime-[0-9a-f]{12}$/;
+
+function runtimeAliasForUser(userId) {
+  const names = deriveResourceNames(userId); // validates userId
+  return `${RUNTIME_ALIAS_PREFIX}${names.suffix}`;
+}
+
+function assertValidRuntimeAlias(value) {
+  if (typeof value !== 'string' || !RUNTIME_ALIAS_RE.test(value)) {
+    const err = new Error('Invalid runtime alias');
+    err.code = 'INVALID_RUNTIME_ALIAS';
+    throw err;
+  }
+  return value;
+}
+
 module.exports = {
   USER_ID_RE,
   generateUserId,
@@ -102,5 +128,9 @@ module.exports = {
   GATEWAY_CONTRACT_V1,
   CONTROL_PLANE_CONTAINER_NAME,
   CONTROL_PLANE_EXPECTED_LABELS,
+  RUNTIME_ALIAS_PREFIX,
+  RUNTIME_ALIAS_RE,
+  runtimeAliasForUser,
+  assertValidRuntimeAlias,
   hashSuffix,
 };

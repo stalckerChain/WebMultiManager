@@ -1,18 +1,29 @@
 'use strict';
 
 /**
- * Restricted runtime gateway client (WMM-20260922-01 §4.3).
+ * Restricted runtime gateway client (WMM-20260922-01 §4.3 + P1 alias fix).
  *
- * Fixed target only: HTTP GET http://runtime:3000/health through the current
- * user's private Docker network. No path parameter, wildcard, generic proxy,
- * redirect, arbitrary method/body/header forwarding, upgrade or WebSocket.
- * Uses Node built-ins (`http`) only. Response body is bounded to 16 KiB and
- * only a successful JSON object with `status === "ok"` is accepted.
+ * Per-user deterministic target: HTTP GET
+ * http://runtime-<suffix>:3000/health through the current user's private
+ * Docker network, where <suffix> is derived server-side only from the
+ * validated session userId (see user-ids.runtimeAliasForUser). The user
+ * still cannot supply hostname, port, path, userId, method or upstream
+ * headers. No wildcard, generic proxy, redirect, arbitrary method/body
+ * forwarding, upgrade or WebSocket support. Uses Node built-ins (`http`)
+ * only. Response body is bounded to 16 KiB and only a successful JSON
+ * object with `status === "ok"` is accepted.
+ *
+ * Why not the shared alias `runtime`: the singleton is attached to all
+ * active user networks simultaneously (production requirement), and every
+ * network would then contain the same alias. Docker DNS for such a shared
+ * alias inside a multi-homed container returns a single ambiguous IP, so
+ * user A could hit runtime B (per-user token mismatch → 503). Unique
+ * per-user aliases keep simultaneous multi-user routing deterministic.
  */
 
 const http = require('http');
+const { assertValidRuntimeAlias } = require('./user-ids');
 
-const RUNTIME_GATEWAY_HOST = 'runtime';
 const RUNTIME_GATEWAY_PORT = 3000;
 const RUNTIME_GATEWAY_PATH = '/health';
 const RUNTIME_GATEWAY_TIMEOUT_MS = 5000;
@@ -24,12 +35,17 @@ function gatewayUnavailable(reason) {
   return err;
 }
 
-function fetchRuntimeHealth({ bearerToken, timeoutMs = RUNTIME_GATEWAY_TIMEOUT_MS, requestFn } = {}) {
+function fetchRuntimeHealth({ bearerToken, host, timeoutMs = RUNTIME_GATEWAY_TIMEOUT_MS, requestFn } = {}) {
   if (!bearerToken || typeof bearerToken !== 'string') {
     return Promise.reject(gatewayUnavailable('missing credential'));
   }
+  try {
+    assertValidRuntimeAlias(host);
+  } catch {
+    return Promise.reject(gatewayUnavailable('invalid target'));
+  }
   if (typeof requestFn === 'function') {
-    return requestFn({ bearerToken, timeoutMs }).then(
+    return requestFn({ bearerToken, host, timeoutMs }).then(
       (body) => {
         if (body && typeof body === 'object' && !Array.isArray(body) && body.status === 'ok') {
           return { status: 'ok' };
@@ -42,16 +58,14 @@ function fetchRuntimeHealth({ bearerToken, timeoutMs = RUNTIME_GATEWAY_TIMEOUT_M
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
-        host: RUNTIME_GATEWAY_HOST,
+        host,
         port: RUNTIME_GATEWAY_PORT,
         path: RUNTIME_GATEWAY_PATH,
         method: 'GET',
         headers: { Authorization: `Bearer ${bearerToken}`, Accept: 'application/json', Connection: 'close' },
         timeout: timeoutMs,
-        // No socket reuse: each gateway call re-resolves `runtime` via Docker
-        // embedded DNS. The singleton is attached to many user networks that
-        // all contain a `runtime` alias; a reused keep-alive socket would pin
-        // a previous user's IP and cause cross-user 401s (mapped to 503).
+        // No socket reuse: each gateway call re-resolves the per-user alias
+        // via Docker embedded DNS instead of pinning a previous socket.
         agent: false,
       },
       (res) => {
@@ -104,7 +118,6 @@ function fetchRuntimeHealth({ bearerToken, timeoutMs = RUNTIME_GATEWAY_TIMEOUT_M
 }
 
 module.exports = {
-  RUNTIME_GATEWAY_HOST,
   RUNTIME_GATEWAY_PORT,
   RUNTIME_GATEWAY_PATH,
   RUNTIME_GATEWAY_TIMEOUT_MS,

@@ -303,10 +303,15 @@ web user -> HTTPS -> control-plane (singleton webmm-control-plane)
   одноимённый чужой/неразмеченный контейнер — `RUNTIME_CONFLICT`, join
   запрещён. Имя никогда не приходит из browser-ввода.
 - Каждый v1 runtime несёт прежние ownership labels плюс
-  `webmm.gateway-contract=v1`, alias `runtime` в своей сети и
+  `webmm.gateway-contract=v1`, уникальный DNS-alias `runtime-<suffix>`
+  (серверная деривация из валидированного `userId`, только в своей сети) и
   `API_TOKEN=<derived>` в Env. Control plane ходит только на фиксированный
-  `http://runtime:3000/health` (5s, 16 KiB, `Connection: close`, без
-  keep-alive reuse между пользователями) через сеть текущего пользователя.
+  `http://runtime-<suffix>:3000/health` текущего session-пользователя
+  (5s, 16 KiB, `Connection: close`, без keep-alive reuse). Общий alias
+  `runtime` не используется: на singleton, одновременно подключённом к
+  нескольким user-сетям, Docker DNS для него возвращает один неоднозначный
+  IP (A мог попасть в runtime B → 401 → 503). Уникальные alias делают
+  одновременную многопользовательскую маршрутизацию детерминированной.
   Docker IP, host-порты, внешнёзаданные hostname, browser DNS и имя
   контейнера не используются.
 - Per-runtime credential: обязательный deployment secret
@@ -319,15 +324,15 @@ web user -> HTTPS -> control-plane (singleton webmm-control-plane)
   invalid/short роняет старт/ensure (fail closed). Runtime знает только свой
   токен; чужой вывести не может; другую сеть достичь не может (сети не
   пересекаются).
-- `reconcileRuntimes` — чистая диагностика (list only): никаких
-  созданий/удалений/join. Join singleton происходит только внутри
-  `ensureRuntime` обеспечиваемого пользователя (идемпотентно). Причина:
-  Docker DNS для shared alias `runtime` неоднозначен, когда singleton висит
-  сразу в нескольких сетях (возвращает один IP); авто-join всех labelled
-  сетей (включая orphans чужих namespace) ломал бы per-user маршрутизацию
-  (чужой токен → 401 → 503) даже в single-user потоке. Восстановление после
-  замены/рестарта singleton — повторным idempotent `ensure` владельцев из
-  registry, никогда глобальным side effect.
+- `reconcileRuntimes` — диагностика плюс безопасное восстановление attach
+  singleton ко всем exact v1-сетям (exact `webmm.*` labels + derived
+  container/network имена; foreign/unlabelled/divergent никогда не трогает,
+  missing/foreign singleton — fail closed без действий). Созданий/удалений
+  нет; удаление — только через registry-подтверждённый `removeRuntime`.
+  Уникальные alias делают одновременный attach ко многим сетям
+  DNS-безопасным; восстановление после замены/рестарта singleton —
+  автоматическое, без ручных docker network connect/disconnect (их нет ни в
+  production-коде, ни в smoke).
 - v0 (без `webmm.gateway-contract=v1`, со старым произвольным токеном) →
   v1 миграция только для registry-owned exact-совпадения: те же data/log
   volumes и сеть сохраняются, удаляется/создаётся только контейнер, токен
@@ -337,14 +342,16 @@ web user -> HTTPS -> control-plane (singleton webmm-control-plane)
   для TLS reverse proxy; runtime `3000`/CDP/VNC/websockify/X11 никогда не
   публикуются. `WEBMM_RUNTIME_AUTH_KEY` обязателен (`docker compose config`
   fails closed без него, как и без `WEBMM_PROVISIONER_TOKEN`).
-- Smoke `scripts/control-plane-provisioning-smoke.sh` (59 проверок: прежние
-  42 + singleton/labels, `200 {"status":"ok"}` двум пользователям,
-  отсутствие внутренних полей, недоступность прямого host-доступа,
-  injection-proof, stop→409 без автостарта + recreate с персистентным
-  data-маркером, restart/reconcile без дубликатов, v0-миграция с
-  сохранением volumes + foreign-reject). Sequential isolated проверки
-  (singleton в одной `runtime`-сети за раз) — следствие shared-alias DNS;
-  детали в комментарии скрипта §7b.
+- Smoke `scripts/control-plane-provisioning-smoke.sh` (60 проверок: прежние
+  42 + singleton/labels, distinct-alias инвариант, `200 {"status":"ok"}`
+  двум пользователям одновременно (sequential + parallel, без изменения
+  network membership), отсутствие внутренних полей, недоступность прямого
+  host-доступа, injection-proof, stop→409 без автостарта + recreate с
+  персистентным data-маркером и живым peer, restart/reconcile с
+  одновременной доступностью обоих без дубликатов, v0-миграция с уникальным
+  alias и сохранением volumes + foreign-reject). Smoke падает, если alias
+  A/B совпадают или один пользователь отвечает через чужой runtime
+  (stop-peer проверки).
 
 ## Что будет добавлено следующими задачами
 

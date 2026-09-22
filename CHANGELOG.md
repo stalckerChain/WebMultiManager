@@ -6,6 +6,14 @@
 
 ## Unreleased
 
+### Fixed (WMM-20260922-01 P1: multi-user gateway DNS)
+
+- Shared alias `runtime` убран: на multi-homed singleton Docker DNS для него возвращал один неоднозначный IP — запрос A мог попасть в runtime B (401 → 503). Введён детерминированный уникальный alias `runtime-<suffix>` (серверная деривация из валидированного `userId`, `runtimeAliasForUser`; браузерный ввод невозможен, формат `^runtime-[0-9a-f]{12}$` валидируется; gateway ходит `GET http://runtime-<suffix>:3000/health`)
+- Provisioner назначает уникальный alias только в сети данного пользователя (v0→v1 миграция тоже); singleton остаётся подключённым ко всем exact labelled сетям одновременно — никаких ручных docker network disconnect/connect ни в production-коде, ни в smoke
+- `reconcileRuntimes` безопасно восстанавливает attach singleton ко всем exact v1-сетям после restart/replacement (exact labels + derived имена; foreign/unlabelled/divergent не трогает, missing/foreign singleton — fail closed); `removeRuntime` по-прежнему disconnect-ит только exact сеть удаляемого пользователя
+- Тесты: simultaneous two-user gateway (оба health без переключения сетей, distinct bearers/aliases, alias coincidence fails), alias fail-closed, provisioner distinct-alias + simultaneous attach + reconcile-restore + foreign-net untouched; smoke 60/60 (alias-инвариант, parallel health A+B, stop-peer изоляция, restart с одновременной доступностью)
+- Docker socket boundary, HMAC-токен, отсутствие host-портов, exact labels, scoped cleanup и публичный gateway-контракт (кроме hostname derivation) не менялись
+
 ### Added (WMM-20260922-01, READY_FOR_REVIEW: gateway smoke 59/59)
 
 - Authenticated runtime gateway: только `GET /api/v1/runtime/health` (сессия обязательна, `userId` только из сессии, registry `running` иначе `409 RUNTIME_NOT_READY`, фиксированный upstream `GET runtime:3000/health` 5s/16KiB/`Connection: close`/`agent: false`, derived Bearer, успех ровно `200 {"status":"ok"}`, остальное `503 RUNTIME_UNAVAILABLE`; без user/path/host/port-ввода, без legacy proxies/cookies/logs/WebSocket/CDP/VNC)

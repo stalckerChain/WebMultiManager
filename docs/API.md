@@ -104,8 +104,12 @@ body не выбирает пользователя, image или Docker-опц�
 - registry отсутствует либо state ≠ `running` → `409`
   `{ "error": { "code": "RUNTIME_NOT_READY" } }` без upstream-вызова
   (ничего не создаёт/стартует/останавливает);
-- upstream фиксирован: `GET http://runtime:3000/health`, timeout 5s, тело до
-  16 KiB, `Authorization: Bearer <derived>` (HMAC-SHA-256 от
+- upstream фиксирован: `GET http://runtime-<suffix>:3000/health`, где
+  `<suffix>` — детерминированный `sha256(userId)`-суффикс, выведенный
+  сервером только из session-`userId` (уникальный alias на пользователя;
+  общий alias `runtime` не используется — Docker DNS для него неоднозначен
+  на multi-homed singleton), timeout 5s, тело до 16 KiB,
+  `Authorization: Bearer <derived>` (HMAC-SHA-256 от
   `WEBMM_RUNTIME_AUTH_KEY`, в памяти, никогда в ответах/логах/БД);
 - успех — ровно `200 { "status": "ok" }` (без endpoint/IP/портов/ID/labels);
 - DNS/connect/timeout/malformed/oversized/non-2xx → `503`

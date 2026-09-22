@@ -200,11 +200,14 @@ function createControlPlaneRouter(options = {}) {
     }
   });
 
-  // --- Restricted runtime gateway (WMM-20260922-01 §4.3) -------------------
+  // --- Restricted runtime gateway (WMM-20260922-01 §4.3 + P1 alias fix) ----
   // ONLY routed operation: GET /api/v1/runtime/health. Session-derived user
-  // only; no userId/path/host/port input is accepted or forwarded. Fixed
-  // upstream: GET runtime:3000/health (5s, 16 KiB). Success DTO is exactly
-  // { status: 'ok' }; no endpoint/IP/port/ID/label/credential is returned.
+  // only; no userId/path/host/port input is accepted or forwarded. Per-user
+  // upstream: GET http://runtime-<suffix>:3000/health (5s, 16 KiB), where
+  // <suffix> derives server-side from the session userId (unique per user;
+  // the shared alias `runtime` is DNS-ambiguous on the multi-homed
+  // singleton). Success DTO is exactly { status: 'ok' }; no endpoint/IP/
+  // port/ID/label/credential is returned.
   router.get('/runtime/health', requireSession, async (req, res) => {
     const userId = req.cpUser.user_id;
     const correlation = correlationId();
@@ -217,15 +220,18 @@ function createControlPlaneRouter(options = {}) {
       return res.status(409).json({ error: { code: 'RUNTIME_NOT_READY', message: 'Runtime is not running' } });
     }
     let bearer = null;
+    let host = null;
     try {
       const { deriveRuntimeApiToken } = require('../runtime-auth');
+      const { runtimeAliasForUser } = require('./user-ids');
       bearer = deriveRuntimeApiToken(userId, runtimeAuthKey);
+      host = runtimeAliasForUser(userId);
     } catch {
       audit('provisioner_failure', { userId, correlation, result: 'runtime-health-no-key' });
       return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
     }
     try {
-      await gatewayFetch({ bearerToken: bearer });
+      await gatewayFetch({ bearerToken: bearer, host });
       audit('runtime_health', { userId, correlation, result: 'ok' });
       return res.json({ status: 'ok' });
     } catch {

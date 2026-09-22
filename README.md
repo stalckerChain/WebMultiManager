@@ -58,8 +58,9 @@ Shared trusted automation catalogue (read-only, versioned)
   `GET /api/v1/runtime`, host-side `webmm-provisioner` с restricted Unix socket;
   срез `WMM-20260922-01`: authenticated gateway `GET /api/v1/runtime/health`
   в свой runtime через private per-user сеть `webmm-net-<hash>` (singleton
-  `webmm-control-plane`, alias `runtime`, per-runtime HMAC-токен от
-  `WEBMM_RUNTIME_AUTH_KEY`; runtime-порты на host не публикуются);
+  `webmm-control-plane`, уникальный alias `runtime-<suffix>` на пользователя,
+  per-runtime HMAC-токен от `WEBMM_RUNTIME_AUTH_KEY`; singleton подключён ко
+  всем сетям одновременно, runtime-порты на host не публикуются);
   детали и smoke 59/59 — в [docs/CONTROL_PLANE_PROVISIONING_RESULT.md](docs/CONTROL_PLANE_PROVISIONING_RESULT.md),
   развёртывание — в [docs/DEPLOY.md](docs/DEPLOY.md))
 - **User runtime container** — изолированная среда WebMM одного пользователя;

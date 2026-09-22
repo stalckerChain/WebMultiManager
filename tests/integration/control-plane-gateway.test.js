@@ -75,16 +75,20 @@ describe('restricted gateway GET /api/v1/runtime/health', () => {
     expect(called).toBe(0);
   });
 
-  it('success returns exactly { status: ok } with derived bearer and fixed target', async () => {
+  it('success returns exactly { status: ok } with derived bearer and per-user alias target', async () => {
     const alice = users.createUser(database, { login: 'alice', password: 'alice-secure-pw-01' });
     registry.ensureRow(database, alice.userId);
     registry.setState(database, alice.userId, 'running');
     const seen = [];
     const expectedBearer = deriveRuntimeApiToken(alice.userId, MASTER_KEY);
+    const { runtimeAliasForUser } = require('../../src/control-plane/user-ids.js');
+    const expectedHost = runtimeAliasForUser(alice.userId);
+    expect(expectedHost).toMatch(/^runtime-[0-9a-f]{12}$/);
     const app = buildApp({
-      gatewayFetch: async ({ bearerToken }) => {
-        seen.push(bearerToken);
+      gatewayFetch: async ({ bearerToken, host }) => {
+        seen.push({ bearerToken, host });
         expect(bearerToken).toBe(expectedBearer);
+        expect(host).toBe(expectedHost);
         return { status: 'ok' };
       },
     });
@@ -94,7 +98,7 @@ describe('restricted gateway GET /api/v1/runtime/health', () => {
     expect(res.body).toEqual({ status: 'ok' });
     expect(seen).toHaveLength(1);
     // No internal fields leak.
-    expect(JSON.stringify(res.body)).not.toMatch(/runtime|container|192\.|Bearer|token/i);
+    expect(JSON.stringify(res.body)).not.toMatch(/container|192\.|Bearer|token/i);
   });
 
   it('upstream timeout/DNS/non-2xx/malformed/oversized maps to RUNTIME_UNAVAILABLE only', async () => {
@@ -120,9 +124,9 @@ describe('restricted gateway GET /api/v1/runtime/health', () => {
     registry.setState(database, alice.userId, 'running');
     registry.ensureRow(database, bob.userId);
     registry.setState(database, bob.userId, 'running');
-    const seenBearers = [];
+    const seen = [];
     const app = buildApp({
-      gatewayFetch: async ({ bearerToken }) => { seenBearers.push(bearerToken); return { status: 'ok' }; },
+      gatewayFetch: async ({ bearerToken, host }) => { seen.push({ bearerToken, host }); return { status: 'ok' }; },
     });
     const loginA = await request(app).post('/api/v1/auth/login').send({ login: 'alice', password: 'alice-secure-pw-01' });
     const cookieA = loginCookies(loginA);
@@ -132,9 +136,59 @@ describe('restricted gateway GET /api/v1/runtime/health', () => {
       .set('X-User-Id', bob.userId)
       .set('X-Runtime-Target', 'evil');
     expect(res.status).toBe(200);
-    expect(seenBearers).toHaveLength(1);
-    expect(seenBearers[0]).toBe(deriveRuntimeApiToken(alice.userId, MASTER_KEY));
-    expect(seenBearers[0]).not.toBe(deriveRuntimeApiToken(bob.userId, MASTER_KEY));
+    expect(seen).toHaveLength(1);
+    expect(seen[0].bearerToken).toBe(deriveRuntimeApiToken(alice.userId, MASTER_KEY));
+    expect(seen[0].bearerToken).not.toBe(deriveRuntimeApiToken(bob.userId, MASTER_KEY));
+    const { runtimeAliasForUser } = require('../../src/control-plane/user-ids.js');
+    expect(seen[0].host).toBe(runtimeAliasForUser(alice.userId));
+    expect(seen[0].host).not.toBe(runtimeAliasForUser(bob.userId));
+    expect(seen[0].host).not.toBe('runtime');
+  });
+
+  it('two simultaneous users route to distinct aliases without network switching', async () => {
+    const alice = users.createUser(database, { login: 'alice', password: 'alice-secure-pw-01' });
+    const bob = users.createUser(database, { login: 'bob', password: 'bob-secure-pw-01' });
+    registry.ensureRow(database, alice.userId);
+    registry.setState(database, alice.userId, 'running');
+    registry.ensureRow(database, bob.userId);
+    registry.setState(database, bob.userId, 'running');
+    const seen = [];
+    // No gatewayFetch state reset between the two calls: the singleton stays
+    // "attached to both networks" (no switching seam exists anymore).
+    const app = buildApp({
+      gatewayFetch: async ({ bearerToken, host }) => { seen.push({ bearerToken, host }); return { status: 'ok' }; },
+    });
+    const loginA = await request(app).post('/api/v1/auth/login').send({ login: 'alice', password: 'alice-secure-pw-01' });
+    const loginB = await request(app).post('/api/v1/auth/login').send({ login: 'bob', password: 'bob-secure-pw-01' });
+    const [resA, resB] = await Promise.all([
+      request(app).get('/api/v1/runtime/health').set('Cookie', loginCookies(loginA)),
+      request(app).get('/api/v1/runtime/health').set('Cookie', loginCookies(loginB)),
+    ]);
+    expect(resA.status).toBe(200);
+    expect(resA.body).toEqual({ status: 'ok' });
+    expect(resB.status).toBe(200);
+    expect(resB.body).toEqual({ status: 'ok' });
+    expect(seen).toHaveLength(2);
+    const byToken = new Map(seen.map((s) => [s.bearerToken, s.host]));
+    const { runtimeAliasForUser } = require('../../src/control-plane/user-ids.js');
+    expect(byToken.get(deriveRuntimeApiToken(alice.userId, MASTER_KEY))).toBe(runtimeAliasForUser(alice.userId));
+    expect(byToken.get(deriveRuntimeApiToken(bob.userId, MASTER_KEY))).toBe(runtimeAliasForUser(bob.userId));
+    // Aliases coincide → fail loudly (smoke enforces the same invariant).
+    expect(runtimeAliasForUser(alice.userId)).not.toBe(runtimeAliasForUser(bob.userId));
+    for (const s of seen) {
+      expect([runtimeAliasForUser(alice.userId), runtimeAliasForUser(bob.userId)]).toContain(s.host);
+    }
+  });
+
+  it('alias derives server-side only: invalid userId and bad host fail closed', async () => {
+    const { runtimeAliasForUser, assertValidRuntimeAlias } = require('../../src/control-plane/user-ids.js');
+    expect(() => runtimeAliasForUser('../../evil')).toThrow();
+    expect(() => assertValidRuntimeAlias('runtime')).toThrow();
+    expect(() => assertValidRuntimeAlias('evil-host')).toThrow();
+    expect(() => assertValidRuntimeAlias('runtime-XYZ')).toThrow();
+    const gw = require('../../src/control-plane/runtime-gateway.js');
+    await expect(gw.fetchRuntimeHealth({ bearerToken: 'x'.repeat(64), host: 'runtime' })).rejects.toMatchObject({ code: 'RUNTIME_UNAVAILABLE' });
+    await expect(gw.fetchRuntimeHealth({ bearerToken: 'x'.repeat(64), host: 'evil.example.com' })).rejects.toMatchObject({ code: 'RUNTIME_UNAVAILABLE' });
   });
 
   it('disabled/revoked session performs no upstream connection', async () => {
@@ -150,12 +204,16 @@ describe('restricted gateway GET /api/v1/runtime/health', () => {
     expect(called).toBe(0);
   });
 
-  it('gateway constants are fixed (runtime:3000/health, 5s, 16KiB)', () => {
+  it('gateway constants are fixed (port 3000, path /health, 5s, 16KiB; host is per-user alias)', () => {
     const gw = require('../../src/control-plane/runtime-gateway.js');
-    expect(gw.RUNTIME_GATEWAY_HOST).toBe('runtime');
+    expect(gw.RUNTIME_GATEWAY_HOST).toBe(undefined);
     expect(gw.RUNTIME_GATEWAY_PORT).toBe(3000);
     expect(gw.RUNTIME_GATEWAY_PATH).toBe('/health');
     expect(gw.RUNTIME_GATEWAY_TIMEOUT_MS).toBe(5000);
     expect(gw.RUNTIME_GATEWAY_MAX_BYTES).toBe(16 * 1024);
+    const { runtimeAliasForUser, RUNTIME_ALIAS_RE } = require('../../src/control-plane/user-ids.js');
+    expect(runtimeAliasForUser('a'.repeat(32))).toMatch(RUNTIME_ALIAS_RE);
+    expect(runtimeAliasForUser('a'.repeat(32))).not.toBe('runtime');
+    expect(runtimeAliasForUser('a'.repeat(32))).not.toBe(runtimeAliasForUser('b'.repeat(32)));
   });
 });
