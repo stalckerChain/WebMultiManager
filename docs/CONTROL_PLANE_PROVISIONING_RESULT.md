@@ -410,6 +410,24 @@ aeff1414b22e5db50d6162c7d4f2c0d69ccf04cf, результат 42/42 PASS:
     `sha256:d8ea5d79f2082c29305b314784f51bb779a606d1321bf9dd2241fd02dbfebde7`;
     seccomp SHA-256
     `714509dc48bd55cdae9999d0e93cd4d0fbf3c228d1b29a3013ca8977ed3c5d0a`;
-    sanitized, teardown scoped;
+    sanitized, teardown scoped.
+- CSRF-reload fix (P1 рецензии): `GET /api/v1/auth/me` при успехе ротирует
+  CSRF (`sessions.rotateCsrf`, хранится только хэш; прошлый токен умирает,
+  last-writer-wins между вкладками); `restore()` сохраняет его — мутации
+  после reload работают. Отложенные Proxies/Extensions/Automation не
+  монтируются: нейтральный `NotAvailable.vue` + в меню только Profiles и
+  Settings. Тесты: `rotateCsrf` unit, integration
+  login → me → stale-403 + mutation-201, `restore` хранит CSRF.
+  - fix SHA: `aa9dd01` (CSRF-ротация + NotAvailable) + `c9053d7`
+    (живая reload-проверка в smoke);
+  - финальный Linux Docker smoke на `c9053d7`: **77/77 PASS**
+    (`passes=77 failures=0`), лог
+    `.smoke-reports/control-plane-cp-smoke-20260922-165941-3342080.log`
+    (в Git не коммитится), включая вживую
+    «reload restores CSRF via auth/me; stale rejected, mutation succeeds»;
+    то же окружение и runtime-образ, control-plane image
+    `webmm/control-plane:wmm-20260922-02` digest
+    `sha256:58c50fcc65062f1feaa836c5e5703155953c303c2a52f55f55be7a2e59142c81`,
+    seccomp SHA выше, sanitized, teardown scoped;
   - evidence SHA этого абзаца — коммит ниже; rollback — только `git
     revert`; reset/force-push/global Docker cleanup запрещены.
