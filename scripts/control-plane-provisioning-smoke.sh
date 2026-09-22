@@ -732,6 +732,20 @@ if [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$SINGLETON_API/api/v1/pr
 else
   fail "profile input guards"
 fi
+# P1 reload: only the cookie survives a page reload; GET /api/v1/auth/me
+# re-issues the session CSRF (rotation kills the login-time token) and the
+# fresh token authorizes mutations. The shell keeps the fresh token for the
+# remaining B calls below.
+gw_get "$GW_B_COOKIE" "/api/v1/auth/me" > "$WORK/prof-me.json"
+ME_CSRF="$(node -e "try{console.log(JSON.parse(require('fs').readFileSync('$WORK/prof-me.json','utf8')).csrfToken||'')}catch(e){console.log('')}")"
+if [ -n "$ME_CSRF" ] && [ "$ME_CSRF" != "$GW_B_CSRF" ] \
+  && gw_post "$GW_B_COOKIE" "$GW_B_CSRF" "/api/v1/profiles" '{"name":"stale-should-fail","platform":"windows","timezone":"UTC"}' | grep -q "CSRF_FAILED" \
+  && gw_post "$GW_B_COOKIE" "$ME_CSRF" "/api/v1/profiles" '{"name":"smoke-reload","platform":"windows","timezone":"UTC"}' | grep -q "smoke-reload"; then
+  pass "reload restores CSRF via auth/me; stale rejected, mutation succeeds"
+else
+  fail "CSRF restore after reload"
+fi
+GW_B_CSRF="$ME_CSRF"
 # Stored profile survives stop + explicit recreate; stopped A is 409 while B works.
 gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles" '{"name":"smoke-persist","platform":"windows","timezone":"UTC"}' > "$WORK/prof-persist.json"
 PERSIST_ID="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/prof-persist.json','utf8')).id||'')" 2>/dev/null)"

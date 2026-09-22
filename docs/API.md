@@ -133,7 +133,9 @@ plane — типизированный конечный allowlist поверх �
 Web-граница сессии (тот же контракт, что lifecycle-срез): renderer создаёт
 сессию только через `POST /api/v1/auth/login { login, password }` →
 `{ user, csrfToken }` (cookie `webmm_session` HttpOnly; CSRF — только в
-памяти), восстанавливает через `GET /api/v1/auth/me`, завершает через
+памяти), восстанавливает через `GET /api/v1/auth/me` → `{ user, csrfToken }`
+(успешный restore ротирует CSRF — хранится только хэш, прошлый токен умирает,
+last-writer-wins между вкладками), завершает через
 `POST /api/v1/auth/logout` (CSRF). Views профилей рендерятся только при
 существующем `user` (router guard + store gate); без сессии store получает
 `401` и ничего не запрашивает. Web UI никогда не читает, не хранит и не
