@@ -353,7 +353,7 @@ web user -> HTTPS -> control-plane (singleton webmm-control-plane)
   A/B совпадают или один пользователь отвечает через чужой runtime
   (stop-peer проверки).
 
-### Profile API routing (WMM-20260922-02, READY_FOR_REVIEW)
+### Profile API routing (WMM-20260922-02, accepted, Linux Docker smoke 77/77)
 
 Весь профильный трафик идёт приватно `control plane → runtime-<suffix>:3000`
 внутри per-user сети того же session-пользователя (derived HMAC Bearer,
@@ -371,7 +371,7 @@ runtime не автостартует его профильным трафико
 
 - ~~Control plane и ограниченный provisioning boundary~~ ✅ (первый slice выше)
 - ~~Per-user volumes, labels, routing и reconcile policy~~ ✅ (первый slice выше)
-- ~~Authenticated profile management routing (`/api/v1/profiles|proxies|extensions`)~~ ✅ (этот срез, READY_FOR_REVIEW)
+- ~~Authenticated profile management routing (`/api/v1/profiles|proxies|extensions`)~~ ✅ (accepted, Linux Docker smoke 77/77)
 - Browser lifecycle/lease vertical slice (start/stop/clean/type, lease, CDP)
 - Stream gateway и noVNC-маршрутизация
 - GUI-экраны и self-service администрация пользователей

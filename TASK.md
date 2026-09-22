@@ -4,7 +4,7 @@
 |---|---|
 | Task ID | WMM-20260922-02 |
 | Revision | 2 |
-| Status | Approved, ready for implementation |
+| Status | Accepted and closed by architect (2026-09-22) |
 | Branch | `main` |
 | Verified base commit | `ec2c32fcfb07d780adb098da161776884f2202e5` |
 | Required predecessor | `WMM-20260922-01` accepted: per-user Docker runtime, authenticated control-plane gateway, unique `runtime-<suffix>` alias, HMAC-derived runtime token, Linux Docker smoke `60/60 PASS` |
@@ -454,9 +454,24 @@ The task is ready for architect review only when:
      remaining lifecycle, standalone proxy/extensions, stream and automation;
    - result report: task SHA, final implementation SHA, exact evidence,
      environment/images/seccomp, totals and sanitized results.
-7. The result report states `READY_FOR_REVIEW`, not `ACCEPTED`. Acceptance
-   is the architect's later decision after review.
+7. Before architect review the developer's result report states
+   `READY_FOR_REVIEW`; acceptance is a later architect decision recorded below.
 
 Done means the working tree contains only scoped implementation and factual
 documentation, no generated smoke artefacts or secrets, and all acceptance
 criteria above are demonstrably met.
+
+## 11. Acceptance record
+
+`WMM-20260922-02` is accepted and closed by the architect on 2026-09-22.
+
+- Task SHA: `6b29056ac043beccc014a0a1279dca827d50f620`.
+- Final implementation SHA: `c9053d7`.
+- Final evidence SHA: `c6e10b071b979267723bcf40fea636715133d1d6`.
+- Final target-Linux Docker smoke: `77/77 PASS`, including two-user isolation,
+  secret redaction, profile persistence after runtime recreation, and the live
+  `login -> auth/me reload -> CSRF-protected mutation` proof.
+
+The next product boundary is browser lifecycle with profile lease. Standalone
+proxy/extension management, stream gateway/noVNC, cookies and automation UI
+remain separate tasks.

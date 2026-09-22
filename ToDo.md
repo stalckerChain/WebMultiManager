@@ -14,7 +14,7 @@
 4. ~~Выделить `BrowserRuntime` boundary и browser lifecycle service~~ ✅ ([docs/BROWSER_RUNTIME_BOUNDARY_RESULT.md](docs/BROWSER_RUNTIME_BOUNDARY_RESULT.md))
 5. ~~Docker-first control plane: первый lifecycle slice (auth/sessions, restricted provisioner, per-user volumes/networks, reconcile)~~ ✅ ([docs/CONTROL_PLANE_PROVISIONING_RESULT.md](docs/CONTROL_PLANE_PROVISIONING_RESULT.md))
 6. ~~Authenticated runtime gateway: `GET /api/v1/runtime/health` в свой runtime (singleton + per-user сети + HMAC-токен)~~ ✅ ([docs/CONTROL_PLANE_PROVISIONING_RESULT.md](docs/CONTROL_PLANE_PROVISIONING_RESULT.md), Linux Docker smoke 60/60) — далее: profile/browser API routing в runtime, browser lifecycle, stream gateway/noVNC, GUI, self-service users
-7. ~~Authenticated profile management migration: существующие Profiles screen/modal/store через `/api/v1/profiles|proxies|extensions` только в runtime session-пользователя (строгий allowlist, write-only секреты, без browser lifecycle)~~ ✅ ([docs/CONTROL_PLANE_PROVISIONING_RESULT.md](docs/CONTROL_PLANE_PROVISIONING_RESULT.md), статус `READY_FOR_REVIEW`) — далее: browser lifecycle/lease slice, standalone proxy/extension management, stream gateway/noVNC, cookies/automation UI
+7. ~~Authenticated profile management migration: существующие Profiles screen/modal/store через `/api/v1/profiles|proxies|extensions` только в runtime session-пользователя (строгий allowlist, write-only секреты, без browser lifecycle)~~ ✅ ([docs/CONTROL_PLANE_PROVISIONING_RESULT.md](docs/CONTROL_PLANE_PROVISIONING_RESULT.md), Linux Docker smoke 77/77) — далее: browser lifecycle/lease slice, standalone proxy/extension management, stream gateway/noVNC, cookies/automation UI
 
 ## Browser runtime
 

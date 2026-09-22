@@ -121,7 +121,7 @@ body не выбирает пользователя, image или Docker-опц�
 `/profile-info`, WebSocket, CDP, VNC, websockify. GUI/API-клиент не менялся.
 Профильные API поверх этого канала — отдельная следующая задача.
 
-### Authenticated profile management (WMM-20260922-02, READY_FOR_REVIEW)
+### Authenticated profile management (WMM-20260922-02, accepted)
 
 Существующее Profile Management перенесено на принятую серверную модель
 `web Profile UI → authenticated control plane → только runtime текущего

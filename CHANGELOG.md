@@ -6,7 +6,7 @@
 
 ## Unreleased
 
-### Added (WMM-20260922-02, READY_FOR_REVIEW: authenticated profile management)
+### Added (WMM-20260922-02, ACCEPTED: authenticated profile management)
 
 - Control-plane profile slice: только `GET|POST /api/v1/profiles`, `GET|PUT|DELETE /api/v1/profiles/:profileId` (UUID), `POST .../batch` (1..500, 1 MiB), `POST .../regenerate`, `POST .../assign-email`, `GET /api/v1/proxies|extensions` — всё требует сессию (мутации + CSRF), `userId`/Bearer/`runtime-<suffix>` только из сессии, registry не `running` → `409 RUNTIME_NOT_READY` без upstream и без автостарта
 - `src/control-plane/runtime-gateway.js`: типизированный `requestRuntime` поверх того же приватного канала (литеральный map `RUNTIME_PROFILE_OPS` из 10 операций, gateway перепроверяет метод/путь, только `Authorization/Accept/Content-Type/Connection`, тела 64 KiB / 1 MiB batch, ответы 256 KiB + JSON-валидация; `RUNTIME_UPSTREAM` vs `RUNTIME_UNAVAILABLE`)
@@ -16,7 +16,7 @@
 - Web-boundary P1 fix: `Login.vue` + router guard + store `login/restore/logout` (сессия только через control plane, CSRF в памяти, профили только при `user`); `Authorization`/токен полностью удалены из web-пути (`client.js`, store, Settings, StatusBar, `useWebSocket` следит за `user`); диалог «Batch import» (`BatchImportModal` + `utils/batch-accounts.js`) через `POST /api/v1/profiles/batch`
 - Web-boundary P1/P2 fix 2: `GET /api/v1/auth/me` при успехе ротирует CSRF (`sessions.rotateCsrf`, хранится только хэш; прошлый токен умирает) — мутации работают после reload; отложенные Proxies/Extensions/Automation не монтируются (нейтральный `NotAvailable.vue`, в меню только Profiles + Settings); smoke +1 reload-проверка (итог 77)
 - Тесты: serializers (все legacy-секреты), validation (unknown/пустые секреты/UUID/batch), runtime three-state update, integration (сессия/CSRF/409 без upstream, фиксированная цель, redaction, injection, A↔B изоляция, reference checks, 409/404/400/503-маппинг, конечность allowlist), profiles store (v1-маршруты, sanitize, `RUNTIME_NOT_READY`); предшественники зелёные (кроме 6 предсуществующих падений `profile-path`/`extensions` на этом хосте — те же на чистом дереве)
-- Smoke `control-plane-provisioning-smoke.sh`: +16 profile-проверок поверх принятых 60 (итог 76/76 PASS: concurrent create, per-user списки, redaction + presence, single/batch/update/regenerate/assign-email/stopped-delete, scoped refs без credentials, чужой UUID → 404, CSRF/input/injection guards, stop→409 без автостарта + persist после recreate, B-пир жив); отчёт санитизирован
+- Smoke `control-plane-provisioning-smoke.sh`: +17 profile-проверок поверх принятых 60 (итог 77/77 PASS: concurrent create, per-user списки, redaction + presence, single/batch/update/regenerate/assign-email/stopped-delete, scoped refs без credentials, чужой UUID → 404, CSRF/input/injection guards, stop→409 без автостарта + persist после recreate, B-пир жив, live reload CSRF rotation); отчёт санитизирован
 - Остаются следующими задачами: browser lifecycle/lease slice, standalone proxy/extension management, stream gateway/noVNC, cookies/automation UI
 
 ### Fixed (WMM-20260922-01 P1: multi-user gateway DNS)

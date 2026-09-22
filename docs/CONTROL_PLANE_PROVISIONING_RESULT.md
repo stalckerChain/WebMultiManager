@@ -328,8 +328,7 @@ aeff1414b22e5db50d6162c7d4f2c0d69ccf04cf, результат 42/42 PASS:
 ## 9. Profile management slice (WMM-20260922-02): факты реализации и evidence
 
 - Task/revision: `WMM-20260922-02` / 2; base `ec2c32fcfb07d780adb098da161776884f2202e5`;
-  branch `main`. Статус: **READY_FOR_REVIEW** (acceptance — решение
-  архитектора после ревью, не заявлено здесь).
+  branch `main`. Статус: **ACCEPTED** архитектором 2026-09-22.
 - Что сделано: существующее Profile Management идёт через control plane
   только в runtime session-пользователя; второй CRUD-подсистемы нет.
   `src/control-plane/runtime-gateway.js` — типизированный `requestRuntime`
@@ -429,5 +428,12 @@ aeff1414b22e5db50d6162c7d4f2c0d69ccf04cf, результат 42/42 PASS:
     `webmm/control-plane:wmm-20260922-02` digest
     `sha256:58c50fcc65062f1feaa836c5e5703155953c303c2a52f55f55be7a2e59142c81`,
     seccomp SHA выше, sanitized, teardown scoped;
-  - evidence SHA этого абзаца — коммит ниже; rollback — только `git
-    revert`; reset/force-push/global Docker cleanup запрещены.
+  - evidence SHA этого абзаца: `c6e10b071b979267723bcf40fea636715133d1d6`;
+    rollback — только `git revert`; reset/force-push/global Docker cleanup
+    запрещены.
+- Acceptance record (architect, 2026-09-22): task SHA
+  `6b29056ac043beccc014a0a1279dca827d50f620`; final implementation SHA
+  `c9053d7`; final evidence SHA
+  `c6e10b071b979267723bcf40fea636715133d1d6`; Linux Docker smoke
+  **77/77 PASS**. This closes `WMM-20260922-02`; browser lifecycle/lease and
+  the deferred standalone management/stream/automation slices remain separate.
