@@ -4,60 +4,79 @@ vi.mock('../../gui/src/renderer/i18n/index.js', () => ({
   default: { changeLanguage: vi.fn() },
 }));
 
-const { setAuthToken, default: client } = await import('../../gui/src/renderer/api/client.js');
+const { setCsrfToken, getCsrfToken, default: client } = await import('../../gui/src/renderer/api/client.js');
 
-describe('API Client — Authorization header', () => {
+function requestInterceptor() {
+  return client.interceptors?.request?.handlers?.[0]?.fulfilled;
+}
+
+describe('API Client — control-plane session (no Bearer)', () => {
   beforeEach(() => {
-    setAuthToken('');
+    setCsrfToken('');
   });
 
-  it('setAuthToken устанавливает токен для запросов', () => {
-    setAuthToken('test-123');
-    const config = { headers: {} };
-    const interceptor = client.interceptors?.request?.handlers?.[0]?.fulfilled;
-    if (interceptor) {
-      const result = interceptor({ ...config, baseURL: '' });
-      expect(result.headers.Authorization).toBe('Bearer test-123');
-    }
+  it('never sends an Authorization header', () => {
+    const interceptor = requestInterceptor();
+    const result = interceptor({ method: 'post', headers: {} });
+    expect(result.headers.Authorization).toBeUndefined();
   });
 
-  it('без токена заголовок Authorization не добавляется', () => {
-    setAuthToken('');
-    const config = { headers: {} };
-    const interceptor = client.interceptors?.request?.handlers?.[0]?.fulfilled;
-    if (interceptor) {
-      const result = interceptor({ ...config, baseURL: '' });
-      expect(result.headers.Authorization).toBeUndefined();
+  it('attaches the CSRF token to mutations only', () => {
+    setCsrfToken('csrf-123');
+    expect(getCsrfToken()).toBe('csrf-123');
+    const interceptor = requestInterceptor();
+    expect(interceptor({ method: 'post', headers: {} }).headers['X-CSRF-Token']).toBe('csrf-123');
+    expect(interceptor({ method: 'put', headers: {} }).headers['X-CSRF-Token']).toBe('csrf-123');
+    expect(interceptor({ method: 'delete', headers: {} }).headers['X-CSRF-Token']).toBe('csrf-123');
+    expect(interceptor({ method: 'get', headers: {} }).headers['X-CSRF-Token']).toBeUndefined();
+  });
+
+  it('sends no CSRF header when no token is stored', () => {
+    const interceptor = requestInterceptor();
+    expect(interceptor({ method: 'post', headers: {} }).headers['X-CSRF-Token']).toBeUndefined();
+  });
+
+  it('maps the control-plane error envelope to code/message', async () => {
+    const interceptor = client.interceptors?.response?.handlers?.[0];
+    const axiosError = {
+      response: { status: 409, data: { error: { code: 'RUNTIME_NOT_READY', message: 'Runtime is not running' } } },
+      message: 'Request failed',
+    };
+    try {
+      await interceptor.rejected(axiosError);
+      expect.unreachable();
+    } catch (err) {
+      expect(err.message).toBe('Runtime is not running');
+      expect(err.code).toBe('RUNTIME_NOT_READY');
+      expect(err.status).toBe(409);
     }
   });
 
   it('response interceptor преобразует ошибку в объект', async () => {
-    const interceptor = client.interceptors?.response?.handlers?.[1];
-    if (interceptor?.rejected) {
-      const axiosError = {
-        response: { status: 401, data: { error: 'Unauthorized' } },
-        message: 'Request failed',
-      };
-      try {
-        await interceptor.rejected(axiosError);
-      } catch (err) {
-        expect(err.message).toBe('Unauthorized');
-        expect(err.status).toBe(401);
-        expect(err.code).toBe('ERR_UNKNOWN');
-      }
+    const interceptor = client.interceptors?.response?.handlers?.[0];
+    const axiosError = {
+      response: { status: 401, data: { error: 'Unauthorized' } },
+      message: 'Request failed',
+    };
+    try {
+      await interceptor.rejected(axiosError);
+      expect.unreachable();
+    } catch (err) {
+      expect(err.message).toBe('Unauthorized');
+      expect(err.status).toBe(401);
+      expect(err.code).toBe('ERR_UNKNOWN');
     }
   });
 
   it('response interceptor обрабатывает ошибку без response', async () => {
-    const interceptor = client.interceptors?.response?.handlers?.[1];
-    if (interceptor?.rejected) {
-      const axiosError = { response: undefined, message: 'Network Error' };
-      try {
-        await interceptor.rejected(axiosError);
-      } catch (err) {
-        expect(err.message).toBe('Network Error');
-        expect(err.code).toBe('ERR_UNKNOWN');
-      }
+    const interceptor = client.interceptors?.response?.handlers?.[0];
+    const axiosError = { response: undefined, message: 'Network Error' };
+    try {
+      await interceptor.rejected(axiosError);
+      expect.unreachable();
+    } catch (err) {
+      expect(err.message).toBe('Network Error');
+      expect(err.code).toBe('ERR_UNKNOWN');
     }
   });
 });

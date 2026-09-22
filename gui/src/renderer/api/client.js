@@ -1,20 +1,12 @@
 import axios from 'axios';
 import { getHttpBase } from './endpoint-resolver.js';
 
-let authToken = '';
-
-export function setAuthToken(token) {
-  authToken = token;
-}
-
-export function getAuthToken() {
-  return authToken;
-}
-
-// Control-plane cookie session (WMM-20260922-02): the web UI authenticates
-// through the server-side session cookie. Mutations additionally attach the
-// CSRF token issued at login. Tokens/secrets are never placed in
-// localStorage, URLs, logs or runtime config.
+// Control-plane web session (WMM-20260922-02): the browser authenticates via
+// POST /api/v1/auth/login and the server-side session cookie. Mutations
+// additionally attach the CSRF token issued at login. The CSRF token lives
+// only in memory here — never in localStorage, URLs, logs or runtime
+// config. This client never reads, stores or sends a runtime Bearer
+// credential: Authorization headers are not part of the web contract.
 let csrfToken = '';
 
 export function setCsrfToken(token) {
@@ -35,9 +27,6 @@ const client = axios.create({
 
 client.interceptors.request.use((config) => {
   config.baseURL = getHttpBase();
-  if (authToken) {
-    config.headers.Authorization = `Bearer ${authToken}`;
-  }
   const method = String(config.method || 'get').toLowerCase();
   if (csrfToken && ['post', 'put', 'patch', 'delete'].includes(method)) {
     config.headers['X-CSRF-Token'] = csrfToken;

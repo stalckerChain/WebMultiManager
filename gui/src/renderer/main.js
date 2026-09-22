@@ -16,7 +16,8 @@ app.use(router);
 app.use(Antd);
 app.use(i18nPlugin, { i18next });
 
-// Init app (port + token) before mounting to prevent 401 on first API call
+// Restore the control-plane session before mounting so the router gate can
+// decide between /login and the session views without a 401 flash.
 const appStore = useAppStore();
 appStore.init().then(() => {
   app.mount('#app');

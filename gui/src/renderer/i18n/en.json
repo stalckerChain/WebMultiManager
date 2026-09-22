@@ -10,10 +10,24 @@
     "automation": "Automation",
     "scheduler": "Scheduler"
   },
+  "auth": {
+    "loginTitle": "Sign in",
+    "login": "Login",
+    "password": "Password",
+    "loginButton": "Sign in",
+    "logoutButton": "Sign out",
+    "required": "Login and password are required",
+    "failed": "Sign in failed"
+  },
   "profiles": {
     "title": "Profile Manager",
     "create": "Create Profile",
     "createOneClick": "1-Click Generate",
+    "batchImport": "Batch import",
+    "batchImportTitle": "Batch profile import",
+    "batchImportHint": "Paste a JSON array of accounts (1..500). Each item needs name, platform (windows/macos/linux) and timezone.",
+    "batchImportCount": "{count} account(s) ready to import",
+    "batchImportInvalid": "Provide a JSON array with 1..500 valid accounts",
     "setup": {"open":"Create batch","distributeOpen":"Distribute emails","title":"Batch profile creation","distributeTitle":"Email distribution","count":"Count","startNumber":"Starting number","timezone":"Timezone","extension":"Enabled Zerion","extensionPlaceholder":"Select Zerion","password":"Shared Zerion password","assignEmails":"Assign available emails","start":"Start","stage":"Stage","stop":"Stop after current account","results":"Account results","skippedEmails":"Skipped emails"},
     "search": "Search profiles...",
     "bulkStart": "Start Selected",

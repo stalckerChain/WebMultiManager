@@ -11,6 +11,9 @@
           <a-button @click="handleOneClick">
             {{ t('profiles.createOneClick') }}
           </a-button>
+          <a-button @click="batchImportOpen = true">
+            {{ t('profiles.batchImport') }}
+          </a-button>
         </div>
       </div>
 
@@ -120,6 +123,7 @@
     </div>
 
     <ProfileModal v-model:open="modalOpen" :profile="editingProfile" @save="handleSave" />
+    <BatchImportModal v-model:open="batchImportOpen" @imported="profilesStore.fetchAll()" />
 
     <ConfirmDeleteModal v-model:open="singleDeleteOpen" :title="t('profiles.deleteConfirmTitle')"
       :message="t('confirmDelete.warning')" :loading="singleDeleteLoading" @confirm="confirmSingleDelete" />
@@ -147,6 +151,7 @@ import { useAppStore } from '../stores/app.js';
 import { useWebSocket } from '../composables/useWebSocket.js';
 import { useTableScroll } from '../composables/useTableScroll.js';
 import ProfileModal from './ProfileModal.vue';
+import BatchImportModal from '../components/BatchImportModal.vue';
 import ConfirmDeleteModal from '../components/ConfirmDeleteModal.vue';
 import { createPageSizeStore } from '../utils/page-size.js';
 
@@ -159,6 +164,7 @@ const search = ref('');
 const selectedRowKeys = ref([]);
 const modalOpen = ref(false);
 const editingProfile = ref(null);
+const batchImportOpen = ref(false);
 
 const singleDeleteOpen = ref(false);
 const pendingDeleteProfile = ref(null);
@@ -329,8 +335,11 @@ async function confirmBulkDelete() {
   selectedRowKeys.value = [];
 }
 
-watch(() => appStore.initialized, (ready) => {
-  if (ready) {
+// Session gate: profiles load only after the control-plane session exists.
+// Without a user the store would just receive 401; the router keeps
+// logged-out users on /login anyway.
+watch(() => [appStore.initialized, appStore.user], ([ready, user]) => {
+  if (ready && user) {
     profilesStore.fetchAll().catch(() => {});
     profilesStore.fetchProxies().catch(() => {});
   }

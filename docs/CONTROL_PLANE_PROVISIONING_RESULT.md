@@ -384,6 +384,11 @@ aeff1414b22e5db50d6162c7d4f2c0d69ccf04cf, результат 42/42 PASS:
   только scoped (свои процессы, temp dir, exact labelled ресурсы через
   provisioner/operator; чужой `webmm-control-plane` не трогался, старые
   чужие `webmm-runtime-*` от прошлых прогонов не трогался).
-- Handoff (profile): task SHA `6d421a0` (код + тесты + smoke-скрипт + docs);
-  evidence-SHA будет зафиксирован коммитом этого отчёта; rollback — только
-  `git revert`; reset/force-push/global Docker cleanup запрещены.
+- Handoff (profile), точные SHA раздельно:
+  - task SHA (постановка `TASK.md` WMM-20260922-02 rev 2): `6b29056`;
+  - implementation SHA (код + тесты + smoke-скрипт + docs): `6d421a0`;
+  - evidence SHA (коммит этого отчёта с итогами smoke 76/76): `154dd1a`;
+  - web-boundary fix (session-auth flow, удаление Bearer из web-пути,
+    batch-import UI, этот абзац) и повторный финальный smoke — следующим
+    коммитом ниже; rollback — только `git revert`;
+    reset/force-push/global Docker cleanup запрещены.

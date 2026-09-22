@@ -10,10 +10,24 @@
     "automation": "Автоматизация",
     "scheduler": "Расписание"
   },
+  "auth": {
+    "loginTitle": "Вход",
+    "login": "Логин",
+    "password": "Пароль",
+    "loginButton": "Войти",
+    "logoutButton": "Выйти",
+    "required": "Укажите логин и пароль",
+    "failed": "Не удалось войти"
+  },
   "profiles": {
     "title": "Менеджер профилей",
     "create": "Создать профиль",
     "createOneClick": "Генерация в 1 клик",
+    "batchImport": "Пакетный импорт",
+    "batchImportTitle": "Пакетный импорт профилей",
+    "batchImportHint": "Вставьте JSON-массив аккаунтов (1..500). Каждому нужны name, platform (windows/macos/linux) и timezone.",
+    "batchImportCount": "Готово к импорту: {count}",
+    "batchImportInvalid": "Нужен JSON-массив из 1..500 корректных аккаунтов",
     "setup": {"open":"Создать пачку","distributeOpen":"Распределить почты","title":"Пакетное создание профилей","distributeTitle":"Распределение почт","count":"Количество","startNumber":"Начальный номер","timezone":"Часовой пояс","extension":"Включённый Zerion","extensionPlaceholder":"Выберите Zerion","password":"Единый пароль Zerion","assignEmails":"Назначить свободные почты","start":"Запустить","stage":"Этап","stop":"Остановить после текущего аккаунта","results":"Результаты по аккаунтам","skippedEmails":"Пропущенные почты"},
     "search": "Поиск профилей...",
     "bulkStart": "Запустить выбранные",

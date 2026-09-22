@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { setActivePinia, createPinia } from 'pinia';
 
 // Mock DOM for Pinia store tests
@@ -21,82 +21,102 @@ vi.stubGlobal('window', {
 
 // Mock client before importing store
 vi.mock('../../gui/src/renderer/api/client.js', () => ({
-  setAuthToken: vi.fn(),
-  getAuthToken: vi.fn(),
   setCsrfToken: vi.fn(),
   getCsrfToken: vi.fn(),
-  default: { interceptors: { request: { handlers: [] }, response: { handlers: [] } } },
+  default: {
+    get: vi.fn(),
+    post: vi.fn(),
+    interceptors: { request: { handlers: [] }, response: { handlers: [] } },
+  },
 }));
 
 vi.mock('../../gui/src/renderer/i18n/index.js', () => ({
   default: { changeLanguage: vi.fn() },
 }));
 
-vi.mock('../../gui/src/renderer/api/endpoint-resolver.js', () => ({
-  getHttpBase: vi.fn().mockReturnValue(''),
-  getWsBase: vi.fn().mockReturnValue(''),
-  resetResolver: vi.fn(),
-}));
-
+import client from '../../gui/src/renderer/api/client.js';
 const { useAppStore } = await import('../../gui/src/renderer/stores/app.js');
 
-describe('App Store (real Pinia store)', () => {
-  let originalFetch;
-
+describe('App Store — control-plane session flow', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
-    originalFetch = globalThis.fetch;
     vi.clearAllMocks();
   });
 
-  afterEach(() => {
-    globalThis.fetch = originalFetch;
-  });
-
-  it('initialized = false до вызова init()', () => {
+  it('starts logged out and not initialized', () => {
     const store = useAppStore();
+    expect(store.user).toBeNull();
+    expect(store.csrfToken).toBe('');
     expect(store.initialized).toBe(false);
     expect(store.serverStatus).toBe('disconnected');
   });
 
-  it('init() with fetch ok → serverStatus = connected', async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({ ok: true });
+  it('login creates the session and stores only the CSRF token', async () => {
+    client.post.mockResolvedValue({
+      data: { user: { userId: 'u1', login: 'alice', role: 'user' }, csrfToken: 'csrf-1' },
+    });
     const store = useAppStore();
-    await store.init();
+    const user = await store.login('alice', 'pw');
+    expect(client.post).toHaveBeenCalledWith('/api/v1/auth/login', { login: 'alice', password: 'pw' });
+    expect(user).toMatchObject({ login: 'alice' });
+    expect(store.user.login).toBe('alice');
+    expect(store.csrfToken).toBe('csrf-1');
+  });
 
-    expect(store.initialized).toBe(true);
+  it('restore recovers the session via auth/me', async () => {
+    client.get.mockResolvedValue({ data: { user: { userId: 'u1', login: 'alice', role: 'user' } } });
+    const store = useAppStore();
+    await store.restore();
+    expect(client.get).toHaveBeenCalledWith('/api/v1/auth/me');
+    expect(store.user.login).toBe('alice');
     expect(store.serverStatus).toBe('connected');
-    expect(globalThis.fetch).toHaveBeenCalledWith('/api/health', { method: 'GET' });
   });
 
-  it('init() with fetch error → serverStatus = error', async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({ ok: false });
+  it('restore with 401 stays logged out but connected', async () => {
+    const err = new Error('Authentication required');
+    err.status = 401;
+    err.code = 'UNAUTHORIZED';
+    client.get.mockRejectedValue(err);
     const store = useAppStore();
-    await store.init();
-
-    expect(store.initialized).toBe(true);
-    expect(store.serverStatus).toBe('error');
+    await store.restore();
+    expect(store.user).toBeNull();
+    expect(store.csrfToken).toBe('');
+    expect(store.serverStatus).toBe('connected');
   });
 
-  it('init() with network failure → serverStatus = disconnected', async () => {
-    globalThis.fetch = vi.fn().mockRejectedValue(new Error('Network error'));
+  it('restore with a network failure reports disconnected', async () => {
+    client.get.mockRejectedValue(new Error('Network Error'));
     const store = useAppStore();
-    await store.init();
-
-    expect(store.initialized).toBe(true);
+    await store.restore();
+    expect(store.user).toBeNull();
     expect(store.serverStatus).toBe('disconnected');
   });
 
-  it('init() uses getHttpBase from resolver', async () => {
-    const { getHttpBase } = await import('../../gui/src/renderer/api/endpoint-resolver.js');
-    getHttpBase.mockReturnValue('http://localhost:3000');
-    globalThis.fetch = vi.fn().mockResolvedValue({ ok: true });
+  it('logout calls the endpoint and drops local session state', async () => {
+    client.post.mockResolvedValue({ data: { ok: true } });
+    const store = useAppStore();
+    store.user = { userId: 'u1', login: 'alice', role: 'user' };
+    store.csrfToken = 'csrf-1';
+    await store.logout();
+    expect(client.post).toHaveBeenCalledWith('/api/v1/auth/logout');
+    expect(store.user).toBeNull();
+    expect(store.csrfToken).toBe('');
+  });
 
+  it('logout drops local state even when the server call fails', async () => {
+    client.post.mockRejectedValue(new Error('Network Error'));
+    const store = useAppStore();
+    store.user = { userId: 'u1', login: 'alice', role: 'user' };
+    await store.logout();
+    expect(store.user).toBeNull();
+  });
+
+  it('init restores the session and marks readiness', async () => {
+    client.get.mockResolvedValue({ data: { user: { userId: 'u1', login: 'alice', role: 'user' } } });
     const store = useAppStore();
     await store.init();
-
-    expect(getHttpBase).toHaveBeenCalled();
-    expect(globalThis.fetch).toHaveBeenCalledWith('http://localhost:3000/api/health', { method: 'GET' });
+    expect(store.initialized).toBe(true);
+    expect(store.user.login).toBe('alice');
   });
 
   it('setTheme устанавливает тему', () => {
@@ -109,26 +129,5 @@ describe('App Store (real Pinia store)', () => {
     const store = useAppStore();
     store.setLanguage('ru');
     expect(store.language).toBe('ru');
-  });
-
-  it('applyToken обновляет токен состояния', () => {
-    const store = useAppStore();
-    store.applyToken('new-token-456');
-    expect(store.token).toBe('new-token-456');
-  });
-
-  it('applyToken игнорирует пустое значение', () => {
-    const store = useAppStore();
-    store.applyToken('');
-    expect(store.token).toBe('');
-  });
-
-  it('игнорирует null/undefined при регенерации', () => {
-    const store = useAppStore();
-    store.token = 'current-token';
-    store.applyToken(null);
-    store.applyToken('');
-    store.applyToken(undefined);
-    expect(store.token).toBe('current-token');
   });
 });

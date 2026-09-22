@@ -1,49 +1,67 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
-import { setAuthToken, setCsrfToken as setClientCsrfToken } from '../api/client.js';
-import { getHttpBase } from '../api/endpoint-resolver.js';
+import client, { setCsrfToken as setClientCsrfToken } from '../api/client.js';
 import i18next from '../i18n/index.js';
 
 export const useAppStore = defineStore('app', () => {
   const port = ref(3000);
-  const token = ref('');
-  // Control-plane session CSRF token (WMM-20260922-02): issued at login via
-  // /api/v1/auth/login, attached by the HTTP client to mutations. Never
-  // persisted to localStorage or URLs.
+  // Authenticated control-plane session (WMM-20260922-02 P1): the web UI
+  // creates it via POST /api/v1/auth/login, restores it via
+  // GET /api/v1/auth/me and drops it via POST /api/v1/auth/logout. The
+  // session cookie is server-side (HttpOnly); only the CSRF token is kept
+  // here, in memory. No runtime Bearer credential is ever read, stored or
+  // sent by the web UI.
+  const user = ref(null);
   const csrfToken = ref('');
   const theme = ref('dark');
   const language = ref('en');
   const serverStatus = ref('disconnected');
   const initialized = ref(false);
 
-  async function init() {
-    // Token устанавливается явно через вызов applyToken
-    // (после перехода на Web UI без Electron preload)
-    // Проверяем соединение с сервером через endpoint resolver
-    try {
-      const base = getHttpBase();
-      const healthUrl = `${base}/api/health`;
-      const resp = await fetch(healthUrl, { method: 'GET' });
-      if (resp.ok) {
-        serverStatus.value = 'connected';
-      } else {
-        serverStatus.value = 'error';
-      }
-    } catch (e) {
-      serverStatus.value = 'disconnected';
-    }
-    initialized.value = true;
-  }
-
-  function applyToken(newToken) {
-    if (!newToken) return;
-    token.value = newToken;
-    setAuthToken(newToken);
-  }
-
   function setCsrfToken(newToken) {
     csrfToken.value = newToken || '';
     setClientCsrfToken(newToken);
+  }
+
+  async function login(loginName, password) {
+    const { data } = await client.post('/api/v1/auth/login', { login: loginName, password });
+    setCsrfToken(data.csrfToken);
+    user.value = data.user || null;
+    serverStatus.value = 'connected';
+    return user.value;
+  }
+
+  async function restore() {
+    try {
+      const { data } = await client.get('/api/v1/auth/me');
+      user.value = data.user || null;
+      serverStatus.value = 'connected';
+    } catch (err) {
+      user.value = null;
+      setCsrfToken('');
+      // 401 means the server is reachable but no session exists; only a
+      // transport failure counts as disconnected.
+      serverStatus.value = err && err.status ? 'connected' : 'disconnected';
+    }
+    return user.value;
+  }
+
+  async function logout() {
+    try {
+      await client.post('/api/v1/auth/logout');
+    } catch {
+      // Server already forgot the session or is unreachable: the local
+      // session state is dropped either way.
+    }
+    user.value = null;
+    setCsrfToken('');
+  }
+
+  async function init() {
+    // Readiness = session restore. Profiles and other session endpoints
+    // run only after a user exists; there is no legacy /api/health probe.
+    await restore();
+    initialized.value = true;
   }
 
   function setTheme(newTheme) {
@@ -62,5 +80,5 @@ export const useAppStore = defineStore('app', () => {
     i18next.changeLanguage(lang);
   }
 
-  return { port, token, csrfToken, theme, language, serverStatus, initialized, init, applyToken, setCsrfToken, setTheme, setLanguage };
+  return { port, user, csrfToken, theme, language, serverStatus, initialized, init, login, restore, logout, setCsrfToken, setTheme, setLanguage };
 });

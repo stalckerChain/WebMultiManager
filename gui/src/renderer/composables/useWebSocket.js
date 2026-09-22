@@ -146,8 +146,8 @@ export function useWebSocket() {
     }
   }
 
-  // Watch token changes - reconnect when token changes
-  watch(() => appStore.token, () => {
+  // Watch session changes - reconnect when the user logs in or out.
+  watch(() => appStore.user, () => {
     disconnect();
     connect();
   });

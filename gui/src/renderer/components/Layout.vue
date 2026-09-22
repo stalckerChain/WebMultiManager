@@ -43,6 +43,12 @@
         <a-button size="small" @click="$router.push('/settings')">
           {{ t('nav.settings') }}
         </a-button>
+        <template v-if="appStore.user">
+          <span class="text-xs text-slate-300">{{ appStore.user.login }}</span>
+          <a-button size="small" ghost @click="handleLogout">
+            {{ t('auth.logoutButton') }}
+          </a-button>
+        </template>
       </div>
     </header>
 
@@ -89,6 +95,11 @@ function handleLanguageChange({ key }) {
 
 function handleThemeChange({ key }) {
   appStore.setTheme(key);
+}
+
+async function handleLogout() {
+  await appStore.logout();
+  await router.replace('/login');
 }
 </script>
 

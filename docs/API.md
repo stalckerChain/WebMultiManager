@@ -130,6 +130,18 @@ session-пользователя`. Второй profile-подсистемы н�
 `src/api/validate.js`, `src/db/queries.js`, генерация fingerprint), control
 plane — типизированный конечный allowlist поверх того же приватного канала.
 
+Web-граница сессии (тот же контракт, что lifecycle-срез): renderer создаёт
+сессию только через `POST /api/v1/auth/login { login, password }` →
+`{ user, csrfToken }` (cookie `webmm_session` HttpOnly; CSRF — только в
+памяти), восстанавливает через `GET /api/v1/auth/me`, завершает через
+`POST /api/v1/auth/logout` (CSRF). Views профилей рендерятся только при
+существующем `user` (router guard + store gate); без сессии store получает
+`401` и ничего не запрашивает. Web UI никогда не читает, не хранит и не
+отправляет runtime Bearer credential: `Authorization`-заголовков нет ни в
+клиенте, ни в сторах, ни в Settings/StatusBar. Пакетный импорт — диалог
+«Batch import» в Profiles (JSON-массив 1..500, клиентская проверка формы)
+через тот же `POST /api/v1/profiles/batch`.
+
 Публичные операции (все требуют сессию; мутации — дополнительно CSRF;
 `userId` только из `req.cpUser.user_id`; registry не `running` → `409
 RUNTIME_NOT_READY` без upstream-вызова и без автостарта):
