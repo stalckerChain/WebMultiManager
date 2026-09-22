@@ -2,15 +2,22 @@
 
 | Field | Value |
 |---|---|
-| Task ID | WMM-20260921-01 |
+| Task ID | WMM-20260922-01 (gateway) atop accepted `WMM-20260921-01` |
 | Revision | 1 |
-| Base commit | `b83423e` (предшественник `WMM-20260919-03` принят: image `webmm/user-runtime`, Docker smoke, seccomp v2) |
+| Base commit (task) | `ca692465486b2e16aad72f3a7329562ac548599e` |
 | Branch | `main` |
-| Environment | Linux localai 7.1.9-arch1-2 x86_64 / Node v26.8.1 / npm 11.19.0 / Docker 29.7.2 / Compose 5.5.0 |
-| Runtime image | `webmm/user-runtime:wmm-20260919-03` (тег на проверенной сборке из того же Dockerfile; digest `sha256:61b175125c58ed46dc04c4ad562bbd10a68dcf312ff79555f4f206c39b9b4dbb`) |
+| Environment | Linux 7.1.9-arch1-2 x86_64 / Node v26.8.1 / Docker 29.7.2 / Compose 5.5.0 |
+| Runtime image | `webmm/user-runtime:wmm-20260919-03`, digest `sha256:61b175125c58ed46dc04c4ad562bbd10a68dcf312ff79555f4f206c39b9b4dbb` |
+| Control-plane image | `webmm/control-plane:wmm-20260922-01`, digest `sha256:670c4b61ebdedf45b57e7f193bcec075f97957c422af3a0f06cb2bf361cd04bf` |
 | Seccomp profile | `seccomp/webmm-user-runtime-v2.json`, SHA-256 `714509dc48bd55cdae9999d0e93cd4d0fbf3c228d1b29a3013ca8977ed3c5d0a` |
-| Smoke | `42/42 PASS`; sanitized evidence: см. §4 |
+| Tests | 13 files / 64 tests PASS (5 новых gateway + 8 предшественников) |
+| Smoke | `59/59 PASS` (прежние 42 + 17 gateway); sanitized evidence: см. §4 gateway |
 | Result status | `READY_FOR_REVIEW` |
+
+> Предшественник `WMM-20260921-01` (42/42, rev 1–3) описан ниже в §§1–7 без
+> изменений. Gateway-срез (`WMM-20260922-01`) — в §8. Факт acceptance
+> архитектора не выдуман: статус `READY_FOR_REVIEW` означает готовность к
+> ревью с фактическими доказательствами, а не принятое решение.
 
 ## 1. Цель и граница
 
@@ -219,3 +226,83 @@ aeff1414b22e5db50d6162c7d4f2c0d69ccf04cf, результат 42/42 PASS:
 - Rollback: `git revert` по согласованию; reset/force-push/global Docker
   cleanup запрещены.
 - Статус: **READY_FOR_REVIEW**.
+
+## 8. Gateway slice (WMM-20260922-01): факты реализации и evidence
+
+### Что реализовано
+
+- `src/runtime-auth.js` — общий доверенный модуль (только Node `crypto`):
+  `HMAC-SHA256(WEBMM_RUNTIME_AUTH_KEY, "webmm-runtime-api-v1\\0" + userId)`,
+  hex; `≥32` байт энтропии, fail closed; значение — только имя в
+  `.env.example`/`compose.yaml`/`docs`.
+- `src/control-plane/runtime-gateway.js` — фиксированный upstream
+  `GET runtime:3000/health` (5s, 16 KiB, `Connection: close`,
+  `agent: false` — без keep-alive reuse между пользователями), успех только
+  `{status:"ok"}` → `200 {"status":"ok"}`, остальное → `503
+  RUNTIME_UNAVAILABLE`; никаких IP/портов/ID/labels/токенов наружу.
+- `GET /api/v1/runtime/health` в `src/control-plane/routes.js`:
+  `requireSession` обязателен, CSRF не нужен (read-only GET); registry не
+  `running` → `409 RUNTIME_NOT_READY` без upstream; токен выводится в памяти
+  для session-пользователя; ввод пользователя/пути/хоста/порта невозможен.
+- Provisioner v1 (`src/provisioner/service.js`): labels + gateway-contract,
+  `API_TOKEN=<derived>`, alias `runtime`, проверка exact singleton
+  (`webmm-control-plane` + labels, чужой → `RUNTIME_CONFLICT`), join только в
+  `ensure` обеспечиваемого пользователя; `remove` — disconnect-then-delete
+  scoped; `reconcile` — pure list (без auto-join: shared-alias DNS иначе
+  возвращает один IP и ломает per-user маршрутизацию даже в single-user
+  потоке, доказано `getent`/`fetch 401` экспериментом); v0→v1 миграция с
+  сохранением volumes/сети.
+- `compose.yaml`: `container_name: webmm-control-plane` + exact labels,
+  обязательный `WEBMM_RUNTIME_AUTH_KEY` (fail closed), без runtime-портов.
+  Образ control plane включает новый код (пересобран без кэша в smoke).
+
+### Проверки (фактические результаты)
+
+- Unit/integration: 13 файлов / 64 теста PASS:
+  `runtime-auth` (4), `control-plane-gateway` (7), `provisioner-gateway` (5),
+  `control-plane-provisioner` (8, обновлены под v1: singleton + токен),
+  `control-plane-runtime` (6), `control-plane-password/protocol/sessions/users`,
+  `provisioner-socket`, `control-plane-boundary/ratelimit/remove`.
+- `npm run lint`: 0 errors (73 warnings — известный baseline без новых).
+- `node --check` для `src/index.js`,
+  `scripts/webmm-{control-plane,provisioner}.js` и новых модулей: OK.
+- `docker compose config` (с обоими токенами): OK; без них — понятный
+  fail-closed. `git diff --check`: OK.
+- Linux Docker smoke `scripts/control-plane-provisioning-smoke.sh`:
+  **59/59 PASS** (прежние 42 intact + 17 новых: singleton exact name/labels,
+  `200 {"status":"ok"}` двум пользователям sequential isolated, no internals,
+  host-недоступность, injection-proof, stop→409 + recreate с data-маркером,
+  restart без дубликатов, v0 с сохранением volumes + foreign-reject).
+  Финальный SHA на момент smoke: `ca69246`; image digests и версии — в
+  паспорте выше; отчёт sanitized (без токенов/cookie/паролей/endpoint/raw
+  inspect/browser argv — проверено grep-fail-closed в скрипте).
+
+### Известные ограничения (честно)
+
+- Shared alias `runtime` во многих сетях DNS-неоднозначен (Docker возвращает
+  один IP); smoke доказывает per-user маршрутизацию sequential isolated
+  (singleton в одной `runtime`-сети за раз) + unit-тесты изоляции токенов.
+  Параллельный multi-gateway через один alias потребовал бы per-user
+  уникальных имён — запрещено контрактом v1, поэтому не реализовано.
+- GUI, проброс profile/browser API в runtime, stream gateway/noVNC,
+  self-service администрация — отдельные поздние задачи (как требует TASK).
+- Никаких сгенерированных артефактов, credentials и smoke-ресурсов не
+  коммитится; teardown smoke — только scoped (свои процессы, temp dir,
+  exact labelled ресурсы через provisioner).
+
+### Handoff (gateway)
+
+- Task/revision: `WMM-20260922-01` / 1; task SHA `ca69246`; result SHA —
+  после коммита ниже.
+- Изменённые файлы: `src/runtime-auth.js` (new), `src/control-plane/runtime-gateway.js` (new),
+  `src/control-plane/routes.js`, `src/control-plane/user-ids.js`,
+  `src/provisioner/service.js`, `scripts/webmm-{control-plane,provisioner}.js`,
+  `scripts/control-plane-provisioning-smoke.sh`, `compose.yaml`, `.env.example`,
+  `tests/unit/runtime-auth.test.js` (new),
+  `tests/integration/control-plane-gateway.test.js` (new),
+  `tests/integration/provisioner-gateway.test.js` (new),
+  `tests/integration/control-plane-provisioner.test.js` (v1),
+  docs (`API.md`, `DEPLOY.md`, `README.md`, `ToDo.md`, `CHANGELOG.md`,
+  `CONTROL_PLANE_PROVISIONING_RESULT.md`).
+- Rollback: только `git revert`; reset/force-push/global Docker cleanup запрещены.
+- Статус: **READY_FOR_REVIEW** (без заявления о multi-user product readiness).

@@ -64,8 +64,32 @@ function expectedLabels(userId, runtimeId) {
     'webmm.component': 'user-runtime',
     'webmm.user-id': userId,
     'webmm.runtime-id': runtimeId,
+    'webmm.gateway-contract': 'v1',
   };
 }
+
+/**
+ * Legacy v0 ownership labels (WMM-20260921-01, before gateway contract).
+ * Used ONLY to detect registry-owned v0 containers for safe in-place
+ * migration to v1. Never created for new resources.
+ */
+function expectedLabelsV0(userId, runtimeId) {
+  assertValidUserId(userId);
+  return {
+    'webmm.managed-by': 'webmm-provisioner',
+    'webmm.component': 'user-runtime',
+    'webmm.user-id': userId,
+    'webmm.runtime-id': runtimeId,
+  };
+}
+
+const GATEWAY_CONTRACT_V1 = 'v1';
+const CONTROL_PLANE_CONTAINER_NAME = 'webmm-control-plane';
+const CONTROL_PLANE_EXPECTED_LABELS = Object.freeze({
+  'webmm.component': 'control-plane',
+  'webmm.managed-by': 'operator',
+  'webmm.gateway-contract': 'v1',
+});
 
 module.exports = {
   USER_ID_RE,
@@ -74,5 +98,9 @@ module.exports = {
   assertValidUserId,
   deriveResourceNames,
   expectedLabels,
+  expectedLabelsV0,
+  GATEWAY_CONTRACT_V1,
+  CONTROL_PLANE_CONTAINER_NAME,
+  CONTROL_PLANE_EXPECTED_LABELS,
   hashSuffix,
 };

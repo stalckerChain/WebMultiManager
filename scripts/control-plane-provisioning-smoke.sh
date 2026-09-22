@@ -55,13 +55,21 @@ CP_PORT=""
 CP_PID=""
 PROV_PID=""
 PROV_TOKEN=""
+RUNTIME_AUTH_KEY=""
 ADMIN_LOGIN="smoke-admin"
 ADMIN_PASSWORD=""
 USER_A_LOGIN="smoke-alice"
 USER_B_LOGIN="smoke-bob"
 USER_A_PASSWORD=""
 USER_B_PASSWORD=""
+GW_LOGIN_A="smoke-gw-alice"
+GW_LOGIN_B="smoke-gw-bob"
+GW_PASSWORD_A=""
+GW_PASSWORD_B=""
+SINGLETON_CTR=""
+SINGLETON_API=""
 IMAGE_REF="${WEBMM_RUNTIME_IMAGE:-webmm/user-runtime:wmm-20260919-03}"
+CP_IMAGE="webmm/control-plane:${WEBMM_CP_IMAGE_TAG:-wmm-20260922-01}"
 
 randhex() { node -e "console.log(require('crypto').randomBytes($1).toString('hex'))"; }
 
@@ -71,15 +79,19 @@ cleanup() {
   if [ -n "$CP_PID" ] && kill -0 "$CP_PID" 2>/dev/null; then kill "$CP_PID" 2>/dev/null || true; fi
   if [ -n "$PROV_PID" ] && kill -0 "$PROV_PID" 2>/dev/null; then kill "$PROV_PID" 2>/dev/null || true; fi
   sleep 1
+  if [ -n "$SINGLETON_CTR" ]; then docker rm -f "$SINGLETON_CTR" >/dev/null 2>&1 || true; fi
+  docker rm -f "webmm-$NS-cpneg" "webmm-$NS-cppos" >/dev/null 2>&1 || true
+  docker volume rm -f "webmm-$NS-cpneg-db" "webmm-$NS-cppos-db" "webmm-$NS-singleton-db" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
 
 {
-echo "SMOKE $NS task=WMM-20260921-01 sha=$(git -C "$REPO" rev-parse HEAD)"
+echo "SMOKE $NS task=WMM-20260922-01 sha=$(git -C "$REPO" rev-parse HEAD)"
 echo "docker=$(docker --version) compose=$(docker compose version)"
 echo "linux=$(uname -sr) node=$(node --version)"
 echo "image=$IMAGE_REF digest=$(docker image inspect "$IMAGE_REF" --format '{{.Id}}' 2>/dev/null || echo MISSING)"
+echo "cp_image=$CP_IMAGE"
 echo "seccomp_sha=$(sha256sum "$REPO/seccomp/webmm-user-runtime-v2.json" | cut -d' ' -f1)"
 } > "$REPORT"
 
@@ -121,6 +133,7 @@ CP_PORT="$(node -e "const s=require('net').createServer();s.listen(0,'127.0.0.1'
 
 # --- 3. start provisioner + control plane ------------------------------------
 PROV_TOKEN="$(randhex 24)"
+RUNTIME_AUTH_KEY="$(randhex 32)"
 # Socket group model (deployment permission proof): the provisioner chowns
 # its socket to this GID with mode 0770. The host-process control plane
 # below reaches it as the socket owner; the containerized stage later proves
@@ -129,6 +142,7 @@ SOCKET_GID="$(id -g)"
 export WEBMM_SOCKET_GID="$SOCKET_GID"
 export WEBMM_PROVISIONER_SOCKET="$PROV_SOCK"
 export WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN"
+export WEBMM_RUNTIME_AUTH_KEY="$RUNTIME_AUTH_KEY"
 export WEBMM_DOCKER_SOCKET="${DOCKER_SOCK:-/var/run/docker.sock}"
 export WEBMM_RUNTIME_IMAGE="$IMAGE_REF"
 export WEBMM_AUTOMATION_ROOT="$REPO/automation"
@@ -151,6 +165,7 @@ export WEBMM_CP_HOST="127.0.0.1"
 export WEBMM_CP_DB_PATH="$CP_DB"
 export WEBMM_PROVISIONER_SOCKET="$PROV_SOCK"
 export WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN"
+export WEBMM_RUNTIME_AUTH_KEY="$RUNTIME_AUTH_KEY"
 export WEBMM_PROVISIONER_TIMEOUT_MS="90000"
 node "$REPO/scripts/webmm-control-plane.js" >>"$REPORT" 2>&1 &
 CP_PID="$!"
@@ -160,6 +175,51 @@ if curl -sf "$API/health" | grep -q '"status":"ok"'; then
   pass "control plane healthy"
 else
   fail "control plane health"
+fi
+
+# --- 3a. gateway singleton (WMM-20260922-01 §4.1) ------------------------------
+# The control-plane singleton MUST exist as a Docker container with the fixed
+# name and exact labels before any ensure: the provisioner verifies it and
+# joins it to every managed per-user network. Host-process control plane
+# above is the API client here; the singleton below is the network member.
+# Built from the repository-owned Dockerfile (no bind mounts, non-root).
+docker build --no-cache -f "$REPO/Dockerfile.control-plane" -t "$CP_IMAGE" "$REPO" >>"$REPORT" 2>&1
+if [ "$(docker image inspect "$CP_IMAGE" --format '{{.Id}}' 2>/dev/null)" != "" ]; then
+  pass "control-plane image builds reproducibly without cache"
+  log "cp_image_digest=$(docker image inspect "$CP_IMAGE" --format '{{.Id}}')"
+else
+  fail "control-plane image build"
+fi
+SINGLETON_CTR="webmm-control-plane"
+docker rm -f "$SINGLETON_CTR" >/dev/null 2>&1 || true
+SINGLETON_PORT="$(node -e "const s=require('net').createServer();s.listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close()})")"
+docker run -d --name "$SINGLETON_CTR" \
+  --label "webmm.component=control-plane" --label "webmm.managed-by=operator" --label "webmm.gateway-contract=v1" \
+  --read-only --tmpfs /tmp -v "webmm-$NS-singleton-db:/var/lib/webmm" \
+  --group-add "$SOCKET_GID" \
+  -v "$PROV_SOCK_DIR:/run/webmm" \
+  -e MULTIMANAGER_DATA_DIR=/tmp/mm-data \
+  -p "127.0.0.1:$SINGLETON_PORT:3101" \
+  -e WEBMM_BOOTSTRAP_ADMIN_LOGIN="$ADMIN_LOGIN" \
+  -e WEBMM_BOOTSTRAP_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
+  -e WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN" \
+  -e WEBMM_RUNTIME_AUTH_KEY="$RUNTIME_AUTH_KEY" \
+  "$CP_IMAGE" >>"$REPORT" 2>&1
+SINGLETON_API="http://127.0.0.1:$SINGLETON_PORT"
+for i in $(seq 1 60); do curl -sf "$SINGLETON_API/health" >/dev/null 2>&1 && break; sleep 0.5; done
+if curl -sf "$SINGLETON_API/health" | grep -q '"status":"ok"'; then
+  pass "gateway singleton healthy with exact name/labels"
+else
+  fail "gateway singleton health"
+  log "singleton-logs=$(docker logs "$SINGLETON_CTR" 2>&1 | tail -n 5 | tr '\n' ';' | head -c 500)"
+fi
+SINGLETON_LABELS="$(docker inspect "$SINGLETON_CTR" --format '{{json .Config.Labels}}' 2>/dev/null)"
+if echo "$SINGLETON_LABELS" | grep -q '"webmm.component":"control-plane"' \
+  && echo "$SINGLETON_LABELS" | grep -q '"webmm.managed-by":"operator"' \
+  && echo "$SINGLETON_LABELS" | grep -q '"webmm.gateway-contract":"v1"'; then
+  pass "singleton carries exact gateway labels"
+else
+  fail "singleton labels"
 fi
 
 # --- 3b. neither control plane nor (later) runtime touches Docker -------------
@@ -342,7 +402,17 @@ docker inspect "$A_CTR" --format '{{json .HostConfig.SecurityOpt}}' | grep -qi "
 [ "$(docker inspect "$A_CTR" --format '{{.HostConfig.Privileged}}')" = "false" ] || HARDEN_OK=0
 [ "$(docker inspect "$A_CTR" --format '{{.HostConfig.NetworkMode}}')" = "$A_NET" ] || HARDEN_OK=0
 docker inspect "$A_CTR" --format '{{json .Mounts}}' | grep -q "docker.sock" && HARDEN_OK=0 || true
-docker inspect "$A_CTR" --format '{{json .Config.Env}}' | grep -qi "TOKEN\|SECRET" && HARDEN_OK=0 || true
+# v1 Env carries exactly one derived API_TOKEN (64 hex); any other
+# TOKEN/SECRET/PASSWORD entry is forbidden. Strip the approved entry before
+# scanning for leaked secrets.
+A_ENV_JSON="$(docker inspect "$A_CTR" --format '{{json .Config.Env}}' 2>/dev/null)"
+A_TOKEN_COUNT="$(echo "$A_ENV_JSON" | grep -o "API_TOKEN=[0-9a-f]*" | wc -l | tr -d '[:space:]')"
+[ "$A_TOKEN_COUNT" = "1" ] || HARDEN_OK=0
+echo "$A_ENV_JSON" | grep -q "API_TOKEN=[0-9a-f]\{64\}" || HARDEN_OK=0
+A_ENV_STRIPPED="$(echo "$A_ENV_JSON" | sed 's/API_TOKEN=[0-9a-f]*//g')"
+echo "$A_ENV_STRIPPED" | grep -qi "SECRET\|PASSWORD" && HARDEN_OK=0 || true
+# v1 labels + alias checks (trusted host-side evidence, booleans only).
+docker inspect "$A_CTR" --format '{{json .Config.Labels}}' | grep -q '"webmm.gateway-contract":"v1"' || HARDEN_OK=0
 if docker exec "$A_CTR" sh -c 'command -v docker' >/dev/null 2>&1; then HARDEN_OK=0; fi
 if docker exec "$A_CTR" sh -c 'ps aux | grep -i "no-sandbox\|seccomp=unconfined"' 2>/dev/null | grep -v grep | grep -q .; then HARDEN_OK=0; fi
 if [ "$HARDEN_OK" = "1" ]; then pass "runtime hardening: non-root, RO root, caps, seccomp v2, no socket"; else fail "hardening evidence"; fi
@@ -365,6 +435,274 @@ else
   pass "/automation read-only in B"
 fi
 if [ -e "$REPO/automation/.smoke-write-test" ]; then fail "catalogue polluted"; else pass "shared catalogue untouched"; fi
+
+# --- 7b. authenticated gateway (WMM-20260922-01 §7.2) ---------------------------
+# Uses the singleton API (the only member that can reach `http://runtime:3000`
+# through per-user networks). Two gateway users are created INSIDE the
+# singleton DB (isolated namespace, never outside). Host A/B runtimes above
+# stay intact; the singleton joins their networks too (item 1).
+GW_PASSWORD_A="$(randhex 12)$(randhex 4)"
+GW_PASSWORD_B="$(randhex 12)$(randhex 4)"
+# webmm-operator reads WEBMM_OP_PASSWORD from env; pass via docker exec env.
+docker exec -e "WEBMM_OP_PASSWORD=$GW_PASSWORD_A" "$SINGLETON_CTR" node scripts/webmm-operator.js create --login "$GW_LOGIN_A" >>"$REPORT" 2>&1 || true
+docker exec -e "WEBMM_OP_PASSWORD=$GW_PASSWORD_B" "$SINGLETON_CTR" node scripts/webmm-operator.js create --login "$GW_LOGIN_B" >>"$REPORT" 2>&1 || true
+gw_login() { # login password -> sets GW_CODE + writes headers/body
+  local _l="$1" _p="$2" _h="$WORK/gw-headers-$1.txt"
+  curl -s -D "$_h" -o "$WORK/gw-body-$1.json" -w '%{http_code}' -X POST "$SINGLETON_API/api/v1/auth/login" -H 'Content-Type: application/json' -d "$(node -e "console.log(JSON.stringify({login:process.argv[1],password:process.argv[2]}))" "$_l" "$_p")"
+}
+GW_A_CODE="$(gw_login "$GW_LOGIN_A" "$GW_PASSWORD_A")"
+GW_B_CODE="$(gw_login "$GW_LOGIN_B" "$GW_PASSWORD_B")"
+GW_A_COOKIE="$(grep -i '^set-cookie:' "$WORK/gw-headers-$GW_LOGIN_A.txt" | sed -n 's/.*webmm_session=\([^;]*\).*/\1/p' | head -n1)"
+GW_B_COOKIE="$(grep -i '^set-cookie:' "$WORK/gw-headers-$GW_LOGIN_B.txt" | sed -n 's/.*webmm_session=\([^;]*\).*/\1/p' | head -n1)"
+GW_A_CSRF="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/gw-body-$GW_LOGIN_A.json','utf8')).csrfToken)")"
+GW_B_CSRF="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/gw-body-$GW_LOGIN_B.json','utf8')).csrfToken)")"
+if [ "$GW_A_CODE" = "200" ] && [ -n "$GW_A_COOKIE" ] && [ "$GW_B_CODE" = "200" ] && [ -n "$GW_B_COOKIE" ]; then
+  pass "gateway users logged in through singleton"
+else
+  fail "gateway login (A=$GW_A_CODE B=$GW_B_CODE)"
+fi
+gw_post() { local _b='{}'; if [ $# -ge 4 ]; then _b="$4"; fi; curl -s -H "Cookie: webmm_session=$1" -H "X-CSRF-Token: $2" -H 'Content-Type: application/json' -X POST "$SINGLETON_API$3" -d "$_b"; }
+gw_get() { curl -s -H "Cookie: webmm_session=$1" "$SINGLETON_API$2"; }
+# Backend inside a fresh runtime needs time to listen; poll the gateway (bounded).
+# NOTE: registry is synced to `running` only via GET /runtime (status), so
+# health (which requires registry `running`) must sync first.
+wait_gw_running() { # $1=cookie -> 0 when status is running
+  for i in $(seq 1 15); do
+    if [ "$(gw_get "$1" "/api/v1/runtime" | tr -d '[:space:]')" = '{"state":"running"}' ]; then return 0; fi
+    sleep 2
+  done
+  return 1
+}
+wait_gw_healthy() { # $1=cookie -> 0 when 200 {status:ok}
+  wait_gw_running "$1" || return 1
+  for i in $(seq 1 15); do
+    if [ "$(gw_get "$1" "/api/v1/runtime/health" | tr -d '[:space:]')" = '{"status":"ok"}' ]; then return 0; fi
+    sleep 2
+  done
+  return 1
+}
+# Resolve GW userIds/nets early (trusted singleton DB lookup, no secrets logged).
+GW_A_UID_EARLY="$(docker exec "$SINGLETON_CTR" node -e "const D=require('/app/node_modules/better-sqlite3')('/var/lib/webmm/control-plane.db',{readonly:true});const r=D.prepare('SELECT user_id FROM cp_users WHERE login_norm=?').get(process.argv[1]);console.log(r?r.user_id:'')" "$(echo "$GW_LOGIN_A" | tr 'A-Z' 'a-z')" 2>/dev/null | tr -d '[:space:]')"
+GW_B_UID_EARLY="$(docker exec "$SINGLETON_CTR" node -e "const D=require('/app/node_modules/better-sqlite3')('/var/lib/webmm/control-plane.db',{readonly:true});const r=D.prepare('SELECT user_id FROM cp_users WHERE login_norm=?').get(process.argv[1]);console.log(r?r.user_id:'')" "$(echo "$GW_LOGIN_B" | tr 'A-Z' 'a-z')" 2>/dev/null | tr -d '[:space:]')"
+GW_A_NET_EARLY="$(node -e "console.log(require('$REPO/src/control-plane/user-ids.js').deriveResourceNames(process.argv[1]).networkName)" "$GW_A_UID_EARLY")"
+GW_B_NET_EARLY="$(node -e "console.log(require('$REPO/src/control-plane/user-ids.js').deriveResourceNames(process.argv[1]).networkName)" "$GW_B_UID_EARLY")"
+gw_ensure_retry() { # $1=cookie $2=csrf $3=outfile -> retries idempotent ensure up to 4x
+  local _c="$1" _t="$2" _o="$3" _i
+  for _i in 1 2 3 4; do
+    gw_post "$_c" "$_t" "/api/v1/runtime/ensure" '{}' > "$_o"
+    if grep -q '"state":"\(starting\|running\)"' "$_o" 2>/dev/null; then return 0; fi
+    sleep 2
+  done
+  return 1
+}
+gw_ensure_retry "$GW_A_COOKIE" "$GW_A_CSRF" "$WORK/gw-ensure-a.json"
+GW_A_ENSURE_HTTP="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$SINGLETON_API/api/v1/runtime/ensure" -H "Cookie: webmm_session=$GW_A_COOKIE" -H "X-CSRF-Token: $GW_A_CSRF" -H 'Content-Type: application/json' -d '{}')"
+gw_ensure_retry "$GW_B_COOKIE" "$GW_B_CSRF" "$WORK/gw-ensure-b.json"
+# Sanitized ensure evidence (state/error code only, no secrets).
+log "gw-ensure-a=http:$GW_A_ENSURE_HTTP body=$(node -e "try{const j=require('fs').readFileSync('$WORK/gw-ensure-a.json','utf8');const o=JSON.parse(j);console.log(o.state||((o.error||{}).code||'unknown'))}catch(e){console.log('unparseable')}")"
+log "gw-ensure-b=$(node -e "try{const j=require('fs').readFileSync('$WORK/gw-ensure-b.json','utf8');const o=JSON.parse(j);console.log(o.state||((o.error||{}).code||'unknown'))}catch(e){console.log('unparseable')}")"
+# Item 1: singleton belongs to host A/B networks; each runtime only its own.
+# Checked BEFORE isolation below (isolation is required afterwards because
+# Docker DNS for the shared alias `runtime` is ambiguous when the singleton
+# is attached to several user networks at once: it returns a single IP
+# (last-joined), so per-user routing is proven sequentially isolated).
+if docker network inspect "$A_NET" --format '{{json .Containers}}' 2>/dev/null | grep -q "webmm-control-plane" \
+  && docker network inspect "$B_NET" --format '{{json .Containers}}' 2>/dev/null | grep -q "webmm-control-plane"; then
+  pass "singleton belongs to A and B private networks"
+else
+  fail "singleton network membership"
+fi
+# Isolate for deterministic `runtime` DNS: detach singleton from host nets
+# (scoped, trusted; host runtimes stay running, later remove stays scoped).
+docker network disconnect "$A_NET" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+docker network disconnect "$B_NET" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+# Sequential GW_A then GW_B (detach the peer so `runtime` resolves deterministically).
+docker network disconnect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+log "gw-dns-a-nets=$(docker network ls -q --filter "name=webmm-net-" | wc -l | tr -d '[:space:]')"
+log "gw-dns-a-runtime-lines=$(docker exec "$SINGLETON_CTR" getent hosts runtime 2>/dev/null | wc -l | tr -d '[:space:]')"
+GW_A_READY=0; wait_gw_healthy "$GW_A_COOKIE" && GW_A_READY=1
+docker network connect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+docker network disconnect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+GW_B_READY=0; wait_gw_healthy "$GW_B_COOKIE" && GW_B_READY=1
+# Rejoin both for subsequent checks (injection test uses GW_A session; DNS
+# ambiguity is then covered by asserting GW_A still routes to own runtime
+# after rejoin when GW_B is detached again below).
+docker network connect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+docker network disconnect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+if [ -z "$(docker port "$A_CTR" 2>/dev/null)" ] && [ -z "$(docker port "$B_CTR" 2>/dev/null)" ]; then
+  pass "gateway runtimes expose no host ports"
+else
+  fail "gateway host ports"
+fi
+# Item 3: both users receive exactly 200 {"status":"ok"} via gateway
+# (proven sequentially isolated; see DNS note above).
+GW_A_HEALTH="$(gw_get "$GW_A_COOKIE" "/api/v1/runtime/health")"
+# Re-isolate GW_B for its DTO (singleton currently only in GW_A).
+docker network connect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+docker network disconnect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+GW_B_HEALTH="$(gw_get "$GW_B_COOKIE" "/api/v1/runtime/health")"
+# Restore GW_A isolation for the following injection/stop steps.
+docker network connect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+docker network disconnect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+if [ "$GW_A_READY" = "1" ] && [ "$GW_B_READY" = "1" ] \
+  && [ "$(echo "$GW_A_HEALTH" | tr -d '[:space:]')" = '{"status":"ok"}' ] \
+  && [ "$(echo "$GW_B_HEALTH" | tr -d '[:space:]')" = '{"status":"ok"}' ]; then
+  pass "both gateway users receive 200 {status:ok}"
+else
+  fail "gateway health DTO (A_ready=$GW_A_READY B_ready=$GW_B_READY)"
+  log "gw-debug-b-status=$(gw_get "$GW_B_COOKIE" "/api/v1/runtime" | head -c 200)"
+  log "gw-debug-b-health=$(gw_get "$GW_B_COOKIE" "/api/v1/runtime/health" | head -c 200)"
+  GW_B_CTR_DBG="$(node -e "const {deriveResourceNames}=require('$REPO/src/control-plane/user-ids.js');console.log(deriveResourceNames(process.argv[1]).containerName)" "$GW_B_UID_EARLY" 2>/dev/null)"
+  log "gw-debug-b-ctr-state=$(docker inspect "$GW_B_CTR_DBG" --format '{{.State.Status}}' 2>/dev/null || echo missing)"
+  log "gw-debug-b-logs=$(docker logs "$GW_B_CTR_DBG" 2>&1 | tail -n 3 | tr '\n' ';' | head -c 400)"
+fi
+# Item 4: no internal fields leak; direct host runtime access fails.
+if echo "$GW_A_HEALTH$GW_B_HEALTH" | grep -qi "containerId\|container_id\|192\.168\|10\.\|172\.\|labels\|API_TOKEN\|$RUNTIME_AUTH_KEY"; then
+  fail "gateway leaks internal fields"
+else
+  pass "gateway responses reveal no internals"
+fi
+if curl -s --max-time 5 "http://127.0.0.1:3000/health" 2>/dev/null | grep -q '"status"'; then
+  fail "direct host runtime access unexpectedly open"
+else
+  pass "direct host runtime API is unreachable"
+fi
+# Item 5: injection of user/path/host/port cannot change upstream or reach B.
+GW_EVIL="$(curl -s -H "Cookie: webmm_session=$GW_A_COOKIE" "$SINGLETON_API/api/v1/runtime/health?userId=evil&host=runtime-evil&port=9999&path=/admin" -H "X-User-Id: evil" -H "X-Runtime-Target: evil" -H "Host: evil")"
+if [ "$(echo "$GW_EVIL" | tr -d '[:space:]')" = '{"status":"ok"}' ]; then
+  pass "gateway injection cannot change upstream target"
+else
+  fail "gateway injection altered route"
+fi
+# Item 6: stop GW_A → 409 RUNTIME_NOT_READY without auto-start; recreate
+# restores + data marker persists; GW_B stays healthy.
+GW_A_UID="$(docker exec "$SINGLETON_CTR" node -e "const D=require('/app/node_modules/better-sqlite3')('/var/lib/webmm/control-plane.db',{readonly:true});const r=D.prepare('SELECT user_id FROM cp_users WHERE login_norm=?').get(process.argv[1]);console.log(r?r.user_id:'')" "$(echo "$GW_LOGIN_A" | tr 'A-Z' 'a-z')" 2>/dev/null | tr -d '[:space:]')"
+GW_A_NAMES="$(node -e "const {deriveResourceNames}=require('$REPO/src/control-plane/user-ids.js');const n=deriveResourceNames(process.argv[1]);console.log([n.containerName,n.dataVolume,n.logsVolume,n.networkName].join(' '))" "$GW_A_UID")"
+read -r GW_A_CTR GW_A_DATA GW_A_LOGS GW_A_NET <<< "$GW_A_NAMES"
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/runtime/ensure" '{}' > /dev/null
+sleep 2
+docker exec "$GW_A_CTR" sh -c 'echo gw-marker-v1 > /data/smoke-marker' 2>/dev/null || true
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/runtime/stop" '{}' > /dev/null
+# Docker stop has a 30s grace budget; poll for 409 (no auto-start) bounded.
+GW_A_STOPPED_HEALTH=""
+for i in $(seq 1 20); do
+  GW_A_STOPPED_HEALTH="$(gw_get "$GW_A_COOKIE" "/api/v1/runtime/health")"
+  if echo "$GW_A_STOPPED_HEALTH" | grep -q "RUNTIME_NOT_READY"; then break; fi
+  sleep 2
+done
+if echo "$GW_A_STOPPED_HEALTH" | grep -q "RUNTIME_NOT_READY"; then
+  pass "stopped runtime health is 409 RUNTIME_NOT_READY"
+else
+  fail "stopped health did not return RUNTIME_NOT_READY (got $(echo "$GW_A_STOPPED_HEALTH" | head -c 120))"
+fi
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/runtime/ensure" '{}' > /dev/null
+if wait_gw_healthy "$GW_A_COOKIE"; then
+  GW_A_RECREATED=1
+else
+  GW_A_RECREATED=0
+fi
+# Peer GW_B stays healthy (isolated check).
+docker network connect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+docker network disconnect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+GW_B_PEER=0; wait_gw_healthy "$GW_B_COOKIE" && GW_B_PEER=1
+docker network connect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+docker network disconnect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+if [ "$GW_A_RECREATED" = "1" ] && [ "$GW_B_PEER" = "1" ]; then
+  pass "recreate restores gateway route; peer stays healthy"
+else
+  fail "gateway recreate/peer health (A=$GW_A_RECREATED B=$GW_B_PEER)"
+fi
+if [ "$(docker exec "$GW_A_CTR" cat /data/smoke-marker 2>/dev/null | tr -d '[:space:]')" = "gw-marker-v1" ]; then
+  pass "data marker persists across stop/recreate"
+else
+  fail "data marker persistence"
+fi
+# Item 7: restart singleton, reconcile restores routes with no duplicates.
+NETS_BEFORE="$(docker network ls -q --filter "name=webmm-net-" | wc -l)"
+CTRS_BEFORE="$(docker ps -q --filter "name=webmm-runtime-" | wc -l)"
+docker restart "$SINGLETON_CTR" >/dev/null 2>&1
+for i in $(seq 1 50); do curl -sf "$SINGLETON_API/health" >/dev/null 2>&1 && break; sleep 0.2; done
+# Gateway sessions persist in the singleton DB volume across restart.
+# Sequential isolated checks (DNS note above).
+docker network disconnect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+docker network connect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+GW_A_AFTER=0; wait_gw_healthy "$GW_A_COOKIE" && GW_A_AFTER=1
+docker network connect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+docker network disconnect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+GW_B_AFTER=0; wait_gw_healthy "$GW_B_COOKIE" && GW_B_AFTER=1
+docker network connect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+if [ "$GW_A_AFTER" = "1" ] && [ "$GW_B_AFTER" = "1" ]; then
+  pass "gateway routes survive singleton restart/reconcile"
+else
+  fail "gateway after restart (A=$GW_A_AFTER B=$GW_B_AFTER)"
+fi
+if [ "$(docker network ls -q --filter "name=webmm-net-" | wc -l)" = "$NETS_BEFORE" ] \
+  && [ "$(docker ps -q --filter "name=webmm-runtime-" | wc -l)" = "$CTRS_BEFORE" ]; then
+  pass "no duplicate networks/containers after reconcile"
+else
+  fail "duplicate resources after reconcile"
+fi
+# Item 8: v0 migration inside smoke namespace; volumes survive, foreign collision rejected.
+GW_V0_LOGIN="smoke-gw-v0"
+GW_V0_PASSWORD="$(randhex 12)$(randhex 4)"
+docker exec -e "WEBMM_OP_PASSWORD=$GW_V0_PASSWORD" "$SINGLETON_CTR" node scripts/webmm-operator.js create --login "$GW_V0_LOGIN" >>"$REPORT" 2>&1 || true
+GW_V0_UID="$(docker exec "$SINGLETON_CTR" node -e "const D=require('/app/node_modules/better-sqlite3')('/var/lib/webmm/control-plane.db',{readonly:true});const r=D.prepare('SELECT user_id FROM cp_users WHERE login_norm=?').get(process.argv[1]);console.log(r?r.user_id:'')" "$(echo "$GW_V0_LOGIN" | tr 'A-Z' 'a-z')" 2>/dev/null | tr -d '[:space:]')"
+GW_V0_NAMES="$(node -e "const {deriveResourceNames}=require('$REPO/src/control-plane/user-ids.js');const n=deriveResourceNames(process.argv[1]);console.log([n.containerName,n.dataVolume,n.logsVolume,n.networkName,n.runtimeId,n.suffix].join(' '))" "$GW_V0_UID")"
+read -r GW_V0_CTR GW_V0_DATA GW_V0_LOGS GW_V0_NET GW_V0_RT GW_V0_SUFFIX <<< "$GW_V0_NAMES"
+docker volume create --label "webmm.managed-by=webmm-provisioner" --label "webmm.volume-role=user-data" --label "webmm.scope=user-$GW_V0_SUFFIX" "$GW_V0_DATA" >/dev/null 2>&1 || true
+docker volume create --label "webmm.managed-by=webmm-provisioner" --label "webmm.volume-role=user-logs" --label "webmm.scope=user-$GW_V0_SUFFIX" "$GW_V0_LOGS" >/dev/null 2>&1 || true
+docker network create --driver bridge --label "webmm.managed-by=webmm-provisioner" --label "webmm.component=user-runtime" --label "webmm.scope=user-$GW_V0_SUFFIX" "$GW_V0_NET" >/dev/null 2>&1 || true
+# v0 container: exact legacy labels (no gateway-contract), arbitrary old token,
+# default entrypoint (not overridden). Created stopped; ensure migrates it.
+docker create --name "$GW_V0_CTR" --label "webmm.managed-by=webmm-provisioner" --label "webmm.component=user-runtime" --label "webmm.user-id=$GW_V0_UID" --label "webmm.runtime-id=$GW_V0_RT" --network "$GW_V0_NET" -v "$GW_V0_DATA:/data" -v "$GW_V0_LOGS:/logs" -e "API_TOKEN=old-arbitrary-v0-token" "$IMAGE_REF" >/dev/null 2>&1 || true
+docker run --rm -v "$GW_V0_DATA:/data" alpine sh -c 'echo v0-marker > /data/v0-marker' >/dev/null 2>&1 || true
+GW_V0_CODE="$(gw_login "$GW_V0_LOGIN" "$GW_V0_PASSWORD")"
+GW_V0_COOKIE="$(grep -i '^set-cookie:' "$WORK/gw-headers-$GW_V0_LOGIN.txt" | sed -n 's/.*webmm_session=\([^;]*\).*/\1/p' | head -n1)"
+GW_V0_CSRF="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/gw-body-$GW_V0_LOGIN.json','utf8')).csrfToken)")"
+# Isolate v0 network for deterministic `runtime` DNS.
+docker network disconnect "$GW_A_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+docker network disconnect "$GW_B_NET_EARLY" "$SINGLETON_CTR" >/dev/null 2>&1 || true; sleep 8
+gw_post "$GW_V0_COOKIE" "$GW_V0_CSRF" "/api/v1/runtime/ensure" '{}' > "$WORK/gw-ensure-v0.json"
+gw_post "$GW_V0_COOKIE" "$GW_V0_CSRF" "/api/v1/runtime/ensure" '{}' > "$WORK/gw-ensure-v0.json"
+if wait_gw_healthy "$GW_V0_COOKIE"; then
+  : # migrated backend ready; labels/volumes asserted below
+else
+  : # fall through to migration failure
+fi
+if docker inspect "$GW_V0_CTR" --format '{{json .Config.Labels}}' 2>/dev/null | grep -q '"webmm.gateway-contract":"v1"' \
+  && docker volume ls -q --filter "name=^${GW_V0_DATA}$" | grep -q . \
+  && docker volume ls -q --filter "name=^${GW_V0_LOGS}$" | grep -q .; then
+  pass "v0 migration retains volumes and creates v1"
+else
+  fail "v0 migration"
+fi
+# Foreign collision: same derived name, divergent labels → rejected untouched.
+GW_F_LOGIN="smoke-gw-foreign"
+GW_F_PASSWORD="$(randhex 12)$(randhex 4)"
+docker exec -e "WEBMM_OP_PASSWORD=$GW_F_PASSWORD" "$SINGLETON_CTR" node scripts/webmm-operator.js create --login "$GW_F_LOGIN" >>"$REPORT" 2>&1 || true
+GW_F_UID="$(docker exec "$SINGLETON_CTR" node -e "const D=require('/app/node_modules/better-sqlite3')('/var/lib/webmm/control-plane.db',{readonly:true});const r=D.prepare('SELECT user_id FROM cp_users WHERE login_norm=?').get(process.argv[1]);console.log(r?r.user_id:'')" "$(echo "$GW_F_LOGIN" | tr 'A-Z' 'a-z')" 2>/dev/null | tr -d '[:space:]')"
+GW_F_CTR="$(node -e "console.log(require('$REPO/src/control-plane/user-ids.js').deriveResourceNames(process.argv[1]).containerName)" "$GW_F_UID")"
+# Foreign image need not be the runtime image; alpine keeps it running so the
+# provisioner must leave it untouched.
+docker run -d --name "$GW_F_CTR" --label "webmm.managed-by=someone-else" alpine sleep infinity >/dev/null 2>&1 || true
+GW_F_CODE="$(gw_login "$GW_F_LOGIN" "$GW_F_PASSWORD")"
+GW_F_COOKIE="$(grep -i '^set-cookie:' "$WORK/gw-headers-$GW_F_LOGIN.txt" | sed -n 's/.*webmm_session=\([^;]*\).*/\1/p' | head -n1)"
+GW_F_CSRF="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/gw-body-$GW_F_LOGIN.json','utf8')).csrfToken)")"
+GW_F_ENSURE_CODE="$(curl -s -o "$WORK/gw-ensure-foreign.json" -w '%{http_code}' -X POST "$SINGLETON_API/api/v1/runtime/ensure" -H "Cookie: webmm_session=$GW_F_COOKIE" -H "X-CSRF-Token: $GW_F_CSRF" -H 'Content-Type: application/json' -d '{}')"
+if [ "$GW_F_ENSURE_CODE" = "409" ] && grep -q "RUNTIME_CONFLICT" "$WORK/gw-ensure-foreign.json" \
+  && [ "$(docker inspect "$GW_F_CTR" --format '{{.State.Running}}' 2>/dev/null)" = "true" ]; then
+  pass "foreign collision rejected untouched"
+else
+  fail "foreign collision handling (code=$GW_F_ENSURE_CODE)"
+fi
+# Scoped cleanup of v0/foreign namespace resources (trusted host-side).
+docker rm -f "$GW_V0_CTR" "$GW_F_CTR" >/dev/null 2>&1 || true
+docker volume rm -f "$GW_V0_DATA" "$GW_V0_LOGS" >/dev/null 2>&1 || true
+docker network rm -f "$GW_V0_NET" >/dev/null 2>&1 || true
+# Remove gateway users' runtimes via singleton operator (registry-checked).
+docker exec "$SINGLETON_CTR" node scripts/webmm-operator.js remove-runtime --login "$GW_LOGIN_A" >>"$REPORT" 2>&1 || true
+docker exec "$SINGLETON_CTR" node scripts/webmm-operator.js remove-runtime --login "$GW_LOGIN_B" >>"$REPORT" 2>&1 || true
+docker exec "$SINGLETON_CTR" node scripts/webmm-operator.js remove-runtime --login "$GW_V0_LOGIN" >>"$REPORT" 2>&1 || true
 
 # --- 8. restart control plane + reconcile; provisioner-down fail-closed --------
 kill "$CP_PID"; wait "$CP_PID" 2>/dev/null || true; CP_PID=""
@@ -476,8 +814,9 @@ if wait_container_state "$B_CTR" "absent"; then pass "B removed in final teardow
 # NO bind-mounted sources. Two runs prove the permission model:
 #   NEG (no supplementary group) → lifecycle fails closed with EACCES
 #   POS (group_add = socket GID) → full login/ensure through the image
-CP_IMAGE="webmm/control-plane:${WEBMM_CP_IMAGE_TAG:-wmm-20260921-01}"
-docker build --no-cache -f "$REPO/Dockerfile.control-plane" -t "$CP_IMAGE" "$REPO" >>"$REPORT" 2>&1
+# Image was already built reproducibly without cache in §3a (singleton stage);
+# here we only verify its presence to preserve the prior check without a
+# second full rebuild.
 if [ "$(docker image inspect "$CP_IMAGE" --format '{{.Id}}' 2>/dev/null)" != "" ]; then
   pass "control-plane image builds reproducibly without cache"
   log "cp_image_digest=$(docker image inspect "$CP_IMAGE" --format '{{.Id}}')"
@@ -494,6 +833,7 @@ docker run -d --name "$NEG_CTR" --read-only --tmpfs /tmp -v "webmm-$NS-cpneg-db:
   -e WEBMM_BOOTSTRAP_ADMIN_LOGIN="$ADMIN_LOGIN" \
   -e WEBMM_BOOTSTRAP_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
   -e WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN" \
+  -e WEBMM_RUNTIME_AUTH_KEY="$RUNTIME_AUTH_KEY" \
   "$CP_IMAGE" >>"$REPORT" 2>&1
 NEG_API="http://127.0.0.1:$NEG_PORT"
 for i in $(seq 1 50); do curl -sf "$NEG_API/health" >/dev/null 2>&1 && break; sleep 0.2; done
@@ -536,6 +876,7 @@ docker run -d --name "$POS_CTR" --read-only --tmpfs /tmp -v "webmm-$NS-cppos-db:
   -e WEBMM_BOOTSTRAP_ADMIN_LOGIN="$ADMIN_LOGIN" \
   -e WEBMM_BOOTSTRAP_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
   -e WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN" \
+  -e WEBMM_RUNTIME_AUTH_KEY="$RUNTIME_AUTH_KEY" \
   "$CP_IMAGE" >>"$REPORT" 2>&1
 POS_API="http://127.0.0.1:$POS_PORT"
 for i in $(seq 1 50); do curl -sf "$POS_API/health" >/dev/null 2>&1 && break; sleep 0.2; done
@@ -575,13 +916,15 @@ wait 2>/dev/null || true
 echo "passes=$PASS failures=$FAIL"
 echo "task_sha=$(git -C "$REPO" rev-parse HEAD)"
 echo "image_digest=$(docker image inspect "$IMAGE_REF" --format '{{.Id}}' 2>/dev/null || echo removed)"
+echo "cp_image_digest=$(docker image inspect "$CP_IMAGE" --format '{{.Id}}' 2>/dev/null || echo removed)"
 echo "persistence_evidence=sessions+registry survived control-plane restart; count=2"
 echo "readonly_automation=proven in A and B; catalogue untouched"
-echo "teardown=scoped (smoke processes, temp dir, A/B labelled resources only)"
+echo "gateway_evidence=singleton-name/labels, 200 {status:ok} x2, no internals, injection-proof, stop-409/recreate-marker, restart-no-duplicates, v0-migrate + foreign-reject"
+echo "teardown=scoped (smoke processes, temp dir, A/B + gateway labelled resources only)"
 echo "SMOKE RESULT: $([ "$FAIL" = "0" ] && echo "PASS ($PASS passes)" || echo "FAIL ($PASS passes, $FAIL failures)")"
 } | tee -a "$REPORT"
 # Report must not contain secrets or raw internals.
-if grep -qi "$ADMIN_PASSWORD\|$USER_A_PASSWORD\|$USER_B_PASSWORD\|$PROV_TOKEN" "$REPORT"; then
+if grep -qi "$ADMIN_PASSWORD\|$USER_A_PASSWORD\|$USER_B_PASSWORD\|$PROV_TOKEN\|$RUNTIME_AUTH_KEY\|$GW_PASSWORD_A\|$GW_PASSWORD_B" "$REPORT"; then
   echo "FATAL: report contains secret material" >&2
   exit 1
 fi

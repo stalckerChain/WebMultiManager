@@ -74,6 +74,49 @@ Trusted in-process CDP access выполняется через `runtime-provide
 - `RUNTIME_RESOURCE_EXHAUSTED` → `503` (исчерпаны display/ports, без spawn);
 - остальные маппинги (`404`/`409`/`400`/`502`) без изменений.
 
+### Control-plane lifecycle (WMM-20260921-01)
+
+Только следующие control-plane endpoints существуют:
+
+- `POST /api/v1/auth/login { login, password }` → `{ user, csrfToken }`
+  (cookie `webmm_session`: `HttpOnly+Secure+SameSite=Lax+Path=/`);
+- `POST /api/v1/auth/logout` → `{ ok: true }` (требует сессию + CSRF);
+- `GET /api/v1/auth/me` → `{ user }` (требует сессию);
+- `POST /api/v1/runtime/ensure` → `{ state }` (сессия + CSRF);
+- `GET /api/v1/runtime` → `{ state }` (сессия);
+- `POST /api/v1/runtime/stop` → `{ state }` (сессия + CSRF);
+- узкий admin `POST /api/v1/operator/users`
+  `{ action: 'create'|'disable', ... }` (сессия admin + CSRF).
+
+`state` — только `absent|starting|running|stopping|failed`. Ответы runtime
+не содержат container ID, hostname, портов, labels, mounts и внутренних
+ошибок. `userId` выводится только из сессии; ни один параметр/query/header/
+body не выбирает пользователя, image или Docker-опции.
+
+### Authenticated runtime gateway (WMM-20260922-01)
+
+Единственная маршрутизируемая операция (не generic reverse proxy):
+
+- `GET /api/v1/runtime/health` (требует сессию; read-only, CSRF не нужен).
+
+Поведение:
+
+- registry отсутствует либо state ≠ `running` → `409`
+  `{ "error": { "code": "RUNTIME_NOT_READY" } }` без upstream-вызова
+  (ничего не создаёт/стартует/останавливает);
+- upstream фиксирован: `GET http://runtime:3000/health`, timeout 5s, тело до
+  16 KiB, `Authorization: Bearer <derived>` (HMAC-SHA-256 от
+  `WEBMM_RUNTIME_AUTH_KEY`, в памяти, никогда в ответах/логах/БД);
+- успех — ровно `200 { "status": "ok" }` (без endpoint/IP/портов/ID/labels);
+- DNS/connect/timeout/malformed/oversized/non-2xx → `503`
+  `{ "error": { "code": "RUNTIME_UNAVAILABLE" } }`;
+- пользователь A не может достичь B никаким полем ввода; disabled/expired
+  сессия отклоняется до внутреннего соединения.
+
+Явно НЕ exposed: `/api/profiles`, `/api/browser`, cookies, extensions, logs,
+`/profile-info`, WebSocket, CDP, VNC, websockify. GUI/API-клиент не менялся.
+Профильные API поверх этого канала — отдельная следующая задача.
+
 ## Legacy API
 
 Старый desktop API сохранён в

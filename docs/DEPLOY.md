@@ -279,6 +279,73 @@ user runtime на внутренний `userId` через host-side `webmm-prov
   restart/reconcile, fail-closed, disable, registry-подтверждение,
   scoped teardown). Вне Linux/Docker — `BLOCKED` без side effects.
 
+## Authenticated runtime gateway (задача `WMM-20260922-01`, smoke 59/59)
+
+Закрывает связку «web-пользователь → WebMM внутри его Docker runtime» ровно
+одной маршрутизируемой операцией `GET /api/v1/runtime/health` (foundation
+для будущих profile API, не generic proxy).
+
+Топология (на каждого пользователя — один private bridge):
+
+```text
+web user -> HTTPS -> control-plane (singleton webmm-control-plane)
+                       |
+                       v
+             webmm-net-<user hash>
+                 |- control-plane singleton (trusted member)
+                 `- matching user runtime (alias: runtime)
+```
+
+- Singleton имеет фиксированное Docker-имя `webmm-control-plane` и точные
+  labels `webmm.component=control-plane`, `webmm.managed-by=operator`,
+  `webmm.gateway-contract=v1` (см. `compose.yaml`: `container_name` +
+  `labels`). Provisioner проверяет их перед каждым join/disconnect;
+  одноимённый чужой/неразмеченный контейнер — `RUNTIME_CONFLICT`, join
+  запрещён. Имя никогда не приходит из browser-ввода.
+- Каждый v1 runtime несёт прежние ownership labels плюс
+  `webmm.gateway-contract=v1`, alias `runtime` в своей сети и
+  `API_TOKEN=<derived>` в Env. Control plane ходит только на фиксированный
+  `http://runtime:3000/health` (5s, 16 KiB, `Connection: close`, без
+  keep-alive reuse между пользователями) через сеть текущего пользователя.
+  Docker IP, host-порты, внешнёзаданные hostname, browser DNS и имя
+  контейнера не используются.
+- Per-runtime credential: обязательный deployment secret
+  `WEBMM_RUNTIME_AUTH_KEY` (operator-generated, минимум 32 байта энтропии;
+  только имя в `.env.example`/`compose.yaml`/`docs`, значение — только в
+  `/etc/webmm/provisioner.env` и ignored Compose-окружении). Provisioner и
+  control plane независимо выводят токен через Node `crypto` HMAC-SHA-256:
+  `HMAC(WEBMM_RUNTIME_AUTH_KEY, "webmm-runtime-api-v1\\0" + canonical userId)`,
+  hex lowercase. Без fallback/random/shared/database/label/log. Missing/
+  invalid/short роняет старт/ensure (fail closed). Runtime знает только свой
+  токен; чужой вывести не может; другую сеть достичь не может (сети не
+  пересекаются).
+- `reconcileRuntimes` — чистая диагностика (list only): никаких
+  созданий/удалений/join. Join singleton происходит только внутри
+  `ensureRuntime` обеспечиваемого пользователя (идемпотентно). Причина:
+  Docker DNS для shared alias `runtime` неоднозначен, когда singleton висит
+  сразу в нескольких сетях (возвращает один IP); авто-join всех labelled
+  сетей (включая orphans чужих namespace) ломал бы per-user маршрутизацию
+  (чужой токен → 401 → 503) даже в single-user потоке. Восстановление после
+  замены/рестарта singleton — повторным idempotent `ensure` владельцев из
+  registry, никогда глобальным side effect.
+- v0 (без `webmm.gateway-contract=v1`, со старым произвольным токеном) →
+  v1 миграция только для registry-owned exact-совпадения: те же data/log
+  volumes и сеть сохраняются, удаляется/создаётся только контейнер, токен
+  заменяется на derived, singleton присоединяется. Чужое/расходящееся —
+  `RUNTIME_CONFLICT` без авто-пересоздания.
+- `compose.yaml` публикует наружу только host-loopback control-plane API
+  для TLS reverse proxy; runtime `3000`/CDP/VNC/websockify/X11 никогда не
+  публикуются. `WEBMM_RUNTIME_AUTH_KEY` обязателен (`docker compose config`
+  fails closed без него, как и без `WEBMM_PROVISIONER_TOKEN`).
+- Smoke `scripts/control-plane-provisioning-smoke.sh` (59 проверок: прежние
+  42 + singleton/labels, `200 {"status":"ok"}` двум пользователям,
+  отсутствие внутренних полей, недоступность прямого host-доступа,
+  injection-proof, stop→409 без автостарта + recreate с персистентным
+  data-маркером, restart/reconcile без дубликатов, v0-миграция с
+  сохранением volumes + foreign-reject). Sequential isolated проверки
+  (singleton в одной `runtime`-сети за раз) — следствие shared-alias DNS;
+  детали в комментарии скрипта §7b.
+
 ## Что будет добавлено следующими задачами
 
 Данные артефакты создаются отдельными задачами:

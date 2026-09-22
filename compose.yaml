@@ -1,10 +1,16 @@
-# WebMM control-plane compose (WMM-20260921-01 rev 2).
+# WebMM control-plane compose (WMM-20260922-01 gateway slice).
 #
 # Production deployment wiring: a non-root control plane with NO Docker
 # socket, talking to the host-side `webmm-provisioner` only through its
 # private Unix socket. User runtime containers are created exclusively by the
 # provisioner; this file never grants Docker Engine access to the control
 # plane or to any runtime.
+#
+# Gateway topology (WMM-20260922-01 §4.1): the control-plane singleton joins
+# every managed per-user bridge network `webmm-net-<hash>`; each runtime
+# joins only its own network with alias `runtime`. No runtime port is
+# published on the host. Joining/disconnecting stays a provisioner-only
+# action; the control plane never receives the Docker socket.
 #
 # Reproducibility: the control plane runs from a self-contained BUILT image
 # (`Dockerfile.control-plane`: pinned base, `npm ci --omit=dev` inside the
@@ -20,6 +26,7 @@
 # Required operator configuration (never committed; export in shell or a
 # gitignored `.env` next to this file):
 #   WEBMM_PROVISIONER_TOKEN           deployment token for the provisioner socket
+#   WEBMM_RUNTIME_AUTH_KEY            per-runtime master key (min 32 bytes entropy, required)
 #   WEBMM_BOOTSTRAP_ADMIN_LOGIN / _PASSWORD (first boot on empty DB only)
 #   WEBMM_SOCKET_GID                  shared socket group GID (default 12000)
 #   WEBMM_CP_HOST_PORT                host-loopback publish port (default 3101)
@@ -35,7 +42,12 @@ services:
       dockerfile: Dockerfile.control-plane
       args:
         NODE_BASE: ${NODE_BASE:-node:22.21.0-bookworm-slim}
-    image: webmm/control-plane:${WEBMM_CP_IMAGE_TAG:-wmm-20260921-01}
+    image: webmm/control-plane:${WEBMM_CP_IMAGE_TAG:-wmm-20260922-01}
+    container_name: webmm-control-plane
+    labels:
+      webmm.component: "control-plane"
+      webmm.managed-by: "operator"
+      webmm.gateway-contract: "v1"
     init: true
     # Supplementary socket group ONLY — no Docker group, no root, no extra caps.
     group_add:
@@ -59,6 +71,7 @@ services:
       WEBMM_CP_HOST: 0.0.0.0
       WEBMM_PROVISIONER_SOCKET: /run/webmm/provisioner.sock
       WEBMM_PROVISIONER_TOKEN: ${WEBMM_PROVISIONER_TOKEN:?WEBMM_PROVISIONER_TOKEN is required — export a per-deployment token, never commit it}
+      WEBMM_RUNTIME_AUTH_KEY: ${WEBMM_RUNTIME_AUTH_KEY:?WEBMM_RUNTIME_AUTH_KEY is required — export a per-deployment master key (min 32 bytes), never commit it}
       WEBMM_BOOTSTRAP_ADMIN_LOGIN: ${WEBMM_BOOTSTRAP_ADMIN_LOGIN:-}
       WEBMM_BOOTSTRAP_ADMIN_PASSWORD: ${WEBMM_BOOTSTRAP_ADMIN_PASSWORD:-}
       NODE_ENV: production

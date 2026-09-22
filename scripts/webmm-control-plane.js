@@ -12,6 +12,7 @@
  *   WEBMM_CP_DB_PATH                control-plane DB file
  *   WEBMM_BOOTSTRAP_ADMIN_LOGIN / _PASSWORD (first boot on empty DB only)
  *   WEBMM_PROVISIONER_SOCKET / _TOKEN / _TIMEOUT_MS
+ *   WEBMM_RUNTIME_AUTH_KEY    per-deployment master key for runtime gateway (required)
  */
 
 const express = require('express');
@@ -22,6 +23,7 @@ const { createControlPlaneRouter } = require('../src/control-plane/routes');
 const { reconcileOnBoot } = require('../src/control-plane/reconcile');
 const registry = require('../src/control-plane/registry');
 const { callProvisioner, provisionerConfigFromEnv } = require('../src/control-plane/provisioner-client');
+const { requireRuntimeAuthKey } = require('../src/runtime-auth');
 
 function getLogger() {
   try { return require('../src/logger').logger; } catch { return console; }
@@ -31,6 +33,13 @@ async function main() {
   const logger = getLogger();
   const port = Number(process.env.WEBMM_CP_PORT || process.env.PORT || 3101);
   const host = process.env.WEBMM_CP_HOST || '127.0.0.1';
+  let runtimeAuthKey;
+  try {
+    runtimeAuthKey = requireRuntimeAuthKey(process.env);
+  } catch {
+    logger.error({ component: 'control-plane' }, 'WEBMM_RUNTIME_AUTH_KEY is required (min 32 bytes entropy), fails closed');
+    process.exit(1);
+  }
   const database = initControlPlaneDb();
   try {
     const boot = ensureBootstrapAdmin(database, process.env);
@@ -54,7 +63,7 @@ async function main() {
   const app = express();
   app.use(express.json({ limit: '64kb' }));
   app.get('/health', (req, res) => res.json({ status: 'ok', component: 'control-plane' }));
-  app.use('/api/v1', createControlPlaneRouter({ provisioner: provisionerConfig }));
+  app.use('/api/v1', createControlPlaneRouter({ provisioner: provisionerConfig, runtimeAuthKey }));
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => {
     logger.error({ component: 'control-plane', err: err.message, method: req.method, url: req.url, contentType: req.get('content-type'), contentLength: req.get('content-length') }, 'Unhandled control-plane error');

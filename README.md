@@ -54,9 +54,13 @@ Shared trusted automation catalogue (read-only, versioned)
 
 - **Web UI** — Vue SPA ( browser-compatible renderer, не Electron)
 - **Control plane** — аутентификация, authorization, routing и lifecycle user runtime
-  (первый slice `WMM-20260921-01`: web login/sessions, `POST /api/v1/runtime/ensure|stop`,
+  (срез `WMM-20260921-01`: web login/sessions, `POST /api/v1/runtime/ensure|stop`,
   `GET /api/v1/runtime`, host-side `webmm-provisioner` с restricted Unix socket;
-  детали и smoke 42/42 — в [docs/CONTROL_PLANE_PROVISIONING_RESULT.md](docs/CONTROL_PLANE_PROVISIONING_RESULT.md),
+  срез `WMM-20260922-01`: authenticated gateway `GET /api/v1/runtime/health`
+  в свой runtime через private per-user сеть `webmm-net-<hash>` (singleton
+  `webmm-control-plane`, alias `runtime`, per-runtime HMAC-токен от
+  `WEBMM_RUNTIME_AUTH_KEY`; runtime-порты на host не публикуются);
+  детали и smoke 59/59 — в [docs/CONTROL_PLANE_PROVISIONING_RESULT.md](docs/CONTROL_PLANE_PROVISIONING_RESULT.md),
   развёртывание — в [docs/DEPLOY.md](docs/DEPLOY.md))
 - **User runtime container** — изолированная среда WebMM одного пользователя;
   Docker обязателен, runtime не получает Docker socket

@@ -35,8 +35,16 @@ const fs = require('fs');
 const net = require('net');
 const path = require('path');
 const { validateRequest, buildResponse, PROTOCOL_VERSION } = require('./protocol');
-const { assertValidUserId, deriveResourceNames, expectedLabels } = require('../control-plane/user-ids');
+const {
+  assertValidUserId,
+  deriveResourceNames,
+  expectedLabels,
+  expectedLabelsV0,
+  CONTROL_PLANE_CONTAINER_NAME,
+  CONTROL_PLANE_EXPECTED_LABELS,
+} = require('../control-plane/user-ids');
 const { dockerRequest, inspectContainer, mapDockerError } = require('./docker');
+const { deriveRuntimeApiToken, isValidRuntimeAuthKey } = require('../runtime-auth');
 
 function getLogger() {
   try { return require('../logger').logger; } catch { return console; }
@@ -161,8 +169,10 @@ function ownershipConflict(what) {
 
 /**
  * Server-owned container configuration. No caller field reaches this object.
+ * v1 contract (WMM-20260922-01): exact v1 labels, derived API_TOKEN env,
+ * endpoint alias `runtime` on the private per-user network.
  */
-function buildContainerConfig({ names, labels, seccompJson, configBind, automationBind }) {
+function buildContainerConfig({ names, labels, seccompJson, configBind, automationBind, apiToken }) {
   const binds = [
     `${names.dataVolume}:/data`,
     `${names.logsVolume}:/logs`,
@@ -180,6 +190,7 @@ function buildContainerConfig({ names, labels, seccompJson, configBind, automati
         `PORT=${BACKEND_PORT}`,
         'MM_LISTEN_HOST=0.0.0.0',
         'NODE_ENV=production',
+        `API_TOKEN=${apiToken}`,
       ],
       Entrypoint: ['/app/scripts/container-entrypoint.sh'],
       Labels: labels,
@@ -203,7 +214,7 @@ function buildContainerConfig({ names, labels, seccompJson, configBind, automati
         AutoRemove: false,
       },
       NetworkingConfig: {
-        EndpointsConfig: { [names.networkName]: {} },
+        EndpointsConfig: { [names.networkName]: { Aliases: ['runtime'] } },
       },
     },
   };
@@ -227,10 +238,23 @@ function resolveBinds(names) {
   return { automationBind: path.resolve(AUTOMATION_ROOT), configBind };
 }
 
-function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerSocket, authToken, seccomp }) {
+function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerSocket, authToken, seccomp, runtimeAuthKey }) {
   const logger = getLogger();
   const locks = new Map();
   const sec = seccomp || loadSeccompProfile();
+  const configuredRuntimeKey = runtimeAuthKey !== undefined ? runtimeAuthKey : (process.env.WEBMM_RUNTIME_AUTH_KEY || null);
+
+  function resolveRuntimeKey() {
+    const key = configuredRuntimeKey !== null && configuredRuntimeKey !== undefined
+      ? configuredRuntimeKey
+      : (process.env.WEBMM_RUNTIME_AUTH_KEY || null);
+    if (!isValidRuntimeAuthKey(key)) {
+      const err = new Error('Provisioning failed: runtime auth key is not configured');
+      err.code = 'PROVISIONING_FAILED';
+      throw err;
+    }
+    return key;
+  }
 
   function locked(userId, fn) {
     const prev = locks.get(userId) || Promise.resolve();
@@ -241,6 +265,105 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
 
   async function docker(method, apiPath, body) {
     return dockerRequest({ socketPath: dockerSocket, method, path: apiPath, body, timeoutMs: TIMEOUT_MS });
+  }
+
+  /**
+   * Verify the exact control-plane singleton by fixed name + exact labels.
+   * Only this fixed name is ever inspected; browser input never contains it.
+   * Same-named foreign/unlabelled container is RUNTIME_CONFLICT and is never
+   * joined to a user network. Missing container is PROVISIONING_FAILED.
+   */
+  async function verifyControlPlaneSingleton() {
+    let info;
+    try {
+      info = await inspectContainer(dockerSocket, CONTROL_PLANE_CONTAINER_NAME);
+    } catch (err) {
+      if (err.code === 'RUNTIME_NOT_FOUND') {
+        const missing = new Error('Control-plane singleton is missing');
+        missing.code = 'PROVISIONING_FAILED';
+        throw missing;
+      }
+      throw err;
+    }
+    const cLabels = (info && info.Config && info.Config.Labels) || {};
+    if (!webmmLabelsMatch(cLabels, CONTROL_PLANE_EXPECTED_LABELS)) {
+      throw ownershipConflict(`control-plane singleton ${CONTROL_PLANE_CONTAINER_NAME}`);
+    }
+    return info;
+  }
+
+  async function inspectNetworkDetail(networkName) {
+    const res = await docker('GET', `/networks/${encodeURIComponent(networkName)}`, undefined);
+    if (res.status === 404) return null;
+    if (res.status !== 200) throw mapDockerError('network inspect', res);
+    return res.body || {};
+  }
+
+  function networkHasSingleton(networkDetail, singletonInfo) {
+    if (!networkDetail) return false;
+    const containers = networkDetail.Containers || {};
+    const singletonId = singletonInfo && singletonInfo.Id;
+    const singletonName = `/${CONTROL_PLANE_CONTAINER_NAME}`;
+    for (const [id, entry] of Object.entries(containers)) {
+      if (singletonId && id === singletonId) return true;
+      if (entry && (entry.Name === CONTROL_PLANE_CONTAINER_NAME || entry.Name === singletonName)) return true;
+    }
+    return false;
+  }
+
+  async function ensureSingletonConnected(networkName) {
+    const singleton = await verifyControlPlaneSingleton();
+    const detail = await inspectNetworkDetail(networkName);
+    if (!detail) {
+      const err = new Error('User network is missing for singleton join');
+      err.code = 'PROVISIONING_FAILED';
+      throw err;
+    }
+    if (networkHasSingleton(detail, singleton)) return { connected: true, already: true };
+    const res = await docker('POST', `/networks/${encodeURIComponent(networkName)}/connect`, {
+      Container: CONTROL_PLANE_CONTAINER_NAME,
+    });
+    if (res.status === 200 || res.status === 201 || res.status === 204) {
+      return { connected: true, already: false };
+    }
+    // Already connected surfaces as 409 on some daemons → idempotent success.
+    if (res.status === 409 || res.status === 304) return { connected: true, already: true };
+    throw mapDockerError('network connect control-plane', res);
+  }
+
+  async function disconnectSingletonFromNetwork(networkName) {
+    // Scoped disconnect only: exact user network (labels already verified by
+    // the caller) + exact verified singleton. Missing singleton/network or
+    // not-attached state is an idempotent skip; foreign singleton fails
+    // closed without touching anything.
+    let singleton;
+    try {
+      singleton = await verifyControlPlaneSingleton();
+    } catch (err) {
+      if (err.code === 'PROVISIONING_FAILED') return { disconnected: false, reason: 'singleton-missing' };
+      throw err;
+    }
+    const detail = await inspectNetworkDetail(networkName);
+    if (!detail) return { disconnected: false, reason: 'network-absent' };
+    if (!networkHasSingleton(detail, singleton)) return { disconnected: false, reason: 'not-attached' };
+    const res = await docker('POST', `/networks/${encodeURIComponent(networkName)}/disconnect`, {
+      Container: CONTROL_PLANE_CONTAINER_NAME,
+      Force: false,
+    });
+    if (res.status === 200 || res.status === 204) return { disconnected: true };
+    if (res.status === 404 || res.status === 409 || res.status === 304) {
+      return { disconnected: false, reason: 'already-gone' };
+    }
+    throw mapDockerError('network disconnect control-plane', res);
+  }
+
+  async function inspectRawContainer(containerName) {
+    try {
+      return await inspectContainer(dockerSocket, containerName);
+    } catch (err) {
+      if (err.code === 'RUNTIME_NOT_FOUND') return null;
+      throw err;
+    }
   }
 
   async function findContainer(names, labels) {
@@ -351,24 +474,97 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
     } catch { /* ignore */ }
   }
 
+  async function createV1Container({ names, labels, apiToken }) {
+    const { automationBind, configBind } = resolveBinds(names);
+    const { name, body } = buildContainerConfig({
+      names, labels, seccompJson: sec.json, configBind, automationBind, apiToken,
+    });
+    const createRes = await docker('POST', `/containers/create?name=${encodeURIComponent(name)}`, body);
+    if (createRes.status === 409) throw ownershipConflict(`container ${name}`);
+    if (createRes.status !== 201) throw mapDockerError('container create', createRes);
+    const info = await inspectContainer(dockerSocket, name);
+    const cLabels = (info && info.Config && info.Config.Labels) || {};
+    if (cLabels['webmm.user-id'] !== labels['webmm.user-id'] || cLabels['webmm.gateway-contract'] !== 'v1') {
+      await docker('DELETE', `/containers/${encodeURIComponent(name)}?force=1`, undefined).catch(() => {});
+      throw Object.assign(new Error('Label verification failed'), { code: 'PROVISIONING_FAILED' });
+    }
+    const env = (info && info.Config && info.Config.Env) || body.Env || [];
+    const hasToken = Array.isArray(env) && env.some((e) => String(e).startsWith('API_TOKEN='));
+    if (!hasToken) {
+      await docker('DELETE', `/containers/${encodeURIComponent(name)}?force=1`, undefined).catch(() => {});
+      throw Object.assign(new Error('Runtime token verification failed'), { code: 'PROVISIONING_FAILED' });
+    }
+    return { name, body };
+  }
+
   async function ensureRuntime(userId) {
     assertValidUserId(userId);
     return locked(userId, async () => {
+      const runtimeKey = resolveRuntimeKey();
+      const apiToken = deriveRuntimeApiToken(userId, runtimeKey);
       const names = deriveResourceNames(userId);
       const labels = expectedLabels(userId, names.runtimeId);
-      const existing = await findContainer(names, labels);
-      if (existing && publicStatus(existing) === 'running') {
-        return { runtimeId: names.runtimeId, state: 'running' };
-      }
-      if (existing) {
-        // Stopped/failed container with exact labels → start it (idempotent).
-        const start = await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/start`, undefined);
-        if (start.status !== 204 && start.status !== 304) {
-          throw mapDockerError('container start', start);
+      const labelsV0 = expectedLabelsV0(userId, names.runtimeId);
+      // Singleton is verified before any Docker mutation that would join it:
+      // missing → PROVISIONING_FAILED, foreign/same-named unlabelled →
+      // RUNTIME_CONFLICT. Browser input never reaches this lookup.
+      await verifyControlPlaneSingleton();
+      const raw = await inspectRawContainer(names.containerName);
+      if (raw) {
+        const cLabels = (raw.Config && raw.Config.Labels) || {};
+        const isV1 = webmmLabelsMatch(cLabels, labels);
+        const isV0 = !isV1 && webmmLabelsMatch(cLabels, labelsV0) && !('webmm.gateway-contract' in cLabels);
+        if (!isV1 && !isV0) {
+          throw ownershipConflict(`container ${names.containerName}`);
         }
-        return { runtimeId: names.runtimeId, state: 'starting' };
+        if (isV1 && publicStatus(raw) === 'running') {
+          await ensureSingletonConnected(names.networkName);
+          return { runtimeId: names.runtimeId, state: 'running' };
+        }
+        if (isV1) {
+          const start = await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/start`, undefined);
+          if (start.status !== 204 && start.status !== 304) {
+            throw mapDockerError('container start', start);
+          }
+          await ensureSingletonConnected(names.networkName);
+          return { runtimeId: names.runtimeId, state: 'starting' };
+        }
+        // v0 → safe migration: retain exact data/log volumes + network,
+        // stop/remove ONLY its container, create v1, attach singleton.
+        // Volumes/network below are re-verified with exact label match;
+        // a foreign same-named volume/network aborts with RUNTIME_CONFLICT
+        // and the v0 container is left untouched.
+        const created = { network: false, data: false, logs: false, container: false };
+        try {
+          const n = await ensureNetwork(names);
+          created.network = n.created;
+          const d = await ensureVolume(names.dataVolume, 'user-data', names.suffix);
+          created.data = d.created;
+          const l = await ensureVolume(names.logsVolume, 'user-logs', names.suffix);
+          created.logs = l.created;
+          if ((raw.State || {}).Running) {
+            await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/stop?t=${STOP_TIMEOUT_SECS}`, undefined).catch(() => {});
+          }
+          await docker('DELETE', `/containers/${encodeURIComponent(names.containerName)}?force=1`, undefined);
+          await createV1Container({ names, labels, apiToken });
+          created.container = true;
+          const start = await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/start`, undefined);
+          if (start.status !== 204 && start.status !== 304) {
+            await cleanupCreated(names, { ...created, network: false, data: false, logs: false });
+            throw mapDockerError('container start', start);
+          }
+          await ensureSingletonConnected(names.networkName);
+          return { runtimeId: names.runtimeId, state: 'starting' };
+        } catch (err) {
+          if (err.code === 'RUNTIME_CONFLICT' || err.code === 'PROVISIONING_FAILED') throw err;
+          await cleanupCreated(names, created);
+          const wrapped = new Error('Provisioning failed');
+          wrapped.code = 'PROVISIONING_FAILED';
+          wrapped.cause = err;
+          throw wrapped;
+        }
       }
-      // Fresh create: network + volumes first (scoped), then container.
+      // Fresh create: network + volumes first (scoped), then v1 container.
       const created = { network: false, data: false, logs: false, container: false };
       try {
         const n = await ensureNetwork(names);
@@ -377,23 +573,14 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
         created.data = d.created;
         const l = await ensureVolume(names.logsVolume, 'user-logs', names.suffix);
         created.logs = l.created;
-        const { automationBind, configBind } = resolveBinds(names);
-        const { name, body } = buildContainerConfig({ names, labels, seccompJson: sec.json, configBind, automationBind });
-        const createRes = await docker('POST', `/containers/create?name=${encodeURIComponent(name)}`, body);
-        if (createRes.status !== 201) throw mapDockerError('container create', createRes);
+        await createV1Container({ names, labels, apiToken });
         created.container = true;
-        // Verify the created container carries our exact labels before start.
-        const info = await inspectContainer(dockerSocket, name);
-        const cLabels = (info && info.Config && info.Config.Labels) || {};
-        if (cLabels['webmm.user-id'] !== userId) {
-          await cleanupCreated(names, created);
-          throw Object.assign(new Error('Label verification failed'), { code: 'PROVISIONING_FAILED' });
-        }
-        const start = await docker('POST', `/containers/${encodeURIComponent(name)}/start`, undefined);
+        const start = await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/start`, undefined);
         if (start.status !== 204 && start.status !== 304) {
           await cleanupCreated(names, { ...created, network: false, data: false, logs: false });
           throw mapDockerError('container start', start);
         }
+        await ensureSingletonConnected(names.networkName);
         return { runtimeId: names.runtimeId, state: 'starting' };
       } catch (err) {
         if (err.code === 'RUNTIME_CONFLICT' || err.code === 'PROVISIONING_FAILED') throw err;
@@ -421,7 +608,19 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
     return locked(userId, async () => {
       const names = deriveResourceNames(userId);
       const labels = expectedLabels(userId, names.runtimeId);
-      const info = await findContainer(names, labels);
+      const labelsV0 = expectedLabelsV0(userId, names.runtimeId);
+      // Status/stop honours both v1 and registry-owned v0 (pre-migration);
+      // foreign same-named containers stay untouched (treated as absent).
+      let info = await findContainer(names, labels);
+      if (!info) {
+        const raw = await inspectRawContainer(names.containerName);
+        if (raw) {
+          const cLabels = (raw.Config && raw.Config.Labels) || {};
+          if (webmmLabelsMatch(cLabels, labelsV0) && !('webmm.gateway-contract' in cLabels)) {
+            info = raw;
+          }
+        }
+      }
       if (!info) return { runtimeId: names.runtimeId, state: 'absent' };
       if (!((info.State || {}).Running)) return { runtimeId: names.runtimeId, state: publicStatus(info) };
       const res = await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/stop?t=${STOP_TIMEOUT_SECS}`, undefined);
@@ -437,7 +636,26 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
     return locked(userId, async () => {
       const names = deriveResourceNames(userId);
       const labels = expectedLabels(userId, names.runtimeId);
-      const info = await findContainer(names, labels);
+      const labelsV0 = expectedLabelsV0(userId, names.runtimeId);
+      let info = await findContainer(names, labels);
+      if (!info) {
+        const raw = await inspectRawContainer(names.containerName);
+        if (raw) {
+          const cLabels = (raw.Config && raw.Config.Labels) || {};
+          if (webmmLabelsMatch(cLabels, labelsV0) && !('webmm.gateway-contract' in cLabels)) {
+            info = raw;
+          } else if (raw) {
+            // Same-named foreign container exists: never touch it, but still
+            // enforce scoped volume/network ownership below (fails closed).
+            info = null;
+            const foreignLabels = (raw.Config && raw.Config.Labels) || {};
+            if (!webmmLabelsMatch(foreignLabels, labels) && !webmmLabelsMatch(foreignLabels, labelsV0)) {
+              // Mark conflict early after scoped checks below; keep raw for
+              // collision signalling without touching the container itself.
+            }
+          }
+        }
+      }
       if (info && (info.State || {}).Running) {
         await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/stop?t=${STOP_TIMEOUT_SECS}`, undefined).catch(() => {});
       }
@@ -456,6 +674,22 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
         { kind: 'volume', name: names.logsVolume, expected: expectedVolumeLabels('user-logs', names.suffix) },
         { kind: 'network', name: names.networkName, expected: expectedNetworkLabels(names.suffix) },
       ];
+      // Disconnect the exact verified singleton from the exact user network
+      // BEFORE deleting that network. Foreign networks are never touched:
+      // the network name is derived (not caller-supplied) and its labels
+      // must match this user's expected labels first.
+      try {
+        const netActual = await inspectNetworkLabels(names.networkName);
+        if (netActual !== null && webmmLabelsMatch(netActual, expectedNetworkLabels(names.suffix))) {
+          await disconnectSingletonFromNetwork(names.networkName).catch((err) => {
+            if (err.code === 'RUNTIME_CONFLICT') throw err;
+            // Missing singleton / not-attached → idempotent skip.
+          });
+        }
+      } catch (err) {
+        if (err.code === 'RUNTIME_CONFLICT') throw err;
+        // Network absent → nothing to disconnect; continue to scoped delete.
+      }
       for (const t of targets) {
         const actual = t.kind === 'volume'
           ? await inspectVolumeLabels(t.name)
@@ -479,17 +713,44 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
 
   async function reconcileRuntimes() {
     // Bounded safe diagnostics: list provisioner-labelled runtime containers
-    // and report their exact user/runtime mapping. No deletion here —
-    // deletion requires an exact registry/label ownership match (done by the
-    // control plane via removeRuntime).
+    // and report their exact user/runtime mapping. No creation/removal and
+    // NO network attachment changes here — deletion requires an exact
+    // registry/label ownership match (done by the control plane via
+    // removeRuntime), and singleton joins happen only inside ensureRuntime
+    // for the registry-owned user being ensured.
+    //
+    // Rationale (DNS determinism): the singleton resolves `runtime` via
+    // Docker embedded DNS. If reconcile auto-joined it to EVERY labelled
+    // network — including orphans from previous namespaces/runs whose userIds
+    // are not in this control-plane DB — `runtime` would resolve ambiguously
+    // (single IP, last-joined) and gateway requests would hit the wrong
+    // runtime (per-user token mismatch → 503) even for single-user flows.
+    // Attachment restore after a control-plane replacement/restart is
+    // achieved by re-calling ensureRuntime for registry-owned users
+    // (idempotent join), never by a global side effect here.
     const res = await docker('GET', `/containers/json?all=1&filters=${encodeURIComponent(JSON.stringify({ label: ['webmm.managed-by=webmm-provisioner'] }))}`, undefined);
     if (res.status !== 200) throw mapDockerError('reconcile list', res);
     const items = [];
     for (const c of res.body || []) {
       const labels = c.Labels || {};
-      if (labels['webmm.component'] === 'user-runtime' && labels['webmm.user-id'] && labels['webmm.runtime-id']) {
-        items.push({ userId: labels['webmm.user-id'], runtimeId: labels['webmm.runtime-id'], state: c.State || null });
-      }
+      if (labels['webmm.component'] !== 'user-runtime' || !labels['webmm.user-id'] || !labels['webmm.runtime-id']) continue;
+      const userId = labels['webmm.user-id'];
+      let names = null;
+      try {
+        const { deriveResourceNames: derive } = require('../control-plane/user-ids');
+        names = derive(userId);
+      } catch { continue; }
+      if (labels['webmm.runtime-id'] !== names.runtimeId) continue;
+      const v1 = expectedLabels(userId, names.runtimeId);
+      const v0 = expectedLabelsV0(userId, names.runtimeId);
+      const isV1 = webmmLabelsMatch(labels, v1);
+      const isV0 = !isV1 && webmmLabelsMatch(labels, v0) && !('webmm.gateway-contract' in labels);
+      if (!isV1 && !isV0) continue;
+      // Container name must equal the derived name; otherwise it is not the
+      // exact managed resource for this user (never attach on mismatch).
+      const cNames = Array.isArray(c.Names) ? c.Names.map((n) => String(n).replace(/^\//, '')) : [];
+      if (cNames.length > 0 && !cNames.includes(names.containerName)) continue;
+      items.push({ userId: labels['webmm.user-id'], runtimeId: labels['webmm.runtime-id'], state: c.State || null });
     }
     return { runtimes: items };
   }
@@ -574,7 +835,7 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
     });
   }
 
-  return { start, handleRequest, ensureRuntime, getRuntimeStatus, stopRuntime, removeRuntime, reconcileRuntimes, buildContainerConfig };
+  return { start, handleRequest, ensureRuntime, getRuntimeStatus, stopRuntime, removeRuntime, reconcileRuntimes, buildContainerConfig, verifyControlPlaneSingleton, ensureSingletonConnected, disconnectSingletonFromNetwork };
 }
 
-module.exports = { createProvisioner, buildContainerConfig, webmmLabelsMatch, expectedVolumeLabels, expectedNetworkLabels, resolveSocketGroup, applySocketOwnership, RUNTIME_IMAGE, PROTOCOL_VERSION };
+module.exports = { createProvisioner, buildContainerConfig, webmmLabelsMatch, expectedVolumeLabels, expectedNetworkLabels, resolveSocketGroup, applySocketOwnership, RUNTIME_IMAGE, PROTOCOL_VERSION, CONTROL_PLANE_CONTAINER_NAME, CONTROL_PLANE_EXPECTED_LABELS };

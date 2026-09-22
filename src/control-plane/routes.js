@@ -10,6 +10,7 @@
  *   POST /api/v1/runtime/ensure
  *   GET  /api/v1/runtime
  *   POST /api/v1/runtime/stop
+ *   GET  /api/v1/runtime/health (restricted gateway, WMM-20260922-01)
  * Plus a narrow operator endpoint (admin session, same deployment boundary):
  *   POST /api/v1/operator/users { action: 'create'|'disable', ... }
  *
@@ -29,6 +30,7 @@ const { createSession, revokeSession, sessionCookieHeader, clearSessionCookieHea
 const { requireSession, requireCsrf, loginLimiter } = require('./web-auth');
 const { serializeUser, getEntry, publicState, setState, ensureRow } = require('./registry');
 const { callProvisioner, provisionerConfigFromEnv, correlationId } = require('./provisioner-client');
+const { fetchRuntimeHealth } = require('./runtime-gateway');
 
 function getLogger() {
   try { return require('../logger').logger; } catch { return console; }
@@ -62,6 +64,10 @@ function createControlPlaneRouter(options = {}) {
     params,
     timeoutMs: provisionerConfig.timeoutMs,
   }));
+  const runtimeAuthKey = options.runtimeAuthKey !== undefined
+    ? options.runtimeAuthKey
+    : (process.env.WEBMM_RUNTIME_AUTH_KEY || null);
+  const gatewayFetch = options.gatewayFetch || fetchRuntimeHealth;
 
   // --- Auth ---------------------------------------------------------------
   router.post('/auth/login', loginLimiter, async (req, res) => {
@@ -191,6 +197,40 @@ function createControlPlaneRouter(options = {}) {
       const mapped = mapProvisionerError(err);
       audit('provisioner_failure', { userId, correlation, result: 'stopRuntime' });
       return res.status(mapped.status).json({ error: { code: mapped.code, message: 'Runtime stop failed' } });
+    }
+  });
+
+  // --- Restricted runtime gateway (WMM-20260922-01 §4.3) -------------------
+  // ONLY routed operation: GET /api/v1/runtime/health. Session-derived user
+  // only; no userId/path/host/port input is accepted or forwarded. Fixed
+  // upstream: GET runtime:3000/health (5s, 16 KiB). Success DTO is exactly
+  // { status: 'ok' }; no endpoint/IP/port/ID/label/credential is returned.
+  router.get('/runtime/health', requireSession, async (req, res) => {
+    const userId = req.cpUser.user_id;
+    const correlation = correlationId();
+    let database;
+    try { database = db(); } catch {
+      return res.status(503).json({ error: { code: 'CONTROL_PLANE_UNAVAILABLE', message: 'Control plane is not initialized' } });
+    }
+    const entry = getEntry(database, userId);
+    if (!entry || entry.state !== 'running') {
+      return res.status(409).json({ error: { code: 'RUNTIME_NOT_READY', message: 'Runtime is not running' } });
+    }
+    let bearer = null;
+    try {
+      const { deriveRuntimeApiToken } = require('../runtime-auth');
+      bearer = deriveRuntimeApiToken(userId, runtimeAuthKey);
+    } catch {
+      audit('provisioner_failure', { userId, correlation, result: 'runtime-health-no-key' });
+      return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+    }
+    try {
+      await gatewayFetch({ bearerToken: bearer });
+      audit('runtime_health', { userId, correlation, result: 'ok' });
+      return res.json({ status: 'ok' });
+    } catch {
+      audit('provisioner_failure', { userId, correlation, result: 'runtime-health' });
+      return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
     }
   });
 

@@ -6,6 +6,17 @@
 
 ## Unreleased
 
+### Added (WMM-20260922-01, READY_FOR_REVIEW: gateway smoke 59/59)
+
+- Authenticated runtime gateway: только `GET /api/v1/runtime/health` (сессия обязательна, `userId` только из сессии, registry `running` иначе `409 RUNTIME_NOT_READY`, фиксированный upstream `GET runtime:3000/health` 5s/16KiB/`Connection: close`/`agent: false`, derived Bearer, успех ровно `200 {"status":"ok"}`, остальное `503 RUNTIME_UNAVAILABLE`; без user/path/host/port-ввода, без legacy proxies/cookies/logs/WebSocket/CDP/VNC)
+- Per-runtime credential: `src/runtime-auth.js` (Node `crypto` HMAC-SHA-256 `WEBMM_RUNTIME_AUTH_KEY` + `"webmm-runtime-api-v1\0" + userId`, hex; ≥32 байт энтропии, fail closed; только имя ключа в `.env.example`/`compose`/`docs`)
+- Provisioner v1: runtime labels + `webmm.gateway-contract=v1`, `API_TOKEN=<derived>` в Env, alias `runtime`, singleton `webmm-control-plane` (exact labels) join/disconnect только через allowlisted provisioner; `ensure` идемпотентен (миграция v0 с сохранением volumes/сети, чужое → `RUNTIME_CONFLICT`); `remove` — disconnect-then-delete scoped; `reconcile` — pure diagnostics (без auto-join: shared-alias DNS иначе неоднозначен)
+- Control-plane singleton в `compose.yaml` (`container_name`, exact labels, обязательный `WEBMM_RUNTIME_AUTH_KEY`, без runtime-портов); `scripts/webmm-{provisioner,control-plane}.js` требуют ключ (fail closed)
+- Тесты: `runtime-auth` (детерминизм/изоляция/короткий ключ), gateway (сессия/409 без upstream/503/изоляция A→B/disabled/CSRF intact/константы), fake-Docker (v1 env/alias/labels + join, foreign singleton reject, reconnect через re-ensure, scoped disconnect, v0-миграция + foreign untouched); legacy provisioner-тесты обновлены под v1 (singleton + токен)
+- Smoke `control-plane-provisioning-smoke.sh` 59/59 (прежние 42 + singleton/labels, `200 {"status":"ok"}` двум пользователям sequential isolated, no internals, host-недоступность, injection-proof, stop→409 + recreate с data-маркером, restart без дубликатов, v0 + foreign-reject)
+- Docs: `docs/API.md` (gateway endpoint/DTO/не-generic граница), `docs/DEPLOY.md` (топология/секрет/reconcile-нота/DNS), `README.md`, `docs/CONTROL_PLANE_PROVISIONING_RESULT.md` (rev gateway, `READY_FOR_REVIEW`), `ToDo.md`, `CHANGELOG.md`
+- Остаются следующими задачами: profile/browser API routing в runtime, browser lifecycle, stream gateway/noVNC, GUI, self-service users
+
 ### Fixed (WMM-20260921-01 rev 3, блокеры ревью второго круга)
 
 - Socket permission model: provisioner создаёт socket как `webmm-prov:<shared-group>` mode `0770` (`WEBMM_SOCKET_GID`, default `12000`, fail closed); control plane достаёт его ТОЛЬКО через supplementary group (compose `group_add`); любой другой UID/GID — `EACCES` → `PROVISIONER_UNAVAILABLE`. `deploy/webmm-provisioner.service` + `deploy/webmm-provisioner-tmpfiles.conf` с install-инструкцией

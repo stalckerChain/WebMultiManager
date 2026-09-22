@@ -17,7 +17,7 @@ function startFakeDocker() {
   const state = {
     containers: new Map(), // name -> { info, config }
     volumes: new Map(), // name -> labels (absent key = no volume)
-    networks: new Map([['bridge', {}]]), // name -> labels
+    networks: new Map([['bridge', { Labels: {}, Containers: {} }]]), // name -> { Labels, Containers }
     containerBodies: [],
   };
   const server = http.createServer((req, res) => {
@@ -47,19 +47,53 @@ function startFakeDocker() {
         return send(204);
       }
       // Networks
-      if (req.method === 'GET' && p.startsWith('/networks/')) {
+      if (req.method === 'GET' && p.startsWith('/networks/') && !p.endsWith('/connect') && !p.endsWith('/disconnect')) {
         const name = decodeURIComponent(p.slice('/networks/'.length));
-        if (state.networks.has(name)) return send(200, { Name: name, Labels: state.networks.get(name) });
+        if (state.networks.has(name)) {
+          const entry = state.networks.get(name);
+          return send(200, { Name: name, Labels: entry.Labels || entry || {}, Containers: entry.Containers || {} });
+        }
         return send(404, { message: 'no such network' });
       }
       if (req.method === 'POST' && p === '/networks/create') {
         if (state.networks.has(json.Name)) return send(409, { message: 'network exists' });
-        state.networks.set(json.Name, json.Labels || {});
+        state.networks.set(json.Name, { Labels: json.Labels || {}, Containers: {} });
         return send(201, { Id: 'net-id' });
+      }
+      if (req.method === 'POST' && p.endsWith('/connect')) {
+        const netName = decodeURIComponent(p.slice('/networks/'.length, -'/connect'.length));
+        const entry = state.networks.get(netName);
+        if (!entry) return send(404, { message: 'no such network' });
+        entry.Containers = entry.Containers || {};
+        const target = (json && json.Container) || '';
+        const singleton = state.containers.get('webmm-control-plane');
+        const memberId = singleton ? singleton.info.Id : `id-${target}`;
+        if (entry.Containers[memberId]) return send(409, { message: 'already connected' });
+        entry.Containers[memberId] = { Name: target };
+        return send(200, {});
+      }
+      if (req.method === 'POST' && p.endsWith('/disconnect')) {
+        const netName = decodeURIComponent(p.slice('/networks/'.length, -'/disconnect'.length));
+        const entry = state.networks.get(netName);
+        if (!entry) return send(404, { message: 'no such network' });
+        const target = (json && json.Container) || '';
+        const singleton = state.containers.get('webmm-control-plane');
+        const memberId = singleton ? singleton.info.Id : `id-${target}`;
+        if (entry.Containers) delete entry.Containers[memberId];
+        return send(200, {});
       }
       if (req.method === 'DELETE' && p.startsWith('/networks/')) {
         state.networks.delete(decodeURIComponent(p.slice('/networks/'.length)));
         return send(204);
+      }
+      // Container list (reconcile filter path) must precede generic inspect:
+      // `/containers/json` otherwise matches the inspect prefix.
+      if (req.method === 'GET' && p === '/containers/json') {
+        const out = [];
+        for (const [name, entry] of state.containers) {
+          out.push({ Id: `id-${name}`, Names: [`/${name}`], State: entry.info.State.Running ? 'running' : 'exited', Labels: entry.info.Config.Labels });
+        }
+        return send(200, out);
       }
       // Container inspect
       if (req.method === 'GET' && p.startsWith('/containers/') && p.endsWith('/json')) {
@@ -67,14 +101,6 @@ function startFakeDocker() {
         const entry = state.containers.get(name);
         if (!entry) return send(404, { message: 'No such container' });
         return send(200, entry.info);
-      }
-      // Container list (reconcile filter path)
-      if (req.method === 'GET' && p === '/containers/json') {
-        const out = [];
-        for (const [name, entry] of state.containers) {
-          out.push({ Id: `id-${name}`, Names: [`/${name}`], State: entry.info.State.Running ? 'running' : 'exited', Labels: entry.info.Config.Labels });
-        }
-        return send(200, out);
       }
       // Container create
       if (req.method === 'POST' && p === '/containers/create') {
@@ -87,6 +113,7 @@ function startFakeDocker() {
           Config: { Labels: json.Labels || {}, Env: json.Env || [] },
           State: { Running: false, Status: 'created', ExitCode: 0 },
           HostConfig: json.HostConfig || {},
+          NetworkSettings: { Networks: {} },
         };
         state.containers.set(name, { info, config: json });
         return send(201, { Id: `id-${name}` });
@@ -124,6 +151,18 @@ beforeEach(async () => {
   provSock = path.join(provDir, 'provisioner.sock');
   process.env.WEBMM_AUTOMATION_ROOT = path.resolve('automation');
   delete process.env.WEBMM_CONFIG_ROOT;
+  process.env.WEBMM_RUNTIME_AUTH_KEY = 'provisioner-legacy-test-master-key-0123456789abcdef';
+  // v1 gateway singleton required for ensure (WMM-20260922-01 §4.1).
+  fake.state.containers.set('webmm-control-plane', {
+    info: {
+      Id: 'id-webmm-control-plane',
+      Name: 'webmm-control-plane',
+      Config: { Labels: { 'webmm.component': 'control-plane', 'webmm.managed-by': 'operator', 'webmm.gateway-contract': 'v1' }, Env: [] },
+      State: { Running: true, Status: 'running', ExitCode: 0 },
+      HostConfig: {},
+    },
+    config: {},
+  });
 });
 
 afterEach(async () => {
@@ -131,14 +170,20 @@ afterEach(async () => {
   try { fs.rmSync(fake.dir, { recursive: true, force: true }); } catch { /* ignore */ }
   try { fs.rmSync(provDir, { recursive: true, force: true }); } catch { /* ignore */ }
   delete process.env.WEBMM_AUTOMATION_ROOT;
+  delete process.env.WEBMM_RUNTIME_AUTH_KEY;
 });
+
+const TEST_RUNTIME_KEY = 'provisioner-legacy-test-master-key-0123456789abcdef';
+function makeProvisioner() {
+  return createProvisioner({ dockerSocket: fake.sock, provisionerSocket: provSock, authToken: 'test-token-12345678', runtimeAuthKey: TEST_RUNTIME_KEY });
+}
 
 describe('provisioner service (fake Docker Engine)', () => {
   const USER_A = 'a'.repeat(32);
   const USER_B = 'b'.repeat(32);
 
   it('ensure is idempotent and concurrency-safe: one container per user', async () => {
-    const prov = createProvisioner({ dockerSocket: fake.sock, provisionerSocket: provSock, authToken: 'test-token-12345678' });
+    const prov = makeProvisioner();
     await prov.start();
     const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
     const [r1, r2] = await Promise.all([
@@ -146,13 +191,14 @@ describe('provisioner service (fake Docker Engine)', () => {
       call('ensureRuntime', { userId: USER_A }),
     ]);
     expect(r1.runtimeId).toBe(r2.runtimeId);
-    expect(fake.state.containers.size).toBe(1);
+    // Singleton + exactly one user runtime.
+    expect(fake.state.containers.size).toBe(2);
     expect(fake.state.volumes.size).toBe(2);
     expect(fake.state.networks.has('webmm-net-' + r1.runtimeId.slice(3))).toBe(true);
   });
 
   it('server-owned hardening contract on created containers', async () => {
-    const prov = createProvisioner({ dockerSocket: fake.sock, provisionerSocket: provSock, authToken: 'test-token-12345678' });
+    const prov = makeProvisioner();
     await prov.start();
     const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
     await call('ensureRuntime', { userId: USER_A });
@@ -171,27 +217,34 @@ describe('provisioner service (fake Docker Engine)', () => {
     // Labels identify the user runtime; Binds mount only approved roots.
     expect(body.Labels['webmm.managed-by']).toBe('webmm-provisioner');
     expect(body.Labels['webmm.user-id']).toBe(USER_A);
+    expect(body.Labels['webmm.gateway-contract']).toBe('v1');
     for (const bind of body.HostConfig.Binds) {
       expect(bind).not.toContain('/var/run/docker.sock');
     }
     expect(body.HostConfig.Binds.some((b) => b.endsWith(':/automation:ro'))).toBe(true);
-    // Env carries no secrets/tokens.
-    expect(JSON.stringify(body.Env)).not.toMatch(/TOKEN|SECRET|PASSWORD/i);
+    // v1 Env carries exactly the derived API_TOKEN and no other secret.
+    const tokenEntries = body.Env.filter((e) => String(e).startsWith('API_TOKEN='));
+    expect(tokenEntries).toHaveLength(1);
+    expect(tokenEntries[0].slice('API_TOKEN='.length)).toMatch(/^[0-9a-f]{64}$/);
+    expect(JSON.stringify(body.Env)).not.toMatch(/SECRET|PASSWORD/i);
+    expect(body.NetworkingConfig.EndpointsConfig[body.HostConfig.NetworkMode].Aliases).toContain('runtime');
   });
 
   it('two users get distinct resources; remove is idempotent and scoped', async () => {
-    const prov = createProvisioner({ dockerSocket: fake.sock, provisionerSocket: provSock, authToken: 'test-token-12345678' });
+    const prov = makeProvisioner();
     await prov.start();
     const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
     const a = await call('ensureRuntime', { userId: USER_A });
     const b = await call('ensureRuntime', { userId: USER_B });
     expect(a.runtimeId).not.toBe(b.runtimeId);
-    expect(fake.state.containers.size).toBe(2);
+    // Singleton + two user runtimes.
+    expect(fake.state.containers.size).toBe(3);
     expect(fake.state.volumes.size).toBe(4);
     const before = new Set(fake.state.volumes.keys());
     await call('removeRuntime', { userId: USER_A });
     await call('removeRuntime', { userId: USER_A }); // idempotent
-    expect(fake.state.containers.size).toBe(1);
+    // Singleton + B remain.
+    expect(fake.state.containers.size).toBe(2);
     // Only A's volumes removed; B's pair intact.
     expect(fake.state.volumes.size).toBe(2);
     for (const v of fake.state.volumes.keys()) expect(before.has(v)).toBe(true);
@@ -200,15 +253,15 @@ describe('provisioner service (fake Docker Engine)', () => {
   });
 
   it('rejects bad credentials, invalid userId and unknown Docker params over the socket', async () => {
-    const prov = createProvisioner({ dockerSocket: fake.sock, provisionerSocket: provSock, authToken: 'test-token-12345678' });
+    const prov = makeProvisioner();
     await prov.start();
     // Wrong token.
     await expect(callProvisioner({ socketPath: provSock, authToken: 'wrong-token-xxxxxxxx', method: 'getRuntimeStatus', params: { userId: USER_A } }))
       .rejects.toMatchObject({ code: expect.any(String) });
-    // Invalid userId reaches INVALID_USER_ID, creates nothing.
+    // Invalid userId reaches INVALID_USER_ID, creates nothing (only singleton present).
     await expect(callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method: 'ensureRuntime', params: { userId: '../../evil' } }))
       .rejects.toMatchObject({ code: 'INVALID_USER_ID' });
-    expect(fake.state.containers.size).toBe(0);
+    expect(fake.state.containers.size).toBe(1);
     // Raw frame with smuggled Docker field fails closed.
     const raw = await new Promise((resolve) => {
       const s = net.createConnection({ path: provSock });
@@ -221,7 +274,7 @@ describe('provisioner service (fake Docker Engine)', () => {
       s.on('connect', () => s.write(`${JSON.stringify({ v: 1, method: 'ensureRuntime', params: { userId: USER_A, image: 'evil:latest' }, id: 'x', authToken: 'test-token-12345678' })}\n`));
     });
     expect(raw.ok).toBe(false);
-    expect(fake.state.containers.size).toBe(0);
+    expect(fake.state.containers.size).toBe(1);
     expect(validateRequest({ v: 1, method: 'nope', params: {}, id: null }).ok).toBe(false);
   });
 
@@ -243,7 +296,7 @@ describe('provisioner service (fake Docker Engine)', () => {
   });
 
   it('ensure fails closed on same-named foreign volumes/networks, creates nothing', async () => {
-    const prov = createProvisioner({ dockerSocket: fake.sock, provisionerSocket: provSock, authToken: 'test-token-12345678' });
+    const prov = makeProvisioner();
     await prov.start();
     const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
     const { deriveResourceNames } = require('../../src/control-plane/user-ids.js');
@@ -252,14 +305,14 @@ describe('provisioner service (fake Docker Engine)', () => {
     fake.state.volumes.set(names.dataVolume, {});
     fake.state.networks.set(names.networkName, { 'webmm.managed-by': 'someone-else' });
     await expect(call('ensureRuntime', { userId: USER_A })).rejects.toMatchObject({ code: 'RUNTIME_CONFLICT' });
-    // Nothing created, foreign resources untouched.
-    expect(fake.state.containers.size).toBe(0);
+    // Nothing created (only singleton), foreign resources untouched.
+    expect(fake.state.containers.size).toBe(1);
     expect(fake.state.volumes.get(names.dataVolume)).toEqual({});
     expect(fake.state.networks.get(names.networkName)).toEqual({ 'webmm.managed-by': 'someone-else' });
   });
 
   it('removeRuntime never deletes same-named foreign volumes/networks', async () => {
-    const prov = createProvisioner({ dockerSocket: fake.sock, provisionerSocket: provSock, authToken: 'test-token-12345678' });
+    const prov = makeProvisioner();
     await prov.start();
     const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
     const { deriveResourceNames } = require('../../src/control-plane/user-ids.js');
@@ -276,7 +329,7 @@ describe('provisioner service (fake Docker Engine)', () => {
   });
 
   it('same-named foreign container is treated as absent and never touched', async () => {
-    const prov = createProvisioner({ dockerSocket: fake.sock, provisionerSocket: provSock, authToken: 'test-token-12345678' });
+    const prov = makeProvisioner();
     await prov.start();
     const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
     const { deriveResourceNames } = require('../../src/control-plane/user-ids.js');

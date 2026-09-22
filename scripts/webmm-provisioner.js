@@ -15,18 +15,27 @@
  *   WEBMM_AUTOMATION_ROOT     approved catalogue root (default ./automation)
  *   WEBMM_CONFIG_ROOT         optional operator config root
  *   WEBMM_SECCOMP_PROFILE     default ./seccomp/webmm-user-runtime-v2.json
+ *   WEBMM_RUNTIME_AUTH_KEY    per-deployment master key (min 32 bytes, required)
  */
 
 const fs = require('fs');
 const path = require('path');
 const { createProvisioner } = require('../src/provisioner/service');
+const { assertValidRuntimeAuthKey } = require('../src/runtime-auth');
 
 async function main() {
   const socketPath = process.env.WEBMM_PROVISIONER_SOCKET || '/run/webmm/provisioner.sock';
   const authToken = process.env.WEBMM_PROVISIONER_TOKEN;
   const dockerSocket = process.env.WEBMM_DOCKER_SOCKET || '/var/run/docker.sock';
+  const runtimeAuthKey = process.env.WEBMM_RUNTIME_AUTH_KEY;
   if (!authToken || authToken.length < 16) {
     process.stderr.write('webmm-provisioner: WEBMM_PROVISIONER_TOKEN is required (min 16 chars), fails closed\n');
+    process.exit(1);
+  }
+  try {
+    assertValidRuntimeAuthKey(runtimeAuthKey);
+  } catch {
+    process.stderr.write('webmm-provisioner: WEBMM_RUNTIME_AUTH_KEY is required (min 32 bytes entropy), fails closed\n');
     process.exit(1);
   }
   if (!fs.existsSync(dockerSocket)) {
