@@ -292,8 +292,10 @@ aeff1414b22e5db50d6162c7d4f2c0d69ccf04cf, результат 42/42 PASS:
 
 ### Handoff (gateway)
 
-- Task/revision: `WMM-20260922-01` / 1; task SHA `ca69246`; result SHA —
-  после коммита ниже.
+- Task/revision: `WMM-20260922-01` / 1; task SHA `ca69246`; result SHA
+  `068e26e` (единственный коммит задачи в `origin/main`; smoke 59/59
+  прогнан на дереве с идентичным содержимым src/scripts/tests/compose —
+  docs-правки после smoke на поведение не влияют).
 - Изменённые файлы: `src/runtime-auth.js` (new), `src/control-plane/runtime-gateway.js` (new),
   `src/control-plane/routes.js`, `src/control-plane/user-ids.js`,
   `src/provisioner/service.js`, `scripts/webmm-{control-plane,provisioner}.js`,
