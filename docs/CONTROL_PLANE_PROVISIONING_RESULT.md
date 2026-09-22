@@ -303,7 +303,8 @@ aeff1414b22e5db50d6162c7d4f2c0d69ccf04cf, результат 42/42 PASS:
 
 - Task/revision: `WMM-20260922-01` / 1 (+ P1 alias fix той же задачи);
   task SHA `ca69246`; предшествующий result `cc0117f` (59/59, sequential);
-  новый result SHA — после коммита ниже (60/60, simultaneous).
+  новый result SHA `d9b3baa` (60/60, simultaneous; smoke прогнан на дереве с
+  идентичным содержимым src/scripts/tests/compose).
 - Изменённые файлы P1: `src/control-plane/user-ids.js`
   (`runtimeAliasForUser`/`assertValidRuntimeAlias`), `src/control-plane/runtime-gateway.js`
   (per-user `host` + `agent:false`), `src/control-plane/routes.js` (alias из
