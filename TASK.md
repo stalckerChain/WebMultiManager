@@ -6,7 +6,7 @@
 |---|---|
 | Task ID | WMM-20260922-01 |
 | Revision | 1 |
-| Status | Approved, ready for implementation |
+| Status | Accepted and closed by architect (2026-09-22) |
 | Branch | `main` |
 | Verified base commit | `7df86598d048944950bf24fff7e19083cbe4f51c` |
 | Required predecessor | `WMM-20260921-01` accepted: authenticated control plane, restricted host provisioner, one isolated runtime per user, Linux Docker smoke `42/42 PASS` |
@@ -189,3 +189,18 @@ After implementation update factual documents:
 - `CHANGELOG.md` and `ToDo.md`: implemented boundary and remaining profile API/CRUD, browser lifecycle, stream/UI work.
 
 Done means all requirements above are implemented; no generic proxy, Docker leak, public runtime port, stored token or cross-user route exists; tests and final Linux smoke pass; tree is clean; no secrets/smoke artefacts/unrelated refactors are committed; result report carries task SHA, result SHA and factual checks.
+
+## 9. Acceptance record
+
+`WMM-20260922-01` is accepted and closed by the architect on 2026-09-22.
+
+- Task SHA: `ca692465486b2e16aad72f3a7329562ac548599e`.
+- Accepted implementation SHA: `d9b3baa233b72575961968d89d281743f97a5659`.
+- Reviewed evidence report SHA: `1332d1ef2ee0422ec68da311c8482ae73e14fe3b`.
+- Final target-Linux Docker smoke: `60/60 PASS`, including simultaneous routes
+  for two users through distinct per-user DNS aliases and the P1 isolation fix.
+
+The accepted boundary is deliberately narrow: only authenticated
+`GET /api/v1/runtime/health` to the session user's runtime. Profile/browser API
+routing, browser lifecycle, stream gateway/noVNC, GUI and self-service user
+management remain separate tasks.

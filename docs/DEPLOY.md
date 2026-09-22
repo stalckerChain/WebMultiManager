@@ -279,7 +279,7 @@ user runtime на внутренний `userId` через host-side `webmm-prov
   restart/reconcile, fail-closed, disable, registry-подтверждение,
   scoped teardown). Вне Linux/Docker — `BLOCKED` без side effects.
 
-## Authenticated runtime gateway (задача `WMM-20260922-01`, smoke 59/59)
+## Authenticated runtime gateway (задача `WMM-20260922-01`, accepted, smoke 60/60)
 
 Закрывает связку «web-пользователь → WebMM внутри его Docker runtime» ровно
 одной маршрутизируемой операцией `GET /api/v1/runtime/health` (foundation

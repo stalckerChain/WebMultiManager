@@ -12,12 +12,11 @@
 | Seccomp profile | `seccomp/webmm-user-runtime-v2.json`, SHA-256 `714509dc48bd55cdae9999d0e93cd4d0fbf3c228d1b29a3013ca8977ed3c5d0a` |
 | Tests | 13 files / 67 tests PASS (8 новых gateway/alias + предшественники) |
 | Smoke | `60/60 PASS` (прежние 42 + 18 gateway/P1); sanitized evidence: см. §4 gateway и §8 P1 |
-| Result status | `READY_FOR_REVIEW` |
+| Result status | `ACCEPTED` by architect (2026-09-22) |
 
 > Предшественник `WMM-20260921-01` (42/42, rev 1–3) описан ниже в §§1–7 без
-> изменений. Gateway-срез (`WMM-20260922-01`) — в §8. Факт acceptance
-> архитектора не выдуман: статус `READY_FOR_REVIEW` означает готовность к
-> ревью с фактическими доказательствами, а не принятое решение.
+> изменений. Gateway-срез (`WMM-20260922-01`) — в §8. Он принят
+> архитектором 2026-09-22 на основании точного финального smoke evidence.
 
 ## 1. Цель и граница
 
@@ -307,8 +306,9 @@ aeff1414b22e5db50d6162c7d4f2c0d69ccf04cf, результат 42/42 PASS:
 - Task/revision: `WMM-20260922-01` / 1 (+ P1 alias fix той же задачи);
   task SHA `ca69246`; предшествующий result `cc0117f` (59/59, sequential,
   предварительный); финальный smoke 60/60 выполнен на точном опубликованном
-  `d9b3baa233b72575961968d89d281743f97a5659`; новый result SHA — после
-  коммита ниже (только отчёт, код идентичен `d9b3baa`).
+  `d9b3baa233b72575961968d89d281743f97a5659`; final evidence report SHA
+  `1332d1ef2ee0422ec68da311c8482ae73e14fe3b` (только отчёт, код идентичен
+  `d9b3baa`).
 - Изменённые файлы P1: `src/control-plane/user-ids.js`
   (`runtimeAliasForUser`/`assertValidRuntimeAlias`), `src/control-plane/runtime-gateway.js`
   (per-user `host` + `agent:false`), `src/control-plane/routes.js` (alias из
@@ -322,5 +322,5 @@ aeff1414b22e5db50d6162c7d4f2c0d69ccf04cf, результат 42/42 PASS:
   docs (`API.md`, `DEPLOY.md`, `README.md`, `CHANGELOG.md`,
   `CONTROL_PLANE_PROVISIONING_RESULT.md`).
 - Rollback: только `git revert`; reset/force-push/global Docker cleanup запрещены.
-- Статус: **READY_FOR_REVIEW** (ACCEPTED не заявляется; multi-user product
-  readiness сверх gateway — отдельные задачи).
+- Статус: **ACCEPTED** архитектором 2026-09-22. Multi-user product readiness
+  сверх узкой gateway-границы остаётся предметом отдельных задач.

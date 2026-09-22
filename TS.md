@@ -264,6 +264,14 @@ socket, со своей SQLite users/sessions/registry) выводит `userId` 
 из аутентифицированной сессии. Монтировать полный Docker socket в control plane
 или user runtime без отдельного security decision запрещено.
 
+Следующий принятый slice (`WMM-20260922-01`) добавляет ровно одну
+аутентифицированную операцию control plane -> runtime:
+`GET /api/v1/runtime/health`. Маршрут выбирает runtime только по `userId`
+серверной сессии, использует HMAC-derived per-runtime token и уникальный
+внутренний DNS alias `runtime-<suffix>` в private per-user Docker network.
+Это не generic proxy: пользователь не может передать host, port, path или
+credential, а Docker IP и host ports не являются частью контракта.
+
 ### 6.2. Web UI
 
 Vue SPA отвечает за пользовательские сценарии, отображение состояния и отправку команд. UI не содержит Electron IPC, Node.js filesystem access или lifecycle logic.
