@@ -8,7 +8,7 @@
 | Branch | `main` |
 | Environment | Linux 7.1.9-arch1-2 x86_64 / Node v26.8.1 / Docker 29.7.2 / Compose 5.5.0 |
 | Runtime image | `webmm/user-runtime:wmm-20260919-03`, digest `sha256:61b175125c58ed46dc04c4ad562bbd10a68dcf312ff79555f4f206c39b9b4dbb` |
-| Control-plane image | `webmm/control-plane:wmm-20260922-01`, digest `sha256:40e9af179b2d7cc3027cd1017bc6b2e4bdddc7e61c5c33bb99bd9557fbc73ac9` (пересобран с P1 alias fix) |
+| Control-plane image | `webmm/control-plane:wmm-20260922-01`, digest `sha256:45d4ffdf44f0935bec8b54c79873fd0b62086d856e2d90443065082fa22a114d` (пересобран без кэша в финальном smoke на `d9b3baa`) |
 | Seccomp profile | `seccomp/webmm-user-runtime-v2.json`, SHA-256 `714509dc48bd55cdae9999d0e93cd4d0fbf3c228d1b29a3013ca8977ed3c5d0a` |
 | Tests | 13 files / 67 tests PASS (8 новых gateway/alias + предшественники) |
 | Smoke | `60/60 PASS` (прежние 42 + 18 gateway/P1); sanitized evidence: см. §4 gateway и §8 P1 |
@@ -282,7 +282,10 @@ aeff1414b22e5db50d6162c7d4f2c0d69ccf04cf, результат 42/42 PASS:
   живым peer (stop-peer изоляция в обе стороны), restart/reconcile с
   одновременной доступностью без дубликатов, v0 с уникальным alias и
   сохранением volumes + foreign-reject). Smoke падает при совпадении alias
-  или cross-routing. Финальный SHA на момент smoke: `cc0117f`; image digests
+  или cross-routing. Финальный smoke выполнен на точном checkout
+  `d9b3baa233b72575961968d89d281743f97a5659` (detached HEAD; `task_sha` в
+  логе `control-plane-cp-smoke-20260922-134230-3223152.log` буквально
+  `d9b3baa...`, `passes=60 failures=0`); image digests
   и версии — в паспорте выше; отчёт sanitized (без токенов/cookie/паролей/
   endpoint/raw inspect/browser argv — проверено grep-fail-closed в скрипте).
 
@@ -302,9 +305,10 @@ aeff1414b22e5db50d6162c7d4f2c0d69ccf04cf, результат 42/42 PASS:
 ### Handoff (gateway)
 
 - Task/revision: `WMM-20260922-01` / 1 (+ P1 alias fix той же задачи);
-  task SHA `ca69246`; предшествующий result `cc0117f` (59/59, sequential);
-  новый result SHA `d9b3baa` (60/60, simultaneous; smoke прогнан на дереве с
-  идентичным содержимым src/scripts/tests/compose).
+  task SHA `ca69246`; предшествующий result `cc0117f` (59/59, sequential,
+  предварительный); финальный smoke 60/60 выполнен на точном опубликованном
+  `d9b3baa233b72575961968d89d281743f97a5659`; новый result SHA — после
+  коммита ниже (только отчёт, код идентичен `d9b3baa`).
 - Изменённые файлы P1: `src/control-plane/user-ids.js`
   (`runtimeAliasForUser`/`assertValidRuntimeAlias`), `src/control-plane/runtime-gateway.js`
   (per-user `host` + `agent:false`), `src/control-plane/routes.js` (alias из
