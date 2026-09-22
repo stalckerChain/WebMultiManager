@@ -135,14 +135,22 @@ function createProfileQueries(db) {
     },
 
     update(id, data) {
-      const email = data.email === undefined ? undefined : normalizeEmail(data.email);
+      // WMM-20260922-02 §5.2/§7: three-state update. `undefined` retains the
+      // stored value, `null` clears a clearable column, any other value sets
+      // it. COALESCE columns (name/platform/fingerprint/extensions/tags/
+      // notes) already retain on null; `= ?` columns need the current value
+      // merged in explicitly when the key is absent.
+      const current = getById.get(id);
+      if (!current) return null;
+      const email = data.email === undefined ? current.email : normalizeEmail(data.email);
       if (email) {
         const owner = findEmailOwner.get(email);
         if (owner && owner.id !== id) throw emailConflict(email, owner);
       }
+      const keep = (v, cur) => (v === undefined ? cur : v);
       update.run(
         data.name || null,
-        data.proxy_id !== undefined ? data.proxy_id : null,
+        data.proxy_id !== undefined ? data.proxy_id : current.proxy_id,
         data.platform || null,
         data.user_agent !== undefined ? data.user_agent : null,
         data.screen_resolution !== undefined ? data.screen_resolution : null,
@@ -152,21 +160,21 @@ function createProfileQueries(db) {
         data.extensions ? JSON.stringify(data.extensions) : null,
         data.tags ? JSON.stringify(data.tags) : null,
         data.notes || null,
-        data.timezone || null,
-        email !== undefined ? email : null,
-        data.email_password !== undefined ? data.email_password : null,
-        data.twitter_username !== undefined ? data.twitter_username : null,
-        data.twitter_password !== undefined ? data.twitter_password : null,
-        data.twitter_auth_token !== undefined ? data.twitter_auth_token : null,
-        data.twitter_email !== undefined ? data.twitter_email : null,
-        data.discord_username !== undefined ? data.discord_username : null,
-        data.discord_password !== undefined ? data.discord_password : null,
-        data.discord_token !== undefined ? data.discord_token : null,
-        data.discord_email !== undefined ? data.discord_email : null,
-        data.wallet_evm_address !== undefined ? data.wallet_evm_address : null,
-        data.wallet_sol_address !== undefined ? data.wallet_sol_address : null,
-        data.wallet_password !== undefined ? data.wallet_password : null,
-        data.profile_path !== undefined ? data.profile_path : null,
+        data.timezone === undefined ? current.timezone : (data.timezone || null),
+        email,
+        keep(data.email_password !== undefined ? data.email_password : undefined, current.email_password),
+        keep(data.twitter_username !== undefined ? data.twitter_username : undefined, current.twitter_username),
+        keep(data.twitter_password !== undefined ? data.twitter_password : undefined, current.twitter_password),
+        keep(data.twitter_auth_token !== undefined ? data.twitter_auth_token : undefined, current.twitter_auth_token),
+        keep(data.twitter_email !== undefined ? data.twitter_email : undefined, current.twitter_email),
+        keep(data.discord_username !== undefined ? data.discord_username : undefined, current.discord_username),
+        keep(data.discord_password !== undefined ? data.discord_password : undefined, current.discord_password),
+        keep(data.discord_token !== undefined ? data.discord_token : undefined, current.discord_token),
+        keep(data.discord_email !== undefined ? data.discord_email : undefined, current.discord_email),
+        keep(data.wallet_evm_address !== undefined ? data.wallet_evm_address : undefined, current.wallet_evm_address),
+        keep(data.wallet_sol_address !== undefined ? data.wallet_sol_address : undefined, current.wallet_sol_address),
+        keep(data.wallet_password !== undefined ? data.wallet_password : undefined, current.wallet_password),
+        data.profile_path !== undefined ? data.profile_path : current.profile_path,
         id
       );
       return getById.get(id);

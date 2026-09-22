@@ -121,6 +121,70 @@ body не выбирает пользователя, image или Docker-опц�
 `/profile-info`, WebSocket, CDP, VNC, websockify. GUI/API-клиент не менялся.
 Профильные API поверх этого канала — отдельная следующая задача.
 
+### Authenticated profile management (WMM-20260922-02, READY_FOR_REVIEW)
+
+Существующее Profile Management перенесено на принятую серверную модель
+`web Profile UI → authenticated control plane → только runtime текущего
+session-пользователя`. Второй profile-подсистемы нет: runtime остаётся
+единственным владельцем данных (`src/api/profiles.js`,
+`src/api/validate.js`, `src/db/queries.js`, генерация fingerprint), control
+plane — типизированный конечный allowlist поверх того же приватного канала.
+
+Публичные операции (все требуют сессию; мутации — дополнительно CSRF;
+`userId` только из `req.cpUser.user_id`; registry не `running` → `409
+RUNTIME_NOT_READY` без upstream-вызова и без автостарта):
+
+- `GET /api/v1/profiles` → `[{...}]` (только свои записи);
+- `GET /api/v1/profiles/:profileId` (UUID, иначе `400
+  INVALID_PROFILE_INPUT`);
+- `POST /api/v1/profiles` → `201` (строгая схема; `profile_path`/
+  fingerprint-внутренности/неизвестные поля → `400`);
+- `POST /api/v1/profiles/batch` → `201` (1..500 записей, тело до 1 MiB);
+- `PUT /api/v1/profiles/:profileId` → `200` (смена `platform` —
+  существующая серверная регенерация fingerprint; несвязанные поля её не
+  вызывают; `profileId`/номер/состояние стабильны);
+- `POST /api/v1/profiles/:profileId/regenerate` → `200`;
+- `POST /api/v1/profiles/:profileId/assign-email { email }` → `200`;
+- `DELETE /api/v1/profiles/:profileId` → `204` (удаление запущенного —
+  `409 PROFILE_CONFLICT`, как в domain);
+- `GET /api/v1/proxies`, `GET /api/v1/extensions` — только read-only
+  reference-данные текущего runtime для profile modal (без credentials и
+  путей).
+
+Upstream фиксирован на операцию: метод и runtime-путь выбираются из
+литерального map (`RUNTIME_PROFILE_OPS`), `profileId` подставляется только
+как один encoded сегмент после UUID-валидации; форвардятся только
+`Authorization` (derived Bearer), `Accept: application/json`,
+`Content-Type: application/json` и `Connection: close`. Тело — до 64 KiB
+(1 MiB для batch), ответ — до 256 KiB с JSON-валидацией. Query, redirect,
+upgrade, WebSocket и wildcard запрещены.
+
+Сериализатор сохраняет всё нужное существующему UI (номер, имя, platform,
+timezone, tags, notes, идентификаторы email/username/адресов, `proxy_id`,
+extension IDs, статус, безопасные fingerprint-поля) и опускает секреты
+(`email_password`, `twitter_password`, `twitter_auth_token`,
+`discord_password`, `discord_token`, `wallet_password`), proxy-credentials,
+`profile_path`/пути, PID/display/CDP/VNC-эндпоинты, Docker-метаданные и
+токен. Ответ несёт только `has_*` presence-флаги. Семантика записи
+секретов: поле отсутствует — значение сохраняется; непустая строка —
+замена; явный `null` — очистка (UI шлёт `null` только по явному «clear»,
+пустой ввод сохраняет).
+
+Стабильные ошибки — envelope `{ "error": { "code", "message" } }`:
+`RUNTIME_NOT_READY` (409), `INVALID_PROFILE_INPUT` (400: тело/UUID/лимит/
+неизвестное поле), `PROFILE_NOT_FOUND` / `PROFILE_REFERENCE_NOT_FOUND`
+(404: чужой UUID просто отсутствует в своём runtime), `PROFILE_CONFLICT`
+(409: running-delete, email-конфликты), `RUNTIME_UNAVAILABLE` (503:
+timeout/disconnect/malformed/oversized/non-allowlisted ответ; без токена,
+URL, IP, container ID, raw body и stack).
+
+Явно НЕ exposed этим срезом: proxy CRUD/import/check/rotation, extension
+upload/toggle/delete/assign-all и standalone `Proxies.vue`/`Extensions.vue`,
+cookies/account-setup/synchronizer, browser start/stop/clean/type/stream и
+bulk-действия (в мигрированном UI скрыты/disabled с нейтральным «not
+available yet»), `profile_path`-редактирование, generic proxy и Docker
+lifecycle.
+
 ## Legacy API
 
 Старый desktop API сохранён в

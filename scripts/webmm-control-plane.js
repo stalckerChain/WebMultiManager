@@ -61,7 +61,10 @@ async function main() {
   } catch { /* reconcile already logs; boot continues with registry truth */ }
 
   const app = express();
-  app.use(express.json({ limit: '64kb' }));
+  // 1 MiB parser cap so the bounded batch import workflow (§5.1, max 1 MiB /
+  // 500 items) can reach the router; every profile route enforces its own
+  // tighter body limit (64 KiB, 1 MiB for batch) with INVALID_PROFILE_INPUT.
+  app.use(express.json({ limit: '1mb' }));
   app.get('/health', (req, res) => res.json({ status: 'ok', component: 'control-plane' }));
   app.use('/api/v1', createControlPlaneRouter({ provisioner: provisionerConfig, runtimeAuthKey }));
   // eslint-disable-next-line no-unused-vars

@@ -17,42 +17,19 @@
               <a-radio-button value="linux">Linux</a-radio-button>
             </a-radio-group>
           </a-form-item>
-          <a-button type="dashed" block @click="generateFingerprint">
-            {{ t('profiles.modal.generate') }}
-          </a-button>
+          <p class="text-xs text-slate-500 mb-3">Fingerprint is generated server-side on create; changing the platform regenerates it on save.</p>
           <a-form-item :label="t('profiles.modal.timezone')" required>
-            <template #extra>
-              <span v-if="!form.timezone && !profile" class="text-xs text-orange-400">
-                Timezone is required. Select from proxy or enter manually.
-              </span>
-            </template>
-            <div class="flex gap-2">
-              <a-select
-                v-model:value="form.timezone"
-                show-search
-                placeholder="Search timezone..."
-                :filter-option="filterTimezone"
-                style="flex: 1"
-              >
-                <a-select-option v-for="tz in timezones" :key="tz" :value="tz">
-                  {{ tz }}
-                </a-select-option>
-              </a-select>
-              <a-button
-                v-if="form.proxy_id"
-                :loading="timezoneLoading"
-                @click="setTimezoneFromProxy"
-                title="Set timezone based on proxy IP"
-              >
-                From Proxy
-              </a-button>
-            </div>
-          </a-form-item>
-          <a-form-item :label="t('profiles.modal.profilePath')">
-            <a-input v-model:value="form.profile_path" :placeholder="t('profiles.modal.profilePathPlaceholder')" />
-            <template #extra>
-              <span class="text-xs text-gray-400">{{ t('profiles.modal.profilePathHint') }}</span>
-            </template>
+            <a-select
+              v-model:value="form.timezone"
+              show-search
+              placeholder="Search timezone..."
+              :filter-option="filterTimezone"
+              style="flex: 1"
+            >
+              <a-select-option v-for="tz in timezones" :key="tz" :value="tz">
+                {{ tz }}
+              </a-select-option>
+            </a-select>
           </a-form-item>
           <a-divider />
           <div class="grid grid-cols-2 gap-3">
@@ -70,7 +47,7 @@
         <a-form layout="vertical">
           <a-form-item :label="t('profiles.modal.selectProxy')">
             <a-select v-model:value="form.proxy_id" :placeholder="t('profiles.modal.noProxy')" allow-clear>
-              <a-select-option v-for="p in proxiesStore.proxies" :key="p.id" :value="p.id">
+              <a-select-option v-for="p in profilesStore.proxyRefs" :key="p.id" :value="p.id">
                 {{ p.type }}://{{ p.host }}{{ p.location ? ` - ${p.location}` : '' }} ({{ getAccountsCount(p.id) }})
               </a-select-option>
             </a-select>
@@ -79,11 +56,11 @@
       </a-tab-pane>
 
       <a-tab-pane key="accounts" :tab="t('profiles.modal.accounts')">
-        <AccountsTab :model="form" />
+        <AccountsTab :model="form" :presence="secretPresence" :cleared="secretCleared" @clear-secret="markSecretCleared" @undo-clear-secret="undoSecretCleared" />
       </a-tab-pane>
 
       <a-tab-pane key="wallets" :tab="t('profiles.modal.wallets')">
-        <WalletsTab :model="form" />
+        <WalletsTab :model="form" :presence="secretPresence" :cleared="secretCleared" @clear-secret="markSecretCleared" @undo-clear-secret="undoSecretCleared" />
       </a-tab-pane>
 
       <a-tab-pane key="advanced" :tab="`${t('profiles.modal.advanced')}${form.extensions.length ? ' (' + form.extensions.length + ')' : ''}`">
@@ -93,7 +70,7 @@
               <span class="text-xs text-slate-400">Check extensions to load in this profile's browser</span>
             </template>
             <div v-if="extensionsLoading" class="text-sm text-slate-400">Loading...</div>
-            <div v-else-if="allExtensions.length === 0" class="text-sm text-slate-400">No extensions available. Add them in Extensions manager.</div>
+            <div v-else-if="allExtensions.length === 0" class="text-sm text-slate-400">No extensions available.</div>
             <a-checkbox-group v-else v-model:value="form.extensions">
               <div class="flex flex-col gap-2">
                 <div v-for="ext in allExtensions" :key="ext.id" class="flex items-center gap-2">
@@ -120,14 +97,11 @@
 import { ref, watch, reactive, computed } from 'vue';
 import { useTranslation } from 'i18next-vue';
 import { message } from 'ant-design-vue';
-import { useProxiesStore } from '../stores/proxies.js';
 import { useProfilesStore } from '../stores/profiles.js';
-import client from '../api/client.js';
 import AccountsTab from '../components/AccountsTab.vue';
 import WalletsTab from '../components/WalletsTab.vue';
 
 const { t } = useTranslation();
-const proxiesStore = useProxiesStore();
 const profilesStore = useProfilesStore();
 
 const props = defineProps({
@@ -140,7 +114,52 @@ const emit = defineEmits(['update:open', 'save']);
 const activeTab = ref('basic');
 const allExtensions = ref([]);
 const extensionsLoading = ref(false);
-const timezoneLoading = ref(false);
+
+const SECRET_FIELDS = [
+  'email_password',
+  'twitter_password',
+  'twitter_auth_token',
+  'discord_password',
+  'discord_token',
+  'wallet_password',
+];
+
+// Presence flags come from the public DTO (has_* booleans, never values).
+const secretPresence = computed(() => {
+  const out = {};
+  if (props.profile) {
+    for (const field of SECRET_FIELDS) {
+      const flag = `has_${field}`;
+      if (props.profile[flag]) out[flag] = true;
+    }
+  }
+  return out;
+});
+
+// Fields the user explicitly chose to clear: saved as null, never as ''.
+const secretCleared = reactive({});
+
+function markSecretCleared(field) {
+  secretCleared[field] = true;
+  form[field] = null;
+}
+
+function undoSecretCleared(field) {
+  delete secretCleared[field];
+  form[field] = '';
+}
+
+// Typing a new value cancels a pending clear for that field.
+watch(
+  () => SECRET_FIELDS.map((f) => form[f]),
+  (values) => {
+    values.forEach((value, idx) => {
+      if (typeof value === 'string' && value.length > 0) {
+        delete secretCleared[SECRET_FIELDS[idx]];
+      }
+    });
+  }
+);
 
 const modalTitle = computed(() => {
   if (!props.profile) return t('profiles.create');
@@ -176,10 +195,6 @@ const form = reactive({
   notes: '',
   user_agent: '',
   screen_resolution: '',
-  fingerprint_seed: '',
-  hardware_cores: null,
-  hardware_memory: null,
-  fingerprint_platform: '',
   timezone: '',
   email: '',
   email_password: '',
@@ -194,14 +209,12 @@ const form = reactive({
   wallet_evm_address: '',
   wallet_sol_address: '',
   wallet_password: '',
-  profile_path: '',
 });
 
 async function fetchExtensions() {
   extensionsLoading.value = true;
   try {
-    const { data } = await client.get('/api/extensions');
-    allExtensions.value = data;
+    allExtensions.value = await profilesStore.fetchExtensions();
   } catch {
     allExtensions.value = [];
   } finally {
@@ -209,24 +222,11 @@ async function fetchExtensions() {
   }
 }
 
-async function setTimezoneFromProxy() {
-  if (!form.proxy_id) return;
-  timezoneLoading.value = true;
-  try {
-    const { data } = await client.get(`/api/proxies/${form.proxy_id}/timezone`);
-    form.timezone = data.timezone;
-  } catch (err) {
-    console.warn('Failed to get timezone from proxy:', err.message || err);
-  } finally {
-    timezoneLoading.value = false;
-  }
-}
-
 watch(() => props.open, (isOpen) => {
   if (isOpen) {
     fetchExtensions();
-    if (proxiesStore.proxies.length === 0) {
-      proxiesStore.fetchAll();
+    if (profilesStore.proxyRefs.length === 0) {
+      profilesStore.fetchProxies();
     }
     if (profilesStore.profiles.length === 0) {
       profilesStore.fetchAll();
@@ -234,14 +234,8 @@ watch(() => props.open, (isOpen) => {
   }
 });
 
-const fingerprintGenerated = ref(false);
-
-watch(() => form.platform, () => {
-  fingerprintGenerated.value = false;
-});
-
 watch(() => props.profile, (p) => {
-  fingerprintGenerated.value = false;
+  for (const key of Object.keys(secretCleared)) delete secretCleared[key];
   if (p) {
     Object.assign(form, {
       name: p.name,
@@ -250,64 +244,40 @@ watch(() => props.profile, (p) => {
       proxy_id: p.proxy_id,
       extensions: tryParse(p.extensions),
       notes: p.notes || '',
-      user_agent: p.user_agent,
-      screen_resolution: p.screen_resolution,
-      fingerprint_seed: p.fingerprint_seed,
-      hardware_cores: p.hardware_cores,
-      hardware_memory: p.hardware_memory,
-      fingerprint_platform: p.platform,
+      user_agent: p.user_agent || '',
+      screen_resolution: p.screen_resolution || '',
       timezone: p.timezone || '',
       email: p.email || '',
-      email_password: p.email_password || '',
+      email_password: '',
       twitter_username: p.twitter_username || '',
-      twitter_password: p.twitter_password || '',
-      twitter_auth_token: p.twitter_auth_token || '',
+      twitter_password: '',
+      twitter_auth_token: '',
       twitter_email: p.twitter_email || '',
       discord_username: p.discord_username || '',
-      discord_password: p.discord_password || '',
-      discord_token: p.discord_token || '',
+      discord_password: '',
+      discord_token: '',
       discord_email: p.discord_email || '',
       wallet_evm_address: p.wallet_evm_address || '',
       wallet_sol_address: p.wallet_sol_address || '',
-      wallet_password: p.wallet_password || '',
-      profile_path: p.profile_path || '',
+      wallet_password: '',
     });
   } else {
     Object.assign(form, {
       name: '', tags: [], platform: 'windows', proxy_id: null,
       extensions: [], notes: '', user_agent: '', screen_resolution: '',
-      fingerprint_seed: '', hardware_cores: null, hardware_memory: null, fingerprint_platform: '',
       timezone: '',
       email: '', email_password: '',
       twitter_username: '', twitter_password: '', twitter_auth_token: '', twitter_email: '',
       discord_username: '', discord_password: '', discord_token: '', discord_email: '',
       wallet_evm_address: '', wallet_sol_address: '', wallet_password: '',
-      profile_path: '',
     });
   }
 }, { immediate: true });
 
-watch(() => form.proxy_id, async (newProxyId, oldProxyId) => {
-  if (newProxyId && newProxyId !== oldProxyId) {
-    await setTimezoneFromProxy();
-  }
-});
-
-function tryParse(json) {
-  try { return JSON.parse(json); } catch { return []; }
-}
-
-async function generateFingerprint() {
-  const { data } = await client.post('/api/fingerprint/generate', {
-    platform: form.platform,
-  });
-  form.fingerprint_seed = data.fingerprint_seed;
-  form.user_agent = data.user_agent;
-  form.screen_resolution = data.screen_resolution;
-  form.hardware_cores = data.hardware_cores;
-  form.hardware_memory = data.hardware_memory;
-  form.fingerprint_platform = data.platform;
-  fingerprintGenerated.value = true;
+function tryParse(value) {
+  if (Array.isArray(value)) return [...value];
+  if (value === null || value === undefined) return [];
+  try { const parsed = JSON.parse(value); return Array.isArray(parsed) ? parsed : []; } catch { return []; }
 }
 
 function handleCancel() {
@@ -320,13 +290,17 @@ function handleOk() {
     return;
   }
   const payload = { ...form };
-  if (!fingerprintGenerated.value) {
-    delete payload.fingerprint_seed;
-    delete payload.user_agent;
-    delete payload.screen_resolution;
-    delete payload.hardware_cores;
-    delete payload.hardware_memory;
-    delete payload.fingerprint_platform;
+  // Read-only display fields: never sent. The server owns fingerprint and
+  // profile paths; platform changes trigger server-side regeneration.
+  delete payload.user_agent;
+  delete payload.screen_resolution;
+  // Secret semantics: blank retains (omit), explicit clear sends null.
+  for (const field of SECRET_FIELDS) {
+    if (secretCleared[field]) {
+      payload[field] = null;
+    } else if (payload[field] === '' || payload[field] === undefined) {
+      delete payload[field];
+    }
   }
   emit('save', payload);
 }

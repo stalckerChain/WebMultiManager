@@ -87,7 +87,7 @@ cleanup() {
 trap cleanup EXIT
 
 {
-echo "SMOKE $NS task=WMM-20260922-01 sha=$(git -C "$REPO" rev-parse HEAD)"
+echo "SMOKE $NS task=WMM-20260922-02 sha=$(git -C "$REPO" rev-parse HEAD)"
 echo "docker=$(docker --version) compose=$(docker compose version)"
 echo "linux=$(uname -sr) node=$(node --version)"
 echo "image=$IMAGE_REF digest=$(docker image inspect "$IMAGE_REF" --format '{{.Id}}' 2>/dev/null || echo MISSING)"
@@ -613,6 +613,151 @@ if [ "$(docker exec "$GW_A_CTR" cat /data/smoke-marker 2>/dev/null | tr -d '[:sp
 else
   fail "data marker persistence"
 fi
+# --- 6p. profile slice (WMM-20260922-02 §9.2) ----------------------------------
+# Both gateway runtimes are healthy here (A recreated, B peer). All profile
+# traffic goes through the public control-plane endpoints with the session
+# cookie + CSRF; the script never constructs runtime URLs or tokens.
+gw_put() { local _b='{}'; if [ $# -ge 4 ]; then _b="$4"; fi; curl -s -H "Cookie: webmm_session=$1" -H "X-CSRF-Token: $2" -H 'Content-Type: application/json' -X PUT "$SINGLETON_API$3" -d "$_b"; }
+gw_delete() { curl -s -o "$WORK/gw-del-body.txt" -w '%{http_code}' -H "Cookie: webmm_session=$1" -H "X-CSRF-Token: $2" -X DELETE "$SINGLETON_API$3"; }
+# Item 1: concurrent create + list through the public endpoints.
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles" '{"name":"smoke-pa","platform":"windows","timezone":"UTC"}' > "$WORK/prof-pa.json" &
+PPA=$!
+gw_post "$GW_B_COOKIE" "$GW_B_CSRF" "/api/v1/profiles" '{"name":"smoke-pb","platform":"linux","timezone":"UTC"}' > "$WORK/prof-pb.json" &
+PPB=$!
+wait "$PPA"; wait "$PPB"
+PA_ID="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/prof-pa.json','utf8')).id||'')" 2>/dev/null)"
+PB_ID="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/prof-pb.json','utf8')).id||'')" 2>/dev/null)"
+if [ -n "$PA_ID" ] && [ -n "$PB_ID" ] && [ "$PA_ID" != "$PB_ID" ]; then
+  pass "concurrent public profile create for A and B"
+else
+  fail "concurrent profile create"
+fi
+gw_get "$GW_A_COOKIE" "/api/v1/profiles" > "$WORK/prof-list-a.json"
+gw_get "$GW_B_COOKIE" "/api/v1/profiles" > "$WORK/prof-list-b.json"
+if grep -q "$PA_ID" "$WORK/prof-list-a.json" && ! grep -q "$PB_ID" "$WORK/prof-list-a.json" \
+  && grep -q "$PB_ID" "$WORK/prof-list-b.json" && ! grep -q "$PA_ID" "$WORK/prof-list-b.json"; then
+  pass "profile lists are strictly per-user"
+else
+  fail "per-user profile isolation"
+fi
+# Item 2: no secrets/paths/endpoints in list/detail responses (exact key
+# check via node: presence flags like has_email_password must NOT trip it).
+gw_get "$GW_A_COOKIE" "/api/v1/profiles/$PA_ID" > "$WORK/prof-detail-a.json"
+PROF_REDACT="$(node -e "
+const fs=require('fs');
+const files=['$WORK/prof-list-a.json','$WORK/prof-detail-a.json'].map(f=>JSON.parse(fs.readFileSync(f,'utf8')));
+const objs=files.flat();
+const banned=['email_password','twitter_password','twitter_auth_token','discord_password','discord_token','wallet_password','profile_path','fingerprint_seed','pid'];
+let bad=0;
+for(const o of objs){
+  if(!o||typeof o!=='object')continue;
+  for(const k of banned){ if(k in o) bad=1; }
+  if(/3000|container|API_TOKEN|\/data\//i.test(JSON.stringify(o))) bad=1;
+}
+console.log(bad?'LEAK':'OK');")"
+if [ "$PROF_REDACT" = "OK" ]; then
+  pass "profile responses are redacted"
+else
+  fail "profile response leaks secrets/paths"
+fi
+if grep -q "has_email_password" "$WORK/prof-detail-a.json" && grep -q '"status":"stopped"' "$WORK/prof-detail-a.json"; then
+  pass "profile DTO carries presence flags and safe status"
+else
+  fail "profile DTO shape"
+fi
+# Item 3: single/batch/update/regenerate/assign-email/stopped-delete workflow.
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/batch" '{"accounts":[{"name":"smoke-batch-1","platform":"windows","timezone":"UTC"},{"name":"smoke-batch-2","platform":"macos","timezone":"UTC"}]}' > "$WORK/prof-batch.json"
+if grep -q "smoke-batch-1" "$WORK/prof-batch.json" && grep -q "smoke-batch-2" "$WORK/prof-batch.json"; then
+  pass "public batch create works"
+else
+  fail "batch create"
+fi
+BATCH_DEL_ID="$(node -e "const a=JSON.parse(require('fs').readFileSync('$WORK/prof-batch.json','utf8'));console.log(Array.isArray(a)&&a[0]?a[0].id:'')" 2>/dev/null)"
+if [ "$(gw_put "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PA_ID" '{"notes":"smoke-note","email_password":null}' | grep -c "smoke-note")" = "1" ]; then
+  pass "public profile update works"
+else
+  fail "profile update"
+fi
+if gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PA_ID/regenerate" '{}' | grep -q '"id"'; then
+  pass "public fingerprint regenerate works"
+else
+  fail "fingerprint regenerate"
+fi
+if gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PA_ID/assign-email" '{"email":"smoke-a@example.com"}' | grep -q "smoke-a@example.com"; then
+  pass "public assign-email works"
+else
+  fail "assign-email"
+fi
+if [ -n "$BATCH_DEL_ID" ] && [ "$(gw_delete "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$BATCH_DEL_ID")" = "204" ]; then
+  pass "stopped-only public delete works"
+else
+  fail "profile delete"
+fi
+# Item 4: proxy/extension reference reads are scoped and credential-free.
+gw_get "$GW_A_COOKIE" "/api/v1/proxies" > "$WORK/prof-proxies.json"
+gw_get "$GW_A_COOKIE" "/api/v1/extensions" > "$WORK/prof-extensions.json"
+if head -c 2 "$WORK/prof-proxies.json" | grep -q "\[" && head -c 2 "$WORK/prof-extensions.json" | grep -q "\["; then
+  pass "public proxy/extension reference reads work"
+else
+  fail "reference reads"
+fi
+REFS_REDACT="$(node -e "
+const fs=require('fs');
+const objs=[JSON.parse(fs.readFileSync('$WORK/prof-proxies.json','utf8')),JSON.parse(fs.readFileSync('$WORK/prof-extensions.json','utf8'))].flat();
+const banned=['username','password','proxy_rotation_url','last_ip','path'];
+let bad=0;
+for(const o of objs){
+  if(!o||typeof o!=='object')continue;
+  for(const k of banned){ if(k in o) bad=1; }
+}
+console.log(bad?'LEAK':'OK');")"
+if [ "$REFS_REDACT" = "OK" ]; then
+  pass "reference data is credential-free"
+else
+  fail "reference data leaks credentials/paths"
+fi
+# Item 5: B's known profile id is absent from A's runtime (no cross route).
+if gw_get "$GW_A_COOKIE" "/api/v1/profiles/$PB_ID" | grep -q "PROFILE_NOT_FOUND" \
+  && gw_put "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PB_ID" '{"notes":"x"}' | grep -q "PROFILE_NOT_FOUND" \
+  && [ "$(gw_delete "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PB_ID")" = "404" ]; then
+  pass "foreign profile id is unreachable from A"
+else
+  fail "cross-user profile isolation"
+fi
+# Item 6: missing CSRF and malformed/injected bodies fail safely; no auto-start.
+if [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$SINGLETON_API/api/v1/profiles" -H "Cookie: webmm_session=$GW_A_COOKIE" -H 'Content-Type: application/json' -d '{"name":"x","platform":"windows","timezone":"UTC"}')" = "403" ] \
+  && gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles" '{"name":"x","platform":"windows","timezone":"UTC","profile_path":"/evil"}' | grep -q "INVALID_PROFILE_INPUT" \
+  && gw_get "$GW_A_COOKIE" "/api/v1/profiles?userId=evil&host=evil" | grep -q "$PA_ID"; then
+  pass "profile CSRF/input/injection guards hold"
+else
+  fail "profile input guards"
+fi
+# Stored profile survives stop + explicit recreate; stopped A is 409 while B works.
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles" '{"name":"smoke-persist","platform":"windows","timezone":"UTC"}' > "$WORK/prof-persist.json"
+PERSIST_ID="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/prof-persist.json','utf8')).id||'')" 2>/dev/null)"
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/runtime/stop" '{}' > /dev/null
+PROF_STOPPED=""
+for i in $(seq 1 20); do
+  PROF_STOPPED="$(gw_get "$GW_A_COOKIE" "/api/v1/profiles")"
+  if echo "$PROF_STOPPED" | grep -q "RUNTIME_NOT_READY"; then break; fi
+  sleep 2
+done
+if echo "$PROF_STOPPED" | grep -q "RUNTIME_NOT_READY"; then
+  pass "stopped runtime gives 409 RUNTIME_NOT_READY for profiles (no auto-start)"
+else
+  fail "stopped profile readiness"
+fi
+if gw_get "$GW_B_COOKIE" "/api/v1/profiles" | grep -q "$PB_ID"; then
+  pass "B profiles keep working while A is stopped"
+else
+  fail "B peer profiles during A stop"
+fi
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/runtime/ensure" '{}' > /dev/null
+if wait_gw_healthy "$GW_A_COOKIE" && gw_get "$GW_A_COOKIE" "/api/v1/profiles" | grep -q "$PERSIST_ID"; then
+  pass "stored profile persists across stop/recreate"
+else
+  fail "profile persistence across recreate"
+fi
 # Item 7: restart singleton, reconcile restores routes with no duplicates.
 NETS_BEFORE="$(docker network ls -q --filter "name=webmm-net-" | wc -l)"
 CTRS_BEFORE="$(docker ps -q --filter "name=webmm-runtime-" | wc -l)"
@@ -914,6 +1059,7 @@ echo "cp_image_digest=$(docker image inspect "$CP_IMAGE" --format '{{.Id}}' 2>/d
 echo "persistence_evidence=sessions+registry survived control-plane restart; count=2"
 echo "readonly_automation=proven in A and B; catalogue untouched"
 echo "gateway_evidence=singleton-name/labels, 200 {status:ok} x2, no internals, injection-proof, stop-409/recreate-marker, restart-no-duplicates, v0-migrate + foreign-reject"
+echo "profile_evidence=concurrent create, per-user lists, redacted DTOs + presence flags, single/batch/update/regenerate/assign-email/stopped-delete, scoped proxy/extension refs, foreign-id 404, CSRF/input guards, stop-409 + persist-recreate, B peer healthy"
 echo "teardown=scoped (smoke processes, temp dir, A/B + gateway labelled resources only)"
 echo "SMOKE RESULT: $([ "$FAIL" = "0" ] && echo "PASS ($PASS passes)" || echo "FAIL ($PASS passes, $FAIL failures)")"
 } | tee -a "$REPORT"

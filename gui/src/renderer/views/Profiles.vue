@@ -11,17 +11,23 @@
           <a-button @click="handleOneClick">
             {{ t('profiles.createOneClick') }}
           </a-button>
-          <a-button @click="openAccountSetup('create')">{{ t('profiles.setup.open') }}</a-button>
-          <a-button @click="openAccountSetup('distribute')">{{ t('profiles.setup.distributeOpen') }}</a-button>
         </div>
       </div>
 
+      <a-alert
+        v-if="profilesStore.runtimeNotReady"
+        type="warning"
+        show-icon
+        message="Runtime is not running"
+        description="Start the runtime, then reload the list."
+        class="mb-3"
+      />
+
       <div class="mb-3 flex items-center gap-2">
         <a-space>
-          <a-button size="small" :disabled="selectedRowKeys.length === 0" @click="bulkStart">{{ t('profiles.bulkStart') }}</a-button>
-          <a-button size="small" :disabled="selectedRowKeys.length === 0" @click="bulkStop">{{ t('profiles.bulkStop') }}</a-button>
           <a-button size="small" danger :disabled="selectedRowKeys.length === 0" @click="openBulkDelete">{{ t('profiles.bulkDelete') }}</a-button>
-          <a-button size="small" :disabled="selectedRowKeys.length === 0" @click="bulkClean">{{ t('profiles.bulkClean') }}</a-button>
+          <a-button size="small" disabled title="Browser actions are not available yet">{{ t('profiles.bulkStart') }}</a-button>
+          <a-button size="small" disabled title="Browser actions are not available yet">{{ t('profiles.bulkStop') }}</a-button>
         </a-space>
         <span class="text-xs text-slate-400">Selected: {{ selectedRowKeys.length }}</span>
       </div>
@@ -72,19 +78,9 @@
           </template>
 
           <template v-if="column.key === 'proxy'">
-            <div v-if="record.proxy_id && getProxyById(record.proxy_id)" class="cursor-pointer" @click.stop="showEditProxyModal(record.proxy_id)">
+            <div v-if="record.proxy_id && getProxyById(record.proxy_id)">
               <div class="text-xs font-mono">{{ getProxyById(record.proxy_id).host }}:{{ getProxyById(record.proxy_id).port }}</div>
               <div v-if="getProxyById(record.proxy_id).location" class="text-xs text-slate-500">{{ getProxyById(record.proxy_id).location }}</div>
-            </div>
-            <span v-else class="text-slate-500">—</span>
-          </template>
-
-          <template v-if="column.key === 'proxy_status'">
-            <div v-if="record.proxy_id && getProxyById(record.proxy_id)" class="flex items-center gap-1">
-              <a-badge :status="getProxyById(record.proxy_id).is_active ? 'success' : 'error'" />
-              <a-button size="small" :loading="checkLoading === record.proxy_id" @click.stop="handleCheckProxy(record.proxy_id)">
-                Check
-              </a-button>
             </div>
             <span v-else class="text-slate-500">—</span>
           </template>
@@ -98,16 +94,12 @@
 
           <template v-if="column.key === 'status'">
             <a-badge :status="statusBadge(record.status)" :text="t(`profiles.status.${record.status}`)" />
-            <span v-if="record.pid" class="text-xs text-slate-500 ml-1">PID: {{ record.pid }}</span>
           </template>
 
           <template v-if="column.key === 'actions'">
             <a-space>
-              <a-button v-if="record.status === 'stopped'" size="small" type="primary" @click="startProfile(record.id)">
+              <a-button size="small" disabled title="Browser actions are not available yet">
                 {{ t('common.start') }}
-              </a-button>
-              <a-button v-else size="small" danger @click="stopProfile(record.id)">
-                {{ t('common.stop') }}
               </a-button>
               <a-button size="small" @click="showEditModal(record)">
                 {{ t('profiles.edit') }}
@@ -117,9 +109,6 @@
                 <template #overlay>
                   <a-menu @click="handleContext($event, record)">
                     <a-menu-item key="regenerate">Regenerate</a-menu-item>
-                    <a-menu-item key="clean">Clean Cache</a-menu-item>
-                    <a-menu-item key="importCookies">Import Cookies</a-menu-item>
-                    <a-menu-item key="exportCookies">Export Cookies</a-menu-item>
                     <a-menu-item key="delete" danger>Delete</a-menu-item>
                   </a-menu>
                 </template>
@@ -131,10 +120,6 @@
     </div>
 
     <ProfileModal v-model:open="modalOpen" :profile="editingProfile" @save="handleSave" />
-    <AccountSetupModal v-model:open="accountSetupOpen" :mode="accountSetupMode" :profile-ids="accountSetupMode === 'distribute' ? selectedRowKeys : []" @finished="profilesStore.fetchAll()" />
-    <CookieImportModal v-model:open="cookieImportOpen" :profile-id="cookieImportProfileId"
-      @imported="profilesStore.fetchAll()" />
-    <ProxyModal v-model:open="proxyModalOpen" :proxy="editingProxy" @save="profilesStore.fetchAll()" />
 
     <ConfirmDeleteModal v-model:open="singleDeleteOpen" :title="t('profiles.deleteConfirmTitle')"
       :message="t('confirmDelete.warning')" :loading="singleDeleteLoading" @confirm="confirmSingleDelete" />
@@ -154,42 +139,26 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, onUnmounted } from 'vue';
+import { ref, computed, watch } from 'vue';
 import { message } from 'ant-design-vue';
 import { useTranslation } from 'i18next-vue';
 import { useProfilesStore } from '../stores/profiles.js';
-import { useBrowserStore } from '../stores/browser.js';
 import { useAppStore } from '../stores/app.js';
-import { useProxiesStore } from '../stores/proxies.js';
 import { useWebSocket } from '../composables/useWebSocket.js';
 import { useTableScroll } from '../composables/useTableScroll.js';
-import client from '../api/client.js';
 import ProfileModal from './ProfileModal.vue';
-import ProxyModal from './ProxyModal.vue';
-import CookieImportModal from './CookieImportModal.vue';
 import ConfirmDeleteModal from '../components/ConfirmDeleteModal.vue';
-import AccountSetupModal from '../components/AccountSetupModal.vue';
 import { createPageSizeStore } from '../utils/page-size.js';
 
 const { t } = useTranslation();
 const profilesStore = useProfilesStore();
 const appStore = useAppStore();
-const browserStore = useBrowserStore();
-const proxiesStore = useProxiesStore();
 const { connected } = useWebSocket();
 
 const search = ref('');
 const selectedRowKeys = ref([]);
 const modalOpen = ref(false);
 const editingProfile = ref(null);
-const cookieImportOpen = ref(false);
-const cookieImportProfileId = ref(null);
-const accountSetupOpen = ref(false);
-const accountSetupMode = ref('create');
-
-const proxyModalOpen = ref(false);
-const editingProxy = ref(null);
-const checkLoading = ref(null);
 
 const singleDeleteOpen = ref(false);
 const pendingDeleteProfile = ref(null);
@@ -229,7 +198,6 @@ const columns = [
   { title: t('profiles.columns.data'), key: 'data', width: 200 },
   { title: t('profiles.columns.actions'), key: 'actions', width: 250 },
   { title: t('profiles.columns.proxy'), key: 'proxy', width: 150 },
-  { title: 'Proxy Status', key: 'proxy_status', width: 130 },
   { title: t('profiles.columns.fingerprint'), key: 'fingerprint', width: 200 },
   { title: t('profiles.columns.status'), key: 'status', width: 150 },
 ];
@@ -242,51 +210,19 @@ const filteredProfiles = computed(() => {
   );
 });
 
-const runningProfiles = computed(() =>
-  profilesStore.profiles.filter(p => p.status === 'running')
-);
-
 const rowSelection = {
   selectedRowKeys,
   onChange: (keys) => { selectedRowKeys.value = keys; },
 };
 
-function openAccountSetup(mode) {
-  accountSetupMode.value = mode;
-  accountSetupOpen.value = true;
-}
-
 function parseTags(tags) {
+  if (Array.isArray(tags)) return tags;
   if (!tags) return [];
-  try { return JSON.parse(tags); } catch { return []; }
+  try { const parsed = JSON.parse(tags); return Array.isArray(parsed) ? parsed : []; } catch { return []; }
 }
 
 function getProxyById(id) {
-  return proxiesStore.proxies.find(p => p.id === id) || null;
-}
-
-function showEditProxyModal(proxyId) {
-  const proxy = getProxyById(proxyId);
-  if (!proxy) return;
-  editingProxy.value = proxy;
-  proxyModalOpen.value = true;
-}
-
-async function handleCheckProxy(proxyId) {
-  checkLoading.value = proxyId;
-  try {
-    const result = await proxiesStore.check(proxyId);
-    if (result.ok) {
-      message.success(`Прокси работает. IP: ${result.ip}`);
-    } else {
-      message.warning(`Прокси недоступен: ${result.error}`);
-    }
-    await proxiesStore.fetchAll();
-  } catch (err) {
-    message.error(err.message || 'Ошибка проверки прокси');
-  } finally {
-    checkLoading.value = null;
-  }
+  return profilesStore.proxyRefs.find(p => p.id === id) || null;
 }
 
 function statusBadge(status) {
@@ -334,42 +270,9 @@ async function handleSave(values) {
   modalOpen.value = false;
 }
 
-async function startProfile(id) {
-  const profile = profilesStore.profiles.find(p => p.id === id);
-  const profileName = profile?.name || id;
-  try {
-    await browserStore.start(id);
-  } catch (err) {
-    console.error('[Profiles] start failed:', err.message || err);
-    if (err.code === 'PRECONDITION_FAILED') {
-      message.error(`Профиль «${profileName}» не запущен: прокси недоступен.`);
-    } else {
-      message.error(`Профиль «${profileName}» не запущен: ${err.message || err}`);
-    }
-  } finally {
-    await profilesStore.fetchAll();
-  }
-}
-
-async function stopProfile(id) {
-  try {
-    await browserStore.stop(id);
-  } catch (err) {
-    console.error('[Profiles] stop failed:', err.message || err);
-  } finally {
-    await profilesStore.fetchAll();
-  }
-}
-
 function handleContext({ key }, record) {
   switch (key) {
     case 'regenerate': profilesStore.regenerate(record.id); break;
-    case 'clean': browserStore.clean(record.id); break;
-    case 'importCookies':
-      cookieImportProfileId.value = record.id;
-      cookieImportOpen.value = true;
-      break;
-    case 'exportCookies': exportCookies(record); break;
     case 'delete':
       pendingDeleteProfile.value = record;
       singleDeleteOpen.value = true;
@@ -426,64 +329,10 @@ async function confirmBulkDelete() {
   selectedRowKeys.value = [];
 }
 
-async function exportCookies(record) {
-  try {
-    const { data } = await client.get(`/api/cookies/${record.id}/export`, {
-      params: { format: 'json' },
-    });
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `cookies_${record.name || record.id}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-  } catch {}
-}
-
-async function bulkStart() {
-  for (const id of selectedRowKeys.value) {
-    const profile = profilesStore.profiles.find(p => p.id === id);
-    if (profile?.status === 'stopped') await startProfile(id);
-  }
-  selectedRowKeys.value = [];
-}
-
-async function bulkStop() {
-  for (const id of selectedRowKeys.value) {
-    await stopProfile(id);
-  }
-  selectedRowKeys.value = [];
-}
-
-async function bulkClean() {
-  for (const id of selectedRowKeys.value) {
-    await browserStore.clean(id);
-  }
-  selectedRowKeys.value = [];
-}
-
 watch(() => appStore.initialized, (ready) => {
   if (ready) {
     profilesStore.fetchAll().catch(() => {});
-    proxiesStore.fetchAll().catch(() => {});
-  }
-}, { immediate: true });
-
-let statusPollTimer = null;
-
-onUnmounted(() => {
-  if (statusPollTimer) clearInterval(statusPollTimer);
-});
-
-watch(runningProfiles, (profiles) => {
-  if (profiles.length > 0 && !statusPollTimer) {
-    statusPollTimer = setInterval(() => {
-      profilesStore.fetchAll().catch(() => {});
-    }, 10000);
-  } else if (profiles.length === 0 && statusPollTimer) {
-    clearInterval(statusPollTimer);
-    statusPollTimer = null;
+    profilesStore.fetchProxies().catch(() => {});
   }
 }, { immediate: true });
 </script>

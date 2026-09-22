@@ -324,3 +324,47 @@ aeff1414b22e5db50d6162c7d4f2c0d69ccf04cf, результат 42/42 PASS:
 - Rollback: только `git revert`; reset/force-push/global Docker cleanup запрещены.
 - Статус: **ACCEPTED** архитектором 2026-09-22. Multi-user product readiness
   сверх узкой gateway-границы остаётся предметом отдельных задач.
+
+## 9. Profile management slice (WMM-20260922-02): факты реализации и evidence
+
+- Task/revision: `WMM-20260922-02` / 2; base `ec2c32fcfb07d780adb098da161776884f2202e5`;
+  branch `main`. Статус: **READY_FOR_REVIEW** (acceptance — решение
+  архитектора после ревью, не заявлено здесь).
+- Что сделано: существующее Profile Management идёт через control plane
+  только в runtime session-пользователя; второй CRUD-подсистемы нет.
+  `src/control-plane/runtime-gateway.js` — типизированный `requestRuntime`
+  (литеральный `RUNTIME_PROFILE_OPS` из 10 операций, перепроверка метода/пути
+  в gateway, тела 64 KiB / 1 MiB batch, ответы 256 KiB + JSON-валидация);
+  `src/control-plane/profile-validation.js` (строгие схемы,
+  unknown/`profile_path`/fingerprint rejected, пустые секреты rejected);
+  `src/control-plane/profile-serializers.js` (redaction + `has_*`-флаги);
+  `src/control-plane/routes.js` — только 10 операций §3.1 (сессия + CSRF на
+  мутациях, registry `running` иначе 409 без upstream/ensure, reference-проверки
+  внутри текущего runtime); runtime-адаптер — трёхстадийный update
+  (`src/api/profiles.js` + `src/db/queries.js`: absent сохраняет, `null`
+  очищает, значение заменяет; platform→регенерация, чужое untouched);
+  `scripts/webmm-control-plane.js` — парсер 1 MiB (маршруты сами режут
+  64 KiB / 1 MiB через `INVALID_PROFILE_INPUT`); GUI — cookie+CSRF клиент,
+  store только на `/api/v1/*`, modal с presence/clear без `profile_path` и
+  client-side fingerprint, browser/cookies/account-setup/proxy-check скрыты
+  или disabled «not available yet».
+- Неожиданных production-рефакторов нет; запрет TASK (зависимости, lock,
+  provisioner-протокол, топология, BrowserRuntime, lease/CDP/VNC, scheduler,
+  TLS, шифрование БД, k8s, billing) соблюдён. `git diff --check` чист.
+- Unit/integration (факт этой машины): новые файлы
+  `control-plane-profile-serializers` (5), `control-plane-profile-validation`
+  (5), `profile-secret-update` (2), `control-plane-profiles` (14),
+  `gui-profiles-store` (7) — 33 новых теста PASS; предшественники зелёные:
+  полный `npm test` — 1146 passed / 6 failed / 7 skipped, где все 6 падений
+  (`profile-path` 5 + `extensions` 1) — предсуществующие на чистом базовом
+  дереве этой же машины (проверено `git stash`), к задаче не относятся.
+  `npm run lint` — 0 errors (73 warnings, предсуществующие);
+  `node --check` всех затронутых entry — OK; `docker compose config --quiet`
+  — OK (с плейсхолдерами секретов; без них — ожидаемый fail-closed).
+- Smoke: финальный Linux Docker прогон на опубликованном SHA — см. ниже
+  (статус/числа вписываются только по факту; непройденный smoke блокирует
+  задачу). Скрипт расширен +17 profile-проверками поверх принятых 60;
+  в других местах BLOCKED без побочных эффектов.
+- SMOKE: pending — будет выполнен на финальном SHA и зафиксирован здесь
+  (task SHA, result SHA, версии Linux/Docker/Compose, image refs/digests,
+  seccomp SHA, totals, sanitized results).

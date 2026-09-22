@@ -152,6 +152,11 @@ router.put('/:id', validate(profileUpdateSchema), (req, res) => {
 
   const body = req.body;
   const toNull = (v) => (v === '' || v === undefined) ? null : v;
+  // WMM-20260922-02 §5.2: three-state write semantics for clearable fields.
+  // absent (undefined) retains the stored value, explicit null clears it,
+  // '' keeps the legacy clear behavior. toNull conflates absent with clear
+  // and must not be used for these fields anymore.
+  const toUndef = (v) => (v === undefined ? undefined : (v === '' ? null : v));
 
   const { name, proxy_id, platform, extensions, tags, notes, timezone, email, email_password, twitter_username, twitter_password, twitter_auth_token, twitter_email, discord_username, discord_password, discord_token, discord_email, wallet_evm_address, wallet_sol_address, wallet_password, profile_path, fingerprint_seed, user_agent, screen_resolution, hardware_cores, hardware_memory, fingerprint_platform } = body;
 
@@ -189,20 +194,20 @@ router.put('/:id', validate(profileUpdateSchema), (req, res) => {
     extensions: toNull(extensions),
     tags: toNull(tags),
     notes: toNull(notes),
-    timezone: toNull(timezone),
-    email: toNull(email),
-    email_password: toNull(email_password),
-    twitter_username: toNull(twitter_username),
-    twitter_password: toNull(twitter_password),
-    twitter_auth_token: toNull(twitter_auth_token),
-    twitter_email: toNull(twitter_email),
-    discord_username: toNull(discord_username),
-    discord_password: toNull(discord_password),
-    discord_token: toNull(discord_token),
-    discord_email: toNull(discord_email),
-    wallet_evm_address: toNull(wallet_evm_address),
-    wallet_sol_address: toNull(wallet_sol_address),
-    wallet_password: toNull(wallet_password),
+    timezone: toUndef(timezone),
+    email: toUndef(email),
+    email_password: toUndef(email_password),
+    twitter_username: toUndef(twitter_username),
+    twitter_password: toUndef(twitter_password),
+    twitter_auth_token: toUndef(twitter_auth_token),
+    twitter_email: toUndef(twitter_email),
+    discord_username: toUndef(discord_username),
+    discord_password: toUndef(discord_password),
+    discord_token: toUndef(discord_token),
+    discord_email: toUndef(discord_email),
+    wallet_evm_address: toUndef(wallet_evm_address),
+    wallet_sol_address: toUndef(wallet_sol_address),
+    wallet_password: toUndef(wallet_password),
     profile_path: profile_path !== undefined ? toNull(profile_path) : profile.profile_path,
     });
   } catch (err) {

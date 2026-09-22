@@ -11,6 +11,17 @@
  *   GET  /api/v1/runtime
  *   POST /api/v1/runtime/stop
  *   GET  /api/v1/runtime/health (restricted gateway, WMM-20260922-01)
+ *   Profile slice (WMM-20260922-02, session-owner runtime only):
+ *   GET    /api/v1/profiles
+ *   GET    /api/v1/profiles/:profileId
+ *   POST   /api/v1/profiles
+ *   POST   /api/v1/profiles/batch
+ *   PUT    /api/v1/profiles/:profileId
+ *   POST   /api/v1/profiles/:profileId/regenerate
+ *   POST   /api/v1/profiles/:profileId/assign-email
+ *   DELETE /api/v1/profiles/:profileId
+ *   GET    /api/v1/proxies
+ *   GET    /api/v1/extensions
  * Plus a narrow operator endpoint (admin session, same deployment boundary):
  *   POST /api/v1/operator/users { action: 'create'|'disable', ... }
  *
@@ -30,7 +41,14 @@ const { createSession, revokeSession, sessionCookieHeader, clearSessionCookieHea
 const { requireSession, requireCsrf, loginLimiter } = require('./web-auth');
 const { serializeUser, getEntry, publicState, setState, ensureRow } = require('./registry');
 const { callProvisioner, provisionerConfigFromEnv, correlationId } = require('./provisioner-client');
-const { fetchRuntimeHealth } = require('./runtime-gateway');
+const {
+  fetchRuntimeHealth,
+  requestRuntime,
+  RUNTIME_PROFILE_MAX_BODY_BYTES,
+  RUNTIME_PROFILE_BATCH_MAX_BODY_BYTES,
+} = require('./runtime-gateway');
+const profileSerializers = require('./profile-serializers');
+const profileValidation = require('./profile-validation');
 
 function getLogger() {
   try { return require('../logger').logger; } catch { return console; }
@@ -68,6 +86,9 @@ function createControlPlaneRouter(options = {}) {
     ? options.runtimeAuthKey
     : (process.env.WEBMM_RUNTIME_AUTH_KEY || null);
   const gatewayFetch = options.gatewayFetch || fetchRuntimeHealth;
+  // Injectable typed runtime transport for the profile slice (tests stub
+  // this; production uses the fixed-target gateway client above).
+  const profileRequest = options.runtimeRequest || requestRuntime;
 
   // --- Auth ---------------------------------------------------------------
   router.post('/auth/login', loginLimiter, async (req, res) => {
@@ -237,6 +258,327 @@ function createControlPlaneRouter(options = {}) {
     } catch {
       audit('provisioner_failure', { userId, correlation, result: 'runtime-health' });
       return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+    }
+  });
+
+  // --- Authenticated profile slice (WMM-20260922-02 §5) ----------------------
+  // Finite literal operation allowlist over the session owner's runtime.
+  // userId, Bearer and runtime-<suffix> derive server-side only from the
+  // verified session; no query/param/header/body field selects a user,
+  // container, network, hostname, port, URL, method or upstream path.
+  function profileTarget(userId) {
+    const { deriveRuntimeApiToken } = require('../runtime-auth');
+    const { runtimeAliasForUser } = require('./user-ids');
+    return {
+      bearerToken: deriveRuntimeApiToken(userId, runtimeAuthKey),
+      host: runtimeAliasForUser(userId),
+    };
+  }
+
+  function requireRunningRegistry(database, userId) {
+    const entry = getEntry(database, userId);
+    if (!entry || entry.state !== 'running') return null;
+    return entry;
+  }
+
+  function sendProfileError(res, err, { userId, correlation, action }) {
+    if (err && err.code === 'INVALID_PROFILE_INPUT') {
+      audit(action, { userId, correlation, result: 'invalid_input' });
+      return res.status(400).json({ error: { code: 'INVALID_PROFILE_INPUT', message: 'Invalid profile input' } });
+    }
+    if (err && err.code === 'PROFILE_REFERENCE_NOT_FOUND') {
+      audit(action, { userId, correlation, result: 'reference_not_found' });
+      return res.status(404).json({ error: { code: 'PROFILE_REFERENCE_NOT_FOUND', message: 'Referenced proxy or extension does not exist in this runtime' } });
+    }
+    if (err && err.code === 'RUNTIME_UPSTREAM') {
+      const st = err.upstreamStatus;
+      if (st === 404) {
+        audit(action, { userId, correlation, result: 'not_found' });
+        return res.status(404).json({ error: { code: 'PROFILE_NOT_FOUND', message: 'Profile not found' } });
+      }
+      if (st === 409) {
+        audit(action, { userId, correlation, result: 'conflict' });
+        return res.status(409).json({ error: { code: 'PROFILE_CONFLICT', message: 'Profile operation conflict' } });
+      }
+      if (st === 400) {
+        audit(action, { userId, correlation, result: 'invalid_input' });
+        return res.status(400).json({ error: { code: 'INVALID_PROFILE_INPUT', message: 'Invalid profile input' } });
+      }
+      audit(action, { userId, correlation, result: 'unavailable' });
+      return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+    }
+    audit(action, { userId, correlation, result: 'unavailable' });
+    return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+  }
+
+  function checkBodyLimit(body, isBatch) {
+    const limit = isBatch ? RUNTIME_PROFILE_BATCH_MAX_BODY_BYTES : RUNTIME_PROFILE_MAX_BODY_BYTES;
+    return profileValidation.bodyByteSize(body) <= limit;
+  }
+
+  async function ensureReferences(target, data, items) {
+    // Resolve proxy/extension assignments only inside the current runtime.
+    // Unknown references are a stable safe 404, never a cross-user lookup.
+    const proxyIds = new Set();
+    const extIds = new Set();
+    const collect = (d) => {
+      if (!d || typeof d !== 'object') return;
+      if (d.proxy_id !== undefined && d.proxy_id !== null) proxyIds.add(d.proxy_id);
+      if (Array.isArray(d.extensions)) {
+        for (const id of d.extensions) extIds.add(id);
+      }
+    };
+    if (data) collect(data);
+    if (Array.isArray(items)) {
+      for (const item of items) collect(item);
+    }
+    if (proxyIds.size > 0) {
+      const res = await profileRequest({ bearerToken: target.bearerToken, host: target.host, op: 'listProxies' });
+      const list = profileSerializers.serializeProxyList(res.body);
+      if (!list) {
+        const err = new Error('malformed upstream');
+        err.code = 'RUNTIME_UNAVAILABLE';
+        throw err;
+      }
+      const known = new Set(list.map((p) => p.id));
+      for (const id of proxyIds) {
+        if (!known.has(id)) {
+          const err = new Error('unknown proxy reference');
+          err.code = 'PROFILE_REFERENCE_NOT_FOUND';
+          throw err;
+        }
+      }
+    }
+    if (extIds.size > 0) {
+      const res = await profileRequest({ bearerToken: target.bearerToken, host: target.host, op: 'listExtensions' });
+      const list = profileSerializers.serializeExtensionList(res.body);
+      if (!list) {
+        const err = new Error('malformed upstream');
+        err.code = 'RUNTIME_UNAVAILABLE';
+        throw err;
+      }
+      const known = new Set(list.map((e) => e.id));
+      for (const id of extIds) {
+        if (!known.has(id)) {
+          const err = new Error('unknown extension reference');
+          err.code = 'PROFILE_REFERENCE_NOT_FOUND';
+          throw err;
+        }
+      }
+    }
+  }
+
+  function profileContext(req, res) {
+    const userId = req.cpUser.user_id;
+    const correlation = correlationId();
+    let database;
+    try {
+      database = db();
+    } catch {
+      res.status(503).json({ error: { code: 'CONTROL_PLANE_UNAVAILABLE', message: 'Control plane is not initialized' } });
+      return null;
+    }
+    if (!requireRunningRegistry(database, userId)) {
+      res.status(409).json({ error: { code: 'RUNTIME_NOT_READY', message: 'Runtime is not running' } });
+      return null;
+    }
+    let target;
+    try {
+      target = profileTarget(userId);
+    } catch {
+      audit('profile', { userId, correlation, result: 'unavailable' });
+      res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+      return null;
+    }
+    return { userId, correlation, target };
+  }
+
+  router.get('/profiles', requireSession, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    try {
+      const upstream = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'listProfiles' });
+      const list = profileSerializers.serializeProfileList(upstream.body);
+      if (!list) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('profile_list', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.json(list);
+    } catch (err) {
+      return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_list' });
+    }
+  });
+
+  router.get('/profiles/:profileId', requireSession, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    const profileId = String(req.params.profileId || '');
+    if (!profileValidation.isValidProfileId(profileId)) {
+      return sendProfileError(res, profileValidation.invalidInput(), { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_get' });
+    }
+    try {
+      const upstream = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'getProfile', profileId });
+      const item = profileSerializers.serializeProfile(upstream.body);
+      if (!item) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('profile_get', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.json(item);
+    } catch (err) {
+      return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_get' });
+    }
+  });
+
+  router.post('/profiles', requireSession, requireCsrf, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    let data;
+    try {
+      if (!checkBodyLimit(req.body, false)) throw profileValidation.invalidInput();
+      data = profileValidation.parseOrThrow(profileValidation.profileCreateSchema, req.body);
+    } catch (err) {
+      return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_create' });
+    }
+    try {
+      await ensureReferences(ctx.target, data, null);
+      const upstream = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'createProfile', body: data });
+      const item = profileSerializers.serializeProfile(upstream.body);
+      if (!item) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('profile_create', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.status(201).json(item);
+    } catch (err) {
+      return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_create' });
+    }
+  });
+
+  router.post('/profiles/batch', requireSession, requireCsrf, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    let data;
+    try {
+      if (!checkBodyLimit(req.body, true)) throw profileValidation.invalidInput();
+      data = profileValidation.parseOrThrow(profileValidation.profileBatchSchema, req.body);
+    } catch (err) {
+      return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_batch' });
+    }
+    try {
+      await ensureReferences(ctx.target, null, data.accounts);
+      const upstream = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'batchCreate', body: data });
+      const list = profileSerializers.serializeProfileList(upstream.body);
+      if (!list) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('profile_batch', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.status(201).json(list);
+    } catch (err) {
+      return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_batch' });
+    }
+  });
+
+  router.put('/profiles/:profileId', requireSession, requireCsrf, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    const profileId = String(req.params.profileId || '');
+    if (!profileValidation.isValidProfileId(profileId)) {
+      return sendProfileError(res, profileValidation.invalidInput(), { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_update' });
+    }
+    let data;
+    try {
+      if (!checkBodyLimit(req.body, false)) throw profileValidation.invalidInput();
+      data = profileValidation.parseOrThrow(profileValidation.profileUpdateSchema, req.body);
+    } catch (err) {
+      return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_update' });
+    }
+    try {
+      await ensureReferences(ctx.target, data, null);
+      const upstream = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'updateProfile', profileId, body: data });
+      const item = profileSerializers.serializeProfile(upstream.body);
+      if (!item) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('profile_update', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.json(item);
+    } catch (err) {
+      return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_update' });
+    }
+  });
+
+  router.post('/profiles/:profileId/regenerate', requireSession, requireCsrf, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    const profileId = String(req.params.profileId || '');
+    if (!profileValidation.isValidProfileId(profileId)) {
+      return sendProfileError(res, profileValidation.invalidInput(), { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_regenerate' });
+    }
+    try {
+      const upstream = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'regenerate', profileId });
+      const item = profileSerializers.serializeProfile(upstream.body);
+      if (!item) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('profile_regenerate', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.json(item);
+    } catch (err) {
+      return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_regenerate' });
+    }
+  });
+
+  router.post('/profiles/:profileId/assign-email', requireSession, requireCsrf, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    const profileId = String(req.params.profileId || '');
+    if (!profileValidation.isValidProfileId(profileId)) {
+      return sendProfileError(res, profileValidation.invalidInput(), { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_assign_email' });
+    }
+    let data;
+    try {
+      if (!checkBodyLimit(req.body, false)) throw profileValidation.invalidInput();
+      data = profileValidation.parseOrThrow(profileValidation.assignEmailSchema, req.body);
+    } catch (err) {
+      return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_assign_email' });
+    }
+    try {
+      const upstream = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'assignEmail', profileId, body: data });
+      const item = profileSerializers.serializeProfile(upstream.body);
+      if (!item) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('profile_assign_email', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.json(item);
+    } catch (err) {
+      return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_assign_email' });
+    }
+  });
+
+  router.delete('/profiles/:profileId', requireSession, requireCsrf, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    const profileId = String(req.params.profileId || '');
+    if (!profileValidation.isValidProfileId(profileId)) {
+      return sendProfileError(res, profileValidation.invalidInput(), { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_delete' });
+    }
+    try {
+      await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'deleteProfile', profileId });
+      audit('profile_delete', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.status(204).send();
+    } catch (err) {
+      return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_delete' });
+    }
+  });
+
+  router.get('/proxies', requireSession, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    try {
+      const upstream = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'listProxies' });
+      const list = profileSerializers.serializeProxyList(upstream.body);
+      if (!list) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('proxy_refs', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.json(list);
+    } catch (err) {
+      return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_refs' });
+    }
+  });
+
+  router.get('/extensions', requireSession, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    try {
+      const upstream = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'listExtensions' });
+      const list = profileSerializers.serializeExtensionList(upstream.body);
+      if (!list) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('extension_refs', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.json(list);
+    } catch (err) {
+      return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'extension_refs' });
     }
   });
 

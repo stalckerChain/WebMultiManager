@@ -6,6 +6,17 @@
 
 ## Unreleased
 
+### Added (WMM-20260922-02, READY_FOR_REVIEW: authenticated profile management)
+
+- Control-plane profile slice: только `GET|POST /api/v1/profiles`, `GET|PUT|DELETE /api/v1/profiles/:profileId` (UUID), `POST .../batch` (1..500, 1 MiB), `POST .../regenerate`, `POST .../assign-email`, `GET /api/v1/proxies|extensions` — всё требует сессию (мутации + CSRF), `userId`/Bearer/`runtime-<suffix>` только из сессии, registry не `running` → `409 RUNTIME_NOT_READY` без upstream и без автостарта
+- `src/control-plane/runtime-gateway.js`: типизированный `requestRuntime` поверх того же приватного канала (литеральный map `RUNTIME_PROFILE_OPS` из 10 операций, gateway перепроверяет метод/путь, только `Authorization/Accept/Content-Type/Connection`, тела 64 KiB / 1 MiB batch, ответы 256 KiB + JSON-валидация; `RUNTIME_UPSTREAM` vs `RUNTIME_UNAVAILABLE`)
+- `src/control-plane/profile-validation.js` (строгие public-схемы, unknown/`profile_path`/fingerprint-поля rejected, пустые секреты rejected) и `src/control-plane/profile-serializers.js` (redaction секретов/путей/PID/endpoint-ов, `has_*` presence-флаги, tags/extensions — массивами, proxy без credentials, extensions без путей)
+- Runtime-адаптер без второй CRUD-модели: `PUT /api/profiles/:id` + `queries.update` — трёхстадийная семантика (absent сохраняет, `null` очищает, значение заменяет) для timezone/email/секретов/адресов; смена `platform` — существующая регенерация fingerprint, несвязанные поля — нет; proxy/extension-привязки проверяются только внутри текущего runtime (`404 PROFILE_REFERENCE_NOT_FOUND`)
+- GUI: cookie-сессия + CSRF в `api/client.js` (Bearer-совместимость сохранена), `profiles` store только на `/api/v1/*` (blank сохраняет, `null` только по явному clear, `RUNTIME_NOT_READY`-состояние, batch/regenerate/assign-email/reference reads), `ProfileModal`/Accounts/Wallets (presence/clear, без `profile_path` и client-side fingerprint, timezone вручную), `Profiles.vue` (browser/cookies/account-setup/proxy-check скрыты или disabled «not available yet», PID убран)
+- Тесты: serializers (все legacy-секреты), validation (unknown/пустые секреты/UUID/batch), runtime three-state update, integration (сессия/CSRF/409 без upstream, фиксированная цель, redaction, injection, A↔B изоляция, reference checks, 409/404/400/503-маппинг, конечность allowlist), profiles store (v1-маршруты, sanitize, `RUNTIME_NOT_READY`); предшественники зелёные (кроме 6 предсуществующих падений `profile-path`/`extensions` на этом хосте — те же на чистом дереве)
+- Smoke `control-plane-provisioning-smoke.sh`: +17 profile-проверок поверх принятых 60 (concurrent create, per-user списки, redaction + presence, single/batch/update/regenerate/assign-email/stopped-delete, scoped refs без credentials, чужой UUID → 404, CSRF/input/injection guards, stop→409 без автостарта + persist после recreate, B-пир жив); отчёт санитизирован
+- Остаются следующими задачами: browser lifecycle/lease slice, standalone proxy/extension management, stream gateway/noVNC, cookies/automation UI
+
 ### Fixed (WMM-20260922-01 P1: multi-user gateway DNS)
 
 - Shared alias `runtime` убран: на multi-homed singleton Docker DNS для него возвращал один неоднозначный IP — запрос A мог попасть в runtime B (401 → 503). Введён детерминированный уникальный alias `runtime-<suffix>` (серверная деривация из валидированного `userId`, `runtimeAliasForUser`; браузерный ввод невозможен, формат `^runtime-[0-9a-f]{12}$` валидируется; gateway ходит `GET http://runtime-<suffix>:3000/health`)

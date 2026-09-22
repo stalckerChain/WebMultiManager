@@ -23,6 +23,8 @@ vi.stubGlobal('window', {
 vi.mock('../../gui/src/renderer/api/client.js', () => ({
   setAuthToken: vi.fn(),
   getAuthToken: vi.fn(),
+  setCsrfToken: vi.fn(),
+  getCsrfToken: vi.fn(),
   default: { interceptors: { request: { handlers: [] }, response: { handlers: [] } } },
 }));
 

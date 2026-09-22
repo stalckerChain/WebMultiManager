@@ -353,13 +353,26 @@ web user -> HTTPS -> control-plane (singleton webmm-control-plane)
   A/B совпадают или один пользователь отвечает через чужой runtime
   (stop-peer проверки).
 
+### Profile API routing (WMM-20260922-02, READY_FOR_REVIEW)
+
+Весь профильный трафик идёт приватно `control plane → runtime-<suffix>:3000`
+внутри per-user сети того же session-пользователя (derived HMAC Bearer,
+`agent: false`, timeout 5s; тела до 64 KiB / 1 MiB batch, ответы до
+256 KiB). Новых публичных runtime-портов, секретов и Docker-возможностей
+нет: обязательный secret остаётся только `WEBMM_RUNTIME_AUTH_KEY` (имя —
+в `.env.example`/`compose.yaml`/docs, значение — никогда в Git/ответах/
+логах). Control-plane SQLite без изменений схемы; профили хранятся только
+в per-user data volume runtime и переживают stop/recreate. Остановка
+runtime не автостартует его профильным трафиком (`409 RUNTIME_NOT_READY`).
+
 ## Что будет добавлено следующими задачами
 
 Данные артефакты создаются отдельными задачами:
 
 - ~~Control plane и ограниченный provisioning boundary~~ ✅ (первый slice выше)
 - ~~Per-user volumes, labels, routing и reconcile policy~~ ✅ (первый slice выше)
-- Profile/browser API routing в runtime пользователя
+- ~~Authenticated profile management routing (`/api/v1/profiles|proxies|extensions`)~~ ✅ (этот срез, READY_FOR_REVIEW)
+- Browser lifecycle/lease vertical slice (start/stop/clean/type, lease, CDP)
 - Stream gateway и noVNC-маршрутизация
 - GUI-экраны и self-service администрация пользователей
 - Shared read-only automation catalogue delivery/versioning

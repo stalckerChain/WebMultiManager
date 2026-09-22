@@ -61,7 +61,11 @@ Shared trusted automation catalogue (read-only, versioned)
   `webmm-control-plane`, уникальный alias `runtime-<suffix>` на пользователя,
   per-runtime HMAC-токен от `WEBMM_RUNTIME_AUTH_KEY`; singleton подключён ко
   всем сетям одновременно, runtime-порты на host не публикуются);
-  детали и smoke 59/59 — в [docs/CONTROL_PLANE_PROVISIONING_RESULT.md](docs/CONTROL_PLANE_PROVISIONING_RESULT.md),
+  срез `WMM-20260922-02` (READY_FOR_REVIEW): существующее Profile Management
+  через `GET|POST|PUT|DELETE /api/v1/profiles*` + `GET /api/v1/proxies|extensions`
+  только в runtime session-пользователя (строгий allowlist, секреты write-only
+  с `has_*`-флагами, `profile_path` не редактируется, browser-действия скрыты);
+  детали и smoke — в [docs/CONTROL_PLANE_PROVISIONING_RESULT.md](docs/CONTROL_PLANE_PROVISIONING_RESULT.md),
   развёртывание — в [docs/DEPLOY.md](docs/DEPLOY.md))
 - **User runtime container** — изолированная среда WebMM одного пользователя;
   Docker обязателен, runtime не получает Docker socket
