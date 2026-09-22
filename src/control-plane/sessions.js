@@ -51,6 +51,24 @@ function verifySession(database, rawId) {
   return { session: row, user };
 }
 
+/**
+ * Rotate the session CSRF token (WMM-20260922-02 P1: CSRF survives reload).
+ * Only the hash is stored, so the plaintext cannot be re-read after login;
+ * a successful session restore (GET /api/v1/auth/me) issues a fresh token
+ * and returns it in the response body. The previous token stops working
+ * (last-writer-wins across tabs; restore runs once per page load).
+ * Returns the new plaintext token, or null when the session is gone.
+ */
+function rotateCsrf(database, rawId) {
+  if (typeof rawId !== 'string' || rawId.length === 0) return null;
+  const csrfToken = randomHex(CSRF_BYTES);
+  const info = database.prepare(
+    'UPDATE cp_sessions SET csrf_hash = ? WHERE session_hash = ? AND revoked_at IS NULL'
+  ).run(sha256Hex(csrfToken), sha256Hex(rawId));
+  if (!info || info.changes === 0) return null;
+  return csrfToken;
+}
+
 function verifyCsrf(database, rawId, token) {
   if (typeof token !== 'string' || token.length === 0) return false;
   const row = database.prepare('SELECT csrf_hash FROM cp_sessions WHERE session_hash = ?').get(sha256Hex(rawId));
@@ -101,6 +119,7 @@ module.exports = {
   sha256Hex,
   createSession,
   verifySession,
+  rotateCsrf,
   verifyCsrf,
   revokeSession,
   revokeAllUserSessions,

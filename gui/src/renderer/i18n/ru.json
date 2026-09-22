@@ -297,7 +297,9 @@
     "noData": "Нет данных",
     "success": "Успешно",
     "error": "Ошибка",
-    "retry": "Повторить"
+    "retry": "Повторить",
+    "notAvailableYet": "Пока недоступно",
+    "notAvailableHint": "Этот раздел переедет на control-plane API в одной из следующих задач."
   },
   "scheduler": {
     "saveAsSchedule": "Сохранить как расписание",

@@ -297,7 +297,9 @@
     "noData": "No data",
     "success": "Success",
     "error": "Error",
-    "retry": "Retry"
+    "retry": "Retry",
+    "notAvailableYet": "Not available yet",
+    "notAvailableHint": "This section moves to the control-plane API in a later task."
   },
   "scheduler": {
     "saveAsSchedule": "Save as Schedule",

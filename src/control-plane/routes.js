@@ -6,7 +6,7 @@
  * ONLY these public endpoints exist in this slice:
  *   POST /api/v1/auth/login { login, password }
  *   POST /api/v1/auth/logout
- *   GET  /api/v1/auth/me
+ *   GET  /api/v1/auth/me  (also rotates + returns the session CSRF token)
  *   POST /api/v1/runtime/ensure
  *   GET  /api/v1/runtime
  *   POST /api/v1/runtime/stop
@@ -127,9 +127,24 @@ function createControlPlaneRouter(options = {}) {
     return res.json({ ok: true });
   });
 
+  // Successful restore also (re)issues the session CSRF token (WMM-20260922-02
+  // P1): only the hash is stored server-side, so a page reload cannot
+  // recover the login-time token. Rotation is fail-closed: no token means
+  // the session is gone and the client stays logged out.
   router.get('/auth/me', requireSession, (req, res) => {
     const u = req.cpUser;
-    return res.json({ user: { userId: u.user_id, login: u.login_display, role: u.role } });
+    let database;
+    try {
+      database = db();
+    } catch {
+      return res.status(503).json({ error: { code: 'CONTROL_PLANE_UNAVAILABLE', message: 'Control plane is not initialized' } });
+    }
+    const { rotateCsrf } = require('./sessions');
+    const csrfToken = rotateCsrf(database, req.cpSessionId);
+    if (!csrfToken) {
+      return res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Invalid or expired session' } });
+    }
+    return res.json({ user: { userId: u.user_id, login: u.login_display, role: u.role }, csrfToken });
   });
 
   // --- My runtime ----------------------------------------------------------

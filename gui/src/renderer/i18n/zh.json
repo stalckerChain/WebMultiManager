@@ -296,7 +296,9 @@
     "loading": "加载中...",
     "noData": "暂无数据",
     "success": "成功",
-    "error": "错误"
+    "error": "错误",
+    "notAvailableYet": "暂不可用",
+    "notAvailableHint": "此部分将在后续任务中迁移到 control-plane API。"
   },
   "scheduler": {
     "saveAsSchedule": "保存为计划",

@@ -35,6 +35,11 @@ export const useAppStore = defineStore('app', () => {
     try {
       const { data } = await client.get('/api/v1/auth/me');
       user.value = data.user || null;
+      // The server rotates the session CSRF token on every successful
+      // restore (only the hash is stored); without it mutations sent after
+      // a reload would fail with CSRF_FAILED.
+      setCsrfToken(data.csrfToken);
+      if (!user.value) setCsrfToken('');
       serverStatus.value = 'connected';
     } catch (err) {
       user.value = null;

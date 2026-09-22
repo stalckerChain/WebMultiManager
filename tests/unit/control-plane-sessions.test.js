@@ -41,6 +41,27 @@ describe('sessions and userId validation', () => {
     expect(sessions.verifySession(database, s1.rawId).user.user_id).toBe(alice.userId);
   });
 
+  it('rotates the CSRF token without storing plaintext', () => {
+    users.ensureBootstrapAdmin(database, {
+      WEBMM_BOOTSTRAP_ADMIN_LOGIN: 'admin',
+      WEBMM_BOOTSTRAP_ADMIN_PASSWORD: 'supersecure-password-1',
+    });
+    const alice = users.createUser(database, { login: 'alice', password: 'alice-secure-pw-01' });
+    const s = sessions.createSession(database, { userId: alice.userId });
+    // Old login-time token works before rotation.
+    expect(sessions.verifyCsrf(database, s.rawId, s.csrfToken)).toBe(true);
+    const rotated = sessions.rotateCsrf(database, s.rawId);
+    expect(typeof rotated).toBe('string');
+    expect(rotated).not.toBe(s.csrfToken);
+    // Previous token is dead, the rotated one verifies.
+    expect(sessions.verifyCsrf(database, s.rawId, s.csrfToken)).toBe(false);
+    expect(sessions.verifyCsrf(database, s.rawId, rotated)).toBe(true);
+    // Unknown/revoked sessions rotate to null.
+    expect(sessions.rotateCsrf(database, 'nope')).toBeNull();
+    sessions.revokeSession(database, s.rawId);
+    expect(sessions.rotateCsrf(database, s.rawId)).toBeNull();
+  });
+
   it('expires sessions and revokes on logout', () => {
     users.ensureBootstrapAdmin(database, {
       WEBMM_BOOTSTRAP_ADMIN_LOGIN: 'admin',

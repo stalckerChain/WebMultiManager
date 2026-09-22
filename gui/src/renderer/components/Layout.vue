@@ -6,14 +6,6 @@
         <a-menu mode="horizontal" :selected-keys="selectedKeys" theme="dark" class="border-none bg-transparent"
           @click="handleMenuClick">
           <a-menu-item key="profiles">{{ t('nav.profiles') }}</a-menu-item>
-          <a-menu-item key="proxies">{{ t('nav.proxies') }}</a-menu-item>
-          <a-menu-item key="extensions">{{ t('nav.extensions') }}</a-menu-item>
-          <a-sub-menu key="automation" :title="t('nav.automation')">
-            <a-menu-item key="automation/matrix">{{ t('automation.matrix') }}</a-menu-item>
-            <a-menu-item key="automation/runs">{{ t('automation.runs') }}</a-menu-item>
-            <a-menu-item key="automation/history">{{ t('automation.history') }}</a-menu-item>
-            <a-menu-item key="automation/scheduler">{{ t('automation.scheduler') }}</a-menu-item>
-          </a-sub-menu>
         </a-menu>
       </div>
       <div class="flex items-center gap-3 no-drag">

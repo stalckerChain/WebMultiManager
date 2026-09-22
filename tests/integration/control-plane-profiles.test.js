@@ -386,6 +386,42 @@ describe('control-plane profile slice', () => {
     expect(seen[0].bearerToken).toBe(deriveRuntimeApiToken(alice.userId, MASTER_KEY));
   });
 
+  it('reload restores CSRF via auth/me: login -> me -> mutation succeeds', async () => {
+    const app = buildApp({
+      runtimeRequest: async (call) => {
+        if (call.op === 'listProxies') return { status: 200, body: [] };
+        if (call.op === 'listExtensions') return { status: 200, body: [] };
+        return { status: 201, body: runtimeRow({ name: call.body.name }) };
+      },
+    });
+    const created = users.createUser(database, { login: 'alice', password: 'alice-secure-pw-01' });
+    registry.ensureRow(database, created.userId);
+    registry.setState(database, created.userId, 'running');
+    const login = await request(app).post('/api/v1/auth/login').send({ login: 'alice', password: 'alice-secure-pw-01' });
+    expect(login.status).toBe(200);
+    const cookie = loginCookies(login);
+    const loginCsrf = login.body.csrfToken;
+    expect(loginCsrf).toBeTruthy();
+    // Simulated page reload: only the cookie survives; the client refetches
+    // the CSRF token through GET /api/v1/auth/me.
+    const me = await request(app).get('/api/v1/auth/me').set('Cookie', cookie);
+    expect(me.status).toBe(200);
+    expect(me.body.user.login).toBe('alice');
+    const restoredCsrf = me.body.csrfToken;
+    expect(restoredCsrf).toBeTruthy();
+    expect(restoredCsrf).not.toBe(loginCsrf);
+    // The login-time token died with rotation...
+    const stale = await request(app).post('/api/v1/profiles').set('Cookie', cookie).set('x-csrf-token', loginCsrf)
+      .send({ name: 'P', platform: 'windows', timezone: 'UTC' });
+    expect(stale.status).toBe(403);
+    expect(stale.body.error.code).toBe('CSRF_FAILED');
+    // ...while the restored token authorizes the mutation.
+    const ok = await request(app).post('/api/v1/profiles').set('Cookie', cookie).set('x-csrf-token', restoredCsrf)
+      .send({ name: 'P', platform: 'windows', timezone: 'UTC' });
+    expect(ok.status).toBe(201);
+    expect(ok.body.name).toBe('P');
+  });
+
   it('gateway operation map stays finite and literal', async () => {
     const gw = require('../../src/control-plane/runtime-gateway.js');
     expect(Object.keys(gw.RUNTIME_PROFILE_OPS).sort()).toEqual([

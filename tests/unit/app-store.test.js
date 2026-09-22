@@ -64,12 +64,21 @@ describe('App Store — control-plane session flow', () => {
   });
 
   it('restore recovers the session via auth/me', async () => {
-    client.get.mockResolvedValue({ data: { user: { userId: 'u1', login: 'alice', role: 'user' } } });
+    client.get.mockResolvedValue({ data: { user: { userId: 'u1', login: 'alice', role: 'user' }, csrfToken: 'csrf-2' } });
     const store = useAppStore();
     await store.restore();
     expect(client.get).toHaveBeenCalledWith('/api/v1/auth/me');
     expect(store.user.login).toBe('alice');
+    expect(store.csrfToken).toBe('csrf-2');
     expect(store.serverStatus).toBe('connected');
+  });
+
+  it('restore without a rotated token stays logged out', async () => {
+    client.get.mockResolvedValue({ data: { user: { userId: 'u1', login: 'alice', role: 'user' } } });
+    const store = useAppStore();
+    store.csrfToken = 'stale';
+    await store.restore();
+    expect(store.csrfToken).toBe('');
   });
 
   it('restore with 401 stays logged out but connected', async () => {
