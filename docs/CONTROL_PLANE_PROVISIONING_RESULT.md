@@ -361,10 +361,29 @@ aeff1414b22e5db50d6162c7d4f2c0d69ccf04cf, результат 42/42 PASS:
   `npm run lint` — 0 errors (73 warnings, предсуществующие);
   `node --check` всех затронутых entry — OK; `docker compose config --quiet`
   — OK (с плейсхолдерами секретов; без них — ожидаемый fail-closed).
-- Smoke: финальный Linux Docker прогон на опубликованном SHA — см. ниже
-  (статус/числа вписываются только по факту; непройденный smoke блокирует
-  задачу). Скрипт расширен +17 profile-проверками поверх принятых 60;
-  в других местах BLOCKED без побочных эффектов.
-- SMOKE: pending — будет выполнен на финальном SHA и зафиксирован здесь
-  (task SHA, result SHA, версии Linux/Docker/Compose, image refs/digests,
-  seccomp SHA, totals, sanitized results).
+- Smoke (факт, эта машина, финальный прогон на опубликованном SHA):
+  **76/76 PASS** (`passes=76 failures=0`, `SMOKE RESULT: PASS (76 passes)`),
+  принятые 60 + 16 новых profile-проверок §6p (concurrent create, per-user
+  списки, redaction + presence-флаги, single/batch/update/regenerate/
+  assign-email/stopped-delete, scoped proxy/extension refs без credentials,
+  чужой UUID → 404 read/update/delete, CSRF/input/injection guards,
+  stop→409 без автостарта + persist после recreate, B-пир жив всё время).
+  Лог `.smoke-reports/control-plane-cp-smoke-20260922-143848-3256802.log`
+  (в Git не коммитится): `task=WMM-20260922-02`,
+  `task_sha=6d421a0731ba07a65da5bb98796c45b4c27ecbc1`;
+  Linux 7.1.9-arch1-2 / Node v26.8.1 / Docker 29.7.2 / Compose 5.5.0;
+  runtime image `webmm/user-runtime:wmm-20260919-03` digest
+  `sha256:61b175125c58ed46dc04c4ad562bbd10a68dcf312ff79555f4f206c39b9b4dbb`;
+  control-plane image `webmm/control-plane:wmm-20260922-02` (пересобран без
+  кэша в этом прогоне) digest
+  `sha256:d3ee67cd5f0ed1950515a0657949c304776ba72ff602fdd7b64c49fd88d349b0`;
+  seccomp SHA-256
+  `714509dc48bd55cdae9999d0e93cd4d0fbf3c228d1b29a3013ca8977ed3c5d0a`;
+  отчёт sanitized (grep-fail-closed в скрипте, `FATAL` не сработал, без
+  токенов/cookie/паролей/endpoint/raw inspect/browser argv). Teardown —
+  только scoped (свои процессы, temp dir, exact labelled ресурсы через
+  provisioner/operator; чужой `webmm-control-plane` не трогался, старые
+  чужие `webmm-runtime-*` от прошлых прогонов не трогался).
+- Handoff (profile): task SHA `6d421a0` (код + тесты + smoke-скрипт + docs);
+  evidence-SHA будет зафиксирован коммитом этого отчёта; rollback — только
+  `git revert`; reset/force-push/global Docker cleanup запрещены.
