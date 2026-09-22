@@ -387,8 +387,29 @@ aeff1414b22e5db50d6162c7d4f2c0d69ccf04cf, результат 42/42 PASS:
 - Handoff (profile), точные SHA раздельно:
   - task SHA (постановка `TASK.md` WMM-20260922-02 rev 2): `6b29056`;
   - implementation SHA (код + тесты + smoke-скрипт + docs): `6d421a0`;
-  - evidence SHA (коммит этого отчёта с итогами smoke 76/76): `154dd1a`;
-  - web-boundary fix (session-auth flow, удаление Bearer из web-пути,
-    batch-import UI, этот абзац) и повторный финальный smoke — следующим
-    коммитом ниже; rollback — только `git revert`;
-    reset/force-push/global Docker cleanup запрещены.
+  - evidence SHA (коммит этого отчёта с итогами smoke 76/76): `154dd1a`.
+- Web-boundary fix P1 (рецензия): renderer создаёт сессию только через
+  `POST /api/v1/auth/login`, восстанавливает через `GET /api/v1/auth/me`,
+  завершает через `POST /api/v1/auth/logout`; CSRF только в памяти; views
+  профилей — только при существующем `user` (router guard + store gate);
+  web-клиент/сторы/Settings/StatusBar не читают, не хранят и не отправляют
+  runtime Bearer (`Authorization` удалён полностью,
+  `api-token/regenerate` из Settings убран); диалог «Batch import» в
+  Profiles через `POST /api/v1/profiles/batch` (клиентский парсинг
+  `utils/batch-accounts.js` + серверная строгая валидация).
+  - fix SHA: `1785926`;
+  - повторный финальный Linux Docker smoke на fix SHA: **76/76 PASS**
+    (`passes=76 failures=0`), лог
+    `.smoke-reports/control-plane-cp-smoke-20260922-154110-3301801.log`
+    (в Git не коммитится), `task_sha=1785926...`;
+    Linux 7.1.9-arch1-2 / Node v26.8.1 / Docker 29.7.2 / Compose 5.5.0;
+    runtime image `webmm/user-runtime:wmm-20260919-03` digest
+    `sha256:61b175125c58ed46dc04c4ad562bbd10a68dcf312ff79555f4f206c39b9b4dbb`;
+    control-plane image `webmm/control-plane:wmm-20260922-02` (пересобран
+    без кэша) digest
+    `sha256:d8ea5d79f2082c29305b314784f51bb779a606d1321bf9dd2241fd02dbfebde7`;
+    seccomp SHA-256
+    `714509dc48bd55cdae9999d0e93cd4d0fbf3c228d1b29a3013ca8977ed3c5d0a`;
+    sanitized, teardown scoped;
+  - evidence SHA этого абзаца — коммит ниже; rollback — только `git
+    revert`; reset/force-push/global Docker cleanup запрещены.
