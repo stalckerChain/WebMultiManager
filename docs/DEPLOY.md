@@ -365,6 +365,31 @@ web user -> HTTPS -> control-plane (singleton webmm-control-plane)
 в per-user data volume runtime и переживают stop/recreate. Остановка
 runtime не автостартует его профильным трафиком (`409 RUNTIME_NOT_READY`).
 
+### Manual browser lifecycle routing (WMM-20260922-03, implementation — pending acceptance)
+
+Browser-трафик идёт тем же приватным каналом `control plane →
+runtime-<suffix>:3000` (derived HMAC Bearer, `agent: false`; Start до 45s,
+Stop до 20s, Status 5s; тела Start/Stop — только `{}` до 4 KiB, ответы до
+256 KiB). Runtime-образ для этого среза собирается из актуального `src`
+тем же `Dockerfile` без смены топологии
+(`webmm/user-runtime:wmm-20260922-03`; smoke по умолчанию использует его
+через `WEBMM_RUNTIME_IMAGE`-override). Новых публичных runtime-портов,
+секретов и Docker-возможностей нет: `ReadonlyRootfs`, `CapDrop ALL`,
+seccomp v2, user namespace, приватные сети и запрет host-портов сохранены;
+CDP/VNC/websockify остаются loopback-only внутри runtime без публичного
+доступа. Runtime SQLite хранит `browser_instances` + `profile_leases`
+только в per-user data volume (control-plane схема без изменений);
+процессы не переживают recreate контейнера, данные профилей — переживают.
+
+Известное ограничение хоста (зафиксировано, не обходится в скоупе):
+pinned сборка CloakBrowser 146 (`cloakbrowser@0.5.10`, chromium
+146.0.7680.177.5) падает в headful-старте внутри runtime-контейнера под
+mandated `ReadonlyRootfs: true` (main-процесс traps после Xvfb-готовности;
+полная цепочка `running` доказана тем же кодом в writable-контейнере за
+~6.5s). Смена security-модели, топологии образа, `LocalXvfbRuntime`,
+зависимостей или версий для обхода явно запрещена задачей и не выполнялась;
+решение — за архитектором.
+
 ## Что будет добавлено следующими задачами
 
 Данные артефакты создаются отдельными задачами:
@@ -372,7 +397,8 @@ runtime не автостартует его профильным трафико
 - ~~Control plane и ограниченный provisioning boundary~~ ✅ (первый slice выше)
 - ~~Per-user volumes, labels, routing и reconcile policy~~ ✅ (первый slice выше)
 - ~~Authenticated profile management routing (`/api/v1/profiles|proxies|extensions`)~~ ✅ (accepted, Linux Docker smoke 77/77)
-- Browser lifecycle/lease vertical slice (start/stop/clean/type, lease, CDP)
+- Manual browser lifecycle/lease vertical slice (start/stop/status, durable lease, reconcile) — implemented, pending architect acceptance (unit/integration зелёные; smoke 84 PASS, живые browser-старты блокированы известным RO-ограничением хоста, см. выше)
+- Browser clean/type, bulk browser actions, CDP-команды, automation leases/runs/scheduler
 - Stream gateway и noVNC-маршрутизация
 - GUI-экраны и self-service администрация пользователей
 - Shared read-only automation catalogue delivery/versioning

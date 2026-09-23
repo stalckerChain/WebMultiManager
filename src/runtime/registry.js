@@ -26,7 +26,13 @@ class BrowserInstanceRegistry {
    * @returns {string} browserInstanceId
    */
   createInstance(profileId, options = {}) {
-    const browserInstanceId = crypto.randomUUID();
+    // A durable caller (lifecycle service) may supply the pre-acquired
+    // browserInstanceId so the DB row and the in-memory record share one
+    // opaque identity. Otherwise generate server-side.
+    let browserInstanceId = options.browserInstanceId || null;
+    if (typeof browserInstanceId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(browserInstanceId)) {
+      browserInstanceId = crypto.randomUUID();
+    }
     const now = new Date().toISOString();
     const record = {
       browserInstanceId,

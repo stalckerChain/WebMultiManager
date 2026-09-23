@@ -118,7 +118,9 @@ describe('public DTO — no internal leakage', () => {
       serviceLogger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     });
     const dto = await service.getStatus({ profileId: 'p1' });
-    expect(Object.keys(dto).sort()).toEqual(['browser_instance_id', 'id', 'status']);
+    // WMM-20260922-03 §5.2 safe DTO (+ legacy id/status aliases for the
+    // inherited runtime router). No other keys may appear.
+    expect(Object.keys(dto).sort()).toEqual(['browser_instance_id', 'id', 'profile_id', 'state', 'status', 'updated_at']);
     const raw = JSON.stringify(dto);
     for (const secret of ['5555', '9222', 'cdp', 'vnc', 'argv', '/tmp', 'stack']) {
       expect(raw.toLowerCase()).not.toContain(secret);

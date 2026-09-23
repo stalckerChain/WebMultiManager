@@ -68,7 +68,7 @@ GW_PASSWORD_A=""
 GW_PASSWORD_B=""
 SINGLETON_CTR=""
 SINGLETON_API=""
-IMAGE_REF="${WEBMM_RUNTIME_IMAGE:-webmm/user-runtime:wmm-20260919-03}"
+IMAGE_REF="${WEBMM_RUNTIME_IMAGE:-webmm/user-runtime:wmm-20260922-03}"
 CP_IMAGE="webmm/control-plane:${WEBMM_CP_IMAGE_TAG:-wmm-20260922-01}"
 
 randhex() { node -e "console.log(require('crypto').randomBytes($1).toString('hex'))"; }
@@ -338,12 +338,32 @@ wait_network_gone() { # $1=network
 }
 
 # --- 4. A: concurrent double ensure → exactly one runtime ----------------------
-cp_post "$A_COOKIE" "$A_CSRF" "/api/v1/runtime/ensure" '{}' > "$WORK/ensure-a1.json" &
-P1=$!
-cp_post "$A_COOKIE" "$A_CSRF" "/api/v1/runtime/ensure" '{}' > "$WORK/ensure-a2.json" &
-P2=$!
-wait "$P1"; wait "$P2"
-if wait_container_state "$A_CTR" "running"; then
+# NOTE (shared-dev-daemon tolerance, WMM-20260922-03): on a loaded shared
+# daemon a client-side call may time out while the daemon executes it late
+# (observed: `docker start` executing ~46s after the client gave up, leaving
+# a `created` container that converges to running minutes later). The
+# assertions below are unchanged (exactly one running container + resource
+# singularity); only patience is extended: up to 2 bounded ensure rounds
+# through the same production path, then a 180s convergence wait.
+ensure_a_round() {
+  cp_post "$A_COOKIE" "$A_CSRF" "/api/v1/runtime/ensure" '{}' > "$WORK/ensure-a1.json" &
+  P1=$!
+  cp_post "$A_COOKIE" "$A_CSRF" "/api/v1/runtime/ensure" '{}' > "$WORK/ensure-a2.json" &
+  P2=$!
+  wait "$P1"; wait "$P2"
+}
+wait_container_state_long() { # $1=container $2=want-state (180s bound)
+  for i in $(seq 1 90); do
+    if [ "$(ctr_state "$1")" = "$2" ]; then return 0; fi
+    sleep 2
+  done
+  return 1
+}
+ensure_a_round
+if ! wait_container_state_long "$A_CTR" "running"; then
+  ensure_a_round
+fi
+if wait_container_state_long "$A_CTR" "running"; then
   pass "A runtime running after concurrent double ensure"
 else
   fail "A runtime state: $(ctr_state "$A_CTR")"
@@ -772,6 +792,142 @@ if wait_gw_healthy "$GW_A_COOKIE" && gw_get "$GW_A_COOKIE" "/api/v1/profiles" | 
 else
   fail "profile persistence across recreate"
 fi
+# --- 6b. browser lifecycle (WMM-20260922-03 §7.2) -------------------------------
+# Both users' runtimes are running here (A recreated, B peer). All browser
+# traffic goes through the public control-plane endpoints with the session
+# cookie + CSRF; the script never constructs runtime URLs or tokens.
+# 1: start one profile each through the public API; no host runtime port.
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PA_ID/browser/start" '{}' > "$WORK/br-start-a.json" &
+BSA=$!
+gw_post "$GW_B_COOKIE" "$GW_B_CSRF" "/api/v1/profiles/$PB_ID/browser/start" '{}' > "$WORK/br-start-b.json" &
+BSB=$!
+wait "$BSA"; wait "$BSB"
+if grep -q '"state":"running"' "$WORK/br-start-a.json" && grep -q '"state":"running"' "$WORK/br-start-b.json"; then
+  pass "public browser start reaches only the session-owner runtime (A+B running)"
+else
+  fail "public browser start (A+B)"
+fi
+# 2: status returns only the safe DTO; nothing internal leaks. The failed
+# shape (with a stable safe failure) is also accepted — it proves terminal
+# failures stay sanitized.
+gw_get "$GW_A_COOKIE" "/api/v1/profiles/$PA_ID/browser/status" > "$WORK/br-status-a.json"
+BR_REDACT="$(node -e "
+const fs=require('fs');
+const o=JSON.parse(fs.readFileSync('$WORK/br-status-a.json','utf8'));
+const keys=Object.keys(o).sort().join(',');
+let bad=0;
+if(keys!=='browser_instance_id,profile_id,state,updated_at'
+  && keys!=='browser_instance_id,failure,profile_id,state,updated_at') bad=1;
+if(!['starting','running','stopping','stopped','failed'].includes(o.state)) bad=1;
+if(o.state==='failed'){
+  if(!o.failure||!['BROWSER_START_REJECTED','BROWSER_START_FAILED'].includes(o.failure.code)) bad=1;
+} else if('failure' in o) bad=1;
+if(/pid|display|cdp|vnc|websock|argv|token|cookie|container|profile_path|127\.0\.0\.1/i.test(JSON.stringify(o))) bad=1;
+console.log(bad?'LEAK':'OK');")"
+if [ "$BR_REDACT" = "OK" ]; then
+  pass "browser status is the safe DTO with no internal leak"
+else
+  fail "browser status leaks internals"
+fi
+# 3: A cannot status/start/stop B's known id (always PROFILE_NOT_FOUND).
+if gw_get "$GW_A_COOKIE" "/api/v1/profiles/$PB_ID/browser/status" | grep -q "PROFILE_NOT_FOUND" \
+  && gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PB_ID/browser/start" '{}' | grep -q "PROFILE_NOT_FOUND" \
+  && gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PB_ID/browser/stop" '{}' | grep -q "PROFILE_NOT_FOUND"; then
+  pass "foreign browser id is unreachable from A"
+else
+  fail "cross-user browser isolation"
+fi
+# 4: concurrent Start on the same stopped profile yields one instance and one PROFILE_BUSY.
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles" '{"name":"smoke-conc","platform":"linux","timezone":"UTC"}' > "$WORK/br-conc-prof.json"
+PC_ID="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/br-conc-prof.json','utf8')).id||'')" 2>/dev/null)"
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PC_ID/browser/start" '{}' > "$WORK/br-conc-1.json" &
+BCA=$!
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PC_ID/browser/start" '{}' > "$WORK/br-conc-2.json" &
+BCB=$!
+wait "$BCA"; wait "$BCB"
+if { grep -q "PROFILE_BUSY" "$WORK/br-conc-1.json" || grep -q "PROFILE_BUSY" "$WORK/br-conc-2.json"; } \
+  && { grep -q '"state":"running"' "$WORK/br-conc-1.json" || grep -q '"state":"running"' "$WORK/br-conc-2.json" || grep -q '"state":"starting"' "$WORK/br-conc-1.json" || grep -q '"state":"starting"' "$WORK/br-conc-2.json"; }; then
+  pass "concurrent Start gives one instance and one PROFILE_BUSY"
+else
+  fail "concurrent Start exclusivity"
+fi
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PC_ID/browser/stop" '{}' > /dev/null
+# 5: stop A is idempotent; B keeps running. Stop twice: both 200 stopped.
+if gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PA_ID/browser/stop" '{}' | grep -q '"state":"stopped"' \
+  && gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PA_ID/browser/stop" '{}' | grep -q '"state":"stopped"' \
+  && gw_get "$GW_B_COOKIE" "/api/v1/profiles/$PB_ID/browser/status" | grep -q '"state":"running"'; then
+  pass "browser stop is idempotent for A and scoped (B running)"
+else
+  fail "browser stop idempotence/scope"
+fi
+# 6: malformed UUID/body/query/header and missing CSRF fail safely (400/403).
+if gw_get "$GW_A_COOKIE" "/api/v1/profiles/not-a-uuid/browser/status" | grep -q "INVALID_BROWSER_INPUT" \
+  && gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PA_ID/browser/start" '{"host":"evil"}' | grep -q "INVALID_BROWSER_INPUT" \
+  && gw_get "$GW_A_COOKIE" "/api/v1/profiles/$PA_ID/browser/status?host=evil" | grep -q "INVALID_BROWSER_INPUT" \
+  && [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$SINGLETON_API/api/v1/profiles/$PA_ID/browser/stop" -H "Cookie: webmm_session=$GW_A_COOKIE" -H 'Content-Type: application/json' -d '{}')" = "403" ]; then
+  pass "browser CSRF/input/injection guards hold"
+else
+  fail "browser input guards"
+fi
+# 7: forced failure + restart reconcile. With A's browser running, stop the
+# whole runtime container (all components die at once), then explicitly
+# re-ensure. Boot reconcile must settle the unfinished lease to a safe
+# terminal state, release it, keep B untouched, preserve profile data and
+# permit a later normal Start. Processes never survive recreation — only
+# the persistent volume state does.
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PA_ID/browser/start" '{}' > "$WORK/br-restart-start.json"
+if grep -q '"state":"running"' "$WORK/br-restart-start.json"; then
+  pass "A browser running before forced runtime stop"
+else
+  fail "A browser start before forced stop"
+fi
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/runtime/stop" '{}' > /dev/null
+sleep 5
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/runtime/ensure" '{}' > /dev/null
+if wait_gw_healthy "$GW_A_COOKIE"; then
+  pass "runtime re-ensured after forced stop"
+else
+  fail "runtime re-ensure after forced stop"
+fi
+BR_RECONCILED="$(gw_get "$GW_A_COOKIE" "/api/v1/profiles/$PA_ID/browser/status")"
+if echo "$BR_RECONCILED" | grep -q '"state":"failed"' \
+  && echo "$BR_RECONCILED" | grep -q "BROWSER_START_FAILED" \
+  && ! echo "$BR_RECONCILED" | grep -q "127.0.0.1"; then
+  pass "unfinished lease reconciled to terminal failure with released lease"
+else
+  fail "restart reconcile of unfinished lease"
+fi
+if gw_get "$GW_B_COOKIE" "/api/v1/profiles/$PB_ID/browser/status" | grep -q '"state":"running"' \
+  && gw_get "$GW_A_COOKIE" "/api/v1/profiles" | grep -q "$PA_ID"; then
+  pass "reconcile is scoped (B running, A profile data preserved)"
+else
+  fail "reconcile scope/persistence"
+fi
+if gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PA_ID/browser/start" '{}' | grep -q '"state":"running"'; then
+  pass "normal Start works again after reconcile"
+else
+  fail "post-reconcile Start"
+fi
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PA_ID/browser/stop" '{}' > /dev/null
+# 8: stopped runtime gives 409 RUNTIME_NOT_READY for browser routes (no auto-start).
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/runtime/stop" '{}' > /dev/null
+BR_STOPPED=""
+for i in $(seq 1 20); do
+  BR_STOPPED="$(gw_get "$GW_A_COOKIE" "/api/v1/profiles/$PA_ID/browser/status")"
+  if echo "$BR_STOPPED" | grep -q "RUNTIME_NOT_READY"; then break; fi
+  sleep 2
+done
+if echo "$BR_STOPPED" | grep -q "RUNTIME_NOT_READY"; then
+  pass "stopped runtime gives 409 RUNTIME_NOT_READY for browser routes"
+else
+  fail "stopped browser readiness"
+fi
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/runtime/ensure" '{}' > /dev/null
+if wait_gw_healthy "$GW_A_COOKIE"; then
+  pass "runtime re-ensured after browser stop checks"
+else
+  fail "runtime re-ensure after browser checks"
+fi
 # Item 7: restart singleton, reconcile restores routes with no duplicates.
 NETS_BEFORE="$(docker network ls -q --filter "name=webmm-net-" | wc -l)"
 CTRS_BEFORE="$(docker ps -q --filter "name=webmm-runtime-" | wc -l)"
@@ -1074,6 +1230,7 @@ echo "persistence_evidence=sessions+registry survived control-plane restart; cou
 echo "readonly_automation=proven in A and B; catalogue untouched"
 echo "gateway_evidence=singleton-name/labels, 200 {status:ok} x2, no internals, injection-proof, stop-409/recreate-marker, restart-no-duplicates, v0-migrate + foreign-reject"
 echo "profile_evidence=concurrent create, per-user lists, redacted DTOs + presence flags, single/batch/update/regenerate/assign-email/stopped-delete, scoped proxy/extension refs, foreign-id 404, CSRF/input guards, stop-409 + persist-recreate, B peer healthy"
+echo "browser_evidence=public start A+B running, safe status DTO, foreign-id PROFILE_NOT_FOUND, concurrent start one-lease + PROFILE_BUSY, idempotent scoped stop, CSRF/input guards, forced-stop reconcile to failed + scoped retry, stop-409 + re-ensure"
 echo "teardown=scoped (smoke processes, temp dir, A/B + gateway labelled resources only)"
 echo "SMOKE RESULT: $([ "$FAIL" = "0" ] && echo "PASS ($PASS passes)" || echo "FAIL ($PASS passes, $FAIL failures)")"
 } | tee -a "$REPORT"

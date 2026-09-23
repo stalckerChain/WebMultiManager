@@ -199,6 +199,66 @@ bulk-действия (в мигрированном UI скрыты/disabled с
 available yet»), `profile_path`-редактирование, generic proxy и Docker
 lifecycle.
 
+### Manual browser lifecycle (WMM-20260922-03, implementation — pending architect acceptance)
+
+Первый ручной lifecycle-срез через ту же модель: web UI → authenticated
+control plane → только runtime session-пользователя → существующие
+`BrowserLifecycleService` / `LocalXvfbRuntime`. Второй profile/borrow-системы
+нет; stream (x11vnc/websockify остаются внутренними компонентами readiness,
+без тикетов/WebSocket/noVNC) — следующая задача.
+
+Публичные операции (все требуют сессию; Start/Stop — дополнительно CSRF;
+`userId` только из `req.cpUser.user_id`; registry не `running` → `409
+RUNTIME_NOT_READY` без upstream и без автостарта; query/redirect/upgrade/
+WebSocket запрещены):
+
+- `POST /api/v1/profiles/:profileId/browser/start` (`{}` до 4 KiB) →
+  `200 running` после синхронной готовности либо `202 starting`;
+- `POST /api/v1/profiles/:profileId/browser/stop` (`{}`) → `200`
+  (идемпотентен: повторный stop возвращает safe `stopped`-DTO);
+- `GET /api/v1/profiles/:profileId/browser/status` → `200` safe DTO.
+
+Safe DTO — только `{ profile_id, browser_instance_id, state,
+updated_at, failure? }`, где `state ∈
+starting|running|stopping|stopped|failed`, `failure` отсутствует вне
+`failed` и несёт только стабильный код (`BROWSER_START_REJECTED |
+BROWSER_START_FAILED`) с фиксированным сообщением. Никаких
+PID/display/портов/CDP/VNC/websockify-URL/argv/путей/credentials/
+Docker-метаданных/raw-ошибок.
+
+Upstream — узкий runtime-адаптер `POST|GET
+/api/browser-lifecycle/:profileId/{start|stop|status}` (Bearer, тот же
+приватный per-user канал; наследованный `/api/browser/*` wholesale не
+публикуется). Литеральный map `RUNTIME_BROWSER_OPS`; bounded timeouts:
+Start 45s (полная Xvfb→CDP→x11vnc→websockify readiness), Stop 20s, Status
+5s; ответы до 256 KiB с JSON-валидацией и сериализацией.
+
+Durable-инвариант — максимум один нетерминальный lease на профиль в
+runtime-SQLite (`browser_instances` + `profile_leases`, PK на `profile_id`
+как транзакционный guard; `ownerId` — opaque identity, не cookie/token):
+второй Start (включая конкурентный и automation-фиxture) → `409
+PROFILE_BUSY` без spawn; каждый failed-start — reverse-order cleanup,
+`failed`, release lease, данные сохранены, повтор разрешён; Stop —
+`releasing/stopping` → scoped cleanup → терминальный коммит → release;
+active lease блокирует delete профиля; boot reconcile (до приёма трафика)
+селит незавершённые записи в safe terminal + release (идемпотентно, без
+pkill/wildcard).
+
+Стабильные ошибки: `INVALID_BROWSER_INPUT` (400: UUID/body/query),
+`PROFILE_NOT_FOUND` (404: чужой UUID отсутствует в своём runtime),
+`PROFILE_BUSY` (409), `BROWSER_START_REJECTED` (409: известная невалидная
+локальная конфигурация), `BROWSER_START_FAILED` (503), `RUNTIME_NOT_READY`
+(409), `RUNTIME_UNAVAILABLE` (503: timeout/disconnect/malformed/
+oversized/non-allowlisted; без токена/URL/IP/container ID/raw body/stack).
+
+Статус реализации: код, unit/integration-тесты и smoke-расширение готовы
+(`READY_FOR_REVIEW`, не `ACCEPTED`); финальный Linux Docker smoke на этом
+хосте: 84 PASS, падают только проверки живого запуска браузера в
+контейнере — pinned сборка CloakBrowser 146 падает в headful-старте под
+mandated `ReadonlyRootfs: true` (см. результат smoke и отчёт). Смена
+security-модели/образа/зависимостей для обхода — вне скоупа задачи и не
+выполнялась.
+
 ## Legacy API
 
 Старый desktop API сохранён в

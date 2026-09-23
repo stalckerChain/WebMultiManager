@@ -22,6 +22,10 @@
  *   DELETE /api/v1/profiles/:profileId
  *   GET    /api/v1/proxies
  *   GET    /api/v1/extensions
+ *   Browser lifecycle slice (WMM-20260922-03, session-owner runtime only):
+ *   POST   /api/v1/profiles/:profileId/browser/start
+ *   POST   /api/v1/profiles/:profileId/browser/stop
+ *   GET    /api/v1/profiles/:profileId/browser/status
  * Plus a narrow operator endpoint (admin session, same deployment boundary):
  *   POST /api/v1/operator/users { action: 'create'|'disable', ... }
  *
@@ -44,11 +48,16 @@ const { callProvisioner, provisionerConfigFromEnv, correlationId } = require('./
 const {
   fetchRuntimeHealth,
   requestRuntime,
+  requestBrowserRuntime,
   RUNTIME_PROFILE_MAX_BODY_BYTES,
   RUNTIME_PROFILE_BATCH_MAX_BODY_BYTES,
+  RUNTIME_BROWSER_MAX_BODY_BYTES,
+  RUNTIME_BROWSER_START_TIMEOUT_MS,
+  RUNTIME_BROWSER_STOP_TIMEOUT_MS,
 } = require('./runtime-gateway');
 const profileSerializers = require('./profile-serializers');
 const profileValidation = require('./profile-validation');
+const browserSerializers = require('./browser-serializers');
 
 function getLogger() {
   try { return require('../logger').logger; } catch { return console; }
@@ -89,6 +98,8 @@ function createControlPlaneRouter(options = {}) {
   // Injectable typed runtime transport for the profile slice (tests stub
   // this; production uses the fixed-target gateway client above).
   const profileRequest = options.runtimeRequest || requestRuntime;
+  // Injectable typed runtime transport for the browser lifecycle slice.
+  const browserRequest = options.browserRequest || requestBrowserRuntime;
 
   // --- Auth ---------------------------------------------------------------
   router.post('/auth/login', loginLimiter, async (req, res) => {
@@ -594,6 +605,152 @@ function createControlPlaneRouter(options = {}) {
       return res.json(list);
     } catch (err) {
       return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'extension_refs' });
+    }
+  });
+
+  // --- Manual browser lifecycle slice (WMM-20260922-03 §5) ------------------
+  // Three literal operations onto the session owner's runtime narrow adapter.
+  // userId, Bearer and runtime-<suffix> derive server-side only; browser
+  // input cannot choose user/instance/container/host/port/method/token/path.
+  function sendBrowserError(res, err, { userId, correlation, action }) {
+    if (err && (err.code === 'INVALID_BROWSER_INPUT' || err.code === 'INVALID_PROFILE_INPUT')) {
+      audit(action, { userId, correlation, result: 'invalid_input' });
+      return res.status(400).json({ error: { code: 'INVALID_BROWSER_INPUT', message: 'Invalid browser input' } });
+    }
+    if (err && err.code === 'RUNTIME_UPSTREAM') {
+      const st = err.upstreamStatus;
+      const upstreamCode = err.upstreamBody && typeof err.upstreamBody === 'object'
+        ? err.upstreamBody.code || (err.upstreamBody.error && err.upstreamBody.error.code)
+        : null;
+      if (st === 404 || upstreamCode === 'PROFILE_NOT_FOUND') {
+        audit(action, { userId, correlation, result: 'not_found' });
+        return res.status(404).json({ error: { code: 'PROFILE_NOT_FOUND', message: 'Profile not found' } });
+      }
+      if (st === 409 && upstreamCode === 'BROWSER_START_REJECTED') {
+        audit(action, { userId, correlation, result: 'start_rejected' });
+        return res.status(409).json({ error: { code: 'BROWSER_START_REJECTED', message: 'Browser launch configuration is invalid' } });
+      }
+      if (st === 409 || upstreamCode === 'PROFILE_BUSY') {
+        audit(action, { userId, correlation, result: 'busy' });
+        return res.status(409).json({ error: { code: 'PROFILE_BUSY', message: 'Profile browser is busy' } });
+      }
+      if (upstreamCode === 'BROWSER_START_FAILED' || st === 502 || st === 503) {
+        audit(action, { userId, correlation, result: 'start_failed' });
+        return res.status(503).json({ error: { code: 'BROWSER_START_FAILED', message: 'Browser failed to start' } });
+      }
+      if (st === 400) {
+        audit(action, { userId, correlation, result: 'invalid_input' });
+        return res.status(400).json({ error: { code: 'INVALID_BROWSER_INPUT', message: 'Invalid browser input' } });
+      }
+      audit(action, { userId, correlation, result: 'unavailable' });
+      return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+    }
+    audit(action, { userId, correlation, result: 'unavailable' });
+    return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+  }
+
+  function browserContext(req, res) {
+    // Same gating as the profile slice: session user only, running registry,
+    // server-derived target. Never implicit ensureRuntime.
+    return profileContext(req, res);
+  }
+
+  function checkBrowserMutation(req) {
+    // Start/Stop accept only an empty JSON object, bounded to 4 KiB.
+    // No query, redirect, upgrade, WebSocket or user-selected route.
+    if (req.query && Object.keys(req.query).length > 0) {
+      const err = new Error('query not accepted');
+      err.code = 'INVALID_BROWSER_INPUT';
+      throw err;
+    }
+    const body = req.body === undefined ? {} : req.body;
+    if (body === null || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length > 0) {
+      const err = new Error('body must be an empty JSON object');
+      err.code = 'INVALID_BROWSER_INPUT';
+      throw err;
+    }
+    if (profileValidation.bodyByteSize(body) > RUNTIME_BROWSER_MAX_BODY_BYTES) {
+      const err = new Error('body too large');
+      err.code = 'INVALID_BROWSER_INPUT';
+      throw err;
+    }
+    return {};
+  }
+
+  function checkBrowserStatusQuery(req) {
+    if (req.query && Object.keys(req.query).length > 0) {
+      const err = new Error('query not accepted');
+      err.code = 'INVALID_BROWSER_INPUT';
+      throw err;
+    }
+  }
+
+  router.post('/profiles/:profileId/browser/start', requireSession, requireCsrf, async (req, res) => {
+    const ctx = browserContext(req, res);
+    if (!ctx) return;
+    const profileId = String(req.params.profileId || '');
+    if (!profileValidation.isValidProfileId(profileId)) {
+      return sendBrowserError(res, profileValidation.invalidInput(), { userId: ctx.userId, correlation: ctx.correlation, action: 'browser_start' });
+    }
+    try {
+      checkBrowserMutation(req);
+    } catch (err) {
+      return sendBrowserError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'browser_start' });
+    }
+    try {
+      const upstream = await browserRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'browserStart', profileId, body: {}, timeoutMs: RUNTIME_BROWSER_START_TIMEOUT_MS });
+      const dto = browserSerializers.serializeBrowserStatus(upstream.body);
+      if (!dto) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('browser_start', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.status(upstream.status === 202 ? 202 : 200).json(dto);
+    } catch (err) {
+      return sendBrowserError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'browser_start' });
+    }
+  });
+
+  router.post('/profiles/:profileId/browser/stop', requireSession, requireCsrf, async (req, res) => {
+    const ctx = browserContext(req, res);
+    if (!ctx) return;
+    const profileId = String(req.params.profileId || '');
+    if (!profileValidation.isValidProfileId(profileId)) {
+      return sendBrowserError(res, profileValidation.invalidInput(), { userId: ctx.userId, correlation: ctx.correlation, action: 'browser_stop' });
+    }
+    try {
+      checkBrowserMutation(req);
+    } catch (err) {
+      return sendBrowserError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'browser_stop' });
+    }
+    try {
+      const upstream = await browserRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'browserStop', profileId, body: {}, timeoutMs: RUNTIME_BROWSER_STOP_TIMEOUT_MS });
+      const dto = browserSerializers.serializeBrowserStatus(upstream.body);
+      if (!dto) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('browser_stop', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.status(200).json(dto);
+    } catch (err) {
+      return sendBrowserError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'browser_stop' });
+    }
+  });
+
+  router.get('/profiles/:profileId/browser/status', requireSession, async (req, res) => {
+    const ctx = browserContext(req, res);
+    if (!ctx) return;
+    const profileId = String(req.params.profileId || '');
+    if (!profileValidation.isValidProfileId(profileId)) {
+      return sendBrowserError(res, profileValidation.invalidInput(), { userId: ctx.userId, correlation: ctx.correlation, action: 'browser_status' });
+    }
+    try {
+      checkBrowserStatusQuery(req);
+    } catch (err) {
+      return sendBrowserError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'browser_status' });
+    }
+    try {
+      const upstream = await browserRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'browserStatus', profileId });
+      const dto = browserSerializers.serializeBrowserStatus(upstream.body);
+      if (!dto) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('browser_status', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.status(200).json(dto);
+    } catch (err) {
+      return sendBrowserError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'browser_status' });
     }
   });
 

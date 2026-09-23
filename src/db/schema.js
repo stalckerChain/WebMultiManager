@@ -125,6 +125,40 @@ const AUTOMATION_TABLES_SQL = `
     END;
 `;
 
+const BROWSER_LIFECYCLE_TABLES_SQL = `
+    CREATE TABLE IF NOT EXISTS browser_instances (
+      browser_instance_id TEXT PRIMARY KEY,
+      profile_id TEXT NOT NULL,
+      owner_type TEXT NOT NULL DEFAULT 'manual',
+      owner_id TEXT,
+      state TEXT NOT NULL CHECK(state IN ('starting','running','stopping','stopped','failed','orphaned')),
+      started_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      stopped_at TEXT,
+      runtime_type TEXT NOT NULL DEFAULT 'LocalXvfbRuntime',
+      failure_code TEXT,
+      failure_message TEXT,
+      FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS profile_leases (
+      profile_id TEXT PRIMARY KEY,
+      owner_type TEXT NOT NULL DEFAULT 'manual',
+      owner_id TEXT,
+      browser_instance_id TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('acquiring','active','releasing','failed')),
+      acquired_at TEXT NOT NULL,
+      heartbeat_at TEXT NOT NULL,
+      released_at TEXT,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_browser_instances_profile_id ON browser_instances(profile_id);
+    CREATE INDEX IF NOT EXISTS idx_browser_instances_state ON browser_instances(state);
+    CREATE INDEX IF NOT EXISTS idx_profile_leases_instance_id ON profile_leases(browser_instance_id);
+`;
+
 function createTables(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS profiles (
@@ -236,6 +270,7 @@ function createTables(db) {
     END;
 
     ${AUTOMATION_TABLES_SQL}
+    ${BROWSER_LIFECYCLE_TABLES_SQL}
   `);
 }
 
@@ -264,6 +299,15 @@ function migrateTables(db) {
   // Создаём automation-таблицы если их нет (используем тот же SQL что и createTables)
   if (db.pragma('table_info(projects)').length === 0) {
     db.exec(AUTOMATION_TABLES_SQL);
+  }
+
+  // Manual browser lifecycle tables (WMM-20260922-03 §4): per-runtime SQLite
+  // persistence for browser instances + profile leases. Leases keep only
+  // non-terminal rows (PRIMARY KEY on profile_id is the transaction-safe
+  // uniqueness constraint); terminal state lives in browser_instances.
+  if (db.pragma('table_info(browser_instances)').length === 0
+    || db.pragma('table_info(profile_leases)').length === 0) {
+    db.exec(BROWSER_LIFECYCLE_TABLES_SQL);
   }
 
   // Миграция proxies: добавляем колонку location если её нет
@@ -549,4 +593,4 @@ function ensureGlobalParallelLimitDefault(db) {
   } catch (_e) { /* ignore */ }
 }
 
-module.exports = { createTables, migrateTables, ensureSchedulerSchema, createSchedulerBackupSync, checkBackupIntegrity };
+module.exports = { createTables, migrateTables, ensureSchedulerSchema, createSchedulerBackupSync, checkBackupIntegrity, BROWSER_LIFECYCLE_TABLES_SQL };

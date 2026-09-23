@@ -213,7 +213,10 @@ describe('BrowserLifecycleService — getStatus DTO', () => {
     const q = createFakeQueries({ p1: { id: 'p1', status: 'running', pid: 1234 } });
     const service = createService(runtime, q);
     const dto = await service.getStatus({ profileId: 'p1' });
-    expect(dto).toEqual({ id: 'p1', status: 'running', browser_instance_id: id });
+    // WMM-20260922-03 §5.2 safe DTO + legacy aliases for the inherited router.
+    expect(dto).toMatchObject({ id: 'p1', status: 'running', browser_instance_id: id });
+    expect(dto).toMatchObject({ profile_id: 'p1', state: 'running' });
+    expect(dto.updated_at).toEqual(expect.any(String));
     expect(JSON.stringify(dto)).not.toContain('1234');
     expect(JSON.stringify(dto)).not.toContain('127.0.0.1');
   });

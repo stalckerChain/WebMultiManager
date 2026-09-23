@@ -96,13 +96,26 @@
           </template>
 
           <template v-if="column.key === 'status'">
-            <a-badge :status="statusBadge(record.status)" :text="t(`profiles.status.${record.status}`)" />
+            <a-badge :status="statusBadge(effectiveBrowserState(record))" :text="browserStatusText(record)" />
           </template>
 
           <template v-if="column.key === 'actions'">
             <a-space>
-              <a-button size="small" disabled title="Browser actions are not available yet">
+              <a-button
+                v-if="!isBrowserActive(record)"
+                size="small"
+                :loading="browserPending[record.id]"
+                @click="handleBrowserStart(record)"
+              >
                 {{ t('common.start') }}
+              </a-button>
+              <a-button
+                v-else
+                size="small"
+                :loading="browserPending[record.id]"
+                @click="handleBrowserStop(record)"
+              >
+                {{ t('common.stop') }}
               </a-button>
               <a-button size="small" @click="showEditModal(record)">
                 {{ t('profiles.edit') }}
@@ -143,10 +156,11 @@
 </template>
 
 <script setup>
-import { ref, computed, watch } from 'vue';
+import { ref, computed, watch, reactive } from 'vue';
 import { message } from 'ant-design-vue';
 import { useTranslation } from 'i18next-vue';
 import { useProfilesStore } from '../stores/profiles.js';
+import { useBrowserStore } from '../stores/browser.js';
 import { useAppStore } from '../stores/app.js';
 import { useWebSocket } from '../composables/useWebSocket.js';
 import { useTableScroll } from '../composables/useTableScroll.js';
@@ -157,8 +171,75 @@ import { createPageSizeStore } from '../utils/page-size.js';
 
 const { t } = useTranslation();
 const profilesStore = useProfilesStore();
+const browserStore = useBrowserStore();
 const appStore = useAppStore();
 const { connected } = useWebSocket();
+
+// Manual browser lifecycle state (WMM-20260922-03): compact status from the
+// public v1 DTO only. No runtime URLs, tokens or stream actions here.
+const browserPending = reactive({});
+
+function browserDtoOf(record) {
+  if (!record) return null;
+  return browserStore.states.get(record.id) || null;
+}
+
+function effectiveBrowserState(record) {
+  const dto = browserDtoOf(record);
+  if (dto && dto.state) return dto.state;
+  return record.status || 'stopped';
+}
+
+function isBrowserActive(record) {
+  const state = effectiveBrowserState(record);
+  return state === 'running' || state === 'starting' || state === 'stopping';
+}
+
+async function refreshBrowserStates() {
+  // Best-effort compact status for visible profiles; failures stay silent
+  // here (the table keeps the profile projection) and surface on action.
+  const list = profilesStore.profiles || [];
+  await Promise.allSettled(list.slice(0, 100).map((p) => browserStore.getStatus(p.id).catch(() => null)));
+}
+
+async function handleBrowserStart(record) {
+  if (!record || browserPending[record.id]) return;
+  browserPending[record.id] = true;
+  try {
+    const dto = await browserStore.start(record.id);
+    if (dto && (dto.state === 'starting' || dto.state === 'stopping')) {
+      await browserStore.waitForSettled(record.id).catch(() => null);
+    }
+    await profilesStore.fetchAll().catch(() => {});
+  } catch (err) {
+    const code = err && err.code ? err.code : null;
+    if (code === 'PROFILE_BUSY') {
+      message.warning(t('profiles.browserBusy'));
+    } else if (code === 'RUNTIME_NOT_READY') {
+      message.warning(t('profiles.runtimeNotReady'));
+    } else if (code === 'BROWSER_START_REJECTED' || code === 'BROWSER_START_FAILED') {
+      message.error(t('profiles.browserStartFailed'));
+    } else {
+      message.error(t('profiles.browserStartFailed'));
+    }
+    await browserStore.getStatus(record.id).catch(() => null);
+  } finally {
+    browserPending[record.id] = false;
+  }
+}
+
+async function handleBrowserStop(record) {
+  if (!record || browserPending[record.id]) return;
+  browserPending[record.id] = true;
+  try {
+    await browserStore.stop(record.id);
+    await profilesStore.fetchAll().catch(() => {});
+  } catch (err) {
+    message.error(t('profiles.browserStopFailed'));
+  } finally {
+    browserPending[record.id] = false;
+  }
+}
 
 const search = ref('');
 const selectedRowKeys = ref([]);
@@ -232,7 +313,18 @@ function getProxyById(id) {
 }
 
 function statusBadge(status) {
-  return { stopped: 'default', starting: 'processing', running: 'success' }[status] || 'default';
+  return {
+    stopped: 'default', starting: 'processing', running: 'success', stopping: 'processing', failed: 'error',
+  }[status] || 'default';
+}
+
+function browserStatusText(record) {
+  const state = effectiveBrowserState(record);
+  try {
+    return t(`profiles.status.${state}`);
+  } catch {
+    return state;
+  }
 }
 
 function rowClassName(_record, index) {
@@ -340,7 +432,9 @@ async function confirmBulkDelete() {
 // logged-out users on /login anyway.
 watch(() => [appStore.initialized, appStore.user], ([ready, user]) => {
   if (ready && user) {
-    profilesStore.fetchAll().catch(() => {});
+    profilesStore.fetchAll().catch(() => {}).finally(() => {
+      refreshBrowserStates().catch(() => {});
+    });
     profilesStore.fetchProxies().catch(() => {});
   }
 }, { immediate: true });

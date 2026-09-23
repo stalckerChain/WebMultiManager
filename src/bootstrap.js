@@ -134,6 +134,19 @@ async function runBootstrap(deps = {}) {
     logger.warn({ err: err.message }, 'Runtime reconcile failed (in-memory limitation) — continuing with empty registry');
   }
 
+  // Durable lifecycle reconcile (WMM-20260922-03 §4.3): settle unfinished
+  // instance/lease rows before accepting lifecycle operations. Idempotent;
+  // never touches another runtime (per-container SQLite volume).
+  try {
+    const service = composition && composition.service ? composition.service : null;
+    if (service && typeof service.reconcile === 'function') {
+      const settled = await service.reconcile();
+      logger.info(`Lifecycle reconcile: ${settled.reconciled} settled, ${settled.restored} restored`);
+    }
+  } catch (err) {
+    logger.warn({ err: err.message }, 'Lifecycle reconcile failed — continuing with empty registry');
+  }
+
   // Start scheduler AFTER reconcile settles.
   let schedulerStarted = false;
   if (scheduler && typeof scheduler.start === 'function' && !deps.skipScheduler) {

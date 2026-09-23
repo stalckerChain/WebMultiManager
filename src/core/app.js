@@ -9,6 +9,7 @@ const profilesRouter = require('../api/profiles');
 const proxiesRouter = require('../api/proxies');
 const cookiesRouter = require('../api/cookies');
 const browserRouter = require('../api/browser');
+const browserLifecycleRouter = require('../api/browser-lifecycle');
 const extensionsRouter = require('../api/extensions');
 const logsRouter = require('../api/logs');
 const fingerprintRouter = require('../api/fingerprint');
@@ -55,6 +56,10 @@ app.use('/api/profiles', profilesRouter);
 app.use('/api/proxies', proxiesRouter);
 app.use('/api/cookies', cookiesRouter);
 app.use('/api/browser', browserRouter);
+// Narrow durable lifecycle adapter (WMM-20260922-03): the only
+// Bearer-authenticated browser surface used by the control plane gateway.
+// The legacy /api/browser router stays for in-runtime callers only.
+app.use('/api/browser-lifecycle', browserLifecycleRouter);
 app.use('/api/extensions', extensionsRouter);
 app.use('/api/logs', logsRouter);
 app.use('/api/fingerprint', fingerprintRouter);

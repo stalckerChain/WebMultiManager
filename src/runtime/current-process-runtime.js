@@ -106,10 +106,11 @@ class CurrentProcessBrowserRuntime extends BrowserRuntime {
       throw new ProfileBusyError(profileId);
     }
 
-    // Reserve instance in registry
+    // Reserve instance in registry (reuse durable ID when provided)
     const browserInstanceId = this.registry.createInstance(profileId, {
       ownerType,
       ownerId,
+      browserInstanceId: startSpec.browserInstanceId || null,
     });
 
     try {

@@ -659,9 +659,10 @@ describe('LocalXvfbRuntime — production selection and boundary', () => {
     });
 
     const started = await h.runtime.start(startSpec('p1'));
-    // Public status DTO is an exact key whitelist with opaque instance id.
+    // Public status DTO is an exact key whitelist with opaque instance id
+    // (WMM-20260922-03 §5.2 safe shape + legacy id/status aliases).
     const dto = await service.getStatus({ profileId: 'p1' });
-    expect(Object.keys(dto).sort()).toEqual(['browser_instance_id', 'id', 'status']);
+    expect(Object.keys(dto).sort()).toEqual(['browser_instance_id', 'id', 'profile_id', 'state', 'status', 'updated_at']);
     expect(dto.browser_instance_id).toBe(started.browserInstanceId);
     expect(JSON.stringify(dto)).not.toMatch(/127\.0\.0\.1|pid|display|argv|\/data\//i);
 

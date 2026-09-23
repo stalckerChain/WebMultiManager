@@ -56,6 +56,45 @@ const RUNTIME_PROFILE_OPS = Object.freeze({
 
 const PROFILE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+// Manual browser lifecycle slice (WMM-20260922-03 §5): three literal
+// operations onto the narrow runtime-internal adapter
+// (/api/browser-lifecycle). Same private per-user channel, fixed headers,
+// no query/redirect/upgrade/WebSocket. Start/Stop bodies are empty JSON
+// objects bounded to 4 KiB.
+//
+// Bounded per-operation timeouts: the runtime start path awaits the full
+// Xvfb -> CloakBrowser/CDP -> x11vnc -> websockify readiness chain
+// synchronously (order of ~10s, bounded by the runtime start timeout), so
+// Start carries a 45s bound in the same spirit as the provisioner's 45s
+// Docker bound. Stop (bounded CDP close + TERM/KILL grace) carries 20s.
+// Status is an instant DB/registry read at 5s. No operation waits
+// indefinitely; Status deterministically reveals the final result.
+const RUNTIME_BROWSER_TIMEOUT_MS = 5000;
+const RUNTIME_BROWSER_START_TIMEOUT_MS = 45000;
+const RUNTIME_BROWSER_STOP_TIMEOUT_MS = 20000;
+const RUNTIME_BROWSER_MAX_BODY_BYTES = 4 * 1024;
+
+const RUNTIME_BROWSER_OPS = Object.freeze({
+  browserStart: Object.freeze({ method: 'POST', path: '/api/browser-lifecycle/:profileId/start' }),
+  browserStop: Object.freeze({ method: 'POST', path: '/api/browser-lifecycle/:profileId/stop' }),
+  browserStatus: Object.freeze({ method: 'GET', path: '/api/browser-lifecycle/:profileId/status' }),
+});
+
+function isAllowedBrowserPath(path) {
+  const m = String(path || '').match(/^\/api\/browser-lifecycle\/([^/]+)\/(start|stop|status)$/);
+  if (!m) return false;
+  return PROFILE_ID_RE.test(m[1]);
+}
+
+function isAllowedBrowserMethod(method, path) {
+  const m = String(path || '').match(/^\/api\/browser-lifecycle\/[^/]+\/(start|stop|status)$/);
+  if (!m) return false;
+  const op = m[1];
+  const up = String(method || '').toUpperCase();
+  if (op === 'status') return up === 'GET';
+  return up === 'POST';
+}
+
 function gatewayUnavailable(reason) {
   const err = new Error(reason || 'Runtime service is unavailable');
   err.code = 'RUNTIME_UNAVAILABLE';
@@ -321,6 +360,140 @@ function requestRuntime({
   });
 }
 
+/**
+ * Typed runtime request for the manual browser lifecycle slice. The router
+ * selects `op` from RUNTIME_BROWSER_OPS and substitutes a validated UUID
+ * profileId; nothing else influences method/path/host. Start/Stop accept
+ * only an empty JSON object (bounded to 4 KiB); Status sends no body.
+ * Fixed headers only; browser cookies, CSRF, Host, X-Forwarded-* and
+ * arbitrary headers are never forwarded.
+ */
+function requestBrowserRuntime({
+  bearerToken,
+  host,
+  op,
+  profileId,
+  body,
+  timeoutMs = RUNTIME_BROWSER_TIMEOUT_MS,
+  responseLimit = RUNTIME_PROFILE_MAX_RESPONSE_BYTES,
+  requestFn,
+} = {}) {
+  if (!bearerToken || typeof bearerToken !== 'string') {
+    return Promise.reject(gatewayUnavailable('missing credential'));
+  }
+  try {
+    assertValidRuntimeAlias(host);
+  } catch {
+    return Promise.reject(gatewayUnavailable('invalid target'));
+  }
+  const def = RUNTIME_BROWSER_OPS[op];
+  if (!def) return Promise.reject(gatewayUnavailable('unknown operation'));
+  if (typeof profileId !== 'string' || !PROFILE_ID_RE.test(profileId)) {
+    return Promise.reject(gatewayUnavailable('invalid profile id'));
+  }
+  const path = def.path.replace(':profileId', encodeURIComponent(profileId.toLowerCase()));
+  if (!isAllowedBrowserPath(path) || !isAllowedBrowserMethod(def.method, path)) {
+    return Promise.reject(gatewayUnavailable('forbidden target'));
+  }
+  let payload = null;
+  if (op === 'browserStatus') {
+    if (body !== undefined && body !== null) {
+      return Promise.reject(gatewayUnavailable('unexpected body'));
+    }
+  } else {
+    const effective = body === undefined || body === null ? {} : body;
+    if (typeof effective !== 'object' || Array.isArray(effective) || Object.keys(effective).length > 0) {
+      return Promise.reject(gatewayUnavailable('invalid body'));
+    }
+    try {
+      payload = JSON.stringify(effective);
+    } catch {
+      return Promise.reject(gatewayUnavailable('unserializable body'));
+    }
+    if (Buffer.byteLength(payload, 'utf8') > RUNTIME_BROWSER_MAX_BODY_BYTES) {
+      return Promise.reject(gatewayUnavailable('body too large'));
+    }
+  }
+  if (typeof requestFn === 'function') {
+    return requestFn({ bearerToken, host, op, method: def.method, path, body: payload ? JSON.parse(payload) : undefined }).then(
+      (res) => normalizeUpstreamResult(res, responseLimit),
+      () => { throw gatewayUnavailable('upstream failed'); },
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const headers = {
+      Authorization: `Bearer ${bearerToken}`,
+      Accept: 'application/json',
+      Connection: 'close',
+    };
+    if (payload !== null) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(payload, 'utf8');
+    }
+    const req = http.request(
+      {
+        host,
+        port: RUNTIME_GATEWAY_PORT,
+        path,
+        method: def.method,
+        headers,
+        timeout: timeoutMs,
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        let oversized = false;
+        res.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > responseLimit) {
+            oversized = true;
+            try { req.destroy(); } catch { /* ignore */ }
+            try { res.destroy(); } catch { /* ignore */ }
+          } else {
+            chunks.push(chunk);
+          }
+        });
+        res.on('end', () => {
+          if (oversized) {
+            reject(gatewayUnavailable('oversized upstream'));
+            return;
+          }
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          let parsed = true;
+          try {
+            json = text.length === 0 ? null : JSON.parse(text);
+          } catch {
+            parsed = false;
+          }
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            if (!parsed) {
+              reject(gatewayUnavailable('malformed upstream'));
+              return;
+            }
+            reject(gatewayUpstreamError(res.statusCode, json));
+            return;
+          }
+          if (!parsed) {
+            reject(gatewayUnavailable('malformed upstream'));
+            return;
+          }
+          resolve({ status: res.statusCode, body: json });
+        });
+      },
+    );
+    req.on('timeout', () => {
+      try { req.destroy(); } catch { /* ignore */ }
+      reject(gatewayUnavailable('upstream timeout'));
+    });
+    req.on('error', () => reject(gatewayUnavailable('upstream connection failed')));
+    req.setTimeout(timeoutMs);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
 function normalizeUpstreamResult(res, responseLimit) {
   // Test seam: requestFn stubs return either a raw body or { status, body }.
   let status = 200;
@@ -364,4 +537,10 @@ module.exports = {
   RUNTIME_PROFILE_MAX_RESPONSE_BYTES,
   RUNTIME_PROFILE_OPS,
   requestRuntime,
+  RUNTIME_BROWSER_TIMEOUT_MS,
+  RUNTIME_BROWSER_START_TIMEOUT_MS,
+  RUNTIME_BROWSER_STOP_TIMEOUT_MS,
+  RUNTIME_BROWSER_MAX_BODY_BYTES,
+  RUNTIME_BROWSER_OPS,
+  requestBrowserRuntime,
 };

@@ -241,6 +241,19 @@ router.delete('/:id', (req, res) => {
     throw conflict('Невозможно удалить запущенный профиль');
   }
 
+  // Active manual lease blocks delete (WMM-20260922-03 §4.2 rule 5), even if
+  // the legacy status projection already reads stopped.
+  try {
+    const { createBrowserLifecycleQueries } = require('../db/browser-instances');
+    const lc = createBrowserLifecycleQueries(db);
+    if (lc.getLease(req.params.id) || lc.getActiveForProfile(req.params.id)) {
+      throw conflict('Невозможно удалить запущенный профиль');
+    }
+  } catch (err) {
+    if (err && (err.status === 409 || err.code === 'PROFILE_BUSY')) throw err;
+    // Missing tables or other lookup failure: fall through to legacy check.
+  }
+
   try {
     queries.delete(req.params.id);
     try {

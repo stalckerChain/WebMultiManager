@@ -282,6 +282,7 @@ class LocalXvfbRuntime extends BrowserRuntime {
     const browserInstanceId = this.registry.createInstance(profileId, {
       ownerType: (startSpec && startSpec.ownerType) || null,
       ownerId: (startSpec && startSpec.ownerId) || null,
+      browserInstanceId: (startSpec && startSpec.browserInstanceId) || null,
     });
     this._trackInstance(browserInstanceId);
 

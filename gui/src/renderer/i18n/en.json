@@ -28,7 +28,24 @@
     "batchImportHint": "Paste a JSON array of accounts (1..500). Each item needs name, platform (windows/macos/linux) and timezone.",
     "batchImportCount": "{count} account(s) ready to import",
     "batchImportInvalid": "Provide a JSON array with 1..500 valid accounts",
-    "setup": {"open":"Create batch","distributeOpen":"Distribute emails","title":"Batch profile creation","distributeTitle":"Email distribution","count":"Count","startNumber":"Starting number","timezone":"Timezone","extension":"Enabled Zerion","extensionPlaceholder":"Select Zerion","password":"Shared Zerion password","assignEmails":"Assign available emails","start":"Start","stage":"Stage","stop":"Stop after current account","results":"Account results","skippedEmails":"Skipped emails"},
+    "setup": {
+      "open": "Create batch",
+      "distributeOpen": "Distribute emails",
+      "title": "Batch profile creation",
+      "distributeTitle": "Email distribution",
+      "count": "Count",
+      "startNumber": "Starting number",
+      "timezone": "Timezone",
+      "extension": "Enabled Zerion",
+      "extensionPlaceholder": "Select Zerion",
+      "password": "Shared Zerion password",
+      "assignEmails": "Assign available emails",
+      "start": "Start",
+      "stage": "Stage",
+      "stop": "Stop after current account",
+      "results": "Account results",
+      "skippedEmails": "Skipped emails"
+    },
     "search": "Search profiles...",
     "bulkStart": "Start Selected",
     "bulkStop": "Stop Selected",
@@ -56,7 +73,9 @@
     "status": {
       "stopped": "Stopped",
       "starting": "Starting...",
-      "running": "Running"
+      "running": "Running",
+      "stopping": "Stopping...",
+      "failed": "Failed"
     },
     "deleteConfirmTitle": "Delete Profile",
     "deleteBulkConfirmTitle": "Delete Selected Profiles",
@@ -94,7 +113,11 @@
       "profilePath": "External Profile Path",
       "profilePathPlaceholder": "Empty = default path",
       "profilePathHint": "Absolute path to browser profile folder (user-data-dir). For profiles imported from stAuto0."
-    }
+    },
+    "browserBusy": "Profile browser is already busy",
+    "browserStartFailed": "Browser failed to start",
+    "browserStopFailed": "Browser failed to stop",
+    "runtimeNotReady": "Runtime is not running"
   },
   "proxies": {
     "title": "Proxy Manager",

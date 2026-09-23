@@ -11,8 +11,18 @@ const {
   BrowserStartFailedError,
   RuntimeShuttingDownError,
 } = require('../runtime/browser-runtime');
-const { getDatabase, createProfileQueries, createProxyQueries, createLogQueries } = require('../db');
+const { getDatabase, createProfileQueries, createProxyQueries, createLogQueries, createBrowserLifecycleQueries } = require('../db');
 const { getBrowserDataDir, getExtensionsFromProfileDir } = require('../core/profile-path');
+const crypto = require('crypto');
+
+function safeFailureForStart(err) {
+  const code = (err && (err.code || err.name)) || '';
+  if (code === 'PROFILE_DIR_NOT_FOUND' || code === 'ProfileDirNotFoundError'
+    || code === 'BROWSER_NOT_INSTALLED' || code === 'BrowserNotInstalledError') {
+    return { code: 'BROWSER_START_REJECTED', message: 'Browser launch configuration is invalid' };
+  }
+  return { code: 'BROWSER_START_FAILED', message: 'Browser failed to start' };
+}
 const { logger, createProfileLogger } = require('../logger');
 const { broadcastStatus } = require('../core/websocket');
 const { checkProxy, rotateProxy, getTimezoneByIp } = require('../proxy');
@@ -53,6 +63,37 @@ class BrowserLifecycleService {
     this._injectedProxyQueries = deps.proxyQueries || null;
     this._broadcaster = deps.broadcaster || null;
     this._serviceLogger = deps.serviceLogger || null;
+    this._injectedLifecycleQueries = deps.lifecycleQueries || null;
+    // Per-profile promise chain: serializes concurrent Start/Stop for one
+    // profile in-process; the SQLite lease PK is the cross-process guard.
+    this._chains = new Map();
+  }
+
+  _resolveLifecycleQueries() {
+    if (this._injectedLifecycleQueries) return this._injectedLifecycleQueries;
+    try {
+      const db = this._injectedDb || getDatabase();
+      try {
+        require('../db/browser-instances').ensureTables(db);
+      } catch { /* table may already exist */ }
+      return createBrowserLifecycleQueries(db);
+    } catch {
+      return null;
+    }
+  }
+
+  _withProfileLock(profileId, fn) {
+    const prev = this._chains.get(profileId) || Promise.resolve();
+    let release = null;
+    const current = new Promise((resolve) => { release = resolve; });
+    const chained = prev.catch(() => {}).then(() => fn()).finally(() => {
+      release();
+      if (this._chains.get(profileId) === current) {
+        this._chains.delete(profileId);
+      }
+    });
+    this._chains.set(profileId, current);
+    return chained;
   }
 
   _resolveQueries() {
@@ -135,6 +176,25 @@ class BrowserLifecycleService {
 
     profileQueries.updateStatus(profileId, 'stopped');
     profileQueries.updatePid(profileId, null);
+    // Durable terminal settlement: crash/shutdown paths converge here.
+    // Stopped for orderly types, failed for unexpected terminal events.
+    try {
+      const lc = this._resolveLifecycleQueries();
+      if (lc && browserInstanceId) {
+        const terminal = (type === 'unexpected_error' || type === 'unexpected_exit') ? 'failed' : 'stopped';
+        lc.settleTerminal(browserInstanceId, terminal === 'failed'
+          ? { state: 'failed', failureCode: 'BROWSER_START_FAILED', failureMessage: 'Browser terminated unexpectedly' }
+          : { state: 'stopped' });
+      } else if (lc && !browserInstanceId) {
+        const active = lc.getActiveForProfile(profileId);
+        if (active) {
+          lc.settleTerminal(active.browser_instance_id,
+            (type === 'unexpected_error' || type === 'unexpected_exit')
+              ? { state: 'failed', failureCode: 'BROWSER_START_FAILED', failureMessage: 'Browser terminated unexpectedly' }
+              : { state: 'stopped' });
+        }
+      }
+    } catch { /* durable settlement is best effort here */ }
     // Safe event: status only, no PID/CDP/VNC/argv/path/stack.
     this._emitStatus(profileId, 'stopped');
     try {
@@ -171,9 +231,16 @@ class BrowserLifecycleService {
    * @returns {Promise<{status: string, profile_id: string, browser_instance_id: string}>}
    */
   async start(context) {
+    if (!context || !context.profileId) {
+      const { ProfileNotFoundError: PNF } = require('../runtime/browser-runtime');
+      throw new PNF('unknown');
+    }
+    return this._withProfileLock(context.profileId, () => this._startDurable(context));
+  }
+
+  async _startDurable(context) {
     const { profileId } = context;
     const ownerType = context.ownerType || 'manual';
-    const ownerId = context.ownerId || null;
     const body = context.body || {};
     const query = context.query || {};
     const runId = body.run_id || query.run_id || null;
@@ -200,8 +267,53 @@ class BrowserLifecycleService {
       throw new ProfileNotFoundError(profileId);
     }
 
-    if (profile.status === 'running') {
+    if (profile.status === 'running' || profile.status === 'starting') {
       throw new ProfileBusyError(profileId);
+    }
+
+    // Durable manual lease (WMM-20260922-03 §4): one DB transaction validates
+    // local ownership, creates the starting instance and acquires the lease
+    // BEFORE any spawn/allocator work. A conflicting lease (including an
+    // automation-shaped fixture) yields 409 PROFILE_BUSY with no side effect.
+    const lc = this._resolveLifecycleQueries();
+    const ownerId = typeof context.ownerId === 'string' && context.ownerId.length > 0
+      ? context.ownerId.slice(0, 200)
+      : `manual:${crypto.randomUUID()}`;
+    const durableInstanceId = crypto.randomUUID();
+    let durable = false;
+    const failDurable = (err) => {
+      if (durable && lc) {
+        try {
+          const safe = safeFailureForStart(err);
+          lc.settleTerminal(durableInstanceId, { state: 'failed', failureCode: safe.code, failureMessage: safe.message });
+        } catch { /* ignore */ }
+      }
+      durable = false;
+    };
+    if (lc) {
+      const existingLease = lc.getLease(profileId);
+      if (existingLease) {
+        throw new ProfileBusyError(profileId);
+      }
+      try {
+        const registry = this.runtime && typeof this.runtime.getRegistry === 'function'
+          ? this.runtime.getRegistry()
+          : null;
+        const activeRecord = registry ? registry.findActiveByProfileId(profileId) : null;
+        if (activeRecord) {
+          throw new ProfileBusyError(profileId);
+        }
+      } catch (err) {
+        if (err && (err.code === 'PROFILE_BUSY' || err.name === 'ProfileBusyError')) throw err;
+        // Registry unavailable — fall through to DB guard.
+      }
+      try {
+        lc.acquire(profileId, { ownerType: 'manual', ownerId, browserInstanceId: durableInstanceId, runtimeType: 'LocalXvfbRuntime' });
+        durable = true;
+      } catch (err) {
+        if (err && (err.code === 'PROFILE_BUSY' || err.name === 'ProfileBusyError')) throw err;
+        throw new ProfileBusyError(profileId);
+      }
     }
 
     // Proxy check
@@ -214,6 +326,10 @@ class BrowserLifecycleService {
             await new Promise(resolve => setTimeout(resolve, 3000));
             logQueries.add(profileId, 'info', 'Ротация прокси выполнена');
           } catch (err) {
+            if (durable && lc) {
+              try { lc.settleTerminal(durableInstanceId, { state: 'failed', failureCode: 'BROWSER_START_FAILED', failureMessage: 'Browser failed to start' }); } catch { /* ignore */ }
+              durable = false;
+            }
             this._resetProjectionToStopped(profileId, profileLogger, logQueries);
             logQueries.add(profileId, 'error', 'Ошибка ротации прокси', { error: err.message });
             throw new BrowserStartFailedError(`Ошибка ротации прокси: ${err.message}`, err);
@@ -229,6 +345,10 @@ class BrowserLifecycleService {
         });
 
         if (!checkResult.ok) {
+          if (durable && lc) {
+            try { lc.settleTerminal(durableInstanceId, { state: 'failed', failureCode: 'BROWSER_START_FAILED', failureMessage: 'Browser failed to start' }); } catch { /* ignore */ }
+            durable = false;
+          }
           this._resetProjectionToStopped(profileId, profileLogger, logQueries);
           logQueries.add(profileId, 'error', 'Прокси недоступен', { error: checkResult.error });
           throw new BrowserStartFailedError('Прокси недоступен');
@@ -263,9 +383,13 @@ class BrowserLifecycleService {
     const userDataDir = getBrowserDataDir(profile);
 
     if (profile.profile_path && !fs.existsSync(userDataDir)) {
+      if (durable && lc) {
+        try { lc.settleTerminal(durableInstanceId, { state: 'failed', failureCode: 'BROWSER_START_REJECTED', failureMessage: 'Browser launch configuration is invalid' }); } catch { /* ignore */ }
+        durable = false;
+      }
       this._resetProjectionToStopped(profileId, profileLogger, logQueries);
       logQueries.add(profileId, 'error', `Внешний профиль не найден: ${userDataDir}`);
-      profileLogger.error({ profileId, path: userDataDir }, 'External profile directory not found');
+      profileLogger.error({ profileId }, 'External profile directory not found');
       throw new ProfileDirNotFoundError(profileId);
     }
 
@@ -275,7 +399,11 @@ class BrowserLifecycleService {
     const browserPath = await this._getBrowserPath();
 
     if (!browserPath || !fs.existsSync(browserPath)) {
-      profileLogger.error({ profileId, browserPath }, 'CloakBrowser не найден');
+      profileLogger.error({ profileId }, 'CloakBrowser не найден');
+      if (durable && lc) {
+        try { lc.settleTerminal(durableInstanceId, { state: 'failed', failureCode: 'BROWSER_START_REJECTED', failureMessage: 'Browser launch configuration is invalid' }); } catch { /* ignore */ }
+        durable = false;
+      }
       this._resetProjectionToStopped(profileId, profileLogger, logQueries);
       logQueries.add(profileId, 'info', 'CloakBrowser не установлен');
       throw new BrowserNotInstalledError();
@@ -287,16 +415,17 @@ class BrowserLifecycleService {
     logQueries.add(profileId, 'info', 'Запуск профиля...');
     profileLogger.info({ profileId }, 'Начало запуска профиля');
 
-    let browserInstanceId = null;
+    let browserInstanceId = durable && lc ? durableInstanceId : null;
 
     try {
-      // Start via runtime
+      // Start via runtime (durable ID reused so DB and registry agree).
       const startResult = await this.runtime.start({
         profileId,
         browserPath,
         args,
         ownerType,
         ownerId,
+        browserInstanceId: durable && lc ? durableInstanceId : undefined,
         maxRetries: 3,
         retryDelayMs: 2000,
         cdpReadyTimeoutMs: 15000,
@@ -305,10 +434,14 @@ class BrowserLifecycleService {
 
       browserInstanceId = startResult.browserInstanceId;
 
-      // Update DB projection
+      // Update DB projection + durable running (lease acquiring -> active).
+      if (lc) {
+        try { lc.markRunning(browserInstanceId); } catch { /* ignore */ }
+        durable = false;
+      }
       profileQueries.updateStatus(profileId, 'running');
       broadcastStatus(profileId, 'running');
-      logQueries.add(profileId, 'info', `Браузер запущен, instance: ${browserInstanceId}`);
+      logQueries.add(profileId, 'info', 'Браузер запущен');
 
       // Post-start actions
       try {
@@ -341,11 +474,35 @@ class BrowserLifecycleService {
         browser_instance_id: browserInstanceId,
       };
     } catch (err) {
-      // runtime.start() failed AFTER we set state to 'starting'
-      // Reset projection to stopped, clear PID, emit event
+      // runtime.start() failed AFTER we set state to 'starting'.
+      // Reverse-order scoped cleanup is owned by the runtime chain; here we
+      // best-effort release any half-created registry record, write the
+      // durable failed row, release the lease and reset the projection.
+      // Profile data is preserved; a later Start is permitted.
+      if (browserInstanceId) {
+        try {
+          if (this.runtime && typeof this.runtime.cleanup === 'function') {
+            await this.runtime.cleanup(browserInstanceId);
+          }
+        } catch { /* scoped best effort */ }
+      }
+      if (lc && (durable || browserInstanceId)) {
+        try {
+          const safe = safeFailureForStart(err);
+          const id = browserInstanceId || durableInstanceId;
+          lc.settleTerminal(id, { state: 'failed', failureCode: safe.code, failureMessage: safe.message });
+        } catch { /* ignore */ }
+        durable = false;
+      }
+      try { failDurable(err); } catch { /* ignore */ }
       this._resetProjectionToStopped(profileId, profileLogger, logQueries);
-      logQueries.add(profileId, 'error', `Start failed: ${err.message}`);
-      profileLogger.error({ profileId, error: err.message }, 'Runtime start failed');
+      logQueries.add(profileId, 'error', 'Start failed');
+      profileLogger.error({ profileId }, 'Runtime start failed');
+      // Internal throw preserves the original error identity/message for the
+      // trusted in-runtime callers and legacy router mapping. Safe stable
+      // public codes/messages (BROWSER_START_REJECTED/FAILED) are assigned
+      // at the narrow adapter + control-plane serializer boundary, never
+      // by relaying this raw error.
       throw err;
     }
   }
@@ -357,6 +514,13 @@ class BrowserLifecycleService {
    * @returns {Promise<{status: string}>}
    */
   async stop(context) {
+    if (!context || !context.profileId) {
+      throw new ProfileNotFoundError('unknown');
+    }
+    return this._withProfileLock(context.profileId, () => this._stopDurable(context));
+  }
+
+  async _stopDurable(context) {
     const { profileId } = context;
 
     const { profileQueries } = this._resolveQueries();
@@ -366,18 +530,47 @@ class BrowserLifecycleService {
       throw new ProfileNotFoundError(profileId);
     }
 
-    if (profile.status === 'stopped') {
+    const lc = this._resolveLifecycleQueries();
+    const lease = lc ? lc.getLease(profileId) : null;
+    let activeRecord = null;
+    try {
+      const registry = this.runtime.getRegistry();
+      activeRecord = registry.findActiveByProfileId(profileId);
+    } catch { activeRecord = null; }
+
+    if (profile.status === 'stopped' && !lease && !activeRecord) {
       throw new ProfileBusyError(profileId); // already stopped → conflict
     }
 
-    // Find active instance for this profile
-    const registry = this.runtime.getRegistry();
-    const activeRecord = registry.findActiveByProfileId(profileId);
+    // Durable stopping: lease -> releasing, instance -> stopping, then scoped
+    // runtime cleanup, then terminal commit + lease release in one txn.
+    const targetId = (activeRecord && activeRecord.browserInstanceId)
+      || (lease && lease.browser_instance_id)
+      || (lc && lc.getActiveForProfile(profileId) && lc.getActiveForProfile(profileId).browser_instance_id)
+      || null;
+    if (lc && targetId) {
+      try { lc.markStopping(targetId); } catch { /* ignore */ }
+    }
 
-    let stoppedInstanceId = activeRecord ? activeRecord.browserInstanceId : null;
+    let stoppedInstanceId = targetId;
     if (activeRecord) {
       const stopResult = await this.runtime.stop(activeRecord.browserInstanceId);
       stoppedInstanceId = stopResult.browserInstanceId;
+    } else if (lc && targetId) {
+      // Orphaned durable record (e.g. after restart): scoped best-effort
+      // cleanup of this profile's resources only; never global kill.
+      try {
+        if (this.runtime && typeof this.runtime.cleanup === 'function') {
+          await this.runtime.cleanup(targetId);
+        }
+      } catch { /* ignore */ }
+    }
+
+    if (lc && stoppedInstanceId) {
+      try { lc.settleTerminal(stoppedInstanceId, { state: 'stopped' }); } catch { /* ignore */ }
+    } else if (lc && lease) {
+      try { lc.settleTerminal(lease.browser_instance_id, { state: 'stopped' }); } catch { /* ignore */ }
+      stoppedInstanceId = lease.browser_instance_id;
     }
 
     // Single lifecycle-owned transition (identity-safe, duplicate-safe).
@@ -406,14 +599,130 @@ class BrowserLifecycleService {
       throw new ProfileNotFoundError(profileId);
     }
 
-    const registry = this.runtime.getRegistry();
-    const activeRecord = registry.findActiveByProfileId(profileId);
-
+    // Safe durable DTO (WMM-20260922-03 §5.2): never exposes process/display/
+    // ports/CDP/VNC/websockify, paths, argv, credentials or raw errors.
+    const lc = this._resolveLifecycleQueries();
+    const activeRow = lc ? lc.getActiveForProfile(profileId) : null;
+    if (!lc) {
+      // No durable store (unit-test seam): derive from the registry only.
+      let activeRecord = null;
+      try {
+        activeRecord = this.runtime.getRegistry().findActiveByProfileId(profileId);
+      } catch { activeRecord = null; }
+      if (activeRecord) {
+        return {
+          profile_id: profile.id,
+          browser_instance_id: activeRecord.browserInstanceId,
+          state: activeRecord.state === 'running' ? 'running' : 'starting',
+          updated_at: new Date().toISOString(),
+          id: profile.id,
+          status: activeRecord.state === 'running' ? 'running' : 'starting',
+        };
+      }
+      return {
+        profile_id: profile.id,
+        browser_instance_id: null,
+        state: 'stopped',
+        updated_at: new Date().toISOString(),
+        id: profile.id,
+        status: 'stopped',
+      };
+    }
+    if (activeRow) {
+      const state = activeRow.state === 'orphaned' ? 'starting'
+        : ['starting', 'running', 'stopping'].includes(activeRow.state) ? activeRow.state : 'starting';
+      const dto = {
+        profile_id: profile.id,
+        browser_instance_id: activeRow.browser_instance_id,
+        state,
+        updated_at: activeRow.updated_at || activeRow.started_at,
+      };
+      // Legacy aliases for the inherited runtime router/tests.
+      dto.id = profile.id;
+      dto.status = state === 'stopped' ? 'stopped' : state === 'running' ? 'running' : 'starting';
+      return dto;
+    }
+    const latest = lc ? lc.getLatestForProfile(profileId) : null;
+    if (latest && latest.state === 'failed') {
+      const dto = {
+        profile_id: profile.id,
+        browser_instance_id: latest.browser_instance_id,
+        state: 'failed',
+        updated_at: latest.updated_at || latest.started_at,
+        failure: { code: latest.failure_code || 'BROWSER_START_FAILED', message: 'Browser failed to start' },
+      };
+      // Legacy aliases for the inherited runtime router/tests.
+      dto.id = profile.id;
+      dto.status = 'stopped';
+      return dto;
+    }
     return {
+      profile_id: profile.id,
+      browser_instance_id: null,
+      state: 'stopped',
+      updated_at: profile.updated_at || new Date().toISOString(),
+      // Legacy aliases for the inherited runtime router/tests.
       id: profile.id,
-      status: profile.status,
-      browser_instance_id: activeRecord ? activeRecord.browserInstanceId : null,
+      status: 'stopped',
     };
+  }
+
+  /**
+   * Boot/restart reconciliation (WMM-20260922-03 §4.3). Loads every
+   * non-terminal instance/lease row, proves expected process ownership via
+   * the runtime registry identity (never row age or bare PID), restores a
+   * proven-healthy instance to running, otherwise performs recorded scoped
+   * cleanup, writes a safe terminal state and releases the lease. Idempotent;
+   * never uses pkill, broad scans, wildcard deletion or lock-file deletion.
+   * Container recreation keeps /data and /logs, not processes.
+   */
+  async reconcile() {
+    const lc = this._resolveLifecycleQueries();
+    if (!lc) {
+      return { reconciled: 0, restored: 0 };
+    }
+    const { profileQueries } = this._resolveQueries();
+    const rows = lc.listNonTerminalInstances();
+    let reconciled = 0;
+    let restored = 0;
+    for (const row of rows) {
+      let healthy = false;
+      try {
+        const registry = this.runtime && typeof this.runtime.getRegistry === 'function'
+          ? this.runtime.getRegistry()
+          : null;
+        if (registry && typeof registry.hasInstance === 'function' && registry.hasInstance(row.browser_instance_id)) {
+          const rec = registry.getInstance(row.browser_instance_id);
+          healthy = rec && (rec.state === 'running' || rec.state === 'starting') && rec.profileId === row.profile_id;
+        }
+      } catch { healthy = false; }
+      if (healthy) {
+        try {
+          lc.markRunning(row.browser_instance_id);
+          try { profileQueries.updateStatus(row.profile_id, 'running'); } catch { /* ignore */ }
+        } catch { /* ignore */ }
+        restored += 1;
+        continue;
+      }
+      // Proven dead or unprovable ownership: scoped cleanup of this
+      // instance only, terminal failed state, lease release.
+      try {
+        if (this.runtime && typeof this.runtime.cleanup === 'function') {
+          await this.runtime.cleanup(row.browser_instance_id);
+        }
+      } catch { /* scoped best effort */ }
+      try {
+        lc.settleTerminal(row.browser_instance_id, {
+          state: 'failed',
+          failureCode: 'BROWSER_START_FAILED',
+          failureMessage: 'Browser failed to start',
+        });
+      } catch { /* ignore */ }
+      try { profileQueries.updateStatus(row.profile_id, 'stopped'); } catch { /* ignore */ }
+      try { profileQueries.updatePid(row.profile_id, null); } catch { /* ignore */ }
+      reconciled += 1;
+    }
+    return { reconciled, restored };
   }
 
   // --- Private methods ---

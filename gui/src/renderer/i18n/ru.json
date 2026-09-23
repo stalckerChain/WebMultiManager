@@ -28,7 +28,24 @@
     "batchImportHint": "Вставьте JSON-массив аккаунтов (1..500). Каждому нужны name, platform (windows/macos/linux) и timezone.",
     "batchImportCount": "Готово к импорту: {count}",
     "batchImportInvalid": "Нужен JSON-массив из 1..500 корректных аккаунтов",
-    "setup": {"open":"Создать пачку","distributeOpen":"Распределить почты","title":"Пакетное создание профилей","distributeTitle":"Распределение почт","count":"Количество","startNumber":"Начальный номер","timezone":"Часовой пояс","extension":"Включённый Zerion","extensionPlaceholder":"Выберите Zerion","password":"Единый пароль Zerion","assignEmails":"Назначить свободные почты","start":"Запустить","stage":"Этап","stop":"Остановить после текущего аккаунта","results":"Результаты по аккаунтам","skippedEmails":"Пропущенные почты"},
+    "setup": {
+      "open": "Создать пачку",
+      "distributeOpen": "Распределить почты",
+      "title": "Пакетное создание профилей",
+      "distributeTitle": "Распределение почт",
+      "count": "Количество",
+      "startNumber": "Начальный номер",
+      "timezone": "Часовой пояс",
+      "extension": "Включённый Zerion",
+      "extensionPlaceholder": "Выберите Zerion",
+      "password": "Единый пароль Zerion",
+      "assignEmails": "Назначить свободные почты",
+      "start": "Запустить",
+      "stage": "Этап",
+      "stop": "Остановить после текущего аккаунта",
+      "results": "Результаты по аккаунтам",
+      "skippedEmails": "Пропущенные почты"
+    },
     "search": "Поиск профилей...",
     "bulkStart": "Запустить выбранные",
     "bulkStop": "Остановить выбранные",
@@ -58,7 +75,9 @@
     "status": {
       "stopped": "Остановлен",
       "starting": "Запуск...",
-      "running": "Работает"
+      "running": "Работает",
+      "stopping": "Остановка...",
+      "failed": "Ошибка"
     },
     "modal": {
       "basic": "Основные",
@@ -94,7 +113,11 @@
       "profilePath": "Внешний путь профиля",
       "profilePathPlaceholder": "Пусто = стандартный путь",
       "profilePathHint": "Абсолютный путь к папке браузерного профиля (user-data-dir). Для импортированных из stAuto0 профилей."
-    }
+    },
+    "browserBusy": "Браузер профиля уже занят",
+    "browserStartFailed": "Не удалось запустить браузер",
+    "browserStopFailed": "Не удалось остановить браузер",
+    "runtimeNotReady": "Рантайм не запущен"
   },
   "proxies": {
     "title": "Менеджер прокси",
