@@ -309,6 +309,48 @@ describe('durable stop/status/reconcile', () => {
     db.close();
   });
 
+  it('parallel stops serialize: slow cleanup holds the lease until terminal commit', async () => {
+    const db = memDb();
+    const profileQueries = seedProfile(db, PID);
+    profileQueries.updateStatus(PID, 'running');
+    const lc = createBrowserLifecycleQueries(db);
+    const runtime = fakeRuntime();
+    const rid = runtime.registry.createInstance(PID, { ownerType: 'manual', ownerId: 'manual:test' });
+    runtime.registry.markRunning(rid);
+    lc.acquire(PID, { ownerType: 'manual', ownerId: 'manual:test', browserInstanceId: rid });
+    let stops = 0;
+    runtime.stop = vi.fn(async (id) => {
+      stops += 1;
+      await new Promise((r) => { setTimeout(r, 150); });
+      runtime.registry.markStopped(id);
+      const rec = runtime.registry.getInstance(id);
+      return { browserInstanceId: id, profileId: rec.profileId, state: 'stopped', stoppedAt: new Date().toISOString() };
+    });
+    // Two independent service instances, as two HTTP Stop requests build them.
+    const svcA = service(runtime, db);
+    const svcB = service(runtime, db);
+    const first = svcA.stop({ profileId: PID });
+    await new Promise((r) => { setTimeout(r, 40); });
+    // Slow scoped cleanup still in flight: the lease is held (releasing),
+    // never dropped before the terminal commit.
+    const mid = lc.getLease(PID);
+    expect(mid).not.toBeNull();
+    expect(mid.state).toBe('releasing');
+    const second = svcB.stop({ profileId: PID });
+    const [r1, r2] = await Promise.allSettled([first, second]);
+    expect(r1.status).toBe('fulfilled');
+    expect(r1.value).toEqual({ status: 'stopped' });
+    // Second stop observes the settled terminal state instead of running a
+    // second cleanup (the public adapter maps this to 200 stopped DTO).
+    expect(r2.status).toBe('rejected');
+    expect(r2.reason.code === 'PROFILE_BUSY' || r2.reason.name === 'ProfileBusyError').toBe(true);
+    expect(stops).toBe(1);
+    expect(runtime.stop).toHaveBeenCalledTimes(1);
+    expect(lc.getLease(PID)).toBeNull();
+    expect(profileQueries.getById(PID).status).toBe('stopped');
+    db.close();
+  });
+
   it('active lease blocks profile delete guard lookup', async () => {
     const db = memDb();
     seedProfile(db, PID);
