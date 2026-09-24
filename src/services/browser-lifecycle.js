@@ -23,6 +23,52 @@ function safeFailureForStart(err) {
   }
   return { code: 'BROWSER_START_FAILED', message: 'Browser failed to start' };
 }
+
+// Process-wide concurrency guards (module state is shared by every service
+// instance in this runtime process; per-instance maps would not serialize
+// concurrent HTTP requests, which each build their own service).
+//
+// - profileChains: serializes Start/Stop for one profile in-process; the
+//   SQLite lease PK remains the authoritative cross-process guard.
+// - runtimeStartQueue: serializes runtime.start() calls process-wide. The
+//   runtime allocator probes OS state asynchronously and reserves only
+//   afterwards (probe-then-add), so two interleaved allocations can hand
+//   out the same display/port; the loser then dies with a generic
+//   early-exit that the collision detector cannot recognize (no retry).
+//   Serializing the launch window removes the duplicate-allocation class
+//   without touching the runtime. Stops never allocate and stay outside
+//   this lock (idempotent concurrent stops are required). Lock order is
+//   always profile -> runtime-start, never the reverse, so no cycle exists.
+const profileChains = new Map();
+let runtimeStartQueue = Promise.resolve();
+
+function chainOn(previous, fn) {
+  let release = null;
+  const current = new Promise((resolve) => { release = resolve; });
+  const chained = previous.catch(() => {}).then(() => fn()).finally(() => {
+    release();
+  });
+  return { chained, current, release };
+}
+
+function withProfileLock(profileId, fn) {
+  const prev = profileChains.get(profileId) || Promise.resolve();
+  const { chained, current } = chainOn(prev, fn);
+  profileChains.set(profileId, current);
+  const done = chained.finally(() => {
+    if (profileChains.get(profileId) === current) {
+      profileChains.delete(profileId);
+    }
+  });
+  return done;
+}
+
+function withRuntimeStartLock(fn) {
+  const prev = runtimeStartQueue;
+  const { chained, current } = chainOn(prev, fn);
+  runtimeStartQueue = current;
+  return chained;
+}
 const { logger, createProfileLogger } = require('../logger');
 const { broadcastStatus } = require('../core/websocket');
 const { checkProxy, rotateProxy, getTimezoneByIp } = require('../proxy');
@@ -64,9 +110,6 @@ class BrowserLifecycleService {
     this._broadcaster = deps.broadcaster || null;
     this._serviceLogger = deps.serviceLogger || null;
     this._injectedLifecycleQueries = deps.lifecycleQueries || null;
-    // Per-profile promise chain: serializes concurrent Start/Stop for one
-    // profile in-process; the SQLite lease PK is the cross-process guard.
-    this._chains = new Map();
   }
 
   _resolveLifecycleQueries() {
@@ -83,17 +126,11 @@ class BrowserLifecycleService {
   }
 
   _withProfileLock(profileId, fn) {
-    const prev = this._chains.get(profileId) || Promise.resolve();
-    let release = null;
-    const current = new Promise((resolve) => { release = resolve; });
-    const chained = prev.catch(() => {}).then(() => fn()).finally(() => {
-      release();
-      if (this._chains.get(profileId) === current) {
-        this._chains.delete(profileId);
-      }
-    });
-    this._chains.set(profileId, current);
-    return chained;
+    return withProfileLock(profileId, fn);
+  }
+
+  _withRuntimeStartLock(fn) {
+    return withRuntimeStartLock(fn);
   }
 
   _resolveQueries() {
@@ -234,6 +271,20 @@ class BrowserLifecycleService {
     if (!context || !context.profileId) {
       const { ProfileNotFoundError: PNF } = require('../runtime/browser-runtime');
       throw new PNF('unknown');
+    }
+    // Fast path: a conflicting/retried Start returns PROFILE_BUSY
+    // immediately, without spawning, allocating or touching the lease.
+    // The authoritative recheck + atomic acquire happen inside the lock;
+    // the SQLite lease PK backs both.
+    try {
+      const lcFast = this._resolveLifecycleQueries();
+      if (lcFast && lcFast.getLease(context.profileId)) {
+        const { ProfileBusyError: PBE } = require('../runtime/browser-runtime');
+        throw new PBE(context.profileId);
+      }
+    } catch (err) {
+      if (err && (err.code === 'PROFILE_BUSY' || err.name === 'ProfileBusyError')) throw err;
+      // Lookup unavailable — fall through to the locked path.
     }
     return this._withProfileLock(context.profileId, () => this._startDurable(context));
   }
@@ -419,7 +470,12 @@ class BrowserLifecycleService {
 
     try {
       // Start via runtime (durable ID reused so DB and registry agree).
-      const startResult = await this.runtime.start({
+      // Serialized process-wide: the runtime allocator probes OS state
+      // asynchronously and reserves only afterwards, so interleaved
+      // allocations can hand out the same display/port (the loser then
+      // dies with a generic early exit the collision detector cannot
+      // recognize, hence no retry). Stops never allocate and stay outside.
+      const startResult = await this._withRuntimeStartLock(() => this.runtime.start({
         profileId,
         browserPath,
         args,
@@ -430,7 +486,7 @@ class BrowserLifecycleService {
         retryDelayMs: 2000,
         cdpReadyTimeoutMs: 15000,
         loggers: { profileLogger, logQueries },
-      });
+      }));
 
       browserInstanceId = startResult.browserInstanceId;
 

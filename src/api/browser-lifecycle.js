@@ -123,6 +123,24 @@ function mapStartError(err) {
   return e;
 }
 
+// Production post-start wiring, identical to the legacy router
+// (src/api/browser.js): cookies application, CDP extension loading, manual
+// autologin tab reset and the profile-info tab all run inside the service.
+// Without these modules a v1-started browser would silently miss behavior
+// the legacy path provides. Direct requires mirror the legacy module's own
+// lazy resolution and avoid import cycles; the legacy router keeps the only
+// test seams.
+function productionServiceDeps() {
+  const deps = {};
+  try {
+    deps.cdpClient = require('../cdp/client');
+    deps.extensionsApi = require('./extensions');
+    deps.cookieInject = require('../cookie/inject');
+    deps.profileTabs = require('../cdp/profile-tabs');
+  } catch { /* post-start steps degrade to warn-only skips */ }
+  return deps;
+}
+
 function serviceForReq() {
   return createBrowserLifecycleService();
 }
@@ -133,10 +151,13 @@ router.post('/:profileId/start', asyncHandler(async (req, res) => {
   const profileId = checkProfileId(req);
   rejectQuery(req);
   checkEmptyBody(req);
-  const service = serviceForReq();
+  const service = createBrowserLifecycleService(productionServiceDeps());
   const ownerId = `manual:${crypto.randomUUID()}`;
   try {
-    await service.start({ profileId, ownerType: 'manual', ownerId });
+    // The public contract carries no run/wallet options: empty body and no
+    // query by validation above, so this is always a plain manual start.
+    // mmPort mirrors the legacy router (profile-info tab target).
+    await service.start({ profileId, ownerType: 'manual', ownerId, body: {}, query: {}, mmPort: req.socket ? req.socket.localPort : null });
   } catch (err) {
     const mapped = mapStartError(err);
     if (mapped) throw mapped;

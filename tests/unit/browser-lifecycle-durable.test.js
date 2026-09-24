@@ -252,6 +252,63 @@ describe('durable stop/status/reconcile', () => {
     db.close();
   });
 
+  it('concurrent starts for different profiles never overlap runtime.start (no duplicate allocation)', async () => {
+    const db = memDb();
+    seedProfile(db, PID);
+    seedProfile(db, P2);
+    const runtime = fakeRuntime();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    runtime.start = vi.fn(async (spec) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => { setTimeout(r, 60); });
+      inFlight -= 1;
+      const id = runtime.registry.createInstance(spec.profileId, { browserInstanceId: spec.browserInstanceId });
+      runtime.registry.markRunning(id);
+      return { browserInstanceId: id, profileId: spec.profileId, state: 'running', createdAt: new Date().toISOString(), startedAt: new Date().toISOString() };
+    });
+    // Two independent service instances (as concurrent HTTP requests build
+    // them) must still serialize through the process-wide runtime lock.
+    const svcA = service(runtime, db);
+    const svcB = service(runtime, db);
+    stubLaunch(svcA);
+    stubLaunch(svcB);
+    const [r1, r2] = await Promise.all([
+      svcA.start({ profileId: PID }),
+      svcB.start({ profileId: P2 }),
+    ]);
+    expect(r1.browser_instance_id).toBeTruthy();
+    expect(r2.browser_instance_id).toBeTruthy();
+    expect(maxInFlight).toBe(1);
+    const lc = createBrowserLifecycleQueries(db);
+    expect(lc.getLease(PID)).not.toBeNull();
+    expect(lc.getLease(P2)).not.toBeNull();
+    db.close();
+  });
+
+  it('conflicting Start returns busy promptly without spawning', async () => {
+    const db = memDb();
+    seedProfile(db, PID);
+    const runtime = fakeRuntime();
+    runtime.start = vi.fn(async (spec) => {
+      await new Promise((r) => { setTimeout(r, 200); });
+      const id = runtime.registry.createInstance(spec.profileId, { browserInstanceId: spec.browserInstanceId });
+      runtime.registry.markRunning(id);
+      return { browserInstanceId: id, profileId: spec.profileId, state: 'running', createdAt: new Date().toISOString(), startedAt: new Date().toISOString() };
+    });
+    const svc = service(runtime, db);
+    stubLaunch(svc);
+    const first = svc.start({ profileId: PID });
+    await new Promise((r) => { setTimeout(r, 20); });
+    const t0 = Date.now();
+    await expect(svc.start({ profileId: PID })).rejects.toMatchObject({ code: 'PROFILE_BUSY' });
+    expect(Date.now() - t0).toBeLessThan(150);
+    await first;
+    expect(runtime.start).toHaveBeenCalledTimes(1);
+    db.close();
+  });
+
   it('active lease blocks profile delete guard lookup', async () => {
     const db = memDb();
     seedProfile(db, PID);
