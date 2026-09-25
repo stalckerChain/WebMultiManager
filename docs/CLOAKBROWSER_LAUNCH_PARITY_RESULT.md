@@ -3,9 +3,13 @@
 | Field | Value |
 |---|---|
 | Task | WMM-20260925-01 |
-| Status | Evidence journal initialized; implementation and target-host smoke pending |
+| Status | Parity matrix complete on target host; no provisioner change indicated; final control-plane smoke pending |
 | Baseline | WMM-20260919-03, accepted Phase-0 smoke `19/19 PASS` |
 | Current base SHA | `c03840323c19f071e5e52daafc870380884d9359` |
+| Task SHA | `2185c3fcec60316b0bfb4b5786173d6e96830736` |
+| Final image digest | `sha256:07c9179837568ce2ac737bb1ea24034c02cc8478c1c39f84d6ff2ba3761eb400` (`webmm/user-runtime:wmm-20260925-01`, `--no-cache` build from task SHA) |
+| Previous image digest | `sha256:1101cb523b0d9ebcd6d8a1ec64f2de8784344bfb4f5fe2c73067589e7a33210b` (`webmm/user-runtime:wmm-20260922-03`) |
+| Host | Linux 7.1.9-arch1-2, Docker 29.7.2, Compose 5.5.0 |
 
 ## Purpose
 
@@ -60,3 +64,171 @@ Copy this section for each attempt. Do not remove failed entries.
 Sanitized diagnostic excerpt or artifact checksum/location:
 
 Factual conclusion limited to this attempt:
+
+## Actual manifest comparison (2026-09-25, §4.1)
+
+Two disposable non-started containers were created on the target host from
+image digest `1101cb...` (host-config comparison is image-independent; final
+digest re-verified at launch time in every matrix row below):
+
+- A (`phase0-compose`): `docker compose -f docker-compose.user-runtime.yml
+  -p parity-manifest create` (unique project, never started);
+- B (`provisioner`): exact `buildContainerConfig` body from
+  `src/provisioner/service.js` POSTed to the Docker socket (created, never
+  started; synthetic userId, no secrets).
+
+Both were inspected and sanitized (IDs, tokens, env values, seccomp body,
+host paths redacted; seccomp compared semantically after a raw-string hash
+false-positive was caught and corrected). Both were removed scoped
+(`docker rm` + `down -v`); no other resources touched.
+
+| Field (actual) | A phase0-compose | B provisioner | Verdict |
+|---|---|---|---|
+| Image digest | `1101cb...` | `1101cb...` | same |
+| User | `multimanager` (= UID 10001) | `10001` | same |
+| ReadonlyRootfs | true | true | same |
+| Tmpfs `/tmp` | plain `rw` (defaults) | `rw,noexec,nosuid,size=256m` | **intended difference, confirmed actual** |
+| Tmpfs `~/.cache` | plain `rw` (defaults) | `rw,noexec,nosuid,size=64m` | **intended difference, confirmed actual** |
+| Tmpfs `~/.config` | plain `rw` (defaults) | `rw,noexec,nosuid,size=64m` | **intended difference, confirmed actual** |
+| ShmSize / CPU / mem / PIDs | 256m / 2.0 / 4g / 1024 | 256m / 2.0 / 4g / 1024 | same |
+| CapDrop / Privileged / Init | ALL / false / true | ALL / false / true | same |
+| no-new-privileges | true | true | same |
+| Seccomp (semantic) | custom v2 (canonical JSON = B) | custom v2 = committed `seccomp/webmm-user-runtime-v2.json` (`714509dc...`) | same; raw-string hashes differed only by serialization whitespace |
+| Entrypoint | `/app/scripts/container-entrypoint.sh` | same | same |
+| Binds | project volumes + `./config:ro` + `./automation:ro` | per-user data/logs volumes + `./automation:ro` | intended harness-vs-product topology difference |
+| Published ports | host-loopback API only (harness) | none | intended harness-vs-product difference |
+| Network | unique compose network | per-user `webmm-net-<suffix>` | intended difference |
+
+Factual conclusion: the ONLY unintended product-relevant difference is the
+tmpfs option set (`noexec,nosuid,size=` vs plain). Everything else matches or
+is an intended harness/product topology delta. `noexec` on browser scratch
+is therefore the first hypothesis, not a root cause.
+
+## Parity matrix (2026-09-25 ~05:55-06:33Z, §4.2)
+
+One final-digest image (`07c91798...`), one host time window, same minimal
+disposable profile shape (`linux/UTC`, internal lifecycle route
+`POST /api/browser-lifecycle/:id/start`, sequential rows, one container at a
+time). Each row: fresh container from the row's tmpfs spec, backend health
+wait, profile create, browser start, bounded status poll, sanitized
+in-container chain probe (process-name booleans only), scoped stop +
+`rm` + volume removal. No endpoint, token, argv, cookie or credential is
+recorded here.
+
+### Attempt 2026-09-25 - row1 prov-exact (final digest)
+
+| Field | Value |
+|---|---|
+| Task / source SHA | WMM-20260925-01 / `2185c3f` |
+| Image digest | `07c91798...` (final) |
+| Linux / Docker / Compose | 7.1.9-arch1-2 / 29.7.2 / 5.5.0 |
+| Runner | `provisioner` (exact tmpfs: `noexec` on all three scratch mounts) |
+| Configuration fingerprint | provisioner-exact HostConfig; manifest diff above |
+| Expected result | running IFF noexec is launch-irrelevant |
+| Actual result | PASS |
+| Readiness stage | runtime-reported `running`; probe `xvfb=1,x11vnc=1,websockify=1` (browser main-process name probe `chrome=0`, see note) |
+| Safe code or exit status | start HTTP 200-class, terminal state `running` |
+| Duration / retry number | 28s / first attempt, no retry |
+| Scoped teardown | stop + rm + 2 volume removals verified; no leftovers |
+
+Sanitized diagnostic excerpt: none needed (clean pass).
+
+Factual conclusion limited to this attempt: the exact production tmpfs
+configuration launches the full chain on the final digest. `noexec` did not
+prevent this launch.
+
+### Attempt 2026-09-25 - row2 tmp-exec (final digest)
+
+| Field | Value |
+|---|---|
+| Task / source SHA | WMM-20260925-01 / `2185c3f` |
+| Image digest | `07c91798...` (final) |
+| Runner | named matrix variation `tmp-exec` (`exec` on `/tmp` only, rest provisioner-exact) |
+| Expected result | running |
+| Actual result | PASS |
+| Readiness stage | runtime-reported `running`; probe `xvfb=1,x11vnc=1,websockify=1` |
+| Safe code or exit status | terminal state `running` |
+| Duration / retry number | 14s / first attempt |
+
+Factual conclusion limited to this attempt: `/tmp` exec flag changes nothing
+observable; consistent with row1.
+
+### Attempt 2026-09-25 - row3 cache-exec (final digest)
+
+Same as row2 with `exec` on `~/.cache` only: PASS, `running` in 13s, first
+attempt, scoped teardown verified, no leftovers.
+
+### Attempt 2026-09-25 - row4 config-exec (final digest)
+
+Same as row2 with `exec` on `~/.config` only: PASS, `running` in 12s, first
+attempt, scoped teardown verified, no leftovers.
+
+### Attempt 2026-09-25 - row5 plain (final digest)
+
+Plain tmpfs on all three mounts (compose-equivalent): PASS, `running` in
+14s, first attempt, scoped teardown verified, no leftovers.
+
+Matrix subtotal on the final digest: 5/5 PASS. No tmpfs option affects the
+launch outcome. The §4.2 matrix is complete without combining changes and
+without touching sandbox/seccomp.
+
+### Attempt 2026-09-25 - row6 prov-exact-old-digest (previous digest)
+
+| Field | Value |
+|---|---|
+| Image digest | `1101cb...` (previous `wmm-20260922-03`; same Chromium `146.0.7680.177.5`, same Dockerfile/src for image content) |
+| Runner | `provisioner` (exact tmpfs) |
+| Expected result | running (same spec as row1, older digest) |
+| Actual result | FAIL |
+| Readiness stage | no chain started; terminal state `failed` |
+| Safe code or exit status | HTTP 502 `BROWSER_START_FAILED` (fail-safe: failed row, lease released, retry permitted) |
+| Duration / retry number | 30s / first attempt |
+| Scoped teardown | verified, no leftovers |
+
+Factual conclusion limited to this attempt: a single fail-safe launch failure
+on the previous digest proves nothing about the digest: the failure mode is
+the documented host-flake signature, and one attempt cannot distinguish
+image from host moment.
+
+### Attempt 2026-09-25 - row7 prov-exact-old-digest retry (previous digest)
+
+Exact repeat of row6 after removing two idle inspection containers from the
+host: PASS, `running` in 17s, scoped teardown verified. The previous digest
+launches the exact production tmpfs spec.
+
+### Harness-validation run (previous digest, during image build, non-evidence)
+
+One earlier `prov-exact` run on `1101cb...` executed while the final image
+was building (high daemon/host load) returned 502 `BROWSER_START_FAILED`.
+Its status polling used a pre-fix `.status` parser (DTO field is `.state`),
+adding ~2 min of dead polling; the 502 itself was real. Kept on record as a
+load-coincident flake consistent with the known pattern, not as a
+configuration signal.
+
+## Matrix conclusion (§4.3)
+
+The noexec hypothesis is REFUTED: provisioner-exact tmpfs passes on the
+final digest (row1) and on the previous digest (row7). Observed single-attempt
+failures (rows 6, harness-validation) are fail-safe `BROWSER_START_FAILED`
+events that a later normal Start resolves — the task's own accepted retry
+pattern — and coincide with host load/debris moments, not with any tmpfs
+option. Both digests ship Chromium `146.0.7680.177.5`; no browser, base-image
+or dependency difference was established.
+
+Therefore NO provisioner/Docker configuration change is made: no tmpfs
+option removed, `nosuid` retained, and the full security boundary (non-root,
+read-only root, `CapDrop: ALL`, no-new-privileges, seccomp v2, private
+per-user network, no host browser ports, no Docker socket) is unchanged.
+Per §4.3, the only change is a focused regression test pinning the proven
+production container contract (`tests/integration/control-plane-provisioner.test.js`:
+exact tmpfs map, shm/CPU/mem/PIDs limits, init) so it cannot silently
+diverge. No BrowserRuntime, route/DTO, lease, renderer, version, dependency,
+seccomp, resource-policy or topology change.
+
+Note: the in-container process-name probe reports `chrome=0` while the
+runtime reports `running` (CDP + display + stream target verified by
+`LocalXvfbRuntime` readiness itself). The probe matches argv[0] basename
+exactly; the CloakBrowser main process presents a different argv[0] form.
+Authoritative readiness is the runtime's `running` state, which requires a
+responding expected CDP. No conclusion about the browser process is drawn
+from the name probe.

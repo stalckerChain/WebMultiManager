@@ -6,6 +6,13 @@
 
 ## Unreleased
 
+### Added (WMM-20260925-01, parity matrix interim: no provisioner change)
+
+- `docs/CLOAKBROWSER_LAUNCH_PARITY_RESULT.md`: append-only evidence journal — actual sanitized `docker inspect` manifests (`phase0-compose` vs exact provisioner `buildContainerConfig` body) and the one-change-at-a-time tmpfs matrix on the target Linux Docker host (final image `webmm/user-runtime:wmm-20260925-01`, digest `07c91798...`, Chromium `146.0.7680.177.5` in both digests)
+- Matrix result: tmpfs options are the only unintended manifest difference; all five rows (`provisioner-exact` with `noexec` everywhere, per-dir `exec` variants, plain) reach `running` on the final digest — the `noexec` hypothesis is refuted, `nosuid` retained, full Docker security boundary unchanged (non-root, read-only root, `CapDrop ALL`, no-new-privileges, seccomp v2, private per-user nets, no browser host ports/socket); sporadic fail-safe `BROWSER_START_FAILED` on the previous digest resolves on retry and tracks host load, not config
+- Tests: `tests/integration/control-plane-provisioner.test.js` pins the proven production container contract (exact tmpfs map, shm 256m / CPU 2.0 / mem 4g / PIDs 1024, init) against silent divergence; no BrowserRuntime/route/DTO/lease/renderer/version/dependency/seccomp change
+- Baseline warnings on this host (unchanged, pre-existing): 6 Windows-path unit failures (`profile-path` 5, `extensions` 1 — same on clean tree), lint 0 errors / 73 warnings; final `control-plane-provisioning-smoke.sh` acceptance (`FAIL=0`) still pending
+
 ### Added (WMM-20260922-03, implementation complete: manual browser lifecycle)
 
 - Control-plane browser slice: `POST /api/v1/profiles/:profileId/browser/start|stop` (сессия + CSRF, тело только `{}`, timeouts Start 45s / Stop 20s) и `GET .../browser/status` (сессия, 5s); `userId`/Bearer/`runtime-<suffix>` только из сессии, registry не `running` → `409 RUNTIME_NOT_READY` без upstream и без автостарта; query/redirect/upgrade/WebSocket запрещены

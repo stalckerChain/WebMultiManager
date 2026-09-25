@@ -391,6 +391,16 @@ size options to browser tmpfs mounts. The new task compares actual sanitized
 Docker security boundary unless one narrowly scoped mount option is proven
 necessary for compatibility.
 
+Parity-matrix interim result (2026-09-25, target host, final image digest
+`07c91798...`, details in `docs/CLOAKBROWSER_LAUNCH_PARITY_RESULT.md`): actual
+manifests confirm tmpfs options as the only unintended difference; all five
+single-change rows (`provisioner-exact`, `/tmp`/`~/.cache`/`~/.config` exec,
+plain) reach `running` on the final digest, so the `noexec` hypothesis is
+refuted and the provisioner configuration is unchanged. Sporadic fail-safe
+`BROWSER_START_FAILED` events on the previous digest resolve on retry and
+coincide with host load, not with any tmpfs option. Final
+`control-plane-provisioning-smoke.sh` acceptance (`FAIL=0`) is still pending.
+
 ## Что будет добавлено следующими задачами
 
 Данные артефакты создаются отдельными задачами:
