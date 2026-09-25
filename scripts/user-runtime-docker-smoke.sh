@@ -225,9 +225,11 @@ else
   fail "browser running (bounded wait, public status only)"
 fi
 
-# Status DTO key whitelist: exactly id/status/browser_instance_id.
+# Status DTO key whitelist: legacy id/status plus the §5.2 safe shape
+# (profile_id/state/updated_at); browser_instance_id in both. Exact match —
+# any other key is a leak.
 STATUS_KEYS="$(node -e "try{console.log(Object.keys(JSON.parse(process.argv[1])).sort().join(','))}catch{console.log('PARSE_ERROR')}" "$STATUS_BODY" || true)"
-if [ "$STATUS_KEYS" = "browser_instance_id,id,status" ]; then
+if [ "$STATUS_KEYS" = "browser_instance_id,id,profile_id,state,status,updated_at" ]; then
   pass "status DTO is a public key whitelist"
 else
   fail "status DTO is a public key whitelist (got: $STATUS_KEYS)"
