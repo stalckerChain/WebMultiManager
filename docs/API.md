@@ -199,7 +199,7 @@ bulk-действия (в мигрированном UI скрыты/disabled с
 available yet»), `profile_path`-редактирование, generic proxy и Docker
 lifecycle.
 
-### Manual browser lifecycle (WMM-20260922-03, implementation — pending architect acceptance)
+### Manual browser lifecycle (WMM-20260922-03, implementation complete; live Docker acceptance in WMM-20260925-01)
 
 Первый ручной lifecycle-срез через ту же модель: web UI → authenticated
 control plane → только runtime session-пользователя → существующие
@@ -251,13 +251,14 @@ pkill/wildcard).
 (409), `RUNTIME_UNAVAILABLE` (503: timeout/disconnect/malformed/
 oversized/non-allowlisted; без токена/URL/IP/container ID/raw body/stack).
 
-Статус реализации: код, unit/integration-тесты и smoke-расширение готовы
-(`READY_FOR_REVIEW`, не `ACCEPTED`); финальный Linux Docker smoke на этом
-хосте: 84 PASS, падают только проверки живого запуска браузера в
-контейнере — pinned сборка CloakBrowser 146 падает в headful-старте под
-mandated `ReadonlyRootfs: true` (см. результат smoke и отчёт). Смена
-security-модели/образа/зависимостей для обхода — вне скоупа задачи и не
-выполнялась.
+Статус реализации: lifecycle-код, unit/integration-проверки, renderer и
+smoke-расширение завершены. Live-приёмка вынесена в WMM-20260925-01:
+предыдущий отчёт не доказал причину сбоев, потому что сравнивал пути запуска,
+но не фактическую конфигурацию Phase-0 compose runtime и production
+provisioner runtime. Новая задача требует контролируемую Docker parity-матрицу
+и финальный Linux smoke без failures. До этого API-контракт считается
+реализованным, но не заявляется как подтверждённо работающий end-to-end для
+живого CloakBrowser.
 
 ## Legacy API
 

@@ -65,11 +65,11 @@ Shared trusted automation catalogue (read-only, versioned)
   через `GET|POST|PUT|DELETE /api/v1/profiles*` + `GET /api/v1/proxies|extensions`
   только в runtime session-пользователя (строгий allowlist, секреты write-only
   с `has_*`-флагами, `profile_path` не редактируется, browser-действия скрыты);
-  срез `WMM-20260922-03` (implementation, pending acceptance): ручной browser
+  срез `WMM-20260922-03` (implementation complete): ручной browser
   lifecycle `POST|GET /api/v1/profiles/:id/browser/{start|stop|status}` в свой
   runtime (durable lease в runtime-SQLite, safe DTO, reconcile; stream viewing —
-  следующий срез; живые старты на данном хосте блокированы RO-несовместимостью
-  pinned сборки браузера, см. docs/DEPLOY.md);
+  следующий срез; финальная live Docker-приёмка и проверка parity runtime
+  вынесены в `WMM-20260925-01`, см. docs/DEPLOY.md);
   детали и smoke — в [docs/CONTROL_PLANE_PROVISIONING_RESULT.md](docs/CONTROL_PLANE_PROVISIONING_RESULT.md),
   развёртывание — в [docs/DEPLOY.md](docs/DEPLOY.md))
 - **User runtime container** — изолированная среда WebMM одного пользователя;

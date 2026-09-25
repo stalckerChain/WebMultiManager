@@ -9,6 +9,15 @@ every experiment (read-only rootfs, plain tmpfs `/tmp` + `~/.cache` +
 `no-new-privileges`, seccomp v2, UID 10001, backend API on host
 loopback only).
 
+> **Historical evidence only; not an accepted diagnosis.** This report compares
+> old and new launch paths under the compose runner. It does not compare that
+> runner's actual Docker manifest with the production provisioner manifest.
+> In particular, the provisioner adds `noexec,nosuid,size=...` to browser tmpfs
+> mounts while this compose runner uses plain tmpfs. Consequently, its claims
+> about an environmental or generic browser cause do not close the live launch
+> question. WMM-20260925-01 owns the required inspect comparison, one-change
+> parity matrix and final `FAIL=0` acceptance smoke.
+
 - Task SHA: `2137934f87dff0f50e00556f868b862477f2b798`
 - Implementation SHA: `44eec76` (slice), fix SHA: `f74aa98`
 - Runtime image: `webmm/user-runtime:wmm-20260922-03`, rebuilt from the

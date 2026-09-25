@@ -365,7 +365,7 @@ web user -> HTTPS -> control-plane (singleton webmm-control-plane)
 в per-user data volume runtime и переживают stop/recreate. Остановка
 runtime не автостартует его профильным трафиком (`409 RUNTIME_NOT_READY`).
 
-### Manual browser lifecycle routing (WMM-20260922-03, implementation — pending acceptance)
+### Manual browser lifecycle routing (WMM-20260922-03 implemented; Docker live acceptance is WMM-20260925-01)
 
 Browser-трафик идёт тем же приватным каналом `control plane →
 runtime-<suffix>:3000` (derived HMAC Bearer, `agent: false`; Start до 45s,
@@ -381,14 +381,15 @@ CDP/VNC/websockify остаются loopback-only внутри runtime без п
 только в per-user data volume (control-plane схема без изменений);
 процессы не переживают recreate контейнера, данные профилей — переживают.
 
-Известное ограничение хоста (зафиксировано, не обходится в скоупе):
-pinned сборка CloakBrowser 146 (`cloakbrowser@0.5.10`, chromium
-146.0.7680.177.5) падает в headful-старте внутри runtime-контейнера под
-mandated `ReadonlyRootfs: true` (main-процесс traps после Xvfb-готовности;
-полная цепочка `running` доказана тем же кодом в writable-контейнере за
-~6.5s). Смена security-модели, топологии образа, `LocalXvfbRuntime`,
-зависимостей или версий для обхода явно запрещена задачей и не выполнялась;
-решение — за архитектором.
+Live browser acceptance remains open in WMM-20260925-01. The earlier
+investigation did not establish that `ReadonlyRootfs` causes the failure: the
+accepted Phase-0 smoke already proved a sandboxed headful CloakBrowser in a
+read-only container. A concrete unchecked difference exists between its compose
+runner and the production provisioner: the provisioner adds `noexec,nosuid` and
+size options to browser tmpfs mounts. The new task compares actual sanitized
+`docker inspect` manifests, tests one difference at a time, and retains the
+Docker security boundary unless one narrowly scoped mount option is proven
+necessary for compatibility.
 
 ## Что будет добавлено следующими задачами
 
@@ -397,7 +398,8 @@ mandated `ReadonlyRootfs: true` (main-процесс traps после Xvfb-го�
 - ~~Control plane и ограниченный provisioning boundary~~ ✅ (первый slice выше)
 - ~~Per-user volumes, labels, routing и reconcile policy~~ ✅ (первый slice выше)
 - ~~Authenticated profile management routing (`/api/v1/profiles|proxies|extensions`)~~ ✅ (accepted, Linux Docker smoke 77/77)
-- Manual browser lifecycle/lease vertical slice (start/stop/status, durable lease, reconcile) — implemented, pending architect acceptance (unit/integration зелёные; smoke 84 PASS, живые browser-старты блокированы известным RO-ограничением хоста, см. выше)
+- ~~Manual browser lifecycle/lease vertical slice (start/stop/status, durable lease, reconcile)~~ — implementation complete; final live Docker proof is tracked separately by WMM-20260925-01
+- CloakBrowser Docker launch parity and final acceptance (WMM-20260925-01)
 - Browser clean/type, bulk browser actions, CDP-команды, automation leases/runs/scheduler
 - Stream gateway и noVNC-маршрутизация
 - GUI-экраны и self-service администрация пользователей
