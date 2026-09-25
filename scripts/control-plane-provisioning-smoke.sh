@@ -1296,6 +1296,8 @@ docker run -d --name "$NEG_CTR" --read-only --tmpfs /tmp -v "webmm-$NS-cpneg-db:
   -e WEBMM_BOOTSTRAP_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
   -e WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN" \
   -e WEBMM_RUNTIME_AUTH_KEY="$RUNTIME_AUTH_KEY" \
+  -e "WEBMM_CP_PUBLIC_ORIGIN=http://127.0.0.1:$NEG_PORT" \
+  -e WEBMM_CP_DEV_MODE=true \
   "$CP_IMAGE" >>"$REPORT" 2>&1
 NEG_API="http://127.0.0.1:$NEG_PORT"
 for i in $(seq 1 50); do curl -sf "$NEG_API/health" >/dev/null 2>&1 && break; sleep 0.2; done
@@ -1339,6 +1341,8 @@ docker run -d --name "$POS_CTR" --read-only --tmpfs /tmp -v "webmm-$NS-cppos-db:
   -e WEBMM_BOOTSTRAP_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
   -e WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN" \
   -e WEBMM_RUNTIME_AUTH_KEY="$RUNTIME_AUTH_KEY" \
+  -e "WEBMM_CP_PUBLIC_ORIGIN=http://127.0.0.1:$POS_PORT" \
+  -e WEBMM_CP_DEV_MODE=true \
   "$CP_IMAGE" >>"$REPORT" 2>&1
 POS_API="http://127.0.0.1:$POS_PORT"
 for i in $(seq 1 50); do curl -sf "$POS_API/health" >/dev/null 2>&1 && break; sleep 0.2; done
