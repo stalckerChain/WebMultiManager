@@ -39,3 +39,23 @@ checks.
 The temporary verification tag was built from the repository Dockerfile and
 was not a change to runtime topology, Dockerfile policy or the existing image.
 Ticket values and private endpoints are absent from this record.
+
+## Final Linux Docker Evidence — READY FOR REVIEW
+
+- UTC timestamp: `2026-09-25T21:35:40Z`
+- Final implementation SHA: `28a1139f4b80f9093dce9eeb6823a388969953c3`
+- Runtime image digest: `sha256:fc6e43a71cad31fde627820d068eaf3e9f7325a41156f31c28ed18ee66e4d1bf`
+- Control-plane image digest: `sha256:d9a51141476494759dbf1a8deaca8076910a593bc185c182690d138721ae5b63`
+- Environment: Linux `7.1.9-arch1-2`, Docker `29.7.2`, Compose `5.5.0`, Node `v26.8.1`.
+- Command: `WEBMM_RUNTIME_IMAGE=webmm/user-runtime:b9ed53f scripts/control-plane-provisioning-smoke.sh`
+- Exact result: `94 PASS / 0 FAIL`.
+
+The final smoke was started from the stated committed SHA. It proved configured
+Origin enforcement, authenticated two-user ticket/WSS/private-bridge streaming,
+ticket replay rejection, browser Stop/reconnect/recreate behavior, and retained
+no-public-CDP/VNC/websockify, non-root, read-only rootfs, `CapDrop: ALL`,
+no-new-privileges, seccomp and no-Docker-socket boundaries. Teardown was scoped
+to smoke resources. This evidence records no ticket, cookie, endpoint,
+credential, raw inspect output, argv or container ID.
+
+This is developer evidence only. The task is `READY_FOR_REVIEW`, not accepted.

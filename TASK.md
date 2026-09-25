@@ -4,7 +4,7 @@
 |---|---|
 | Task ID | WMM-20260926-01 |
 | Revision | 1 |
-| Status | READY FOR IMPLEMENTATION |
+| Status | READY FOR REVIEW |
 | Branch | main |
 | Required predecessor | WMM-20260925-02 implementation at `ef3f5d5` |
 
