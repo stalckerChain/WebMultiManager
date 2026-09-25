@@ -52,54 +52,44 @@ function getDatabase(deps) {
   return require('./db').getControlPlaneDb();
 }
 
-function originHost(value) {
-  try {
-    return new URL(value).host.toLowerCase();
-  } catch {
-    return null;
-  }
-}
-
 function requestHost(req) {
   const host = (req.headers && req.headers.host) || '';
   return String(host).split(',')[0].trim().toLowerCase();
 }
 
-/**
- * Resolve gateway origin policy. `publicOrigin` is the configured public
- * app origin (exact match, wildcard rejected at attach). `devOrigin` is an
- * explicit local-dev allowance. Without a configured origin the legacy
- * Host-match applies (Origin/Referer, when present, must equal Host).
- */
-function checkGatewayOrigin(req, { publicOrigin, devOrigin }) {
-  const origin = req.headers && (req.headers.origin || req.headers.referer);
-  const host = requestHost(req);
-  if (!host) return false;
-  if (publicOrigin) {
-    if (!origin) return false;
-    const oHost = originHost(origin);
-    if (!oHost) return false;
-    const configured = originHost(publicOrigin);
-    if (!configured) return false;
-    // Exact origin string match (scheme + host + port), plus Host binding.
-    const normalized = String(origin).trim();
-    if (normalized !== publicOrigin && normalized !== `${publicOrigin}/`) return false;
-    return oHost === configured && host === configured;
-  }
-  if (!origin) return true;
-  const oHost = originHost(origin);
-  if (!oHost) return false;
-  if (devOrigin && String(origin).trim() === devOrigin) return true;
-  return oHost === host;
+function invalidOriginConfig(message) {
+  return Object.assign(new Error(message), { code: 'INVALID_ORIGIN_CONFIG' });
 }
 
-function rejectWildcardOrigin(value, name) {
-  if (value === undefined || value === null || value === '') return null;
-  const trimmed = String(value).trim();
-  if (trimmed === '*' || trimmed.includes('*')) {
-    throw Object.assign(new Error(`${name} wildcard is forbidden`), { code: 'INVALID_ORIGIN_CONFIG' });
+function normalizeConfiguredOrigin(value, { allowLocalDev = false } = {}) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw invalidOriginConfig('WEBMM_CP_PUBLIC_ORIGIN is required');
   }
-  return trimmed;
+  const raw = value.trim();
+  if (raw.includes(',') || raw.includes('*')) throw invalidOriginConfig('Origin must be one exact value');
+  let parsed;
+  try { parsed = new URL(raw); } catch { throw invalidOriginConfig('Origin must be absolute'); }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash || (parsed.pathname !== '/' && parsed.pathname !== '')) {
+    throw invalidOriginConfig('Origin must not include credentials, path, query, or fragment');
+  }
+  if (parsed.protocol === 'https:') return parsed.origin;
+  const localHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
+  if (allowLocalDev && parsed.protocol === 'http:' && localHosts.has(parsed.hostname.toLowerCase())) return parsed.origin;
+  throw invalidOriginConfig('Origin must be HTTPS (or explicit loopback development HTTP)');
+}
+
+function createOriginPolicy({ publicOrigin, devMode = false }) {
+  return {
+    origin: normalizeConfiguredOrigin(publicOrigin, { allowLocalDev: devMode }),
+  };
+}
+
+function checkGatewayOrigin(req, policy) {
+  const incoming = req.headers && req.headers.origin;
+  if (typeof incoming !== 'string') return false;
+  let normalized;
+  try { normalized = new URL(incoming).origin; } catch { return false; }
+  return normalized === policy.origin && requestHost(req) === new URL(policy.origin).host.toLowerCase();
 }
 
 /**
@@ -198,14 +188,11 @@ function checkRateLimit(map, key, { max, windowMs, nowMs }) {
  */
 function attachStreamGateway(server, deps = {}) {
   const logger = getLogger(deps);
-  const publicOrigin = rejectWildcardOrigin(
-    deps.publicOrigin !== undefined ? deps.publicOrigin : process.env.WEBMM_CP_PUBLIC_ORIGIN,
-    'WEBMM_CP_PUBLIC_ORIGIN'
-  );
-  const devOrigin = rejectWildcardOrigin(
-    deps.devOrigin !== undefined ? deps.devOrigin : process.env.WEBMM_CP_DEV_ORIGIN,
-    'WEBMM_CP_DEV_ORIGIN'
-  );
+  const devMode = deps.devMode !== undefined ? deps.devMode : process.env.WEBMM_CP_DEV_MODE === 'true';
+  const originPolicy = createOriginPolicy({
+    publicOrigin: deps.publicOrigin !== undefined ? deps.publicOrigin : process.env.WEBMM_CP_PUBLIC_ORIGIN,
+    devMode,
+  });
   const authTimeoutMs = deps.authTimeoutMs || STREAM_AUTH_TIMEOUT_MS;
   const bridgeTimeoutMs = deps.bridgeConnectTimeoutMs || STREAM_BRIDGE_CONNECT_TIMEOUT_MS;
   const closeTimeoutMs = deps.closeTimeoutMs || STREAM_CLOSE_TIMEOUT_MS;
@@ -331,7 +318,7 @@ function attachStreamGateway(server, deps = {}) {
         return;
       }
       // 3. Origin/Host before any session or runtime work.
-      if (!checkGatewayOrigin(req, { publicOrigin, devOrigin })) {
+      if (!checkGatewayOrigin(req, originPolicy)) {
         failClosed(ws, FAIL_UNAUTHORIZED);
         return;
       }
@@ -442,7 +429,16 @@ function attachStreamGateway(server, deps = {}) {
       pathname = parsed.pathname;
       hasQuery = !!parsed.search;
     } catch { /* fail below */ }
-    if (pathname !== STREAM_WS_PATH || hasQuery) return;
+    if (pathname !== STREAM_WS_PATH || hasQuery) {
+      // No other public WebSocket endpoint exists on this listener. Reject
+      // before ws/session/ticket/rate-limit work so foreign clients cannot
+      // retain an upgrade socket.
+      try {
+        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      } catch { /* ignore */ }
+      try { socket.destroy(); } catch { /* ignore */ }
+      return;
+    }
     // Upgrade/auth bounded: a socket that never completes validation is
     // destroyed instead of lingering.
     const guard = setTimeout(() => {
@@ -474,6 +470,8 @@ module.exports = {
   FAIL_UNAUTHORIZED,
   FAIL_UNAVAILABLE,
   FAIL_NOT_RUNNING,
+  normalizeConfiguredOrigin,
+  createOriginPolicy,
   checkGatewayOrigin,
   createStreamRegistry,
   attachStreamGateway,

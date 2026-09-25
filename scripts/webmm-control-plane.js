@@ -13,6 +13,8 @@
  *   WEBMM_BOOTSTRAP_ADMIN_LOGIN / _PASSWORD (first boot on empty DB only)
  *   WEBMM_PROVISIONER_SOCKET / _TOKEN / _TIMEOUT_MS
  *   WEBMM_RUNTIME_AUTH_KEY    per-deployment master key for runtime gateway (required)
+ *   WEBMM_CP_PUBLIC_ORIGIN    exact public HTTPS origin (required in production)
+ *   WEBMM_CP_DEV_MODE         true only for explicit loopback HTTP development
  */
 
 const express = require('express');
@@ -79,6 +81,8 @@ async function main() {
     res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Internal error' } });
   });
   const server = http.createServer(app);
+  // Construction validates the required Origin policy before this process
+  // starts listening.
   attachStreamGateway(server, { runtimeAuthKey, streamRegistry });
   await new Promise((resolve) => server.listen(port, host, resolve));
   logger.info(`control-plane listening on http://${host}:${port}`);

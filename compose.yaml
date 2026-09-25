@@ -30,6 +30,7 @@
 #   WEBMM_BOOTSTRAP_ADMIN_LOGIN / _PASSWORD (first boot on empty DB only)
 #   WEBMM_SOCKET_GID                  shared socket group GID (default 12000)
 #   WEBMM_CP_HOST_PORT                host-loopback publish port (default 3101)
+#   WEBMM_CP_PUBLIC_ORIGIN            exact public HTTPS origin for browser streams
 #
 # The provisioner itself runs as a host systemd service
 # (deploy/webmm-provisioner.service), NOT as a compose service.
@@ -72,6 +73,7 @@ services:
       WEBMM_PROVISIONER_SOCKET: /run/webmm/provisioner.sock
       WEBMM_PROVISIONER_TOKEN: ${WEBMM_PROVISIONER_TOKEN:?WEBMM_PROVISIONER_TOKEN is required — export a per-deployment token, never commit it}
       WEBMM_RUNTIME_AUTH_KEY: ${WEBMM_RUNTIME_AUTH_KEY:?WEBMM_RUNTIME_AUTH_KEY is required — export a per-deployment master key (min 32 bytes), never commit it}
+      WEBMM_CP_PUBLIC_ORIGIN: ${WEBMM_CP_PUBLIC_ORIGIN:?WEBMM_CP_PUBLIC_ORIGIN is required — set one exact public HTTPS origin}
       WEBMM_BOOTSTRAP_ADMIN_LOGIN: ${WEBMM_BOOTSTRAP_ADMIN_LOGIN:-}
       WEBMM_BOOTSTRAP_ADMIN_PASSWORD: ${WEBMM_BOOTSTRAP_ADMIN_PASSWORD:-}
       NODE_ENV: production

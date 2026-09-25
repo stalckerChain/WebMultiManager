@@ -266,10 +266,15 @@ SHA-256 hash. Он не передаётся в URL/query/cookie/storage/log/err
 передаёт единственный protocol как `Sec-WebSocket-Protocol` в same-origin
 `GET /api/v1/browser-stream`.
 
-Публичный WSS gateway валидирует path/query/protocol/Origin/Host/session
+Публичный WSS gateway требует настроенный exact `WEBMM_CP_PUBLIC_ORIGIN`:
+production принимает только один HTTPS origin, а локальный HTTP loopback
+допустим только при `WEBMM_CP_DEV_MODE=true`. Gateway валидирует
+path/query/protocol/Origin/Host/session
 до runtime-контакта и atomically consumes ticket. Unknown/expired/used/revoked
 ticket дают одинаковое закрытие `1008 STREAM_UNAUTHORIZED`; bridge failure —
 `1008 STREAM_UNAVAILABLE`, не-running browser — `1008 BROWSER_NOT_RUNNING`.
+Любой другой или query-bearing public Upgrade получает bounded HTTP `404` с
+`Connection: close`, не создавая session/ticket/runtime work.
 Gateway получает runtime alias и Bearer только server-side, затем обращается к
 private-only runtime bridge. Он не является generic proxy и не раскрывает
 CDP/VNC/websockify address, Docker/IP/port, path или runtime credential.
@@ -279,8 +284,8 @@ Bearer, сверяет running profile-instance и только затем от�
 валидированный loopback WebSocket к websockify. Preliminary Linux Docker smoke
 записал `94 PASS / 0 FAIL`, включая два одновременных isolated stream и replay
 rejection. До production acceptance остаются обязательные исправления
-fail-closed Origin policy, rejection foreign public upgrades и final-SHA Linux
-proof в `WMM-20260926-01`. Детали: `docs/STREAM_GATEWAY_RESULT.md`.
+final-SHA Linux proof в `WMM-20260926-01`. Детали:
+`docs/STREAM_GATEWAY_RESULT.md`.
 
 ## Legacy API
 

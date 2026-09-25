@@ -48,6 +48,11 @@ production-конфигурацией.
 ## Требования production deployment
 
 - Reverse proxy с TLS termination
+- `WEBMM_CP_PUBLIC_ORIGIN` с одним точным публичным HTTPS origin (без path,
+  query, fragment, credentials, wildcard или списка). Control plane не
+  запускает public stream gateway без этого значения. `WEBMM_CP_DEV_MODE=true`
+  разрешает только явно заданный loopback HTTP origin для локальной разработки;
+  значение по умолчанию `false`.
 - Authentication/authorization для API, WebSocket и noVNC/stream endpoint
 - Non-root runtime для browser и automation processes
 - Per-user container resource limits (memory, CPU, disk, PID и browser
@@ -509,7 +514,10 @@ COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
 - API и WebSocket проксируются на backend (тот же origin)
 - TLS termination на reverse proxy
 - Для stream gateway задаётся точный `WEBMM_CP_PUBLIC_ORIGIN` (без wildcard)
-  и reverse proxy передаёт upgrade/Host/Origin. Public ingress публикует только
-  control-plane gateway: CDP, VNC, websockify и user runtime ports не публикуются.
+   и reverse proxy передаёт upgrade/Host/Origin. Gateway принимает Origin только
+   при точном совпадении с этой настройкой, а Host только при совпадении с host
+   origin; отсутствующий Origin и любой foreign/query upgrade закрываются.
+   Public ingress публикует только
+   control-plane gateway: CDP, VNC, websockify и user runtime ports не публикуются.
 - Gzip/Brotli для статики
 - Cache headers для хэшированных assets (`assets/*.js`, `assets/*.css`)

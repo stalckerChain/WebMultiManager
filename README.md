@@ -72,9 +72,11 @@ Shared trusted automation catalogue (read-only, versioned)
    final control-plane smoke 93/0, Phase-0 smoke 19/19, см. docs/DEPLOY.md);
    срез `WMM-20260925-02` (implementation complete, not accepted): Open browser запрашивает
    короткоживущий one-use ticket и подключает noVNC через same-origin WSS;
-   ticket/URL не раскрывают runtime target, CDP/VNC/websockify или credential;
-   preliminary Docker smoke 94/0; security closure and final-SHA proof —
-   отдельная текущая задача WMM-20260926-01);
+    ticket/URL не раскрывают runtime target, CDP/VNC/websockify или credential;
+    production gateway требует один exact `WEBMM_CP_PUBLIC_ORIGIN` (HTTPS;
+    local loopback HTTP только при explicit `WEBMM_CP_DEV_MODE=true`);
+    preliminary Docker smoke 94/0; final-SHA proof —
+    отдельная текущая задача WMM-20260926-01);
   детали и smoke — в [docs/CONTROL_PLANE_PROVISIONING_RESULT.md](docs/CONTROL_PLANE_PROVISIONING_RESULT.md),
   развёртывание — в [docs/DEPLOY.md](docs/DEPLOY.md))
 - **User runtime container** — изолированная среда WebMM одного пользователя;

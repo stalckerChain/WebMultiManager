@@ -80,6 +80,8 @@ async function startGateway(overrides = {}) {
   await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
   httpPort = httpServer.address().port;
   attached = gateway.attachStreamGateway(httpServer, {
+    publicOrigin: `http://127.0.0.1:${httpPort}`,
+    devMode: true,
     db: database,
     resolveTarget: () => ({ bearerToken: 'rt-bearer', host: 'runtime-abc123def456' }),
     dialBridge: defaultDial(),
@@ -377,8 +379,16 @@ describe('public stream gateway handshake', () => {
     expect(results[2]).toEqual({ closed: true, code: 1008, reason: 'STREAM_UNAVAILABLE' });
   });
 
-  it('enforces a configured public origin exactly and rejects wildcards', async () => {
-    expect(() => gateway.attachStreamGateway(http.createServer(), { publicOrigin: '*' })).toThrow();
+  it('requires one exact HTTPS production origin or explicit loopback development origin', () => {
+    for (const invalid of [undefined, '', '*', 'https://*.example.com', 'http://app.example.com', 'https://app.example.com/path', 'https://app.example.com,https://other.example.com']) {
+      expect(() => gateway.createOriginPolicy({ publicOrigin: invalid })).toThrow();
+    }
+    expect(gateway.createOriginPolicy({ publicOrigin: 'https://app.example.com/' })).toEqual({ origin: 'https://app.example.com' });
+    expect(() => gateway.createOriginPolicy({ publicOrigin: 'http://localhost:3101' })).toThrow();
+    expect(gateway.createOriginPolicy({ publicOrigin: 'http://localhost:3101', devMode: true })).toEqual({ origin: 'http://localhost:3101' });
+  });
+
+  it('enforces a configured public origin exactly', async () => {
     await startGateway({ publicOrigin: 'https://app.example.com' });
     const user = await createRunningUser('alice', 'alice-secure-pw-01');
     const t1 = makeTicket(user);
@@ -391,5 +401,25 @@ describe('public stream gateway handshake', () => {
     const closed = await waitCloseReason(ws);
     expect(closed.code).toBe(1008);
     expect(dialCalls).toBe(0);
+  });
+
+  it('actively rejects foreign, query-bearing, and malformed upgrades before gateway work', async () => {
+    await startGateway();
+    const rawUpgrade = (requestPath) => new Promise((resolve, reject) => {
+      const socket = require('net').connect(httpPort, '127.0.0.1');
+      let response = '';
+      socket.setTimeout(2000);
+      socket.on('connect', () => socket.write(`GET ${requestPath} HTTP/1.1\r\nHost: 127.0.0.1:${httpPort}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`));
+      socket.on('data', (chunk) => { response += chunk.toString(); });
+      socket.on('close', () => resolve(response));
+      socket.on('timeout', () => reject(new Error('foreign upgrade socket retained')));
+      socket.on('error', reject);
+    });
+    for (const requestPath of ['/wrong', '/api/v1/browser-stream?x=1', '%%%']) {
+      // eslint-disable-next-line no-await-in-loop
+      await expect(rawUpgrade(requestPath)).resolves.toMatch(/^HTTP\/1\.1 (404 Not Found|400 Bad Request)\r\nConnection: close\r\n/);
+    }
+    expect(dialCalls).toBe(0);
+    expect(attached.activeCount()).toBe(0);
   });
 });

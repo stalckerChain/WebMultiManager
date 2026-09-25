@@ -162,6 +162,8 @@ if (command -v ss >/dev/null && ss -ltn 2>/dev/null | grep -q "$CP_PORT") 2>/dev
 
 export WEBMM_CP_PORT="$CP_PORT"
 export WEBMM_CP_HOST="127.0.0.1"
+export WEBMM_CP_PUBLIC_ORIGIN="http://127.0.0.1:$CP_PORT"
+export WEBMM_CP_DEV_MODE=true
 export WEBMM_CP_DB_PATH="$CP_DB"
 export WEBMM_PROVISIONER_SOCKET="$PROV_SOCK"
 export WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN"
@@ -204,6 +206,8 @@ docker run -d --name "$SINGLETON_CTR" \
   -e WEBMM_BOOTSTRAP_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
   -e WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN" \
   -e WEBMM_RUNTIME_AUTH_KEY="$RUNTIME_AUTH_KEY" \
+  -e "WEBMM_CP_PUBLIC_ORIGIN=http://127.0.0.1:$SINGLETON_PORT" \
+  -e WEBMM_CP_DEV_MODE=true \
   "$CP_IMAGE" >>"$REPORT" 2>&1
 SINGLETON_API="http://127.0.0.1:$SINGLETON_PORT"
 for i in $(seq 1 60); do curl -sf "$SINGLETON_API/health" >/dev/null 2>&1 && break; sleep 0.5; done
