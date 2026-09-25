@@ -6,7 +6,7 @@
 
 ## Unreleased
 
-### Added (WMM-20260925-01, launch parity + restart-trap fix, READY_FOR_REVIEW)
+### Added (WMM-20260925-01, ACCEPTED: launch parity + restart-trap fix)
 
 - `docs/CLOAKBROWSER_LAUNCH_PARITY_RESULT.md`: append-only evidence journal — actual sanitized `docker inspect` manifests (`phase0-compose` vs exact provisioner `buildContainerConfig` body) and the one-change-at-a-time tmpfs matrix on the target Linux Docker host (final image `webmm/user-runtime:wmm-20260925-02`, digest `07abbbc6...`, Chromium `146.0.7680.177.5`)
 - Matrix result: tmpfs options are the only unintended manifest difference; all five rows (`provisioner-exact` with `noexec` everywhere, per-dir `exec` variants, plain) reach `running` — the `noexec` hypothesis is refuted, `nosuid` retained, full Docker security boundary unchanged (non-root, read-only root, `CapDrop ALL`, no-new-privileges, seccomp v2, private per-user nets, no browser host ports/socket)
@@ -14,7 +14,7 @@
 - Lifecycle DTO: `updated_at` always ISO-8601 UTC (`src/core/iso-time.js` applied in runtime `toSafeDto` and control-plane serializer, fail-closed on unknown shapes)
 - In-container chain probe (`scripts/runtime-chain-probe.js`, both smokes): kernel-attested comm/exe/status/sockets + loopback CDP, never argv (CloakBrowser rewrites titles, argv matching was blind)
 - Tests: container-contract pin + 7 provisioner recreate/removal cases (remove+create order, volumes/network preserved, parallel single replacement, foreign untouched, late-DELETE converge, stuck-removal hard fail, 404 race) + iso-time/DTO cases; no BrowserRuntime/route/lease/renderer/version/dependency change
-- Acceptance: `control-plane-provisioning-smoke.sh` **PASS (93 passes, FAIL=0)** on the final SHA with the final image (phase-0 smoke 19/19 PASS)
+- Acceptance: final implementation `f79ea4810b6cb2ab6ee3193ecc50f88ef0ac6ec0`; target Linux final smoke `control-plane-provisioning-smoke.sh` **93 PASS / 0 FAIL** and `user-runtime-docker-smoke.sh` **19 PASS / 0 FAIL**. Public A/B launch, post-stop recreate, durable lease/reconcile, scoped cleanup, browser-chain/sandbox proof and redaction gates are green.
 - Baseline warnings on this host (unchanged, pre-existing): 6 Windows-path unit failures (`profile-path` 5, `extensions` 1 — same on clean tree), lint 0 errors / 73 warnings
 
 ### Added (WMM-20260922-03, implementation complete: manual browser lifecycle)

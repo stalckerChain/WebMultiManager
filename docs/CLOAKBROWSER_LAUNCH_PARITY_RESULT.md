@@ -3,11 +3,13 @@
 | Field | Value |
 |---|---|
 | Task | WMM-20260925-01 |
-| Status | Parity matrix complete on target host; no provisioner change indicated; final control-plane smoke pending |
+| Status | ACCEPTED — final target-host proof complete, 2026-09-25 |
 | Baseline | WMM-20260919-03, accepted Phase-0 smoke `19/19 PASS` |
 | Current base SHA | `c03840323c19f071e5e52daafc870380884d9359` |
-| Task SHA | `2185c3fcec60316b0bfb4b5786173d6e96830736` |
-| Final image digest | `sha256:07c9179837568ce2ac737bb1ea24034c02cc8478c1c39f84d6ff2ba3761eb400` (`webmm/user-runtime:wmm-20260925-01`, `--no-cache` build from task SHA) |
+| Task-definition SHA | `2185c3fcec60316b0bfb4b5786173d6e96830736` |
+| Final implementation SHA | `f79ea4810b6cb2ab6ee3193ecc50f88ef0ac6ec0` |
+| Final acceptance image digest | `sha256:07abbbc6b600dfa08beb7078219aa566bbde707ebebcfa5cff9977ea570d4c76` (`webmm/user-runtime:wmm-20260925-02`) |
+| Parity-matrix image digest | `sha256:07c9179837568ce2ac737bb1ea24034c02cc8478c1c39f84d6ff2ba3761eb400` (`webmm/user-runtime:wmm-20260925-01`) |
 | Previous image digest | `sha256:1101cb523b0d9ebcd6d8a1ec64f2de8784344bfb4f5fe2c73067589e7a33210b` (`webmm/user-runtime:wmm-20260922-03`) |
 | Host | Linux 7.1.9-arch1-2, Docker 29.7.2, Compose 5.5.0 |
 

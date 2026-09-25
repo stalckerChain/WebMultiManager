@@ -365,7 +365,7 @@ web user -> HTTPS -> control-plane (singleton webmm-control-plane)
 в per-user data volume runtime и переживают stop/recreate. Остановка
 runtime не автостартует его профильным трафиком (`409 RUNTIME_NOT_READY`).
 
-### Manual browser lifecycle routing (WMM-20260922-03 implemented; Docker live acceptance is WMM-20260925-01)
+### Manual browser lifecycle routing (WMM-20260922-03 + WMM-20260925-01, ACCEPTED)
 
 Browser-трафик идёт тем же приватным каналом `control plane →
 runtime-<suffix>:3000` (derived HMAC Bearer, `agent: false`; Start до 45s,
@@ -381,34 +381,30 @@ CDP/VNC/websockify остаются loopback-only внутри runtime без п
 только в per-user data volume (control-plane схема без изменений);
 процессы не переживают recreate контейнера, данные профилей — переживают.
 
-Live browser acceptance remains open in WMM-20260925-01. The earlier
-investigation did not establish that `ReadonlyRootfs` causes the failure: the
-accepted Phase-0 smoke already proved a sandboxed headful CloakBrowser in a
-read-only container. A concrete unchecked difference exists between its compose
-runner and the production provisioner: the provisioner adds `noexec,nosuid` and
-size options to browser tmpfs mounts. The new task compares actual sanitized
-`docker inspect` manifests, tests one difference at a time, and retains the
-Docker security boundary unless one narrowly scoped mount option is proven
-necessary for compatibility.
+WMM-20260925-01 is **ACCEPTED**. The investigation confirmed that
+`ReadonlyRootfs` is compatible: Phase-0 had already launched sandboxed headful
+CloakBrowser with it. Actual sanitized `docker inspect` compared compose and
+provisioner manifests; the only unintended difference was browser tmpfs
+options. Five one-change rows all reached running, so `noexec,nosuid` and the
+bounded sizes remain in the production contract.
 
-Parity-matrix interim result (2026-09-25, target host, final image digest
-`07c91798...`, details in `docs/CLOAKBROWSER_LAUNCH_PARITY_RESULT.md`): actual
-manifests confirm tmpfs options as the only unintended difference; all five
-single-change rows (`provisioner-exact`, `/tmp`/`~/.cache`/`~/.config` exec,
-plain) reach `running` on the final digest, so the `noexec` hypothesis is
-refuted and the provisioner configuration is unchanged. Sporadic fail-safe
-`BROWSER_START_FAILED` events on the previous digest resolve on retry and
-coincide with host load, not with any tmpfs option. Variant-1 fix
-(architect-amended in-task): `ensureRuntime()` recreates — never
-`docker start`s — a stopped exact-owned v1 runtime (exact labels/volumes/
-network re-verified, only that container removed, `/data` + `/logs` +
-per-user network retained, patient verified removal for a sluggish daemon),
-so post-stop browser launches no longer meet the host-level restart trap
-(pinned Chromium SIGTRAP after bare stop/start, proven below product
-control). Final acceptance: `control-plane-provisioning-smoke.sh`
-**PASS (93 passes, FAIL=0)** on the final SHA with the final image; phase-0
-smoke 19/19 PASS. Details and digests in
-`docs/CLOAKBROWSER_LAUNCH_PARITY_RESULT.md`.
+The remaining defect was not a browser security incompatibility. On this host,
+bare Docker `stop` then `start` of an existing runtime could SIGTRAP pinned
+Chromium. `ensureRuntime()` therefore recreates a stopped/failed exact-owned
+v1 container rather than reviving it: it re-verifies labels, volumes and
+network, removes only that container, waits for confirmed absence, then creates
+and starts a fresh container with the unchanged server-owned hardening
+contract. `/data`, `/logs` and the per-user network remain; a slow or stuck
+remove fails closed and cannot create over an existing container.
+
+Final acceptance evidence on target Linux: final implementation
+`f79ea4810b6cb2ab6ee3193ecc50f88ef0ac6ec0`, runtime image
+`sha256:07abbbc6b600dfa08beb7078219aa566bbde707ebebcfa5cff9977ea570d4c76`,
+Chromium `146.0.7680.177.5`, seccomp v2 `714509dc...`.
+`control-plane-provisioning-smoke.sh` **PASS (93, FAIL=0)** and
+`user-runtime-docker-smoke.sh` **PASS (19, FAIL=0)**. The evidence journal
+preserves the complete parity matrix, failed historical attempts, repair and
+final proof: `docs/CLOAKBROWSER_LAUNCH_PARITY_RESULT.md`.
 
 ## Что будет добавлено следующими задачами
 
@@ -417,8 +413,8 @@ smoke 19/19 PASS. Details and digests in
 - ~~Control plane и ограниченный provisioning boundary~~ ✅ (первый slice выше)
 - ~~Per-user volumes, labels, routing и reconcile policy~~ ✅ (первый slice выше)
 - ~~Authenticated profile management routing (`/api/v1/profiles|proxies|extensions`)~~ ✅ (accepted, Linux Docker smoke 77/77)
-- ~~Manual browser lifecycle/lease vertical slice (start/stop/status, durable lease, reconcile)~~ — implementation complete; final live Docker proof is tracked separately by WMM-20260925-01
-- CloakBrowser Docker launch parity and final acceptance (WMM-20260925-01)
+- ~~Manual browser lifecycle/lease vertical slice (start/stop/status, durable lease, reconcile)~~ ✅ — accepted with final live Docker proof in WMM-20260925-01
+- ~~CloakBrowser Docker launch parity and final acceptance (WMM-20260925-01)~~ ✅ — 93/0 control-plane and 19/19 Phase-0 Linux Docker smoke
 - Browser clean/type, bulk browser actions, CDP-команды, automation leases/runs/scheduler
 - Stream gateway и noVNC-маршрутизация
 - GUI-экраны и self-service администрация пользователей

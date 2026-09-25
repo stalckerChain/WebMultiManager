@@ -199,7 +199,7 @@ bulk-действия (в мигрированном UI скрыты/disabled с
 available yet»), `profile_path`-редактирование, generic proxy и Docker
 lifecycle.
 
-### Manual browser lifecycle (WMM-20260922-03, implementation complete; live Docker acceptance in WMM-20260925-01)
+### Manual browser lifecycle (WMM-20260922-03 + WMM-20260925-01, ACCEPTED)
 
 Первый ручной lifecycle-срез через ту же модель: web UI → authenticated
 control plane → только runtime session-пользователя → существующие
@@ -251,14 +251,15 @@ pkill/wildcard).
 (409), `RUNTIME_UNAVAILABLE` (503: timeout/disconnect/malformed/
 oversized/non-allowlisted; без токена/URL/IP/container ID/raw body/stack).
 
-Статус реализации: lifecycle-код, unit/integration-проверки, renderer и
-smoke-расширение завершены. Live-приёмка вынесена в WMM-20260925-01:
-предыдущий отчёт не доказал причину сбоев, потому что сравнивал пути запуска,
-но не фактическую конфигурацию Phase-0 compose runtime и production
-provisioner runtime. Новая задача требует контролируемую Docker parity-матрицу
-и финальный Linux smoke без failures. До этого API-контракт считается
-реализованным, но не заявляется как подтверждённо работающий end-to-end для
-живого CloakBrowser.
+Статус: **ACCEPTED**. WMM-20260925-01 сравнил фактические Docker manifests
+Phase-0 compose и production provisioner, опроверг `noexec` как причину и
+исправил production restart path: stopped/failed exact-owned runtime
+пересоздаётся с сохранением `/data`, `/logs` и сети, вместо `docker start`
+старого контейнера. Финальный Linux Docker smoke — 93 PASS / 0 FAIL, Phase-0
+smoke — 19 PASS / 0 FAIL. Safe DTO `updated_at` нормализуется в ISO-8601 UTC;
+in-container readiness proof подтверждает CloakBrowser, sandbox, private
+loopback CDP/VNC/websockify без раскрытия внутренних значений. Детальная
+evidence-цепочка сохранена в `docs/CLOAKBROWSER_LAUNCH_PARITY_RESULT.md`.
 
 ## Legacy API
 

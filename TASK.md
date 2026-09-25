@@ -4,10 +4,12 @@
 |---|---|
 | Task ID | WMM-20260925-01 |
 | Revision | 1 |
-| Status | Approved, ready for implementation |
+| Status | ACCEPTED — 2026-09-25 |
 | Branch | main |
 | Verified base commit | `c03840323c19f071e5e52daafc870380884d9359` |
 | Required predecessor | WMM-20260922-03 implementation complete: public manual lifecycle, durable runtime lease/reconcile, renderer migration, legacy post-start parity and race fixes |
+| Final implementation SHA | `f79ea4810b6cb2ab6ee3193ecc50f88ef0ac6ec0` |
+| Review/evidence SHA | `5ecf041d96e79c9746b7563a3ddcb371383ede82` |
 
 ## 1. Closed predecessor scope
 
@@ -209,3 +211,52 @@ Developer handoff must state `READY_FOR_REVIEW`, final SHA, exact verification
 totals and an explicit list of any remaining blocker. Do not call the task
 accepted. Only the architect accepts it after reviewing a `FAIL=0` final Linux
 Docker smoke and the committed evidence journal.
+
+## 8. Acceptance record
+
+**Architect decision: ACCEPTED, 2026-09-25.** The remaining product path is
+closed on the target Linux Docker host. This acceptance does not erase the
+earlier failed attempts; their evidence and the causal investigation remain in
+`docs/CLOAKBROWSER_LAUNCH_PARITY_RESULT.md`.
+
+### What was proven
+
+1. The accepted Phase-0 runner and the production provisioner were compared by
+   sanitized actual `docker inspect`, not source inference. The three browser
+   tmpfs option strings were the only unintended difference.
+2. The one-change parity matrix passed all five rows on the final runtime
+   image: provisioner-exact, `/tmp` exec-only, cache exec-only, config
+   exec-only and plain tmpfs. `noexec` is not the cause and was retained.
+3. A real host/runtime defect was isolated: bare Docker stop/start of an
+   existing container could make pinned Chromium SIGTRAP. The product no longer
+   selects that path. Under the per-user lock a non-running exact-owned v1
+   runtime is removed, its absence verified, and a fresh container created from
+   the same server-owned configuration. Only the container changes; exact-owned
+   `/data`, `/logs` and the per-user network remain.
+4. Slow Docker deletion is bounded and fail-closed: late completion is polled
+   to confirmed absence; a still-present container prevents a replacement.
+   No blind create, foreign-resource removal or double stop is permitted.
+5. The lifecycle DTO serializes `updated_at` as ISO-8601 UTC. The smoke probe
+   uses kernel-attested process identity, sandbox state, loopback listeners and
+   loopback CDP readiness, and outputs only booleans/counts.
+
+### Final evidence
+
+- Final implementation: `f79ea4810b6cb2ab6ee3193ecc50f88ef0ac6ec0`.
+- Runtime image: `sha256:07abbbc6b600dfa08beb7078219aa566bbde707ebebcfa5cff9977ea570d4c76`;
+  Chromium `146.0.7680.177.5`; seccomp v2 SHA `714509dc...`.
+- Target: Linux 7.1.9-arch1-2, Docker 29.7.2, Compose 5.5.0, Node v26.8.1.
+- `scripts/control-plane-provisioning-smoke.sh`: **93 PASS / 0 FAIL**.
+- `scripts/user-runtime-docker-smoke.sh`: **19 PASS / 0 FAIL**.
+- Final target checks: `npm test` 1191 pass, 6 documented pre-existing
+  Windows-path failures, 7 skips; `npm run lint` 0 errors and 73 pre-existing
+  warnings; compose validation, node syntax checks and `git diff --check` pass.
+
+### Security contract retained
+
+Docker remains mandatory and each user remains in one private runtime
+container. The accepted implementation retains non-root UID 10001,
+`ReadonlyRootfs`, `CapDrop: ALL`, `no-new-privileges`, custom seccomp v2,
+private per-user networks, no Docker socket in user runtime, no host network,
+no public CDP/VNC/websockify/runtime port and no sandbox-disabling flag.
+There was no browser/image/dependency/seccomp/topology downgrade.
