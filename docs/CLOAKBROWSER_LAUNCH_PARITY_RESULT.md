@@ -332,3 +332,141 @@ No code, image, seccomp, version, dependency or topology change is proposed.
 No smoke artifact, secret or unrelated refactor is committed. All repro
 resources were removed scoped; only pre-existing foreign Docker debris (not
 touched, per task rule) remains.
+
+## Variant 1 acceptance (architect decision 1, implemented above)
+
+### Sluggish-daemon hardening of the recreate path
+
+Live evidence from the next smoke runs fixed the last unknown: the first
+item-7 ensure failed with `Docker request timeout: DELETE ... ?force=1`
+(45s client timeout; daemon deletes late), and the 5s-later retry met the
+half-removed container as `RUNTIME_CONFLICT`. Fix in the ordered path:
+`removeVerifiedContainer` — one patient DELETE (60s, env-overridable), then a
+bounded absence poll (15s); any other DELETE status throws; a still-present
+container after the bound is a hard `PROVISIONING_FAILED`, never a blind
+create over it. Worst case stays under the 90s provisioner-client budget.
+Tests: late-completing DELETE converges with exactly one DELETE + one
+replacement; stuck removal fails hard with zero creates and intact
+volumes/network; DELETE-404 races to fresh create. Provisioner WARN now
+carries a sanitized cause (hex-suffix redaction). Smoke item 7 gained settle
+waits (15s) and one bounded ensure retry (self-healing converge is proven by
+the per-user lock + idempotent steps; persistent breakage still fails).
+
+### Smoke 8 — FINAL: PASS (93 passes, FAIL=0)
+
+`scripts/control-plane-provisioning-smoke.sh` on final SHA
+`f79ea4810b6cb2ab6ee3193ecc50f88ef0ac6ec0`, final image
+`07abbbc6b600dfa08beb7078219aa566bbde707ebebcfa5cff9977ea570d4c76`
+(Chromium 146.0.7680.177.5), control-plane image `2e9c7e89...` (fresh
+no-cache build in-run), seccomp `714509dc...` (v2 verified in-report),
+Linux 7.1.9-arch1-2, Docker 29.7.2, Compose 5.5.0, node v26.8.1.
+
+Decisive lines: `browser_start_a/b=running` via public API only;
+`chain_proof_a/b` all-true with `chrome=9` (argv-free probe);
+concurrent Start → one running + `PROFILE_BUSY`; stop idempotent and scoped;
+`browser_recreate_ensure=PROVISIONER_UNAVAILABLE` then
+`retry=running` (90s client timeout outlived by the patient path, converge
+on retry as designed); Created-before ≠ Created-after (recreate, not
+revive); `browser_reconciled=state=stopped` (graceful terminal, lease
+released); `browser_retry_start=running`; profile gateway slice, v0
+migration, foreign-collision rejection, singleton restart, containerized
+control-plane ±group checks, scoped teardown — all green. No host runtime
+port exposed at any point; report passes the secret/endpoint redaction gate.
+
+Phase-0 smoke (§6 item 1): 19/19 PASS on the final tree (image `90ab51fc...`,
+same content). Automated checks on the final SHA: `npm test` 1191 passed /
+6 pre-existing Windows-path fails / 7 skipped (1204 total, 103 files);
+`npm run lint` 0 errors (73 pre-existing warnings); `docker compose config
+--quiet` OK; all `node --check` OK; `git diff --check` OK.
+
+### Handoff status (final)
+
+`READY_FOR_REVIEW`. Task scope (variant 1, architect-amended) is complete:
+parity matrix (noexec refuted, no Docker change), provisioner recreate path
+with removal robustness, ISO-8601 DTO, argv-free probe, smoke updates,
+evidence journal. No waiver taken, no browser/image/sandbox/seccomp change,
+no hardening relaxation. Acceptance itself belongs to the architect.
+
+## Variant 1 implementation (architect decision, same task)
+
+Decision: fix the product path — `ensureRuntime()` recreates a stopped
+exact-owned v1 runtime instead of `docker start`ing it. Docker hardening,
+sandbox, seccomp, image topology and browser version unchanged.
+
+### Change 1 — provisioner recreate path (`src/provisioner/service.js`)
+
+For a non-running exact-owned v1 container, `ensureRuntime()` under the same
+per-user lock now: re-verifies exact container labels (existing `isV1`),
+re-verifies volumes/network with exact label match (`ensureVolume` /
+`ensureNetwork`, fail closed on divergence), removes ONLY that stopped
+container (`DELETE ?force=1`), creates a fresh one through the unchanged
+`buildContainerConfig`, attaches the singleton and starts it. `/data` +
+`/logs` volumes and the per-user network are retained, never deleted or
+recreated here. On any post-delete failure only newly-created resources are
+cleaned (`cleanupCreated` with volume/network flags forced false when they
+pre-existed). `reconcileRuntimes` never starts containers (singleton
+re-attach only) and `stopRuntime` only stops — both unchanged.
+
+Tests (`tests/integration/control-plane-provisioner.test.js`, fake Docker):
+stopped→`remove+create` with exact call order
+`DELETE /containers/<n>` then one `POST .../start`, volumes/network
+untouched, contract identical across recreate; failed (ExitCode 137) same
+path; parallel ensure on stopped → one replacement, same runtimeId;
+divergent volume labels → `RUNTIME_CONFLICT` with the stopped container
+untouched and zero mutating calls. 12/12 pass.
+
+### Change 2 — lifecycle DTO `updated_at` is ISO-8601 UTC
+
+Root cause of the observed `"2026-09-25 07:11:54"`: runtime SQLite stores
+`YYYY-MM-DD HH:MM:SS`, and both serializers passed strings through verbatim
+(the control-plane one even accepted it via lenient `Date.parse`). New pure
+helper `src/core/iso-time.js` (`toIsoUtc`: ISO-zoned passthrough, SQLite-UTC
+normalization, explicit-offset conversion, now-fallback otherwise) is applied
+in `toSafeDto` (`src/api/browser-lifecycle.js`) and in
+`serializeBrowserStatus` (`src/control-plane/browser-serializers.js`), where
+anything outside the two known shapes still yields null (→
+`RUNTIME_UNAVAILABLE`, fail closed). Tests: new `tests/unit/iso-time.test.js`
+(4), adapter normalization case, serializer SQLite→ISO plus garbage→null
+cases. Targeted files 29/29 pass.
+
+### Change 3 — argv-free in-container probe (`scripts/runtime-chain-probe.js`)
+
+Root cause of `chrome=0`: CloakBrowser rewrites its process titles, so
+`/proc` cmdline is space-joined garbage and argv matching is blind (ground
+truth captured live: `argv[0]`-basename groups show full flag strings,
+`scoped=false` everywhere despite a running browser). The new committed probe
+never reads cmdline: identity via `/proc/PID/comm` + `/proc/PID/exe`
+(chrome×9, Xvfb, x11vnc, websockify confirmed live), sandbox via
+`/proc/PID/status` (`Seccomp: 2`, `NoNewPrivs: 1` on all 9 chrome
+processes — kernel-attested, stronger than argv grep), loopback-only
+listeners via fd socket inodes × `/proc/net/tcp{,6}` (127.0.0.1/::1 only),
+CDP readiness via bounded fetch of in-range (13000–13999) loopback listeners
+(`Browser` field check). Output is booleans/counts only. Validated live:
+running→exit 0 with all true; stopped→exit 0; negatives→exit 1. Crashpad
+handlers may outlive stop and are reported, never asserted. Wired into both
+smokes (phase-0 replaces its inline argv matcher; control-plane §6b gains
+A+B running probes, an A stopped probe, and a Created-timestamp
+recreate proof). No endpoint, argv, token, cookie, credential, container ID
+or raw inspect is printed anywhere.
+
+### Change 4 — smoke updates
+
+- `user-runtime-docker-smoke.sh`: shared probe + §5.2 status whitelist
+  (`browser_instance_id,id,profile_id,state,status,updated_at` — the
+  previously pinned legacy triple contradicts the accepted contract).
+- `control-plane-provisioning-smoke.sh` §6b: 1b (A+B chain probes), 5b (A
+  stopped probe), item 7 (Created-before/after recreate proof). Existing
+  browser-start expectations unchanged — they must now pass via recreation.
+
+## Phase-0 smoke (§6 item 1) — PASS
+
+`scripts/user-runtime-docker-smoke.sh` on tree `1bd310c` (final-tree build,
+image `90ab51fc...`, same Dockerfile/src content as final image
+`07abbbc6...`): **19/19 PASS, FAIL=0** (Linux 7.1.9-arch1-2, Docker 29.7.2,
+Compose 5.5.0, node v26.8.1). All browser-launch checks pass with the new
+argv-free probe (`chrome=9`, all stages true; stale-check clean). History:
+first post-fix run 18/1 (only the outdated legacy-triple whitelist, fixed);
+two intermediate runs 13/6 hit the documented fresh-container load flake
+(`BAD_GATEWAY` instant fail, quiet-window retries); the passing run plus a
+direct lifecycle `running` (HTTP 200) on the final image the same hour bound
+the flake as environmental, not a product regression.

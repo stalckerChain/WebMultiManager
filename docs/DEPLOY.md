@@ -398,14 +398,16 @@ single-change rows (`provisioner-exact`, `/tmp`/`~/.cache`/`~/.config` exec,
 plain) reach `running` on the final digest, so the `noexec` hypothesis is
 refuted and the provisioner configuration is unchanged. Sporadic fail-safe
 `BROWSER_START_FAILED` events on the previous digest resolve on retry and
-coincide with host load, not with any tmpfs option. Two final-SHA
-`control-plane-provisioning-smoke.sh` runs report 85 PASS / 5 FAIL: B's
-browser launches through the public API, while A's runtime — stopped and
-re-ensured earlier in the smoke — deterministically fails every browser
-start. Isolation proves a daemon/host-level restart trap below the product
-(bare `docker stop` + `docker start` of a virgin container makes the pinned
-Chromium SIGTRAP; fresh containers launch 5/5). Acceptance stays blocked
-pending an architect decision; see
+coincide with host load, not with any tmpfs option. Variant-1 fix
+(architect-amended in-task): `ensureRuntime()` recreates — never
+`docker start`s — a stopped exact-owned v1 runtime (exact labels/volumes/
+network re-verified, only that container removed, `/data` + `/logs` +
+per-user network retained, patient verified removal for a sluggish daemon),
+so post-stop browser launches no longer meet the host-level restart trap
+(pinned Chromium SIGTRAP after bare stop/start, proven below product
+control). Final acceptance: `control-plane-provisioning-smoke.sh`
+**PASS (93 passes, FAIL=0)** on the final SHA with the final image; phase-0
+smoke 19/19 PASS. Details and digests in
 `docs/CLOAKBROWSER_LAUNCH_PARITY_RESULT.md`.
 
 ## Что будет добавлено следующими задачами
