@@ -852,9 +852,13 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
         : 'PROVISIONING_FAILED';
       // Sanitized failure detail: derived resource names carry a user
       // correlator suffix, so hex suffixes are redacted before logging.
+      // The direct cause is included (same redaction): without it a wrapped
+      // Docker failure is indistinguishable in forensics.
       let detail = '';
       try {
-        detail = String((err && err.message) || '').replace(/webmm-(?:runtime-|net-)?[0-9a-f]{8,}/g, 'webmm-<redacted>').slice(0, 200);
+        const raw = String((err && err.message) || '')
+          + (err && err.cause && err.cause.message ? ` | caused by: ${err.cause.message}` : '');
+        detail = raw.replace(/webmm-(?:runtime-|net-)?[0-9a-f]{8,}/g, 'webmm-<redacted>').slice(0, 300);
       } catch { /* keep detail empty */ }
       try { logger.warn({ component: 'provisioner', method: v.method, code, detail }, 'Provisioner request failed'); } catch { /* ignore */ }
       return buildResponse(v.id, false, { code, message: code });

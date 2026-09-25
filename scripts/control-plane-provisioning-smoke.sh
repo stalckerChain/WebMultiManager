@@ -953,7 +953,11 @@ else
   fail "A browser start before forced stop"
 fi
 gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/runtime/stop" '{}' > /dev/null
-sleep 5
+# Bounded settle wait (not a single-shot check): on a sluggish shared daemon
+# delete/create/start calls land late and a just-deleted name collides (409)
+# for seconds afterwards. The script's own convention applies: poll with a
+# fixed bound instead of single-shot checks.
+sleep 15
 # Recreate verification (WMM-20260925-01 restart-trap fix): ensure on a
 # stopped exact-owned runtime must remove and re-create the container, never
 # `docker start` it. Container Created timestamp (not a secret) proves it.
@@ -967,7 +971,7 @@ log "browser_recreate_ensure=$(node -e "try{const o=JSON.parse(require('fs').rea
 # running→return), so a retry converges without masking a real failure:
 # persistent breakage fails both attempts and still fails the check.
 if ! grep -q '"state":"\(starting\|running\)"' "$WORK/br-recreate-ensure.json" 2>/dev/null; then
-  sleep 5
+  sleep 15
   gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/runtime/ensure" '{}' > "$WORK/br-recreate-ensure.json"
   log "browser_recreate_ensure_retry=$(node -e "try{const o=JSON.parse(require('fs').readFileSync('$WORK/br-recreate-ensure.json','utf8'));console.log(o.state||((o.error||{}).code||'unknown'))}catch(e){console.log('unparseable')}")"
 fi
