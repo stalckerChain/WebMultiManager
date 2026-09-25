@@ -232,3 +232,103 @@ exactly; the CloakBrowser main process presents a different argv[0] form.
 Authoritative readiness is the runtime's `running` state, which requires a
 responding expected CDP. No conclusion about the browser process is drawn
 from the name probe.
+
+## Final-smoke attempts (§6) — BLOCKED by a restart trap below the product
+
+### Attempt 2026-09-25 ~06:36-07:05Z — full smoke, final SHA, final digest
+
+| Field | Value |
+|---|---|
+| Task / source SHA | WMM-20260925-01 / `dae1cc4` (final committed SHA incl. matrix journal + contract test) |
+| Image digest | `07c91798...` (`WEBMM_RUNTIME_IMAGE=webmm/user-runtime:wmm-20260925-01`) |
+| Control-plane image | `ba8756fe...` (fresh `--no-cache` build inside the run) |
+| Seccomp | `714509dc...` (committed v2, verified in-report) |
+| Linux / Docker / Compose | 7.1.9-arch1-2 / 29.7.2 / 5.5.0 |
+| Result | 85 PASS / 5 FAIL — the same 5 browser-launch checks every time |
+
+Sanitized browser evidence: `start_a=BROWSER_START_FAILED in 3s` (+2
+identical retries), `start_b=running in 11s`; concurrent Start gives
+`PROFILE_BUSY` + `BROWSER_START_FAILED`; stop-scope, restart-start and
+post-reconcile starts fail because A never reaches `running`. All 80+
+non-browser checks pass (provisioning, gateway, profiles, hardening,
+persistence, reconcile-scope, teardown). Teardown scoped and verified; report
+contains no secret/endpoint (script's own redaction gate passed).
+
+Factual conclusion: B launches through the public API on the final digest;
+A fails instantly (3s, not a readiness timeout) on every attempt. Not a
+global load effect — B succeeds minutes apart in the same host window.
+
+### Attempt 2026-09-25 ~07:06-07:35Z — full smoke repeat, same SHA/digest
+
+Identical result: 85 PASS / 5 FAIL, same 5 checks, `start_a` instant
+`BROWSER_START_FAILED`, `start_b=running in 8s`. The A-fails/B-passes split
+is deterministic across both runs.
+
+### Forensic isolation (same host, same final digest, disposable resources)
+
+1. `ab-repro` (two fresh runtimes; A profile mutated exactly like the
+   smoke: update + regenerate + assign-email; B plain): BOTH `running`
+   (`http=200`). Profile mutations do not break launch.
+2. `restart-repro` (fresh start → `running`; browser stop; `docker stop` +
+   `docker start`; start again): fresh `running`, post-restart `failed`.
+3. `restart-variant` (same, plus a brand-new profile after restart):
+   fresh `running`, restarted same-profile `failed`, restarted NEW-profile
+   `failed`. Reused profile data is ruled out.
+4. Live sick container kept for inspection: no chrome/Xvfb processes remain
+   (scoped cleanup done), one `[chrome_crashpad] <defunct>` zombie;
+   `/tmp/.X11-unix` empty (fresh tmpfs); `docker diff` shows only empty
+   `.cache`/`.config` upperdir dirs; server stdout has zero lifecycle lines
+   (only boot/reconcile/SIGTERM); `/logs` volume empty.
+5. `coredumpctl`: a pattern of `chrome` SIGTRAP dumps as UID 10001,
+   timestamps matching only the failed runs; no OOM (`5.5G` available).
+6. Binary-level contrast, same image and flags
+   (`--headless --no-first-run --disable-gpu --dump-dom about:blank`):
+   fresh container exit 0 with DOM; restarted container exit 133 (SIGTRAP),
+   empty DOM — including a container that NEVER created a profile or started
+   a browser before its bare stop/start. Restart alone is sufficient.
+7. `mountinfo` fresh-vs-restarted: same options (only IDs differ; one
+   cosmetic `mode=755` delta on a scratch tmpfs). No product-visible mount
+   difference explains the trap.
+8. `--init` (production parity: provisioner sets `Init:true`) does not save
+   it: fresh exit 0, restarted exit 133. The earlier repro series without
+   `--init` is therefore not an artifact.
+
+Factual conclusion: after a bare `docker stop` + `docker start`, the pinned
+Chromium SIGTRAPs at startup in a way no product input (profile, lease, DB,
+tmpfs option, init, seccomp, mounts) distinguishes. The mechanism sits in the
+container-restart path below the product (daemon/runc/host state) and is
+outside every area this task may change (§3–§4.3 forbid touching image,
+seccomp, RO posture, topology without an architect amendment, and no evidence
+points at any product knob).
+
+Why the smoke splits A/B: the smoke stops/recreates A's runtime (stop→ensure,
+marker persistence checks) BEFORE §6b browser checks, driving A into the
+poisoned restart state; B's runtime is never restarted before its browser
+start. The smoke order plus the daemon-level trap fully explains the
+deterministic asymmetry — no product-code asymmetry is indicated.
+
+### Incidental observation (no change, out of scope)
+
+The runtime stop DTO returns `updated_at` as `"2026-09-25 07:11:54"` (space
+format), while §5.2 requires ISO-8601 UTC. Recorded only; changing DTOs is
+outside this task.
+
+## Handoff status
+
+NOT `READY_FOR_REVIEW`: §6 blocks acceptance on any live launch failure, and
+two final-SHA smokes report 85/5 with the restart trap as the proven cause.
+Required architect decision (pick at most one):
+
+1. amend this task to allow a provisioning-side mitigation (e.g. `ensure`
+   recreates instead of `start`s a stopped runtime — recreation is already
+   the blessed path: "keeps /data and /logs, not processes") with its own
+   evidence bar; or
+2. move the restart trap to a follow-up task/host decision (fresh-quiet-host
+   rerun per §4.2, daemon/config delta hunt) and waive §6 for THIS task on
+   the strength of the 5/5 fresh-launch matrix + 80+ green smoke checks; or
+3. keep acceptance blocked.
+
+No code, image, seccomp, version, dependency or topology change is proposed.
+No smoke artifact, secret or unrelated refactor is committed. All repro
+resources were removed scoped; only pre-existing foreign Docker debris (not
+touched, per task rule) remains.
