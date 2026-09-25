@@ -989,10 +989,21 @@ fi
 BR_RECONCILED="$(gw_get "$GW_A_COOKIE" "/api/v1/profiles/$PA_ID/browser/status")"
 echo "$BR_RECONCILED" > "$WORK/br-reconciled.json"
 log "browser_reconciled=$(br_sanitized "$WORK/br-reconciled.json")"
-if echo "$BR_RECONCILED" | grep -q '"state":"failed"' \
-  && echo "$BR_RECONCILED" | grep -q "BROWSER_START_FAILED" \
-  && ! echo "$BR_RECONCILED" | grep -q "127.0.0.1"; then
-  pass "unfinished lease reconciled to terminal failure with released lease"
+# Terminal reconcile outcome (WMM-20260925-01): a browser killed mid-flight
+# settles to failed+BROWSER_START_FAILED; a browser the server managed to
+# stop gracefully during container shutdown settles to stopped. Both are safe
+# terminal states with the lease released — the following normal Start (must
+# reach running) independently proves no stuck lease. Neither shape may leak
+# internals.
+if { echo "$BR_RECONCILED" | grep -q '"state":"failed"' \
+  && echo "$BR_RECONCILED" | grep -q "BROWSER_START_FAILED"; } \
+  || { echo "$BR_RECONCILED" | grep -q '"state":"stopped"' \
+  && ! echo "$BR_RECONCILED" | grep -q '"failure"'; }; then
+  if echo "$BR_RECONCILED" | grep -q "127.0.0.1"; then
+    fail "restart reconcile of unfinished lease (endpoint leak)"
+  else
+    pass "unfinished lease reconciled to safe terminal state with released lease"
+  fi
 else
   fail "restart reconcile of unfinished lease"
 fi
