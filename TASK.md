@@ -1,262 +1,289 @@
-# TASK - CloakBrowser Docker launch parity and final acceptance
+# TASK — Authenticated noVNC Stream Gateway
 
 | Field | Value |
 |---|---|
-| Task ID | WMM-20260925-01 |
+| Task ID | WMM-20260925-02 |
 | Revision | 1 |
-| Status | ACCEPTED — 2026-09-25 |
+| Status | READY FOR IMPLEMENTATION — scope approved 2026-09-25 |
 | Branch | main |
-| Verified base commit | `c03840323c19f071e5e52daafc870380884d9359` |
-| Required predecessor | WMM-20260922-03 implementation complete: public manual lifecycle, durable runtime lease/reconcile, renderer migration, legacy post-start parity and race fixes |
-| Final implementation SHA | `f79ea4810b6cb2ab6ee3193ecc50f88ef0ac6ec0` |
-| Review/evidence SHA | `5ecf041d96e79c9746b7563a3ddcb371383ede82` |
+| Required predecessor | WMM-20260922-03 + WMM-20260925-01 — accepted manual lifecycle and final Docker launch proof |
 
-## 1. Closed predecessor scope
+## 1. Цель
 
-The following WMM-20260922-03 work is complete and MUST NOT be redesigned,
-removed or reimplemented in this task:
+Реализовать первый безопасный интерактивный просмотр уже запущенного браузера:
 
-- authenticated public `start`, `stop` and `status` browser routes through the
-  session user's existing Docker runtime only;
-- runtime SQLite `browser_instances` and `profile_leases`, transactional
-  profile exclusivity, terminal cleanup and boot reconciliation;
-- safe lifecycle DTO/error boundary, ownership isolation and renderer controls;
-- legacy post-start behavior for cookies, extensions, autologin and profile
-  tabs when a browser is started through the v1 adapter;
-- process-wide serialization of concurrent runtime starts and safe concurrent
-  Stop behavior;
-- one Docker user-runtime per user, private per-user networks, persistent
-  profile data and no host launch of a user's browser.
+```text
+Vue browser view
+  -> authenticated REST stream-ticket
+  -> same-origin WSS control-plane gateway
+  -> authenticated private runtime WebSocket bridge
+  -> runtime-local websockify -> x11vnc -> active browser
+```
 
-Automated unit/integration checks for that code are green. Its final live
-CloakBrowser Docker proof is deliberately moved to this task because the
-previous evidence contains unresolved, contradictory claims about the actual
-runtime configuration. Do not mark the predecessor's live acceptance as passed
-or failed again; this task owns the remaining deployment proof.
+Пользователь видит и управляет **только** браузером своего running profile.
+CDP/VNC/websockify address, Docker/IP/port, filesystem path и runtime credential
+не покидают сервера.
 
-## 2. Goal
+Это stream-only vertical slice. Он не меняет start/stop/status, profile lease,
+Docker topology, image, seccomp и sandbox.
 
-Make the current Docker-first product path reliably start the pinned
-CloakBrowser chain and prove it on the target Linux Docker host:
+## 2. Подтверждённая исходная база
 
-    web UI -> authenticated control plane -> current user's runtime container
-      -> LocalXvfbRuntime -> Xvfb -> CloakBrowser -> x11vnc -> websockify
+Перед изменениями разработчик обязан сверить это с кодом:
 
-The required outcome is not a plausible explanation or a successful manual
-command. It is a reproducible final-SHA smoke with every browser-launch check
-passing through the public control-plane API.
+- Публичный lifecycle: `POST|GET /api/v1/profiles/:profileId/browser/{start|stop|status}`
+  в `src/control-plane/routes.js`; server-derived runtime routing и literal
+  `RUNTIME_BROWSER_OPS` находятся в `src/control-plane/runtime-gateway.js`.
+- Runtime adapter `src/api/browser-lifecycle.js` намеренно выдаёт только
+  start/stop/status; stream target пока наружу не выдаёт.
+- `BrowserRuntime.getStreamTarget(browserInstanceId)` и реализация
+  `LocalXvfbRuntime` существуют; target доступен только running instance и
+  является внутренним runtime data.
+- x11vnc и websockify привязаны к runtime loopback. Это MUST remain true:
+  control plane напрямую к такому адресу подключаться не может и не должен.
+- `ws` уже есть в root dependencies. В GUI noVNC пока нет.
+- Предшествующая задача сохранила container-per-user, no host runtime ports,
+  non-root, read-only rootfs, `CapDrop: ALL`, no-new-privileges и seccomp v2.
 
-Phase 0 already proved the intended image/runtime concept: WMM-20260919-03
-recorded `19/19 PASS` for a sandboxed headful CloakBrowser in a read-only
-container, using `docker-compose.user-runtime.yml`. In particular, that
-working compose runner used plain writable tmpfs mounts for `/tmp`,
-`/home/multimanager/.cache` and `/home/multimanager/.config`.
+Если любой факт выше отличается, остановиться и сообщить архитектору — не
+перепридумывать архитектуру внутри задачи.
 
-The production provisioner currently specifies those tmpfs mounts with
-`rw,noexec,nosuid,size=...`. This is a concrete configuration difference from
-the accepted Phase-0 runner. It is the first hypothesis to test, not an
-established root cause. The developer MUST compare actual `docker inspect`
-results before drawing any conclusion about the browser, Docker daemon or host.
+## 3. Scope и запреты
 
-## 3. Non-negotiable security and topology boundary
+Входит: persistent one-use ticket, public WSS gateway, private runtime bridge,
+Vue/noVNC view, тесты, Docker smoke и документация.
 
-Docker remains mandatory. The host and control plane MUST NOT directly launch
-Xvfb, CloakBrowser, x11vnc or websockify for a user. Do not introduce
-container-per-browser, host networking, public runtime/CDP/VNC/websockify
-ports, Docker socket access, privileged mode, root browser execution,
-`--no-sandbox`, `--disable-namespace-sandbox`, `--disable-setuid-sandbox`,
-`seccomp=unconfined`, a generic gateway or a user-controlled Docker option.
+Не входит: WebRTC, видео/recording, clipboard sync, file transfer, browser
+clean/type/bulk actions, automation/scheduler, stream multi-viewer policy,
+новый lease, generic proxy/tunnel, reverse-proxy redesign, container-per-browser,
+host network, published VNC/CDP/websockify, root/privileged mode, sandbox flags,
+изменение image/Chromium/seccomp/ресурсной policy.
 
-The final runtime MUST retain all of these unless this task explicitly proves a
-different value is irrelevant to the investigated mount only:
+## 4. Зафиксированный security design
 
-- non-root `multimanager` user;
-- `ReadonlyRootfs: true`;
-- `CapDrop: ALL` and `no-new-privileges:true`;
-- versioned seccomp v2 (same profile SHA or an explicitly reviewed successor);
-- private per-user network and no host ports except the existing control-plane
-  boundary;
-- persistent `/data` and `/logs`; read-only `/config` and `/automation`.
+### 4.1 Ticket
 
-It is permitted to change *only a proven necessary tmpfs mount option* after a
-controlled A/B result. For example, if and only if evidence shows that `noexec`
-on one named browser scratch directory prevents the launch, remove `noexec`
-from that directory alone. Do not replace it with a writable root filesystem,
-wide writable home directory or a global security relaxation. `nosuid` remains
-unless separately proven incompatible.
+Публичный endpoint:
 
-## 4. Required implementation and investigation
+```text
+POST /api/v1/profiles/:profileId/browser/stream-ticket
+```
 
-### 4.1 Establish the actual baseline
+- Нужны valid session + CSRF. Принимается только `{}`, тело <=4 KiB, query
+  запрещён; UUID валидируется тем же валидатором, что lifecycle.
+- Сначала сервер через существующий узкий status route подтверждает running
+  instance профиля. Ticket никогда не запускает/ensure/stop/reconcile runtime.
+- Нет instance/running: `409 BROWSER_NOT_RUNNING`; отсутствующий/чужой profile:
+  existing safe `404 PROFILE_NOT_FOUND`; registry not running: existing
+  `409 RUNTIME_NOT_READY` без upstream call; недоступный upstream:
+  `503 RUNTIME_UNAVAILABLE`.
+- Token: минимум 32 cryptographically random bytes, base64url без padding.
+  TTL ровно 60 s. Один upgrade атомарно его consumes; даже неудачный последующий
+  bridge уже не разрешает replay. Reconnect всегда получает новый ticket.
+- Нельзя хранить token в SQLite, URL/query, browser history, local/session
+  storage, Pinia persistence, cookie, logs, audit, exception, report или
+  screenshot. В SQLite хранится только SHA-256 hash.
 
-On the target Linux Docker host, build the current final image once and record
-its immutable digest. Run the same minimal disposable profile through both:
+Ответ строго:
 
-1. the exact Phase-0 compose runner (`docker-compose.user-runtime.yml`);
-2. a user runtime created by the current production provisioner and reached
-   through the public control-plane lifecycle route.
+```json
+{
+  "browserInstanceId": "UUID",
+  "expiresAt": "ISO-8601 UTC",
+  "wsPath": "/api/v1/browser-stream",
+  "protocol": "webmm.stream.<opaque-token>"
+}
+```
 
-For each, create a sanitized machine-readable inspection manifest. Compare
-actual, not source-inferred, values for image digest, UID/GID,
-`ReadonlyRootfs`, `ShmSize`, CPU/memory/PIDs limits, every tmpfs target and
-option string, `SecurityOpt`, seccomp profile hash, capabilities,
-no-new-privileges, mounts, network mode/aliases/published ports, and relevant
-environment variable names with redacted values.
+GUI хранит `protocol` только в локальной переменной до создания сокета и
+передаёт его единственным `Sec-WebSocket-Protocol`. `wsPath` не имеет query.
 
-The comparison table must identify every intended and unintended difference.
-Container IDs, tokens, endpoints, profile contents, credentials, cookies, raw
-environment values and full inspect output MUST NOT enter Git or logs.
+### 4.2 Ticket storage
 
-### 4.2 Controlled parity matrix
+Добавить additive/idempotent migration control-plane SQLite по существующему
+паттерну и отдельный repository (никакого raw SQL в routes/WS handlers).
+Минимум полей: opaque ticket UUID, unique `token_hash`, `user_id`,
+`session_id`, `profile_id`, `browser_instance_id`, `created_at`,
+`expires_at`, `used_at`, `revoked_at`.
 
-Use one image digest, one host time window and the same minimal profile shape.
-Start with the two baseline runners above. If compose succeeds and provisioner
-fails, vary one actual difference at a time in an explicit matrix:
+Consumption — transaction/conditional UPDATE по hash + user/session/profile/
+instance + unexpired + unused + unrevoked. Ровно один конкурентный upgrade
+выигрывает. Unknown/expired/used/revoked дают одинаковый `STREAM_UNAUTHORIZED`.
+Bounded cleanup запускается при creation/consumption/startup; retention <=24 h.
 
-1. provisioner configuration exactly as committed;
-2. one changed tmpfs option on `/tmp` only;
-3. one changed tmpfs option on `~/.cache` only;
-4. one changed tmpfs option on `~/.config` only.
+Logout/session invalidation отзывает unused tickets этой session и закрывает её
+active streams. Успешный Stop отзывает unused tickets и закрывает streams только
+остановленного `browser_instance_id`. Control-plane restart сохраняет unused
+tickets, но рвёт active sockets; browser не стартует и не останавливается.
 
-Do not combine changes, disable sandbox or claim a host issue before this
-matrix is complete. Record for every row whether Xvfb, CloakBrowser/CDP,
-x11vnc and websockify reached readiness, the safe failure stage/code, duration
-and scoped teardown result.
+### 4.3 Public WSS gateway
 
-If the current Phase-0 compose runner itself fails under the final image, first
-prove that its inspected configuration still equals the accepted runner. Then
-repeat on a fresh, quiet target Linux Docker host if the controlled evidence
-cannot distinguish a product configuration difference. Do not delete foreign
-Docker resources, run `docker system prune`, change daemon-wide settings or
-restart Docker without explicit operator approval.
+Единственный public upgrade на same control-plane HTTP(S) server:
 
-### 4.3 Deliver the smallest proven correction
+```text
+GET /api/v1/browser-stream
+```
 
-After the matrix identifies a cause, change only the responsible provisioner
-configuration or its parity harness. Add focused automated tests that assert
-the production runtime carries the required Docker configuration and cannot
-silently diverge from the accepted Phase-0 contract.
+Использовать `ws` в режиме `noServer`, не Express router. До обращения к
+runtime строго отклонять: иной path, query, неправильный method/headers, ноль/
+несколько/невалидный protocol, invalid session, bad Origin/Host, rate limit.
+Origin — configured public app origin; wildcard запрещён. Host — existing
+trusted-host policy. Dev origin возможен только явной config.
 
-Do not change BrowserRuntime semantics, lifecycle routes/DTOs, profile lease
-behavior, renderer contract, CloakBrowser version, base image, dependencies,
-seccomp policy, resource policy or image topology unless evidence proves the
-exact change is required and this task is first amended by the architect. A
-retry alone is not a correction and cannot turn a failed launch into acceptance.
+После session validation atomically consume ticket; сверить session/user/ticket.
+Runtime alias и derived HMAC Bearer берутся только из существующего resolver.
+Browser не передаёт host/port/path/container/runtime token.
 
-## 5. Required evidence journal
+Таймауты: upgrade/auth <=5s, private bridge connect <=10s, close handshake
+<=30s. Failure: close 1008 + только fixed reason
+`STREAM_UNAUTHORIZED`, `STREAM_UNAVAILABLE` или `BROWSER_NOT_RUNNING`.
+Не выдавать JSON, stack, endpoint или token. В памяти допустим registry active
+sockets по ticket ID/instance ID для scoped close; это не auth source, очищается
+при close/error/shutdown и не хранит token string.
 
-Create and commit `docs/CLOAKBROWSER_LAUNCH_PARITY_RESULT.md`. It is a durable
-forensic record, not an ignored smoke artifact. Start it with the Phase-0 facts
-and expected production contract. Append an immutable subsection for every
-meaningful attempt, including failed attempts. Never replace a failed record
-with a later success.
+### 4.4 Private runtime bridge
 
-Every attempt subsection MUST include:
+Control plane **не** dial `getStreamTarget()` напрямую: это loopback runtime.
+Добавить private-only upgrade route, например:
 
-- UTC timestamp, task SHA, image digest, Linux/Docker/Compose versions;
-- scenario ID and runner (`phase0-compose`, `provisioner`, or named matrix
-  variation), profile fixture type and public/internal route category;
-- sanitized configuration fingerprint and reference to the manifest diff;
-- expected result, actual readiness stage, pass/fail, safe code/exit status,
-  duration and retry number;
-- bounded sanitized diagnostic excerpt or artifact checksum/location;
-- teardown result and proof that only task-owned resources were removed;
-- a factual conclusion limited to what that attempt proves.
+```text
+GET /api/browser-lifecycle/:profileId/stream-bridge/:browserInstanceId
+```
 
-The document MUST state uncertainty as uncertainty. Statements such as
-"environmental", "same configuration" or "CloakBrowser incompatibility" are
-invalid without the corresponding controlled comparison evidence.
+Это не public API и не попадает в GUI/docs API как пользовательский endpoint.
+Он требует тот же derived runtime Bearer, принимает no query/redirect/foreign
+headers, валидирует оба UUID, доказывает profile-instance ownership/running
+state через lifecycle-owned state, затем вызывает `runtime.getStreamTarget`.
 
-## 6. Final verification
+Returned target дополнительно проверяется: только generated `ws://127.0.0.1`,
+allowed runtime port range, без credentials и client-controlled path. Затем
+bridge открывает ровно один runtime-local WebSocket к websockify и pipe binary/
+control frames в обе стороны с bounded close/error cleanup.
 
-Run on the target Linux Docker host, on the final committed SHA and final image
-digest. The existing `scripts/control-plane-provisioning-smoke.sh` must remain
-an executable test, not a replaced unrun harness. All its existing checks and
-the following must pass with `FAIL=0`:
+Control plane передаёт сюда fixed profile/instance из consumed ticket и derived
+Bearer. Ticket в runtime не передаётся. Запрещены generic HTTP proxy/tunnel,
+`CONNECT`, wildcard WS route и forwarding пользовательских host/port/path/
+headers/subprotocols. Bind x11vnc/websockify не менять.
 
-1. Phase-0 user-runtime smoke passes using the final image.
-2. Two users' runtimes are explicitly provisioned; one own profile each starts
-   through public control-plane API only and reaches `running`.
-3. In-container sanitized proof confirms all four readiness stages: Xvfb,
-   CloakBrowser/CDP, x11vnc and websockify. No endpoint, token, argv, cookie,
-   credential, container ID or raw inspect is printed.
-4. Same-profile concurrent Start results in one instance and one safe
-   `PROFILE_BUSY`; different users remain isolated.
-5. Stop is idempotent, releases only its own lease/resources, then the profile
-   can start again. A runtime recreate preserves data but not a process; boot
-   reconcile remains safe.
-6. Security checks still prove non-root, read-only root, `CapDrop: ALL`,
-   no-new-privileges, seccomp v2, no Docker socket and no runtime host ports.
-7. Reports, command output and committed files pass the existing secret and
-   endpoint redaction expectations.
+### 4.5 Lifecycle
 
-Run `npm test`, `npm run lint`, `docker compose config --quiet` and
-`git diff --check`. Record commands, exact totals and all baseline warnings in
-the evidence journal. A skipped Linux proof, any live launch failure, resource
-leak, security regression or undocumented configuration difference blocks
-acceptance.
+Ticket/viewer не меняют lease/process/state. Закрытие вкладки не stop и не
+release lease. Stop закрывает только own instance streams; crash/runtime
+recreate/bridge end безопасно закрывают affected stream; reconnect просит новый
+ticket и никогда не вызывает Start.
 
-## 7. Documentation and completion
+## 5. UI
 
-Update only factual docs affected by the result:
+1. Добавить protected Vue route/view по profile UUID, не по доверенному instance
+   ID. Open browser виден только для existing `running` status.
+2. Через shared API client запрашивать ticket, строить same-origin WSS URL из
+   `wsPath` (wss under HTTPS; ws только явный local dev) и передавать protocol.
+3. Подключить официальный noVNC package только в browser build. До добавления
+   dependency проверить, что его API передаёт **один** custom WebSocket
+   subprotocol. Если это невозможно без token в URL/query — STOP и report
+   blocker, insecure fallback запрещён. Зафиксировать dependency/lockfile.
+4. Состояния и переводы: connecting, connected, reconnecting, disconnected,
+   browser stopped/unavailable, access denied. Raw close reason не показывать.
+5. Один bounded auto-reconnect и manual Reconnect сначала получают fresh ticket.
+   On unmount/route change cancel timers and close RFB/socket.
+6. Stop через existing lifecycle client + confirmation; после safe stop выйти к
+   profile. Viewer close/navigation только disconnect.
+7. Manual noVNC clipboard panel разрешён, но показать i18n notice, что clipboard
+   manual/may be unavailable. Automatic clipboard sync не делать.
 
-- `docs/CLOAKBROWSER_LAUNCH_PARITY_RESULT.md` — required journal and final
-  comparison;
-- `docs/DEPLOY.md` — final verified provisioner/runtime contract and smoke
-  procedure;
-- `docs/API.md`, `README.md`, `ToDo.md`, `CHANGELOG.md` — final lifecycle
-  status, without claiming a browser failure is explained until proven.
+## 6. Пошаговый план
 
-Developer handoff must state `READY_FOR_REVIEW`, final SHA, exact verification
-totals and an explicit list of any remaining blocker. Do not call the task
-accepted. Only the architect accepts it after reviewing a `FAIL=0` final Linux
-Docker smoke and the committed evidence journal.
+1. Записать git status/SHA и baseline. Прочитать server bootstrap, control-plane
+   DB/session/auth/logout/shutdown, runtime gateway, lifecycle adapter, router,
+   GUI router/API/profile view и существующие tests; найти imports/callers.
+2. Добавить migration + ticket repository + unit/integration tests: entropy,
+   hash-only, 60 s, atomic race, binding, cleanup, revocation.
+3. Реализовать runtime private bridge в `src/api/browser-lifecycle.js` либо
+   столь же узком dedicated module. Покрыть success, bad Bearer, mismatch,
+   terminal/malformed target, target failure, one-side close.
+4. Реализовать отдельный control-plane stream-gateway module и attach именно к
+   server upgrade path. Реиспользовать existing auth/resolver; не копировать
+   lifecycle logic. Покрыть strict handshake, safe failures, scoped cleanup
+   Stop/logout/shutdown.
+5. Добавить REST ticket route/serializer с existing validation/error conventions
+   и integration tests: auth/CSRF/body/query/UUID/running/runtime/A-B isolation/
+   exact DTO/redaction.
+6. Реализовать GUI и noVNC; build и suitable component/browser scenario.
+7. Расширить, не заменять, `scripts/control-plane-provisioning-smoke.sh`.
+   Добавить public REST+WSS+private bridge two-user proof, replay/expiry/stop/
+   reconnect/redaction/security checks. Не удалять foreign Docker resources.
+8. Обновить документацию (§8), запустить проверки (§7), commit и отправить
+   `READY_FOR_REVIEW` с final SHA/totals/blockers. Developer не называет
+   задачу accepted.
 
-## 8. Acceptance record
+## 7. Проверки
 
-**Architect decision: ACCEPTED, 2026-09-25.** The remaining product path is
-closed on the target Linux Docker host. This acceptance does not erase the
-earlier failed attempts; their evidence and the causal investigation remain in
-`docs/CLOAKBROWSER_LAUNCH_PARITY_RESULT.md`.
+Запустить и указать точные результаты:
 
-### What was proven
+```text
+npm test
+npm run lint
+npm run typecheck
+npm --prefix gui run build
+docker compose config --quiet
+git diff --check
+scripts/control-plane-provisioning-smoke.sh
+```
 
-1. The accepted Phase-0 runner and the production provisioner were compared by
-   sanitized actual `docker inspect`, not source inference. The three browser
-   tmpfs option strings were the only unintended difference.
-2. The one-change parity matrix passed all five rows on the final runtime
-   image: provisioner-exact, `/tmp` exec-only, cache exec-only, config
-   exec-only and plain tmpfs. `noexec` is not the cause and was retained.
-3. A real host/runtime defect was isolated: bare Docker stop/start of an
-   existing container could make pinned Chromium SIGTRAP. The product no longer
-   selects that path. Under the per-user lock a non-running exact-owned v1
-   runtime is removed, its absence verified, and a fresh container created from
-   the same server-owned configuration. Only the container changes; exact-owned
-   `/data`, `/logs` and the per-user network remain.
-4. Slow Docker deletion is bounded and fail-closed: late completion is polled
-   to confirmed absence; a still-present container prevents a replacement.
-   No blind create, foreign-resource removal or double stop is permitted.
-5. The lifecycle DTO serializes `updated_at` as ISO-8601 UTC. The smoke probe
-   uses kernel-attested process identity, sandbox state, loopback listeners and
-   loopback CDP readiness, and outputs only booleans/counts.
+Последний smoke обязателен на target Linux Docker host, final committed SHA и
+immutable image digest. Skipped/failed live WSS/noVNC blocks review.
 
-### Final evidence
+Автотесты обязаны покрыть: token/replay/expiry/hash redaction; concurrent use
+(один success); wrong session/user/profile/instance; logout; all invalid
+handshakes before upstream; bridge auth/target validation; binary pipe/close;
+two simultaneous isolated users; Stop only own stream; reconnect without
+browser restart; runtime/control-plane stop/recreate; retained no-public-port/
+non-root/read-only-root/CapDrop/no-new-privileges/seccomp/no-Docker-socket.
 
-- Final implementation: `f79ea4810b6cb2ab6ee3193ecc50f88ef0ac6ec0`.
-- Runtime image: `sha256:07abbbc6b600dfa08beb7078219aa566bbde707ebebcfa5cff9977ea570d4c76`;
-  Chromium `146.0.7680.177.5`; seccomp v2 SHA `714509dc...`.
-- Target: Linux 7.1.9-arch1-2, Docker 29.7.2, Compose 5.5.0, Node v26.8.1.
-- `scripts/control-plane-provisioning-smoke.sh`: **93 PASS / 0 FAIL**.
-- `scripts/user-runtime-docker-smoke.sh`: **19 PASS / 0 FAIL**.
-- Final target checks: `npm test` 1191 pass, 6 documented pre-existing
-  Windows-path failures, 7 skips; `npm run lint` 0 errors and 73 pre-existing
-  warnings; compose validation, node syntax checks and `git diff --check` pass.
+## 8. Документация
 
-### Security contract retained
+Обновить фактически реализованное:
 
-Docker remains mandatory and each user remains in one private runtime
-container. The accepted implementation retains non-root UID 10001,
-`ReadonlyRootfs`, `CapDrop: ALL`, `no-new-privileges`, custom seccomp v2,
-private per-user networks, no Docker socket in user runtime, no host network,
-no public CDP/VNC/websockify/runtime port and no sandbox-disabling flag.
-There was no browser/image/dependency/seccomp/topology downgrade.
+- `docs/API.md` — REST ticket DTO/errors и WSS contract (token only protocol,
+  never URL);
+- `docs/DEPLOY.md` — public gateway/private bridge boundary и reverse-proxy
+  WebSocket forwarding; retained non-exposure;
+- `README.md` — new user-visible stream and limitations;
+- `docs/DATABASE.md` — ticket table/indexes/expiry;
+- `CHANGELOG.md` — only after completion under Unreleased;
+- `docs/STREAM_GATEWAY_RESULT.md` — sanitized final Linux evidence: SHA/image,
+  exact totals, A/B proof, replay/expiry, teardown/security;
+- `ToDo.md` — only after architect acceptance.
+
+Do not edit `TS.md` unless a real contradiction is found; then stop for an
+architecture decision.
+
+## 9. Acceptance criteria
+
+Ready for review only if all are true:
+
+1. User A starts profile A and opens/controls it via noVNC; no raw internal
+   target is exposed.
+2. Ticket is session+CSRF protected, 60 s, one-use, hash-only and absent from
+   URLs/history/logs/errors/reports.
+3. Public WSS accepts only strict path/protocol/origin/host and validates before
+   runtime contact; routing derives only from server session/ticket.
+4. Runtime bridge alone dials validated loopback target under derived Bearer;
+   no generic tunnel and no published runtime/CDP/VNC/websockify port exists.
+5. User B cannot ticket/view/inject/replay User A instance; authorised A+B
+   streams work concurrently and stay isolated.
+6. Logout, Stop, expiry, replay, crash, recreate, bridge failure and shutdown
+   close/revoke only affected streams; viewer close does not stop browser.
+7. GUI uses fresh ticket for reconnect, no persistent secret/runtime details,
+   safe states, working Stop and cleanup.
+8. All §7 checks pass; final Linux smoke has FAIL=0 and documents exact totals.
+9. Security posture is unchanged: per-user runtime, non-root/read-only root,
+   CapDrop ALL, no-new-privileges, seccomp v2, no Docker socket and no runtime
+   host ports.
+
+## 10. Definition of Done
+
+Implementation, migration, tests, GUI, smoke and docs are committed; developer
+sent `READY_FOR_REVIEW` with SHA/results. Live failure, token/endpoint leak,
+security regression, unavailable target host or noVNC secure-subprotocol
+incompatibility is a blocker, never a reason for a workaround.
