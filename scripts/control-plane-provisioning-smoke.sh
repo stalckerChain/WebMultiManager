@@ -214,7 +214,9 @@ docker run -d --name "$SINGLETON_CTR" \
   -e WEBMM_CP_DEV_MODE=true \
   "$CP_IMAGE" >>"$REPORT" 2>&1
 SINGLETON_API="http://127.0.0.1:$SINGLETON_PORT"
-for i in $(seq 1 60); do curl -sf "$SINGLETON_API/health" >/dev/null 2>&1 && break; sleep 0.5; done
+# A cold image can still initialize SQLite after the fixed 30 s historical
+# window on a busy Docker host; keep the readiness check bounded at 120 s.
+for i in $(seq 1 240); do curl -sf "$SINGLETON_API/health" >/dev/null 2>&1 && break; sleep 0.5; done
 if curl -sf "$SINGLETON_API/health" | grep -q '"status":"ok"'; then
   pass "gateway singleton healthy with exact name/labels"
 else
