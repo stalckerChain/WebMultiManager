@@ -59,6 +59,18 @@ const BACKEND_PORT = 3000;
 // (stop -t below): the Engine call returns only after the backend drains.
 const TIMEOUT_MS = 45000;
 const STOP_TIMEOUT_SECS = 30;
+// Removal of a just-stopped browser runtime can stall on a sluggish daemon
+// (D-state chain processes, storage sync): allow one patient DELETE, then a
+// short bounded absence poll. Worst case stays well under the 90s
+// provisioner-client budget together with create/start/connect. Bounds are
+// env-overridable (same convention as MM_RUNTIME_PORT_*) for tests.
+function envMs(name, def) {
+  const v = Number(process.env[name]);
+  return Number.isFinite(v) && v >= 0 ? v : def;
+}
+const REMOVE_TIMEOUT_MS = envMs('WEBMM_REMOVE_TIMEOUT_MS', 60000);
+const REMOVE_ABSENCE_WAIT_MS = envMs('WEBMM_REMOVE_ABSENCE_WAIT_MS', 15000);
+const REMOVE_POLL_MS = envMs('WEBMM_REMOVE_POLL_MS', 1000);
 
 function loadSeccompProfile() {
   const p = process.env.WEBMM_SECCOMP_PROFILE
@@ -269,8 +281,45 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
     return next;
   }
 
-  async function docker(method, apiPath, body) {
-    return dockerRequest({ socketPath: dockerSocket, method, path: apiPath, body, timeoutMs: TIMEOUT_MS });
+  async function docker(method, apiPath, body, timeoutMs) {
+    return dockerRequest({ socketPath: dockerSocket, method, path: apiPath, body, timeoutMs: timeoutMs || TIMEOUT_MS });
+  }
+
+  function isDockerTimeout(err) {
+    return !!err && (/timeout/i.test(String((err && err.message) || '')) || err.code === 'TIMEOUT' || err.code === 'UND_ERR_CONNECT_TIMEOUT');
+  }
+
+  /**
+   * Remove exactly one verified-ours stopped container, tolerating a sluggish
+   * daemon: after DELETE (or its client-side timeout) poll the name until it
+   * is absent, bounded. Slow removal must delay — never silently skip — the
+   * recreate that follows; a still-present container after the bound is a
+   * hard failure, never a blind create over it (that would 409 or, worse,
+   * shadow the wrong object).
+   */
+  async function removeVerifiedContainer(containerName) {
+    const target = `/containers/${encodeURIComponent(containerName)}?force=1`;
+    let res = null;
+    try {
+      res = await docker('DELETE', target, undefined, REMOVE_TIMEOUT_MS);
+    } catch (err) {
+      if (!isDockerTimeout(err)) throw err;
+      res = null; // unknown server-side outcome: verify by polling below
+    }
+    if (res && res.status !== 204 && res.status !== 200 && res.status !== 404) {
+      throw mapDockerError('container remove', res);
+    }
+    const deadline = Date.now() + REMOVE_ABSENCE_WAIT_MS;
+    for (;;) {
+      const raw = await inspectRawContainer(containerName);
+      if (!raw) return;
+      if (Date.now() > deadline) {
+        const stuck = new Error('Container removal did not settle');
+        stuck.code = 'PROVISIONING_FAILED';
+        throw stuck;
+      }
+      await new Promise((r) => setTimeout(r, REMOVE_POLL_MS));
+    }
   }
 
   /**
@@ -552,7 +601,7 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
             // a sluggish daemon. Force-removal covers every container state
             // (running/stopping/exited/created); browser/lease recovery is
             // owned by boot reconcile in the fresh container.
-            await docker('DELETE', `/containers/${encodeURIComponent(names.containerName)}?force=1`, undefined);
+            await removeVerifiedContainer(names.containerName);
             await createV1Container({ names, labels, apiToken });
             created.container = true;
             const start = await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/start`, undefined);

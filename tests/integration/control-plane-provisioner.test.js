@@ -20,6 +20,9 @@ function startFakeDocker() {
     networks: new Map([['bridge', { Labels: {}, Containers: {} }]]), // name -> { Labels, Containers }
     containerBodies: [],
     calls: [], // mutating Docker calls in order: 'METHOD path'
+    deleteApplyLateMs: null, // hang the DELETE response, apply deletion late (sluggish daemon)
+    retainOnDelete: false, // DELETE succeeds but the container stays (stuck removal)
+    failDeleteStatusOnce: null, // next container DELETE replies with this status
   };
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -132,8 +135,26 @@ function startFakeDocker() {
         return send(204);
       }
       if (req.method === 'DELETE' && p.startsWith('/containers/')) {
-        state.calls.push(`DELETE ${p.split('?')[0]}`);
-        state.containers.delete(decodeURIComponent(p.slice('/containers/'.length).split('?')[0]));
+        const cname = decodeURIComponent(p.slice('/containers/'.length).split('?')[0]);
+        if (state.failDeleteStatusOnce) {
+          const s = state.failDeleteStatusOnce;
+          state.failDeleteStatusOnce = null;
+          state.calls.push(`DELETE /containers/${cname}`);
+          if (s === 404) state.containers.delete(cname); // already absent server-side
+          return send(s, { message: 'injected delete status' });
+        }
+        state.calls.push(`DELETE /containers/${cname}`);
+        if (state.retainOnDelete) return send(204);
+        if (state.deleteApplyLateMs != null) {
+          // Sluggish daemon: hang the response, apply the deletion late.
+          // The late send lands after the client gave up; it only lets the
+          // fake close cleanly in afterEach.
+          const ms = state.deleteApplyLateMs;
+          state.deleteApplyLateMs = null;
+          setTimeout(() => { state.containers.delete(cname); try { send(204); } catch { /* client gone */ } }, ms);
+          return;
+        }
+        state.containers.delete(cname);
         return send(204);
       }
       return send(404, { message: `unhandled ${req.method} ${p}` });
@@ -181,6 +202,22 @@ afterEach(async () => {
 const TEST_RUNTIME_KEY = 'provisioner-legacy-test-master-key-0123456789abcdef';
 function makeProvisioner() {
   return createProvisioner({ dockerSocket: fake.sock, provisionerSocket: provSock, authToken: 'test-token-12345678', runtimeAuthKey: TEST_RUNTIME_KEY });
+}
+
+// Fresh module with env-captured removal bounds (REMOVE_* consts are read at
+// require time; the top-level import keeps defaults for the other tests).
+function makeProvisionerWithEnv(env) {
+  const key = require.resolve('../../src/provisioner/service.js');
+  delete require.cache[key];
+  const saved = {};
+  for (const k of Object.keys(env)) { saved[k] = process.env[k]; process.env[k] = String(env[k]); }
+  const svc = require('../../src/provisioner/service.js');
+  const prov = svc.createProvisioner({ dockerSocket: fake.sock, provisionerSocket: provSock, authToken: 'test-token-12345678', runtimeAuthKey: TEST_RUNTIME_KEY });
+  for (const k of Object.keys(env)) {
+    if (saved[k] === undefined) delete process.env[k];
+    else process.env[k] = saved[k];
+  }
+  return prov;
 }
 
 describe('provisioner service (fake Docker Engine)', () => {
@@ -353,6 +390,59 @@ describe('provisioner service (fake Docker Engine)', () => {
     expect(fake.state.networks.has(names.networkName)).toBe(true);
   });
 
+  it('DELETE timeout still converges when the daemon completes late', async () => {
+    const prov = makeProvisionerWithEnv({ WEBMM_REMOVE_TIMEOUT_MS: 200, WEBMM_REMOVE_ABSENCE_WAIT_MS: 5000, WEBMM_REMOVE_POLL_MS: 50 });
+    await prov.start();
+    const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
+    const { deriveResourceNames } = require('../../src/control-plane/user-ids.js');
+    const names = deriveResourceNames(USER_A);
+    const first = await call('ensureRuntime', { userId: USER_A });
+    fake.state.containers.get(names.containerName).info.State = { Running: false, Status: 'exited', ExitCode: 0 };
+    // Daemon hangs the DELETE response but applies it 400ms late.
+    fake.state.deleteApplyLateMs = 400;
+    const bodiesBefore = fake.state.containerBodies.length;
+    const second = await call('ensureRuntime', { userId: USER_A });
+    expect(second.runtimeId).toBe(first.runtimeId);
+    expect(second.state).toBe('starting');
+    // Exactly one DELETE fired (no duplicate) and one replacement created.
+    expect(fake.state.calls.filter((c) => c.startsWith('DELETE /containers/'))).toHaveLength(1);
+    expect(fake.state.containerBodies.length).toBe(bodiesBefore + 1);
+    expect(fake.state.containers.get(names.containerName).info.State.Running).toBe(true);
+  }, 20000);
+
+  it('stuck removal fails hard without creating over the container', async () => {
+    const prov = makeProvisionerWithEnv({ WEBMM_REMOVE_ABSENCE_WAIT_MS: 300, WEBMM_REMOVE_POLL_MS: 50 });
+    await prov.start();
+    const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
+    const { deriveResourceNames } = require('../../src/control-plane/user-ids.js');
+    const names = deriveResourceNames(USER_A);
+    await call('ensureRuntime', { userId: USER_A });
+    fake.state.containers.get(names.containerName).info.State = { Running: false, Status: 'exited', ExitCode: 0 };
+    fake.state.retainOnDelete = true;
+    const bodiesBefore = fake.state.containerBodies.length;
+    await expect(call('ensureRuntime', { userId: USER_A })).rejects.toMatchObject({ code: 'PROVISIONING_FAILED' });
+    fake.state.retainOnDelete = false;
+    // Nothing created over the stuck container; volumes/network intact.
+    expect(fake.state.containerBodies.length).toBe(bodiesBefore);
+    expect(fake.state.containers.has(names.containerName)).toBe(true);
+    expect(fake.state.volumes.size).toBe(2);
+  }, 20000);
+
+  it('DELETE 404 races to a fresh create', async () => {
+    const prov = makeProvisioner();
+    await prov.start();
+    const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
+    const { deriveResourceNames } = require('../../src/control-plane/user-ids.js');
+    const names = deriveResourceNames(USER_A);
+    await call('ensureRuntime', { userId: USER_A });
+    fake.state.containers.get(names.containerName).info.State = { Running: false, Status: 'exited', ExitCode: 0 };
+    fake.state.failDeleteStatusOnce = 404;
+    const bodiesBefore = fake.state.containerBodies.length;
+    const res = await call('ensureRuntime', { userId: USER_A });
+    expect(res.state).toBe('starting');
+    expect(fake.state.containerBodies.length).toBe(bodiesBefore + 1);
+  });
+
   it('same-named foreign container is treated as absent and never touched', async () => {
     const prov = makeProvisioner();
     await prov.start();
@@ -421,8 +511,7 @@ describe('provisioner service (fake Docker Engine)', () => {
     )).toBe(true);
   });
 
-  it('running ensure is a no-op; stopped ensure removes without re-stopping', async () => {
-    const prov = makeProvisioner();
+  it('running ensure is a no-op; stopped ensure removes without re-stopping', async () => {    const prov = makeProvisioner();
     await prov.start();
     const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
     const { deriveResourceNames } = require('../../src/control-plane/user-ids.js');
