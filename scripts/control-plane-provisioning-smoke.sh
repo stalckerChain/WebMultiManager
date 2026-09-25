@@ -856,6 +856,8 @@ fi
 # output is booleans/counts only — never argv, endpoints, tokens or raw
 # inspect. Both runtimes are fresh containers here, so both probes must hold.
 PROBE_JS="$REPO/scripts/runtime-chain-probe.js"
+GW_B_UID="$(docker exec "$SINGLETON_CTR" node -e "const D=require('/app/node_modules/better-sqlite3')('/var/lib/webmm/control-plane.db',{readonly:true});const r=D.prepare('SELECT user_id FROM cp_users WHERE login_norm=?').get(process.argv[1]);console.log(r?r.user_id:'')" "$(echo "$GW_LOGIN_B" | tr 'A-Z' 'a-z')" 2>/dev/null | tr -d '[:space:]')"
+GW_B_CTR="$(node -e "console.log(require('$REPO/src/control-plane/user-ids.js').deriveResourceNames(process.argv[1]).containerName)" "$GW_B_UID")"
 PROBE_A="$(docker exec -i "$GW_A_CTR" node - running 13000 13999 < "$PROBE_JS" 2>/dev/null || true)"
 PROBE_B="$(docker exec -i "$GW_B_CTR" node - running 13000 13999 < "$PROBE_JS" 2>/dev/null || true)"
 if [ -n "$PROBE_A" ] && echo "$PROBE_A" | probe_ok \
