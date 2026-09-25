@@ -6,7 +6,7 @@
 
 ## Unreleased
 
-### Added (WMM-20260925-02, READY_FOR_REVIEW: authenticated noVNC stream gateway)
+### Added (WMM-20260925-02, implementation complete; acceptance moved to WMM-20260926-01)
 
 - One-use 60-second stream tickets, stored only as SHA-256 hashes in additive
   control-plane SQLite migration; session/user/profile/instance binding,
@@ -16,11 +16,15 @@
   websockify target; no CDP/VNC/websockify port, target or credential is public.
 - Vue noVNC browser view with fresh-ticket reconnect, manual disconnect and
   scoped Stop; `@novnc/novnc` is pinned in the GUI lockfile.
-- Tests cover ticket storage, strict gateway handshake, private bridge binary
-  piping and close behaviour. Linux Docker smoke using the current runtime
-  image passed `94 PASS / 0 FAIL`: two isolated streams bridged concurrently,
-  replay rejected, lifecycle/recreate/security checks retained.
-- Evidence: `docs/STREAM_GATEWAY_RESULT.md`.
+- Tests cover ticket storage, gateway handshake, private bridge binary piping
+  and close behaviour. Preliminary Linux Docker smoke from the implementation
+  working tree recorded `94 PASS / 0 FAIL`: two isolated streams bridged
+  concurrently and replay was rejected.
+- This is not accepted production behaviour yet: review found that an absent
+  configured public Origin fails open and unknown public Upgrade paths are not
+  closed. The final-SHA Linux proof is also still required. These closure items
+  are the separate current task `WMM-20260926-01`.
+- Evidence and review boundary: `docs/STREAM_GATEWAY_RESULT.md`.
 
 ### Added (WMM-20260925-01, ACCEPTED: launch parity + restart-trap fix)
 

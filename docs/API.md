@@ -250,7 +250,7 @@ pkill/wildcard).
 (409), `RUNTIME_UNAVAILABLE` (503: timeout/disconnect/malformed/
 oversized/non-allowlisted; без токена/URL/IP/container ID/raw body/stack).
 
-### Interactive browser stream (WMM-20260925-02)
+### Interactive browser stream (WMM-20260925-02, implementation complete; not accepted)
 
 `POST /api/v1/profiles/:profileId/browser/stream-ticket` требует session,
 CSRF, UUID и строго пустой JSON-object до 4 KiB; query запрещён. Маршрут
@@ -266,7 +266,7 @@ SHA-256 hash. Он не передаётся в URL/query/cookie/storage/log/err
 передаёт единственный protocol как `Sec-WebSocket-Protocol` в same-origin
 `GET /api/v1/browser-stream`.
 
-Публичный WSS gateway строго валидирует path/query/protocol/Origin/Host/session
+Публичный WSS gateway валидирует path/query/protocol/Origin/Host/session
 до runtime-контакта и atomically consumes ticket. Unknown/expired/used/revoked
 ticket дают одинаковое закрытие `1008 STREAM_UNAUTHORIZED`; bridge failure —
 `1008 STREAM_UNAVAILABLE`, не-running browser — `1008 BROWSER_NOT_RUNNING`.
@@ -276,9 +276,11 @@ CDP/VNC/websockify address, Docker/IP/port, path или runtime credential.
 
 Private runtime bridge не является public API: он требует derived runtime
 Bearer, сверяет running profile-instance и только затем открывает один
-валидированный loopback WebSocket к websockify. Финальный Linux Docker smoke
-прошёл `94 PASS / 0 FAIL`, включая два одновременных isolated stream и replay
-rejection. Детали: `docs/STREAM_GATEWAY_RESULT.md`.
+валидированный loopback WebSocket к websockify. Preliminary Linux Docker smoke
+записал `94 PASS / 0 FAIL`, включая два одновременных isolated stream и replay
+rejection. До production acceptance остаются обязательные исправления
+fail-closed Origin policy, rejection foreign public upgrades и final-SHA Linux
+proof в `WMM-20260926-01`. Детали: `docs/STREAM_GATEWAY_RESULT.md`.
 
 ## Legacy API
 

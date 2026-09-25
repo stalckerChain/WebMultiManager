@@ -1,289 +1,228 @@
-# TASK — Authenticated noVNC Stream Gateway
+# TASK — Stream Gateway Security Closure and Final Acceptance
 
 | Field | Value |
 |---|---|
-| Task ID | WMM-20260925-02 |
+| Task ID | WMM-20260926-01 |
 | Revision | 1 |
-| Status | IMPLEMENTATION COMPLETE — READY FOR REVIEW (uncommitted) |
+| Status | READY FOR IMPLEMENTATION |
 | Branch | main |
-| Required predecessor | WMM-20260922-03 + WMM-20260925-01 — accepted manual lifecycle and final Docker launch proof |
+| Required predecessor | WMM-20260925-02 implementation at `ef3f5d5` |
 
-## 1. Цель
+## 1. Почему нужна эта задача
 
-Реализовать первый безопасный интерактивный просмотр уже запущенного браузера:
+В WMM-20260925-02 уже реализованы one-use stream ticket, public noVNC WSS
+gateway, private runtime bridge и Vue viewer. Реализация не принята: review
+нашёл два security blocker'а, а приложенный Linux smoke был выполнен из
+uncommitted working tree до final SHA.
 
-```text
-Vue browser view
-  -> authenticated REST stream-ticket
-  -> same-origin WSS control-plane gateway
-  -> authenticated private runtime WebSocket bridge
-  -> runtime-local websockify -> x11vnc -> active browser
-```
+Эта задача **не строит stream заново**. Она закрывает ровно эти известные
+дефекты, подтверждает их тестами и даёт final committed-SHA evidence.
 
-Пользователь видит и управляет **только** браузером своего running profile.
-CDP/VNC/websockify address, Docker/IP/port, filesystem path и runtime credential
-не покидают сервера.
+## 2. Подтверждённая текущая база
 
-Это stream-only vertical slice. Он не меняет start/stop/status, profile lease,
-Docker topology, image, seccomp и sandbox.
+- Public gateway: `src/control-plane/stream-gateway.js`,
+  `GET /api/v1/browser-stream`.
+- Ticket repository: `src/control-plane/stream-tickets.js`; token хранится
+  только как SHA-256, TTL 60 seconds, consume atomic.
+- Private bridge: `src/api/stream-bridge.js`; он один может dial
+  runtime-local `ws://127.0.0.1:<allocated-port>` websockify.
+- Control-plane bootstrap: `scripts/webmm-control-plane.js`.
+- Current implementation commits: `32b51d9`, `ef3f5d5`.
+- Existing focused tests: `tests/unit/stream-gateway.test.js`,
+  `tests/unit/stream-bridge.test.js`,
+  `tests/unit/control-plane-stream-tickets.test.js`,
+  `tests/integration/control-plane-browser.test.js`.
 
-## 2. Подтверждённая исходная база
+Do not remove or redesign ticket binding, derived runtime Bearer, private
+bridge, loopback target validation, user isolation, existing lifecycle routes,
+Docker topology, browser sandbox or GUI noVNC flow.
 
-Перед изменениями разработчик обязан сверить это с кодом:
+## 3. Required outcome
 
-- Публичный lifecycle: `POST|GET /api/v1/profiles/:profileId/browser/{start|stop|status}`
-  в `src/control-plane/routes.js`; server-derived runtime routing и literal
-  `RUNTIME_BROWSER_OPS` находятся в `src/control-plane/runtime-gateway.js`.
-- Runtime adapter `src/api/browser-lifecycle.js` намеренно выдаёт только
-  start/stop/status; stream target пока наружу не выдаёт.
-- `BrowserRuntime.getStreamTarget(browserInstanceId)` и реализация
-  `LocalXvfbRuntime` существуют; target доступен только running instance и
-  является внутренним runtime data.
-- x11vnc и websockify привязаны к runtime loopback. Это MUST remain true:
-  control plane напрямую к такому адресу подключаться не может и не должен.
-- `ws` уже есть в root dependencies. В GUI noVNC пока нет.
-- Предшествующая задача сохранила container-per-user, no host runtime ports,
-  non-root, read-only rootfs, `CapDrop: ALL`, no-new-privileges и seccomp v2.
+After this task, the product must be able to claim the following precisely:
 
-Если любой факт выше отличается, остановиться и сообщить архитектору — не
-перепридумывать архитектуру внутри задачи.
+1. Production control plane does not start stream gateway unless one exact
+   public HTTPS Origin is configured.
+2. Every WebSocket upgrade on the public control-plane listener is either the
+   one allowed stream endpoint or is actively rejected and socket-closed; a
+   random path cannot retain a file descriptor.
+3. A same-origin authenticated user can obtain one ticket and view only their
+   running browser. Different users, expired/replayed tickets and all malformed
+   upgrades remain denied.
+4. The final committed SHA, not an uncommitted working tree, passes the target
+   Linux Docker smoke with `FAIL=0`.
 
-## 3. Scope и запреты
+## 4. Mandatory corrections
 
-Входит: persistent one-use ticket, public WSS gateway, private runtime bridge,
-Vue/noVNC view, тесты, Docker smoke и документация.
+### 4.1 Fail closed public Origin configuration
 
-Не входит: WebRTC, видео/recording, clipboard sync, file transfer, browser
-clean/type/bulk actions, automation/scheduler, stream multi-viewer policy,
-новый lease, generic proxy/tunnel, reverse-proxy redesign, container-per-browser,
-host network, published VNC/CDP/websockify, root/privileged mode, sandbox flags,
-изменение image/Chromium/seccomp/ресурсной policy.
+Production public gateway MUST require `WEBMM_CP_PUBLIC_ORIGIN`.
 
-## 4. Зафиксированный security design
+- It must be a single absolute HTTPS origin: scheme `https:`, no path beyond
+  optional trailing slash, no query, fragment, credentials, wildcard or list.
+- Normalize once at boot and compare a browser `Origin` by exact normalized
+  origin, not host-only matching.
+- The incoming `Host` must equal the configured origin host and port.
+- Missing, malformed, HTTP, wildcard, multi-origin or mismatched configuration
+  fails control-plane startup before listening; it must not silently use the
+  old host-match fallback.
+- Browser stream upgrades require an `Origin`. Missing Origin is denied.
+- Local non-TLS development is permitted only under an explicit existing/new
+  development flag with an exact `http://localhost[:port]`,
+  `http://127.0.0.1[:port]` or `http://[::1][:port]` origin. It must never
+  be enabled merely because production configuration is absent. Document its
+  name and default false value.
+- Add the production variable to the real compose/environment template and
+  deployment docs. Do not put secrets in it.
 
-### 4.1 Ticket
+Do not rely on reverse-proxy documentation for this rule: the Node control
+plane must enforce it itself.
 
-Публичный endpoint:
+### 4.2 Reject every foreign public Upgrade
 
-```text
-POST /api/v1/profiles/:profileId/browser/stream-ticket
-```
+In `attachStreamGateway()`, replace the current silent return for a path other
+than exactly `/api/v1/browser-stream` or any query string.
 
-- Нужны valid session + CSRF. Принимается только `{}`, тело <=4 KiB, query
-  запрещён; UUID валидируется тем же валидатором, что lifecycle.
-- Сначала сервер через существующий узкий status route подтверждает running
-  instance профиля. Ticket никогда не запускает/ensure/stop/reconcile runtime.
-- Нет instance/running: `409 BROWSER_NOT_RUNNING`; отсутствующий/чужой profile:
-  existing safe `404 PROFILE_NOT_FOUND`; registry not running: existing
-  `409 RUNTIME_NOT_READY` без upstream call; недоступный upstream:
-  `503 RUNTIME_UNAVAILABLE`.
-- Token: минимум 32 cryptographically random bytes, base64url без padding.
-  TTL ровно 60 s. Один upgrade атомарно его consumes; даже неудачный последующий
-  bridge уже не разрешает replay. Reconnect всегда получает новый ticket.
-- Нельзя хранить token в SQLite, URL/query, browser history, local/session
-  storage, Pinia persistence, cookie, logs, audit, exception, report или
-  screenshot. В SQLite хранится только SHA-256 hash.
+- Write a minimal fixed HTTP rejection (400 or 404; select one and document
+  it), set `Connection: close`, then destroy the socket.
+- Do this before `WebSocketServer.handleUpgrade`, session lookup, ticket
+  parsing, rate-limit accounting or runtime contact.
+- A malformed URL and all non-stream paths receive the same bounded close
+  treatment. They must not be passed to another public upgrade handler unless
+  an explicitly documented public WS endpoint owns that exact path.
+- Preserve the legacy/private runtime `/ws` and
+  `/api/browser-lifecycle/.../stream-bridge/...` dispatch in their own server
+  contexts. Do not accidentally make their paths public control-plane routes.
+- Ensure timers/listeners are cleared on rejection and a client that sends
+  many foreign upgrades cannot retain sockets or bypass rate limits.
 
-Ответ строго:
+### 4.3 Final evidence accuracy
 
-```json
-{
-  "browserInstanceId": "UUID",
-  "expiresAt": "ISO-8601 UTC",
-  "wsPath": "/api/v1/browser-stream",
-  "protocol": "webmm.stream.<opaque-token>"
-}
-```
+Do not delete the preliminary record in
+`docs/STREAM_GATEWAY_RESULT.md`. Preserve it as historical evidence and
+append a new final subsection only after the live final run.
 
-GUI хранит `protocol` только в локальной переменной до создания сокета и
-передаёт его единственным `Sec-WebSocket-Protocol`. `wsPath` не имеет query.
+The final subsection MUST state:
 
-### 4.2 Ticket storage
+- UTC timestamp; full final implementation SHA; immutable runtime image digest
+  and control-plane image digest;
+- Linux/Docker/Compose/Node versions;
+- exact smoke command and exact PASS/FAIL result;
+- proof of configured public Origin, rejected missing/wrong Origin, rejected
+  foreign upgrade and no retained socket leak;
+- public two-user ticket/WSS/bridge proof, replay/expiry proof, Stop/reconnect
+  proof and retained no-public-CDP/VNC/websockify/security checks;
+- sanitized teardown result and a statement that no ticket, cookie, endpoint,
+  credentials, raw inspect, argv or container ID was recorded.
 
-Добавить additive/idempotent migration control-plane SQLite по существующему
-паттерну и отдельный repository (никакого raw SQL в routes/WS handlers).
-Минимум полей: opaque ticket UUID, unique `token_hash`, `user_id`,
-`session_id`, `profile_id`, `browser_instance_id`, `created_at`,
-`expires_at`, `used_at`, `revoked_at`.
+Only a smoke started from the final committed SHA qualifies. If source changes
+after it, rerun the smoke. Do not write `ACCEPTED`; developer handoff is
+`READY_FOR_REVIEW`.
 
-Consumption — transaction/conditional UPDATE по hash + user/session/profile/
-instance + unexpired + unused + unrevoked. Ровно один конкурентный upgrade
-выигрывает. Unknown/expired/used/revoked дают одинаковый `STREAM_UNAUTHORIZED`.
-Bounded cleanup запускается при creation/consumption/startup; retention <=24 h.
+## 5. Exact implementation plan
 
-Logout/session invalidation отзывает unused tickets этой session и закрывает её
-active streams. Успешный Stop отзывает unused tickets и закрывает streams только
-остановленного `browser_instance_id`. Control-plane restart сохраняет unused
-tickets, но рвёт active sockets; browser не стартует и не останавливается.
+1. Record `git status`, current SHA and existing test baseline. Read all
+   files named in §2 plus `compose.yaml`, `.env.example`,
+   `docs/DEPLOY.md`, `docs/API.md` and the control-plane test helpers.
+2. Write failing focused tests first:
+   - startup fails without/with malformed/wildcard/non-HTTPS production Origin;
+   - a correct configured Origin + matching Host succeeds;
+   - missing Origin, wrong scheme/origin and mismatched Host deny before
+     session/ticket/runtime work;
+   - explicit local-development exception succeeds only for allowed loopback
+     origin and fails when the flag is absent;
+   - every foreign/malformed/query Upgrade gets a bounded rejection and server
+     socket/client count returns to baseline; no bridge dial occurs.
+3. Implement one small Origin-policy parser/validator in the control-plane
+   stream gateway or a narrowly named helper. Do not duplicate policy between
+   bootstrap and gateway; bootstrap validates it by constructing the gateway.
+4. Implement the bounded foreign-Upgrade rejection. Keep the public path
+   literal and use no user-controlled forwarding.
+5. Update production compose/template/deployment configuration so an operator
+   cannot launch an apparently working production control plane without the
+   mandatory Origin.
+6. Extend `scripts/control-plane-provisioning-smoke.sh`; never replace
+   existing checks. Add final assertions for absent/wrong Origin, foreign
+   Upgrade closure and repeated foreign-upgrade cleanup without printing
+   sensitive data.
+7. Run all checks in §6. Fix only failures caused by this task. Existing
+   documented Windows-only baseline failures may be reported, but any new
+   stream failure blocks the handoff.
+8. Run final Linux Docker smoke after committing the implementation. Append
+   factual final evidence, update docs/statuses, commit those documentation
+   changes, then rerun `git diff --check`. If documentation commit changes
+   smoke-covered source/config, repeat the smoke.
 
-### 4.3 Public WSS gateway
+## 6. Required verification
 
-Единственный public upgrade на same control-plane HTTP(S) server:
-
-```text
-GET /api/v1/browser-stream
-```
-
-Использовать `ws` в режиме `noServer`, не Express router. До обращения к
-runtime строго отклонять: иной path, query, неправильный method/headers, ноль/
-несколько/невалидный protocol, invalid session, bad Origin/Host, rate limit.
-Origin — configured public app origin; wildcard запрещён. Host — existing
-trusted-host policy. Dev origin возможен только явной config.
-
-После session validation atomically consume ticket; сверить session/user/ticket.
-Runtime alias и derived HMAC Bearer берутся только из существующего resolver.
-Browser не передаёт host/port/path/container/runtime token.
-
-Таймауты: upgrade/auth <=5s, private bridge connect <=10s, close handshake
-<=30s. Failure: close 1008 + только fixed reason
-`STREAM_UNAUTHORIZED`, `STREAM_UNAVAILABLE` или `BROWSER_NOT_RUNNING`.
-Не выдавать JSON, stack, endpoint или token. В памяти допустим registry active
-sockets по ticket ID/instance ID для scoped close; это не auth source, очищается
-при close/error/shutdown и не хранит token string.
-
-### 4.4 Private runtime bridge
-
-Control plane **не** dial `getStreamTarget()` напрямую: это loopback runtime.
-Добавить private-only upgrade route, например:
-
-```text
-GET /api/browser-lifecycle/:profileId/stream-bridge/:browserInstanceId
-```
-
-Это не public API и не попадает в GUI/docs API как пользовательский endpoint.
-Он требует тот же derived runtime Bearer, принимает no query/redirect/foreign
-headers, валидирует оба UUID, доказывает profile-instance ownership/running
-state через lifecycle-owned state, затем вызывает `runtime.getStreamTarget`.
-
-Returned target дополнительно проверяется: только generated `ws://127.0.0.1`,
-allowed runtime port range, без credentials и client-controlled path. Затем
-bridge открывает ровно один runtime-local WebSocket к websockify и pipe binary/
-control frames в обе стороны с bounded close/error cleanup.
-
-Control plane передаёт сюда fixed profile/instance из consumed ticket и derived
-Bearer. Ticket в runtime не передаётся. Запрещены generic HTTP proxy/tunnel,
-`CONNECT`, wildcard WS route и forwarding пользовательских host/port/path/
-headers/subprotocols. Bind x11vnc/websockify не менять.
-
-### 4.5 Lifecycle
-
-Ticket/viewer не меняют lease/process/state. Закрытие вкладки не stop и не
-release lease. Stop закрывает только own instance streams; crash/runtime
-recreate/bridge end безопасно закрывают affected stream; reconnect просит новый
-ticket и никогда не вызывает Start.
-
-## 5. UI
-
-1. Добавить protected Vue route/view по profile UUID, не по доверенному instance
-   ID. Open browser виден только для existing `running` status.
-2. Через shared API client запрашивать ticket, строить same-origin WSS URL из
-   `wsPath` (wss under HTTPS; ws только явный local dev) и передавать protocol.
-3. Подключить официальный noVNC package только в browser build. До добавления
-   dependency проверить, что его API передаёт **один** custom WebSocket
-   subprotocol. Если это невозможно без token в URL/query — STOP и report
-   blocker, insecure fallback запрещён. Зафиксировать dependency/lockfile.
-4. Состояния и переводы: connecting, connected, reconnecting, disconnected,
-   browser stopped/unavailable, access denied. Raw close reason не показывать.
-5. Один bounded auto-reconnect и manual Reconnect сначала получают fresh ticket.
-   On unmount/route change cancel timers and close RFB/socket.
-6. Stop через existing lifecycle client + confirmation; после safe stop выйти к
-   profile. Viewer close/navigation только disconnect.
-7. Manual noVNC clipboard panel разрешён, но показать i18n notice, что clipboard
-   manual/may be unavailable. Automatic clipboard sync не делать.
-
-## 6. Пошаговый план
-
-1. Записать git status/SHA и baseline. Прочитать server bootstrap, control-plane
-   DB/session/auth/logout/shutdown, runtime gateway, lifecycle adapter, router,
-   GUI router/API/profile view и существующие tests; найти imports/callers.
-2. Добавить migration + ticket repository + unit/integration tests: entropy,
-   hash-only, 60 s, atomic race, binding, cleanup, revocation.
-3. Реализовать runtime private bridge в `src/api/browser-lifecycle.js` либо
-   столь же узком dedicated module. Покрыть success, bad Bearer, mismatch,
-   terminal/malformed target, target failure, one-side close.
-4. Реализовать отдельный control-plane stream-gateway module и attach именно к
-   server upgrade path. Реиспользовать existing auth/resolver; не копировать
-   lifecycle logic. Покрыть strict handshake, safe failures, scoped cleanup
-   Stop/logout/shutdown.
-5. Добавить REST ticket route/serializer с existing validation/error conventions
-   и integration tests: auth/CSRF/body/query/UUID/running/runtime/A-B isolation/
-   exact DTO/redaction.
-6. Реализовать GUI и noVNC; build и suitable component/browser scenario.
-7. Расширить, не заменять, `scripts/control-plane-provisioning-smoke.sh`.
-   Добавить public REST+WSS+private bridge two-user proof, replay/expiry/stop/
-   reconnect/redaction/security checks. Не удалять foreign Docker resources.
-8. Обновить документацию (§8), запустить проверки (§7), commit и отправить
-   `READY_FOR_REVIEW` с final SHA/totals/blockers. Developer не называет
-   задачу accepted.
-
-## 7. Проверки
-
-Запустить и указать точные результаты:
+Run and report exact totals:
 
 ```text
+npx vitest run tests/unit/control-plane-stream-tickets.test.js tests/unit/stream-gateway.test.js tests/unit/stream-bridge.test.js tests/integration/control-plane-browser.test.js
 npm test
 npm run lint
 npm run typecheck
+npm --prefix gui ci
 npm --prefix gui run build
 docker compose config --quiet
 git diff --check
-scripts/control-plane-provisioning-smoke.sh
+WEBMM_RUNTIME_IMAGE=<final-immutable-image> scripts/control-plane-provisioning-smoke.sh
 ```
 
-Последний smoke обязателен на target Linux Docker host, final committed SHA и
-immutable image digest. Skipped/failed live WSS/noVNC blocks review.
+The last command runs on the target Linux Docker host and is mandatory. Never
+run Docker prune, remove foreign resources, restart Docker or relax sandbox/
+network policy to make it pass.
 
-Автотесты обязаны покрыть: token/replay/expiry/hash redaction; concurrent use
-(один success); wrong session/user/profile/instance; logout; all invalid
-handshakes before upstream; bridge auth/target validation; binary pipe/close;
-two simultaneous isolated users; Stop only own stream; reconnect without
-browser restart; runtime/control-plane stop/recreate; retained no-public-port/
-non-root/read-only-root/CapDrop/no-new-privileges/seccomp/no-Docker-socket.
+## 7. Acceptance criteria
 
-## 8. Документация
+The result is ready for architect review only when all are satisfied:
 
-Обновить фактически реализованное:
+1. Control plane fails before listen without a valid exact production Origin;
+   no implicit Host-match or wildcard fallback exists.
+2. Valid same-origin browser WSS works; missing/wrong Origin and Host fail
+   before ticket consumption or bridge dial.
+3. A random path, query-bearing stream path and malformed Upgrade receive an
+   explicit bounded rejection and leave no retained socket; repeated attempts
+   do not create a resource leak.
+4. Ticket stays 32-byte random/base64url, hash-only, session/user/profile/
+   instance-bound, 60-second and one-use. Token never appears in URL, storage,
+   logs, errors or evidence.
+5. User A cannot view/inject/replay User B's instance. Two authorised users
+   stream concurrently through their own private runtimes.
+6. Stop/logout/expiry/replay/crash/recreate close or revoke only affected
+   streams. Viewer close still does not stop the browser or release lease.
+7. noVNC GUI build succeeds from clean lockfile install; reconnect obtains a
+   fresh ticket and no internal endpoint is rendered.
+8. Final target Linux Docker smoke on final committed SHA reports `FAIL=0`;
+   evidence is sanitized and contains all §4.3 facts.
+9. Security invariants remain: Docker-first per-user runtime, no runtime host
+   port/CDP/VNC/websockify exposure, non-root, read-only rootfs, CapDrop ALL,
+   no-new-privileges, seccomp v2 and no Docker socket in control plane/runtime.
 
-- `docs/API.md` — REST ticket DTO/errors и WSS contract (token only protocol,
-  never URL);
-- `docs/DEPLOY.md` — public gateway/private bridge boundary и reverse-proxy
-  WebSocket forwarding; retained non-exposure;
-- `README.md` — new user-visible stream and limitations;
-- `docs/DATABASE.md` — ticket table/indexes/expiry;
-- `CHANGELOG.md` — only after completion under Unreleased;
-- `docs/STREAM_GATEWAY_RESULT.md` — sanitized final Linux evidence: SHA/image,
-  exact totals, A/B proof, replay/expiry, teardown/security;
-- `ToDo.md` — only after architect acceptance.
+## 8. Documentation and handoff
 
-Do not edit `TS.md` unless a real contradiction is found; then stop for an
-architecture decision.
+After actual final verification update:
 
-## 9. Acceptance criteria
+- `docs/STREAM_GATEWAY_RESULT.md` — append final evidence; retain preliminary
+  attempt and uncertainty;
+- `docs/API.md`, `docs/DEPLOY.md`, `README.md` — only factual accepted
+  stream behavior and mandatory Origin configuration;
+- `docs/DATABASE.md` if schema/retention changed;
+- `CHANGELOG.md` and `ToDo.md` only after architect acceptance.
 
-Ready for review only if all are true:
+Developer handoff format:
 
-1. User A starts profile A and opens/controls it via noVNC; no raw internal
-   target is exposed.
-2. Ticket is session+CSRF protected, 60 s, one-use, hash-only and absent from
-   URLs/history/logs/errors/reports.
-3. Public WSS accepts only strict path/protocol/origin/host and validates before
-   runtime contact; routing derives only from server session/ticket.
-4. Runtime bridge alone dials validated loopback target under derived Bearer;
-   no generic tunnel and no published runtime/CDP/VNC/websockify port exists.
-5. User B cannot ticket/view/inject/replay User A instance; authorised A+B
-   streams work concurrently and stay isolated.
-6. Logout, Stop, expiry, replay, crash, recreate, bridge failure and shutdown
-   close/revoke only affected streams; viewer close does not stop browser.
-7. GUI uses fresh ticket for reconnect, no persistent secret/runtime details,
-   safe states, working Stop and cleanup.
-8. All §7 checks pass; final Linux smoke has FAIL=0 and documents exact totals.
-9. Security posture is unchanged: per-user runtime, non-root/read-only root,
-   CapDrop ALL, no-new-privileges, seccomp v2, no Docker socket and no runtime
-   host ports.
+```text
+READY_FOR_REVIEW
+Task: WMM-20260926-01
+Branch: main
+Final SHA: <full SHA>
+Changes: <short list>
+Verification: <each command and exact total>
+Linux smoke: <image digest, PASS/FAIL>
+Blockers: none | <explicit list>
+```
 
-## 10. Definition of Done
-
-Implementation, migration, tests, GUI, smoke and docs are complete; developer
-sends `READY_FOR_REVIEW` with SHA/results. Live failure, token/endpoint leak,
-security regression, unavailable target host or noVNC secure-subprotocol
-incompatibility is a blocker, never a reason for a workaround.
+Do not mark the task accepted. Any failed live smoke, configuration bypass,
+token/endpoint leak, foreign-upgrade socket retention or security regression is
+a blocker, not a reason to weaken the design.
