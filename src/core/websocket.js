@@ -9,7 +9,19 @@ function getToken() {
 }
 
 function setupWebSocket(server) {
-  wss = new WebSocketServer({ server, path: '/ws' });
+  // `ws` with `{ server, path }` aborts *every* unmatched upgrade with 400.
+  // Use explicit noServer dispatch instead so the private lifecycle bridge
+  // can own its literal `/api/browser-lifecycle/.../stream-bridge/...` path.
+  wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (req, socket, head) => {
+    let pathname = null;
+    try { pathname = new URL(req.url, 'http://127.0.0.1').pathname; } catch { /* ignore */ }
+    if (pathname !== '/ws') return;
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req);
+    });
+  });
 
   wss.on('connection', (ws, req) => {
     const url = new URL(req.url, `http://${req.headers.host}`);

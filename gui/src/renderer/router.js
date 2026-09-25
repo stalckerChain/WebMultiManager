@@ -3,6 +3,7 @@ import Profiles from './views/Profiles.vue';
 import Settings from './views/Settings.vue';
 import Login from './views/Login.vue';
 import NotAvailable from './views/NotAvailable.vue';
+import BrowserStream from './views/BrowserStream.vue';
 import { useAppStore } from './stores/app.js';
 
 // Deferred screens (WMM-20260922-02 P2): proxy catalogue management,
@@ -14,6 +15,7 @@ const routes = [
   { path: '/', redirect: '/profiles' },
   { path: '/login', name: 'login', component: Login, meta: { public: true } },
   { path: '/profiles', name: 'profiles', component: Profiles },
+  { path: '/profiles/:profileId/browser', name: 'browser-stream', component: BrowserStream, props: true },
   { path: '/proxies', name: 'proxies', component: NotAvailable, meta: { unavailable: true } },
   { path: '/extensions', name: 'extensions', component: NotAvailable, meta: { unavailable: true } },
   { path: '/settings', name: 'settings', component: Settings },

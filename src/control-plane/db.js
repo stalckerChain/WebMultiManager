@@ -10,6 +10,10 @@
  * Location: `WEBMM_CP_DB_PATH` (absolute file) wins; else
  * `<getDataDir()>/control-plane.db`. Under Vitest/test isolation the data
  * dir is already a unique temp dir, so tests stay isolated automatically.
+ *
+ * Additive migration note (WMM-20260925-02): `cp_stream_tickets` is created
+ * idempotently by `createControlPlaneTables`, so existing databases gain the
+ * table on next init without a versioned migration step.
  */
 
 const Database = require('better-sqlite3');
@@ -62,6 +66,21 @@ function createControlPlaneTables(database) {
     );
     CREATE INDEX IF NOT EXISTS idx_cp_sessions_user_id ON cp_sessions(user_id);
     CREATE INDEX IF NOT EXISTS idx_cp_sessions_expires_at ON cp_sessions(expires_at);
+    CREATE TABLE IF NOT EXISTS cp_stream_tickets (
+      ticket_id TEXT PRIMARY KEY,
+      token_hash TEXT NOT NULL UNIQUE,
+      user_id TEXT NOT NULL REFERENCES cp_users(user_id) ON DELETE CASCADE,
+      session_hash TEXT NOT NULL REFERENCES cp_sessions(session_hash) ON DELETE CASCADE,
+      profile_id TEXT NOT NULL,
+      browser_instance_id TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      revoked_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_cp_stream_tickets_expires_at ON cp_stream_tickets(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_cp_stream_tickets_session ON cp_stream_tickets(session_hash);
+    CREATE INDEX IF NOT EXISTS idx_cp_stream_tickets_instance ON cp_stream_tickets(user_id, browser_instance_id);
   `);
 }
 

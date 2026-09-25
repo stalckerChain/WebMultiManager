@@ -6,6 +6,22 @@
 
 ## Unreleased
 
+### Added (WMM-20260925-02, READY_FOR_REVIEW: authenticated noVNC stream gateway)
+
+- One-use 60-second stream tickets, stored only as SHA-256 hashes in additive
+  control-plane SQLite migration; session/user/profile/instance binding,
+  atomic consumption, bounded cleanup and scoped logout/Stop/disable revocation.
+- Same-origin `GET /api/v1/browser-stream` gateway and private Bearer-protected
+  runtime bridge. Only the runtime bridge dials its validated loopback
+  websockify target; no CDP/VNC/websockify port, target or credential is public.
+- Vue noVNC browser view with fresh-ticket reconnect, manual disconnect and
+  scoped Stop; `@novnc/novnc` is pinned in the GUI lockfile.
+- Tests cover ticket storage, strict gateway handshake, private bridge binary
+  piping and close behaviour. Linux Docker smoke using the current runtime
+  image passed `94 PASS / 0 FAIL`: two isolated streams bridged concurrently,
+  replay rejected, lifecycle/recreate/security checks retained.
+- Evidence: `docs/STREAM_GATEWAY_RESULT.md`.
+
 ### Added (WMM-20260925-01, ACCEPTED: launch parity + restart-trap fix)
 
 - `docs/CLOAKBROWSER_LAUNCH_PARITY_RESULT.md`: append-only evidence journal — actual sanitized `docker inspect` manifests (`phase0-compose` vs exact provisioner `buildContainerConfig` body) and the one-change-at-a-time tmpfs matrix on the target Linux Docker host (final image `webmm/user-runtime:wmm-20260925-02`, digest `07abbbc6...`, Chromium `146.0.7680.177.5`)

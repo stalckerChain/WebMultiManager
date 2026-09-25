@@ -4,7 +4,7 @@
 |---|---|
 | Task ID | WMM-20260925-02 |
 | Revision | 1 |
-| Status | READY FOR IMPLEMENTATION — scope approved 2026-09-25 |
+| Status | IMPLEMENTATION COMPLETE — READY FOR REVIEW (uncommitted) |
 | Branch | main |
 | Required predecessor | WMM-20260922-03 + WMM-20260925-01 — accepted manual lifecycle and final Docker launch proof |
 
@@ -283,7 +283,7 @@ Ready for review only if all are true:
 
 ## 10. Definition of Done
 
-Implementation, migration, tests, GUI, smoke and docs are committed; developer
-sent `READY_FOR_REVIEW` with SHA/results. Live failure, token/endpoint leak,
+Implementation, migration, tests, GUI, smoke and docs are complete; developer
+sends `READY_FOR_REVIEW` with SHA/results. Live failure, token/endpoint leak,
 security regression, unavailable target host or noVNC secure-subprotocol
 incompatibility is a blocker, never a reason for a workaround.

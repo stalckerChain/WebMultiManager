@@ -9,6 +9,7 @@
     "security:audit": "npm audit --audit-level=high"
   },
   "dependencies": {
+    "@novnc/novnc": "1.5.0",
     "ant-design-vue": "^4.2.6",
     "axios": "^1.7.9",
     "i18next": "^24.2.2",

@@ -109,13 +109,20 @@
               >
                 {{ t('common.start') }}
               </a-button>
-              <a-button
-                v-else
+               <a-button
+                 v-else
                 size="small"
                 :loading="browserPending[record.id]"
                 @click="handleBrowserStop(record)"
               >
                 {{ t('common.stop') }}
+               </a-button>
+              <a-button
+                v-if="effectiveBrowserState(record) === 'running'"
+                size="small"
+                @click="openBrowser(record)"
+              >
+                {{ t('profiles.openBrowser') }}
               </a-button>
               <a-button size="small" @click="showEditModal(record)">
                 {{ t('profiles.edit') }}
@@ -161,6 +168,7 @@ import { message } from 'ant-design-vue';
 import { useTranslation } from 'i18next-vue';
 import { useProfilesStore } from '../stores/profiles.js';
 import { useBrowserStore } from '../stores/browser.js';
+import { useRouter } from 'vue-router';
 import { useAppStore } from '../stores/app.js';
 import { useWebSocket } from '../composables/useWebSocket.js';
 import { useTableScroll } from '../composables/useTableScroll.js';
@@ -172,6 +180,7 @@ import { createPageSizeStore } from '../utils/page-size.js';
 const { t } = useTranslation();
 const profilesStore = useProfilesStore();
 const browserStore = useBrowserStore();
+const router = useRouter();
 const appStore = useAppStore();
 const { connected } = useWebSocket();
 
@@ -239,6 +248,11 @@ async function handleBrowserStop(record) {
   } finally {
     browserPending[record.id] = false;
   }
+}
+
+function openBrowser(record) {
+  if (!record || effectiveBrowserState(record) !== 'running') return;
+  router.push({ name: 'browser-stream', params: { profileId: record.id } });
 }
 
 const search = ref('');

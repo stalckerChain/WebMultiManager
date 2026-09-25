@@ -58,6 +58,7 @@ const {
 const profileSerializers = require('./profile-serializers');
 const profileValidation = require('./profile-validation');
 const browserSerializers = require('./browser-serializers');
+const streamTickets = require('./stream-tickets');
 
 function getLogger() {
   try { return require('../logger').logger; } catch { return console; }
@@ -100,6 +101,7 @@ function createControlPlaneRouter(options = {}) {
   const profileRequest = options.runtimeRequest || requestRuntime;
   // Injectable typed runtime transport for the browser lifecycle slice.
   const browserRequest = options.browserRequest || requestBrowserRuntime;
+  const streamRegistry = options.streamRegistry || null;
 
   // --- Auth ---------------------------------------------------------------
   router.post('/auth/login', loginLimiter, async (req, res) => {
@@ -132,7 +134,15 @@ function createControlPlaneRouter(options = {}) {
   });
 
   router.post('/auth/logout', requireSession, requireCsrf, (req, res) => {
-    try { revokeSession(db(), req.cpSessionId); } catch { /* ignore */ }
+    try {
+      const database = db();
+      revokeSession(database, req.cpSessionId);
+      const sessionHash = streamTickets.sha256Hex(req.cpSessionId);
+      streamTickets.revokeSessionTickets(database, sessionHash);
+      if (streamRegistry && typeof streamRegistry.closeSession === 'function') {
+        streamRegistry.closeSession(sessionHash);
+      }
+    } catch { /* ignore */ }
     audit('logout', { userId: req.cpUser.user_id, result: 'ok' });
     res.setHeader('Set-Cookie', clearSessionCookieHeader());
     return res.json({ ok: true });
@@ -721,9 +731,25 @@ function createControlPlaneRouter(options = {}) {
       return sendBrowserError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'browser_stop' });
     }
     try {
+      let activeInstanceId = null;
+      try {
+        const beforeStop = await browserRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'browserStatus', profileId });
+        const beforeDto = browserSerializers.serializeBrowserStatus(beforeStop.body);
+        if (beforeDto && beforeDto.state === 'running') activeInstanceId = beforeDto.browser_instance_id;
+      } catch { /* idempotent stop proceeds even if pre-stop status is unavailable */ }
       const upstream = await browserRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'browserStop', profileId, body: {}, timeoutMs: RUNTIME_BROWSER_STOP_TIMEOUT_MS });
       const dto = browserSerializers.serializeBrowserStatus(upstream.body);
       if (!dto) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      // Stop revokes only this browser instance's unused tickets and closes
+      // only its active viewers. No other profile/user stream is affected.
+      if (activeInstanceId) {
+        try {
+          streamTickets.revokeInstanceTickets(db(), { userId: ctx.userId, browserInstanceId: activeInstanceId });
+          if (streamRegistry && typeof streamRegistry.closeInstance === 'function') {
+            streamRegistry.closeInstance({ browserInstanceId: activeInstanceId });
+          }
+        } catch { /* lifecycle stop itself remains authoritative */ }
+      }
       audit('browser_stop', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
       return res.status(200).json(dto);
     } catch (err) {
@@ -754,6 +780,49 @@ function createControlPlaneRouter(options = {}) {
     }
   });
 
+  router.post('/profiles/:profileId/browser/stream-ticket', requireSession, requireCsrf, async (req, res) => {
+    const ctx = browserContext(req, res);
+    if (!ctx) return;
+    const profileId = String(req.params.profileId || '');
+    if (!profileValidation.isValidProfileId(profileId)) {
+      return sendBrowserError(res, profileValidation.invalidInput(), { userId: ctx.userId, correlation: ctx.correlation, action: 'stream_ticket' });
+    }
+    try {
+      checkBrowserMutation(req);
+    } catch (err) {
+      return sendBrowserError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'stream_ticket' });
+    }
+    try {
+      const upstream = await browserRequest({
+        bearerToken: ctx.target.bearerToken,
+        host: ctx.target.host,
+        op: 'browserStatus',
+        profileId,
+      });
+      const dto = browserSerializers.serializeBrowserStatus(upstream.body);
+      if (!dto) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      if (dto.state !== 'running' || !dto.browser_instance_id) {
+        audit('stream_ticket', { userId: ctx.userId, correlation: ctx.correlation, result: 'not_running' });
+        return res.status(409).json({ error: { code: 'BROWSER_NOT_RUNNING', message: 'Browser is not running' } });
+      }
+      const created = streamTickets.createStreamTicket(db(), {
+        userId: ctx.userId,
+        sessionHash: streamTickets.sha256Hex(req.cpSessionId),
+        profileId,
+        browserInstanceId: dto.browser_instance_id,
+      });
+      audit('stream_ticket', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.status(201).json({
+        browserInstanceId: dto.browser_instance_id,
+        expiresAt: created.expiresAt,
+        wsPath: '/api/v1/browser-stream',
+        protocol: streamTickets.protocolForToken(created.token),
+      });
+    } catch (err) {
+      return sendBrowserError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'stream_ticket' });
+    }
+  });
+
   // --- Narrow operator endpoint (admin only, same deployment boundary) ------
   router.post('/operator/users', requireSession, requireCsrf, (req, res) => {
     if (req.cpUser.role !== 'admin') {
@@ -772,6 +841,10 @@ function createControlPlaneRouter(options = {}) {
       }
       if (action === 'disable') {
         const disabled = users.disableUser(database, { login });
+        streamTickets.revokeUserTickets(database, disabled.userId);
+        if (streamRegistry && typeof streamRegistry.closeUser === 'function') {
+          streamRegistry.closeUser(disabled.userId);
+        }
         return res.json({ user: disabled });
       }
       return res.status(400).json({ error: { code: 'INVALID_ACTION', message: "Action must be 'create' or 'disable'" } });

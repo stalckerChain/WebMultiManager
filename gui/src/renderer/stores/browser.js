@@ -41,6 +41,13 @@ export const useBrowserStore = defineStore('browser', () => {
     return data;
   }
 
+  // The opaque protocol is returned once and must stay in component-local
+  // memory until socket creation. This store neither persists nor logs it.
+  async function createStreamTicket(profileId) {
+    const { data } = await client.post(browserPath(profileId, 'stream-ticket'), {});
+    return data;
+  }
+
   // Bounded status poll after Start: resolves once the DTO leaves starting,
   // or returns the last DTO when the budget is exhausted. No secrets, tokens
   // or runtime URLs are handled here.
@@ -60,5 +67,5 @@ export const useBrowserStore = defineStore('browser', () => {
     return states.value.get(profileId) || null;
   }
 
-  return { running, states, start, stop, getStatus, waitForSettled, stateOf };
+  return { running, states, start, stop, getStatus, createStreamTicket, waitForSettled, stateOf };
 });

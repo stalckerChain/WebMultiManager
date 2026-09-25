@@ -5,6 +5,18 @@
 Текущая server schema ещё не утверждена реализацией. SQLite + WAL +
 foreign keys — целевая база MVP.
 
+## Control-plane stream tickets
+
+Additive/idempotent control-plane migration создаёт `cp_stream_tickets`:
+`ticket_id`, unique `token_hash`, `user_id`, `session_hash`, `profile_id`,
+`browser_instance_id`, `created_at`, `expires_at`, `used_at`, `revoked_at`.
+Raw ticket token никогда не попадает в SQLite. Consumption — один conditional
+UPDATE, привязанный к hash, user/session и unexpired/unused/unrevoked state;
+ровно один concurrent upgrade выигрывает. Expired rows хранятся не более 24
+часов и boundedly очищаются на startup, creation и consumption. Logout, user
+disable и Stop отзывают scoped unused tickets; active viewer sockets — только
+in-memory state control plane.
+
 ## Целевые требования
 
 - Один логический server/worker deployment

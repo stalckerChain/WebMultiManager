@@ -116,8 +116,22 @@
     },
     "browserBusy": "浏览器正忙",
     "browserStartFailed": "浏览器启动失败",
+    "openBrowser": "打开浏览器",
     "browserStopFailed": "浏览器停止失败",
     "runtimeNotReady": "运行时未运行"
+  },
+  "stream": {
+    "title": "交互式浏览器",
+    "connecting": "正在连接浏览器...",
+    "connected": "已连接",
+    "reconnecting": "正在重新连接...",
+    "disconnected": "已断开连接",
+    "browserStopped": "浏览器已停止",
+    "unavailable": "浏览器流不可用",
+    "accessDenied": "访问被拒绝",
+    "reconnect": "重新连接",
+    "stopConfirm": "停止此浏览器会话？",
+    "clipboardNotice": "剪贴板为手动操作，可能不可用。未启用自动剪贴板同步。"
   },
   "proxies": {
     "title": "代理管理器",

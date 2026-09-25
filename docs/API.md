@@ -204,8 +204,7 @@ lifecycle.
 Первый ручной lifecycle-срез через ту же модель: web UI → authenticated
 control plane → только runtime session-пользователя → существующие
 `BrowserLifecycleService` / `LocalXvfbRuntime`. Второй profile/borrow-системы
-нет; stream (x11vnc/websockify остаются внутренними компонентами readiness,
-без тикетов/WebSocket/noVNC) — следующая задача.
+нет.
 
 Публичные операции (все требуют сессию; Start/Stop — дополнительно CSRF;
 `userId` только из `req.cpUser.user_id`; registry не `running` → `409
@@ -251,15 +250,35 @@ pkill/wildcard).
 (409), `RUNTIME_UNAVAILABLE` (503: timeout/disconnect/malformed/
 oversized/non-allowlisted; без токена/URL/IP/container ID/raw body/stack).
 
-Статус: **ACCEPTED**. WMM-20260925-01 сравнил фактические Docker manifests
-Phase-0 compose и production provisioner, опроверг `noexec` как причину и
-исправил production restart path: stopped/failed exact-owned runtime
-пересоздаётся с сохранением `/data`, `/logs` и сети, вместо `docker start`
-старого контейнера. Финальный Linux Docker smoke — 93 PASS / 0 FAIL, Phase-0
-smoke — 19 PASS / 0 FAIL. Safe DTO `updated_at` нормализуется в ISO-8601 UTC;
-in-container readiness proof подтверждает CloakBrowser, sandbox, private
-loopback CDP/VNC/websockify без раскрытия внутренних значений. Детальная
-evidence-цепочка сохранена в `docs/CLOAKBROWSER_LAUNCH_PARITY_RESULT.md`.
+### Interactive browser stream (WMM-20260925-02)
+
+`POST /api/v1/profiles/:profileId/browser/stream-ticket` требует session,
+CSRF, UUID и строго пустой JSON-object до 4 KiB; query запрещён. Маршрут
+сначала читает узкий runtime status и не запускает, не останавливает и не
+reconcile runtime. Если instance не `running`, ответ `409 BROWSER_NOT_RUNNING`;
+чужой/отсутствующий profile сохраняет `404 PROFILE_NOT_FOUND`, неготовый runtime
+— `409 RUNTIME_NOT_READY`, upstream недоступен — `503 RUNTIME_UNAVAILABLE`.
+
+Успешный `201` содержит ровно `{ browserInstanceId, expiresAt, wsPath,
+protocol }`. `protocol` имеет вид `webmm.stream.<opaque-token>`; token — 32
+random bytes base64url, TTL 60 s, однократный, хранится в SQLite только как
+SHA-256 hash. Он не передаётся в URL/query/cookie/storage/log/error. Клиент
+передаёт единственный protocol как `Sec-WebSocket-Protocol` в same-origin
+`GET /api/v1/browser-stream`.
+
+Публичный WSS gateway строго валидирует path/query/protocol/Origin/Host/session
+до runtime-контакта и atomically consumes ticket. Unknown/expired/used/revoked
+ticket дают одинаковое закрытие `1008 STREAM_UNAUTHORIZED`; bridge failure —
+`1008 STREAM_UNAVAILABLE`, не-running browser — `1008 BROWSER_NOT_RUNNING`.
+Gateway получает runtime alias и Bearer только server-side, затем обращается к
+private-only runtime bridge. Он не является generic proxy и не раскрывает
+CDP/VNC/websockify address, Docker/IP/port, path или runtime credential.
+
+Private runtime bridge не является public API: он требует derived runtime
+Bearer, сверяет running profile-instance и только затем открывает один
+валидированный loopback WebSocket к websockify. Финальный Linux Docker smoke
+прошёл `94 PASS / 0 FAIL`, включая два одновременных isolated stream и replay
+rejection. Детали: `docs/STREAM_GATEWAY_RESULT.md`.
 
 ## Legacy API
 

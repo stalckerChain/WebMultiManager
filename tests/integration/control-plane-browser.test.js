@@ -82,6 +82,55 @@ async function createRunningUser(app, login, password) {
 }
 
 describe('control-plane browser lifecycle slice', () => {
+  it('issues an exact hash-only stream ticket only for the session owner running browser', async () => {
+    const app = buildApp({
+      browserRequest: async ({ op }) => {
+        expect(op).toBe('browserStatus');
+        return { status: 200, body: safeDto() };
+      },
+    });
+    const alice = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const res = await request(app)
+      .post(`/api/v1/profiles/${PROFILE_UUID}/browser/stream-ticket`)
+      .set('Cookie', alice.cookie)
+      .set('X-CSRF-Token', alice.csrf)
+      .send({});
+    expect(res.status).toBe(201);
+    expect(res.body).toEqual({
+      browserInstanceId: 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa',
+      expiresAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+      wsPath: '/api/v1/browser-stream',
+      protocol: expect.stringMatching(/^webmm\.stream\.[A-Za-z0-9_-]{43}$/),
+    });
+    const row = database.prepare('SELECT * FROM cp_stream_tickets').get();
+    expect(row.token_hash).toMatch(/^[a-f0-9]{64}$/);
+    expect(JSON.stringify(row)).not.toContain(res.body.protocol);
+  });
+
+  it('rejects stream tickets before upstream on missing CSRF, query, or non-empty body', async () => {
+    let called = 0;
+    const app = buildApp({ browserRequest: async () => { called += 1; return { status: 200, body: safeDto() }; } });
+    const alice = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const base = `/api/v1/profiles/${PROFILE_UUID}/browser/stream-ticket`;
+    expect((await request(app).post(base).set('Cookie', alice.cookie).send({})).status).toBe(403);
+    expect((await request(app).post(`${base}?x=1`).set('Cookie', alice.cookie).set('X-CSRF-Token', alice.csrf).send({})).status).toBe(400);
+    expect((await request(app).post(base).set('Cookie', alice.cookie).set('X-CSRF-Token', alice.csrf).send({ x: 1 })).status).toBe(400);
+    expect(called).toBe(0);
+  });
+
+  it('returns BROWSER_NOT_RUNNING without creating a ticket', async () => {
+    const app = buildApp({ browserRequest: async () => ({ status: 200, body: safeDto({ state: 'stopped', browser_instance_id: null }) }) });
+    const alice = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const res = await request(app)
+      .post(`/api/v1/profiles/${PROFILE_UUID}/browser/stream-ticket`)
+      .set('Cookie', alice.cookie)
+      .set('X-CSRF-Token', alice.csrf)
+      .send({});
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('BROWSER_NOT_RUNNING');
+    expect(database.prepare('SELECT COUNT(*) AS count FROM cp_stream_tickets').get().count).toBe(0);
+  });
+
   it('requires a valid session and performs no upstream call without one', async () => {
     let called = 0;
     const app = buildApp({ browserRequest: async () => { called += 1; return { status: 200, body: safeDto() }; } });
@@ -137,7 +186,9 @@ describe('control-plane browser lifecycle slice', () => {
     await request(app).post(`/api/v1/profiles/${PROFILE_UUID}/browser/stop`).set('Cookie', cookie).set('X-CSRF-Token', csrf).send({});
     await request(app).get(`/api/v1/profiles/${PROFILE_UUID}/browser/status`).set('Cookie', cookie);
 
-    expect(seen.map((s) => s.op)).toEqual(['browserStart', 'browserStop', 'browserStatus']);
+    // Stop obtains the active instance ID first so it can revoke only that
+    // instance's stream tickets/viewers after a successful lifecycle stop.
+    expect(seen.map((s) => s.op)).toEqual(['browserStart', 'browserStatus', 'browserStop', 'browserStatus']);
     const { RUNTIME_BROWSER_START_TIMEOUT_MS, RUNTIME_BROWSER_STOP_TIMEOUT_MS } = require('../../src/control-plane/runtime-gateway.js');
     const expectedTimeout = { browserStart: RUNTIME_BROWSER_START_TIMEOUT_MS, browserStop: RUNTIME_BROWSER_STOP_TIMEOUT_MS, browserStatus: undefined };
     for (const s of seen) {

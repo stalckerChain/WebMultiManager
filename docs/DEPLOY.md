@@ -472,6 +472,16 @@ server {
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
     }
+
+    # Authenticated noVNC stream gateway (same origin, no query token)
+    location = /api/v1/browser-stream {
+        proxy_pass http://127.0.0.1:3101;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header Origin $http_origin;
+    }
 }
 ```
 
@@ -496,5 +506,8 @@ COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
 - SPA fallback (`index.html` для всех путей)
 - API и WebSocket проксируются на backend (тот же origin)
 - TLS termination на reverse proxy
+- Для stream gateway задаётся точный `WEBMM_CP_PUBLIC_ORIGIN` (без wildcard)
+  и reverse proxy передаёт upgrade/Host/Origin. Public ingress публикует только
+  control-plane gateway: CDP, VNC, websockify и user runtime ports не публикуются.
 - Gzip/Brotli для статики
 - Cache headers для хэшированных assets (`assets/*.js`, `assets/*.css`)

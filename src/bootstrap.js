@@ -172,6 +172,19 @@ async function runBootstrap(deps = {}) {
     const { app, setupWebSocket } = require('./core/app');
     server = http.createServer(app);
     setupWebSocket(server);
+    // Private runtime stream bridge (WMM-20260925-02 §4.4): Bearer-guarded
+    // upgrade route dialling only the validated loopback websockify target.
+    // Never a public API; attach is additive and ignores foreign paths.
+    try {
+      const { attachStreamBridge } = deps.attachStreamBridge
+        ? { attachStreamBridge: deps.attachStreamBridge }
+        : require('./api/stream-bridge');
+      if (server && typeof server.on === 'function') {
+        attachStreamBridge(server);
+      }
+    } catch (err) {
+      logger.warn({ err: err.message }, 'Stream bridge attach failed — stream upgrades disabled');
+    }
     await new Promise((resolve) => {
       server.listen(port, host, () => {
         logger.info(`Core-движок запущен на http://${host}:${port}`);
@@ -216,6 +229,13 @@ function createShutdownHandler(deps = {}) {
         if (scheduler && typeof scheduler.stop === 'function') {
           scheduler.stop();
         }
+      } catch { /* ignore */ }
+
+      // Stream bridges close before runtime teardown (WMM-20260925-02 §4.5):
+      // affected viewers disconnect, browsers keep their lease/process state
+      // for the normal stop path below.
+      try {
+        require('./api/stream-bridge').closeAllStreamBridges();
       } catch { /* ignore */ }
 
       let details = [];

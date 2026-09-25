@@ -116,8 +116,22 @@
     },
     "browserBusy": "Profile browser is already busy",
     "browserStartFailed": "Browser failed to start",
+    "openBrowser": "Open browser",
     "browserStopFailed": "Browser failed to stop",
     "runtimeNotReady": "Runtime is not running"
+  },
+  "stream": {
+    "title": "Interactive browser",
+    "connecting": "Connecting to browser...",
+    "connected": "Connected",
+    "reconnecting": "Reconnecting...",
+    "disconnected": "Disconnected",
+    "browserStopped": "Browser has stopped",
+    "unavailable": "Browser stream is unavailable",
+    "accessDenied": "Access denied",
+    "reconnect": "Reconnect",
+    "stopConfirm": "Stop this browser session?",
+    "clipboardNotice": "Clipboard is manual and may be unavailable. Automatic clipboard sync is not enabled."
   },
   "proxies": {
     "title": "Proxy Manager",

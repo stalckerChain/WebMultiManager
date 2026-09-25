@@ -24,6 +24,8 @@ const { reconcileOnBoot } = require('../src/control-plane/reconcile');
 const registry = require('../src/control-plane/registry');
 const { callProvisioner, provisionerConfigFromEnv } = require('../src/control-plane/provisioner-client');
 const { requireRuntimeAuthKey } = require('../src/runtime-auth');
+const { cleanupStreamTickets } = require('../src/control-plane/stream-tickets');
+const { createStreamRegistry, attachStreamGateway } = require('../src/control-plane/stream-gateway');
 
 function getLogger() {
   try { return require('../src/logger').logger; } catch { return console; }
@@ -41,6 +43,9 @@ async function main() {
     process.exit(1);
   }
   const database = initControlPlaneDb();
+  // Persistent unused tickets survive a control-plane restart by design;
+  // bounded cleanup removes only rows beyond their 24 h retention window.
+  try { cleanupStreamTickets(database); } catch { /* startup stays available */ }
   try {
     const boot = ensureBootstrapAdmin(database, process.env);
     if (boot.created) logger.info({ component: 'control-plane' }, 'Bootstrap administrator created');
@@ -61,21 +66,24 @@ async function main() {
   } catch { /* reconcile already logs; boot continues with registry truth */ }
 
   const app = express();
+  const streamRegistry = createStreamRegistry();
   // 1 MiB parser cap so the bounded batch import workflow (§5.1, max 1 MiB /
   // 500 items) can reach the router; every profile route enforces its own
   // tighter body limit (64 KiB, 1 MiB for batch) with INVALID_PROFILE_INPUT.
   app.use(express.json({ limit: '1mb' }));
   app.get('/health', (req, res) => res.json({ status: 'ok', component: 'control-plane' }));
-  app.use('/api/v1', createControlPlaneRouter({ provisioner: provisionerConfig, runtimeAuthKey }));
+  app.use('/api/v1', createControlPlaneRouter({ provisioner: provisionerConfig, runtimeAuthKey, streamRegistry }));
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => {
     logger.error({ component: 'control-plane', err: err.message, method: req.method, url: req.url, contentType: req.get('content-type'), contentLength: req.get('content-length') }, 'Unhandled control-plane error');
     res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Internal error' } });
   });
   const server = http.createServer(app);
+  attachStreamGateway(server, { runtimeAuthKey, streamRegistry });
   await new Promise((resolve) => server.listen(port, host, resolve));
   logger.info(`control-plane listening on http://${host}:${port}`);
   const shutdown = () => {
+    try { streamRegistry.closeAll(); } catch { /* ignore */ }
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 5000).unref();
   };

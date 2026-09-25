@@ -869,6 +869,42 @@ else
   fail "in-container chain proof (A/B)"
   log "chain_proof_a=${PROBE_A:-none} chain_proof_b=${PROBE_B:-none}"
 fi
+# 1c: public ticket -> same-origin WSS -> private bridge -> loopback
+# websockify. Ticket and session cookie are supplied only on stdin to the
+# probe (never URL, command argv, report or process output). The probe emits
+# only a fixed status/close code, not VNC bytes/endpoints/tokens.
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PA_ID/browser/stream-ticket" '{}' > "$WORK/stream-ticket-a.json"
+gw_post "$GW_B_COOKIE" "$GW_B_CSRF" "/api/v1/profiles/$PB_ID/browser/stream-ticket" '{}' > "$WORK/stream-ticket-b.json"
+stream_probe() { # $1=ticket-json $2=session-cookie $3=mode(open|replay)
+  node -e '
+const fs=require("fs"); const {WebSocket}=require("ws");
+const input=JSON.parse(fs.readFileSync(0,"utf8")); const base=process.argv[1]; const mode=process.argv[2];
+const t=input.ticket||{}; const scheme=base.startsWith("https:")?"wss:":"ws:";
+if(!/^\/api\/v1\/browser-stream$/.test(t.wsPath||"")||!/^webmm\.stream\.[A-Za-z0-9_-]{43}$/.test(t.protocol||"")){console.log("INVALID");process.exit(0)}
+const u=new URL(base); const ws=new WebSocket(`${scheme}//${u.host}${t.wsPath}`,t.protocol,{headers:{Cookie:`webmm_session=${input.cookie}`,Origin:base}});
+let settled=false; const done=(v)=>{if(!settled){settled=true;console.log(v);try{ws.terminate()}catch{};process.exit(0)}};
+const timer=setTimeout(()=>done("TIMEOUT"),12000);
+ws.once("open",()=>{if(mode==="replay"){setTimeout(()=>done("OPEN"),300)}else ws.once("message",()=>done("BRIDGED"))});
+ws.once("close",(code,reason)=>{clearTimeout(timer);done(`CLOSE:${code}:${reason.toString()}`)});
+ws.once("error",()=>done("ERROR"));
+' "$SINGLETON_API" "$3" <<EOF
+{"ticket":$(cat "$1"),"cookie":"$2"}
+EOF
+}
+STREAM_A="$(stream_probe "$WORK/stream-ticket-a.json" "$GW_A_COOKIE" open)"
+STREAM_B="$(stream_probe "$WORK/stream-ticket-b.json" "$GW_B_COOKIE" open)"
+STREAM_REPLAY="$(stream_probe "$WORK/stream-ticket-a.json" "$GW_A_COOKIE" replay)"
+if [ "$STREAM_A" = "BRIDGED" ] && [ "$STREAM_B" = "BRIDGED" ] \
+  && [ "$STREAM_REPLAY" = "CLOSE:1008:STREAM_UNAUTHORIZED" ]; then
+  pass "public stream tickets bridge A+B and reject replay without endpoint leak"
+  log "stream_gateway=a=bridged,b=bridged,replay=stream_unauthorized"
+else
+  fail "public stream gateway (A=$STREAM_A B=$STREAM_B replay=$STREAM_REPLAY)"
+  # Fixed gateway diagnostic fields only; never raw WebSocket target/token.
+  docker logs "$SINGLETON_CTR" 2>&1 | grep 'stream-gateway' | tail -n 4 | \
+    sed -E 's/(token|cookie|ws:\/\/|127\.0\.0\.1:[0-9]+)/<redacted>/gi' | \
+    while IFS= read -r _line; do log "stream_gateway_diag=$_line"; done
+fi
 # 2: status returns only the safe DTO; nothing internal leaks. The failed
 # shape (with a stable safe failure) is also accepted — it proves terminal
 # failures stay sanitized.
