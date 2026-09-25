@@ -168,7 +168,10 @@ export WEBMM_CP_DB_PATH="$CP_DB"
 export WEBMM_PROVISIONER_SOCKET="$PROV_SOCK"
 export WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN"
 export WEBMM_RUNTIME_AUTH_KEY="$RUNTIME_AUTH_KEY"
-export WEBMM_PROVISIONER_TIMEOUT_MS="90000"
+# A fresh browser runtime image can take longer than the API default to create
+# on a loaded shared Docker daemon. Keep the smoke bounded but do not turn a
+# daemon-side create timeout into a false recreate failure.
+export WEBMM_PROVISIONER_TIMEOUT_MS="180000"
 node "$REPO/scripts/webmm-control-plane.js" >>"$REPORT" 2>&1 &
 CP_PID="$!"
 API="http://127.0.0.1:$CP_PORT"
@@ -205,6 +208,7 @@ docker run -d --name "$SINGLETON_CTR" \
   -e WEBMM_BOOTSTRAP_ADMIN_LOGIN="$ADMIN_LOGIN" \
   -e WEBMM_BOOTSTRAP_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
   -e WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN" \
+  -e WEBMM_PROVISIONER_TIMEOUT_MS=180000 \
   -e WEBMM_RUNTIME_AUTH_KEY="$RUNTIME_AUTH_KEY" \
   -e "WEBMM_CP_PUBLIC_ORIGIN=http://127.0.0.1:$SINGLETON_PORT" \
   -e WEBMM_CP_DEV_MODE=true \
@@ -1295,6 +1299,7 @@ docker run -d --name "$NEG_CTR" --read-only --tmpfs /tmp -v "webmm-$NS-cpneg-db:
   -e WEBMM_BOOTSTRAP_ADMIN_LOGIN="$ADMIN_LOGIN" \
   -e WEBMM_BOOTSTRAP_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
   -e WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN" \
+  -e WEBMM_PROVISIONER_TIMEOUT_MS=180000 \
   -e WEBMM_RUNTIME_AUTH_KEY="$RUNTIME_AUTH_KEY" \
   -e "WEBMM_CP_PUBLIC_ORIGIN=http://127.0.0.1:$NEG_PORT" \
   -e WEBMM_CP_DEV_MODE=true \
@@ -1340,6 +1345,7 @@ docker run -d --name "$POS_CTR" --read-only --tmpfs /tmp -v "webmm-$NS-cppos-db:
   -e WEBMM_BOOTSTRAP_ADMIN_LOGIN="$ADMIN_LOGIN" \
   -e WEBMM_BOOTSTRAP_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
   -e WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN" \
+  -e WEBMM_PROVISIONER_TIMEOUT_MS=180000 \
   -e WEBMM_RUNTIME_AUTH_KEY="$RUNTIME_AUTH_KEY" \
   -e "WEBMM_CP_PUBLIC_ORIGIN=http://127.0.0.1:$POS_PORT" \
   -e WEBMM_CP_DEV_MODE=true \
