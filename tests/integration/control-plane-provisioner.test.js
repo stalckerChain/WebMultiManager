@@ -421,8 +421,28 @@ describe('provisioner service (fake Docker Engine)', () => {
     )).toBe(true);
   });
 
-  it('failed exact v1 ensure recreates as well', async () => {
+  it('running ensure is a no-op; stopped ensure removes without re-stopping', async () => {
     const prov = makeProvisioner();
+    await prov.start();
+    const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
+    const { deriveResourceNames } = require('../../src/control-plane/user-ids.js');
+    const names = deriveResourceNames(USER_A);
+    await call('ensureRuntime', { userId: USER_A });
+    // Container still Running at ensure (stop raced): straight to remove.
+    const callsBefore = fake.state.calls.length;
+    await call('ensureRuntime', { userId: USER_A });
+    expect(fake.state.calls.slice(callsBefore)).toEqual([]);
+    // Stopped container: remove+create with no stop call either.
+    fake.state.containers.get(names.containerName).info.State = { Running: false, Status: 'exited', ExitCode: 0 };
+    const callsBefore2 = fake.state.calls.length;
+    await call('ensureRuntime', { userId: USER_A });
+    expect(fake.state.calls.slice(callsBefore2)).toEqual([
+      `DELETE /containers/${names.containerName}`,
+      `POST /containers/${names.containerName}/start`,
+    ]);
+  });
+
+  it('failed exact v1 ensure recreates as well', async () => {    const prov = makeProvisioner();
     await prov.start();
     const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
     const { deriveResourceNames } = require('../../src/control-plane/user-ids.js');

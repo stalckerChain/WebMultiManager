@@ -856,8 +856,8 @@ fi
 # output is booleans/counts only — never argv, endpoints, tokens or raw
 # inspect. Both runtimes are fresh containers here, so both probes must hold.
 PROBE_JS="$REPO/scripts/runtime-chain-probe.js"
-GW_B_UID="$(docker exec "$SINGLETON_CTR" node -e "const D=require('/app/node_modules/better-sqlite3')('/var/lib/webmm/control-plane.db',{readonly:true});const r=D.prepare('SELECT user_id FROM cp_users WHERE login_norm=?').get(process.argv[1]);console.log(r?r.user_id:'')" "$(echo "$GW_LOGIN_B" | tr 'A-Z' 'a-z')" 2>/dev/null | tr -d '[:space:]')"
-GW_B_CTR="$(node -e "console.log(require('$REPO/src/control-plane/user-ids.js').deriveResourceNames(process.argv[1]).containerName)" "$GW_B_UID")"
+GW_B_UID="$(docker exec "$SINGLETON_CTR" node -e "const D=require('/app/node_modules/better-sqlite3')('/var/lib/webmm/control-plane.db',{readonly:true});const r=D.prepare('SELECT user_id FROM cp_users WHERE login_norm=?').get(process.argv[1]);console.log(r?r.user_id:'')" "$(echo "$GW_LOGIN_B" | tr 'A-Z' 'a-z')" 2>/dev/null | tr -d '[:space:]' || true)"
+GW_B_CTR="$(node -e "console.log(require('$REPO/src/control-plane/user-ids.js').deriveResourceNames(process.argv[1]).containerName)" "$GW_B_UID" 2>/dev/null || true)"
 PROBE_A="$(docker exec -i "$GW_A_CTR" node - running 13000 13999 < "$PROBE_JS" 2>/dev/null || true)"
 PROBE_B="$(docker exec -i "$GW_B_CTR" node - running 13000 13999 < "$PROBE_JS" 2>/dev/null || true)"
 if [ -n "$PROBE_A" ] && echo "$PROBE_A" | probe_ok \
@@ -957,14 +957,26 @@ sleep 5
 # Recreate verification (WMM-20260925-01 restart-trap fix): ensure on a
 # stopped exact-owned runtime must remove and re-create the container, never
 # `docker start` it. Container Created timestamp (not a secret) proves it.
-A_CREATED_BEFORE="$(docker inspect "$GW_A_CTR" --format '{{.Created}}' 2>/dev/null)"
-gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/runtime/ensure" '{}' > /dev/null
+A_CREATED_BEFORE="$(docker inspect "$GW_A_CTR" --format '{{.Created}}' 2>/dev/null || true)"
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/runtime/ensure" '{}' > "$WORK/br-recreate-ensure.json"
+log "browser_recreate_ensure=$(node -e "try{const o=JSON.parse(require('fs').readFileSync('$WORK/br-recreate-ensure.json','utf8'));console.log(o.state||((o.error||{}).code||'unknown'))}catch(e){console.log('unparseable')}")"
+# One bounded retry (same production call): on a sluggish shared daemon a
+# single Docker call may time out client-side while the daemon completes it
+# late (observed: 46s-late starts, 3s creates). ensure is self-healing on
+# retry under the per-user lock (absent→fresh create; stopped→recreate;
+# running→return), so a retry converges without masking a real failure:
+# persistent breakage fails both attempts and still fails the check.
+if ! grep -q '"state":"\(starting\|running\)"' "$WORK/br-recreate-ensure.json" 2>/dev/null; then
+  sleep 5
+  gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/runtime/ensure" '{}' > "$WORK/br-recreate-ensure.json"
+  log "browser_recreate_ensure_retry=$(node -e "try{const o=JSON.parse(require('fs').readFileSync('$WORK/br-recreate-ensure.json','utf8'));console.log(o.state||((o.error||{}).code||'unknown'))}catch(e){console.log('unparseable')}")"
+fi
 if wait_gw_healthy "$GW_A_COOKIE"; then
   pass "runtime re-ensured after forced stop"
 else
   fail "runtime re-ensure after forced stop"
 fi
-A_CREATED_AFTER="$(docker inspect "$GW_A_CTR" --format '{{.Created}}' 2>/dev/null)"
+A_CREATED_AFTER="$(docker inspect "$GW_A_CTR" --format '{{.Created}}' 2>/dev/null || true)"
 if [ -n "$A_CREATED_BEFORE" ] && [ -n "$A_CREATED_AFTER" ] && [ "$A_CREATED_BEFORE" != "$A_CREATED_AFTER" ]; then
   pass "stop+ensure recreates (not revives) the runtime container"
 else

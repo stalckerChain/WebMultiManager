@@ -546,9 +546,12 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
             created.data = d.created;
             const l = await ensureVolume(names.logsVolume, 'user-logs', names.suffix);
             created.logs = l.created;
-            if ((raw.State || {}).Running) {
-              await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/stop?t=${STOP_TIMEOUT_SECS}`, undefined).catch(() => {});
-            }
+            // No preliminary graceful stop here: the public stopRuntime path
+            // already asked for one (30s grace), and a second blocking stop
+            // would double the worst case toward the Docker client timeout on
+            // a sluggish daemon. Force-removal covers every container state
+            // (running/stopping/exited/created); browser/lease recovery is
+            // owned by boot reconcile in the fresh container.
             await docker('DELETE', `/containers/${encodeURIComponent(names.containerName)}?force=1`, undefined);
             await createV1Container({ names, labels, apiToken });
             created.container = true;
@@ -847,7 +850,13 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
       const code = ['INVALID_USER_ID', 'RUNTIME_NOT_FOUND', 'RUNTIME_CONFLICT', 'PROVISIONING_FAILED'].includes(err.code)
         ? err.code
         : 'PROVISIONING_FAILED';
-      try { logger.warn({ component: 'provisioner', method: v.method, code }, 'Provisioner request failed'); } catch { /* ignore */ }
+      // Sanitized failure detail: derived resource names carry a user
+      // correlator suffix, so hex suffixes are redacted before logging.
+      let detail = '';
+      try {
+        detail = String((err && err.message) || '').replace(/webmm-(?:runtime-|net-)?[0-9a-f]{8,}/g, 'webmm-<redacted>').slice(0, 200);
+      } catch { /* keep detail empty */ }
+      try { logger.warn({ component: 'provisioner', method: v.method, code, detail }, 'Provisioner request failed'); } catch { /* ignore */ }
       return buildResponse(v.id, false, { code, message: code });
     }
   }
