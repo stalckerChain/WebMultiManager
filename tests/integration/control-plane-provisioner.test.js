@@ -233,6 +233,21 @@ describe('provisioner service (fake Docker Engine)', () => {
     const aliasNames = deriveNames(USER_A);
     expect(body.NetworkingConfig.EndpointsConfig[body.HostConfig.NetworkMode].Aliases).toEqual([runtimeAliasForUser(USER_A)]);
     expect(runtimeAliasForUser(USER_A)).toBe(`runtime-${aliasNames.suffix}`);
+    // Browser scratch tmpfs parity contract (WMM-20260925-01): the three
+    // mounts stay present with bounded sizes; noexec was proven
+    // launch-irrelevant on the target host, so it stays pinned as-is to
+    // prevent silent divergence in either direction.
+    expect(body.HostConfig.Tmpfs).toEqual({
+      '/tmp': 'rw,noexec,nosuid,size=256m',
+      '/home/multimanager/.cache': 'rw,noexec,nosuid,size=64m',
+      '/home/multimanager/.config': 'rw,noexec,nosuid,size=64m',
+    });
+    // Smoke-sized resource envelope (sizing only, not proven density).
+    expect(body.HostConfig.ShmSize).toBe(256 * 1024 * 1024);
+    expect(body.HostConfig.NanoCpus).toBe(2 * 1000 * 1000 * 1000);
+    expect(body.HostConfig.Memory).toBe(4 * 1024 * 1024 * 1024);
+    expect(body.HostConfig.PidsLimit).toBe(1024);
+    expect(body.HostConfig.Init).toBe(true);
   });
 
   it('two users get distinct resources; remove is idempotent and scoped', async () => {
