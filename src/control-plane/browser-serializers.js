@@ -14,6 +14,7 @@
 
 const PROFILE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const STATES = Object.freeze(['starting', 'running', 'stopping', 'stopped', 'failed']);
+const { toIsoUtc } = require('../core/iso-time');
 
 const SAFE_FAILURES = Object.freeze({
   BROWSER_START_REJECTED: 'Browser launch configuration is invalid',
@@ -32,9 +33,14 @@ function serializeBrowserStatus(body) {
   // Stopped without retained current instance reports a null instance ID;
   // failed keeps the terminal instance ID for correlation (opaque UUID).
   if (state === 'stopped' && instanceId !== null) return null;
-  const updatedAt = typeof body.updated_at === 'string' && body.updated_at.length > 0
-    ? body.updated_at
-    : null;
+  // updated_at is always re-emitted as ISO-8601 UTC, even when upstream
+  // carries the SQLite UTC convention (`YYYY-MM-DD HH:MM:SS`). Anything
+  // outside the two known shapes stays malformed (null → RUNTIME_UNAVAILABLE).
+  const updatedRaw = typeof body.updated_at === 'string' ? body.updated_at.trim() : '';
+  const knownShape = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?(Z|[+-]\d{2}:?\d{2})$/.test(updatedRaw)
+    || /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,3})?$/.test(updatedRaw);
+  if (!knownShape) return null;
+  const updatedAt = toIsoUtc(updatedRaw);
   if (!updatedAt || Number.isNaN(Date.parse(updatedAt))) return null;
   const out = {
     profile_id: profileId,

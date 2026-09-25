@@ -234,114 +234,17 @@ else
 fi
 
 # --- 6. In-container loopback CDP/stream proof via trusted seam. ---
-# The check script is piped via stdin (`node -`, read-only-rootfs safe: no
-# `docker cp`, no container filesystem writes). It reads only /proc and
-# loopback, and prints booleans/counts — never addresses, ports, args or
-# credentials.
-cat > "$WORK_DIR/check.js" <<'NODE_EOF'
-'use strict';
-// argv: [mode, profileId]
-const fs = require('fs');
-const mode = process.argv[2];
-const profileId = process.argv[3];
-const out = {};
-function procs() {
-  const list = [];
-  // Exclude the observer itself: our argv carries the profileId, which
-  // would otherwise inflate every scoped count by exactly one.
-  const selfPid = String(process.pid);
-  for (const name of fs.readdirSync('/proc')) {
-    if (!/^[0-9]+$/.test(name)) continue;
-    if (name === selfPid) continue;
-    let buf;
-    try { buf = fs.readFileSync(`/proc/${name}/cmdline`); } catch { continue; }
-    if (!buf || buf.length === 0) continue;
-    list.push({ pid: name, args: buf.toString('utf8').split('\0').filter(Boolean) });
-  }
-  return list;
-}
-function isChain(p) {
-  const a0 = (p.args[0] || '');
-  const base = a0.split('/').pop();
-  return base === 'Xvfb' || base === 'chrome' || base === 'x11vnc' || base === 'websockify';
-}
-async function checkCdpLoopback(port) {
-  for (let i = 0; i < 30; i += 1) {
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/json/version`);
-      if (res.ok) {
-        const body = await res.json();
-        if (typeof body.Browser === 'string') return true;
-      }
-    } catch { /* not ready yet */ }
-    await new Promise((r) => setTimeout(r, 1000));
-  }
-  return false;
-}
-async function main() {
-if (mode === 'running') {
-  const all = procs();
-  const scoped = all.filter((p) => p.args.some((a) => a.includes(profileId)));
-  const byName = (n) => all.filter((p) => (p.args[0] || '').split('/').pop() === n);
-  // websockify ships as a Python script: args[0] is the interpreter, so it
-  // is matched by any argv part instead of the binary-name rule above.
-  const byAnyPart = (n) => all.filter((p) => p.args.some((a) => a.split('/').pop() === n));
-  out.xvfb = byName('Xvfb').length;
-  out.chrome = byName('chrome').length;
-  out.x11vnc = byName('x11vnc').length;
-  out.websockify = byAnyPart('websockify').length;
-  const mains = byName('chrome').filter((p) => p.args.some((a) => a.includes(`/data/profiles/${profileId}/`)));
-  out.main_chrome = mains.length;
-  let loopbackOnly = false;
-  let sandboxIntact = false;
-  let cdpPort = 0;
-  if (mains.length === 1) {
-    const a = mains[0].args;
-    const addr = a.find((x) => x.startsWith('--remote-debugging-address='));
-    const port = a.find((x) => x.startsWith('--remote-debugging-port='));
-    const noHeadless = !a.some((x) => x.startsWith('--headless'));
-    // Forbidden sandbox workarounds (task decision, option C): the browser
-    // must run with its sandbox intact — none of these flags may appear.
-    const SANDBOX_OFF = ['--no-sandbox', '--disable-namespace-sandbox',
-      '--disable-setuid-sandbox', '--disable-seccomp-filter-sandbox'];
-    sandboxIntact = !a.some((x) => SANDBOX_OFF.some((f) => x === f || x.startsWith(`${f}=`)));
-    cdpPort = port ? parseInt(port.split('=')[1], 10) : 0;
-    loopbackOnly = addr === '--remote-debugging-address=127.0.0.1' && cdpPort > 0 && noHeadless && sandboxIntact;
-  }
-  out.loopback_only = loopbackOnly;
-  out.sandbox_intact = sandboxIntact;
-  const vnc = byName('x11vnc');
-  out.vnc_localhost = vnc.length === 1 && vnc[0].args.includes('-localhost');
-  const ws = byAnyPart('websockify');
-  out.ws_loopback = ws.length === 1 && ws[0].args.some((x) => x.startsWith('127.0.0.1:'));
-  let cdpReady = false;
-  if (cdpPort > 0) {
-    cdpReady = await checkCdpLoopback(cdpPort);
-  }
-  out.cdp_ready = cdpReady;
-  out.scoped_processes = scoped.length;
-  console.log(JSON.stringify(out));
-  const ok = out.xvfb === 1 && out.chrome >= 1 && out.main_chrome === 1
-    && out.x11vnc === 1 && out.websockify === 1
-    && out.loopback_only && out.sandbox_intact && out.vnc_localhost && out.ws_loopback && out.cdp_ready;
-  process.exit(ok ? 0 : 1);
-} else if (mode === 'stopped') {
-  const all = procs();
-  const scoped = all.filter((p) => p.args.some((a) => a.includes(profileId)));
-  const chain = all.filter(isChain);
-  out.scoped_processes = scoped.length;
-  out.chain_processes = chain.length;
-  console.log(JSON.stringify(out));
-  process.exit(scoped.length === 0 && chain.length === 0 ? 0 : 1);
-} else {
-  console.log(JSON.stringify({ error: 'unknown mode' }));
-  process.exit(2);
-}
-}
-main().catch(() => process.exit(2));
-NODE_EOF
+# Shared probe (scripts/runtime-chain-probe.js) is piped via stdin (`node -`,
+# read-only-rootfs safe: no `docker cp`, no container filesystem writes). It
+# reads only kernel-attested /proc sources (comm/exe/status/fd-sockets,
+# /proc/net listen state) plus a loopback CDP fetch — never cmdline/argv —
+# because CloakBrowser rewrites its process titles and argv matching reports
+# a running chain as chrome=0. Output is booleans/counts only: never
+# addresses, ports, args or credentials.
+PROBE_JS="$REPO_ROOT/scripts/runtime-chain-probe.js"
+[ -f "$PROBE_JS" ] || { echo "probe missing: $PROBE_JS" >> "$REPORT"; exit 1; }
 
-if CHECK_OUT="$(docker exec -i "$CID" node - running "$PROFILE_ID" < "$WORK_DIR/check.js" 2>/dev/null)"; then
+if CHECK_OUT="$(docker exec -i "$CID" node - running 13000 13999 < "$PROBE_JS" 2>/dev/null)"; then
   pass "in-container loopback CDP/stream proof ($CHECK_OUT)"
 else
   fail "in-container loopback CDP/stream proof (${CHECK_OUT:-no output})"
@@ -371,7 +274,7 @@ if [ "$(node -e "try{const b=JSON.parse(process.argv[1]);console.log(b.status+'|
 else
   fail "stopped status with null instance (PID null equivalent)"
 fi
-if STALE_OUT="$(docker exec -i "$CID" node - stopped "$PROFILE_ID" < "$WORK_DIR/check.js" 2>/dev/null)"; then
+if STALE_OUT="$(docker exec -i "$CID" node - stopped < "$PROBE_JS" 2>/dev/null)"; then
   pass "no stale chain processes for disposable instance ($STALE_OUT)"
 else
   fail "no stale chain processes for disposable instance (${STALE_OUT:-no output})"

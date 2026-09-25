@@ -528,12 +528,45 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
           return { runtimeId: names.runtimeId, state: 'running' };
         }
         if (isV1) {
-          const start = await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/start`, undefined);
-          if (start.status !== 204 && start.status !== 304) {
-            throw mapDockerError('container start', start);
+          // Stopped/failed exact-owned v1 runtime: Docker `start` of a
+          // stopped container reproducibly SIGTRAPs the browser chain on the
+          // target host (WMM-20260925-01 restart trap, proven below product
+          // control), so the stopped container is never revived. Recreate it
+          // instead under the same per-user lock: exact container labels are
+          // already verified (isV1); volumes and network are re-verified with
+          // exact label match below and are retained, never deleted or
+          // recreated here. Only this stopped container is removed; the fresh
+          // one comes from the current server-owned buildContainerConfig, so
+          // the full hardening contract is preserved.
+          const created = { network: false, data: false, logs: false, container: false };
+          try {
+            const n = await ensureNetwork(names);
+            created.network = n.created;
+            const d = await ensureVolume(names.dataVolume, 'user-data', names.suffix);
+            created.data = d.created;
+            const l = await ensureVolume(names.logsVolume, 'user-logs', names.suffix);
+            created.logs = l.created;
+            if ((raw.State || {}).Running) {
+              await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/stop?t=${STOP_TIMEOUT_SECS}`, undefined).catch(() => {});
+            }
+            await docker('DELETE', `/containers/${encodeURIComponent(names.containerName)}?force=1`, undefined);
+            await createV1Container({ names, labels, apiToken });
+            created.container = true;
+            const start = await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/start`, undefined);
+            if (start.status !== 204 && start.status !== 304) {
+              await cleanupCreated(names, { ...created, network: false, data: false, logs: false });
+              throw mapDockerError('container start', start);
+            }
+            await ensureSingletonConnected(names.networkName);
+            return { runtimeId: names.runtimeId, state: 'starting' };
+          } catch (err) {
+            if (err.code === 'RUNTIME_CONFLICT' || err.code === 'PROVISIONING_FAILED') throw err;
+            await cleanupCreated(names, created);
+            const wrapped = new Error('Provisioning failed');
+            wrapped.code = 'PROVISIONING_FAILED';
+            wrapped.cause = err;
+            throw wrapped;
           }
-          await ensureSingletonConnected(names.networkName);
-          return { runtimeId: names.runtimeId, state: 'starting' };
         }
         // v0 → safe migration: retain exact data/log volumes + network,
         // stop/remove ONLY its container, create v1, attach singleton.

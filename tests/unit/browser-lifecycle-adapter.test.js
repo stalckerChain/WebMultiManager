@@ -42,4 +42,14 @@ describe('runtime browser-lifecycle adapter DTO', () => {
     expect(toSafeDto({ profile_id: PID, state: 'hyperdrive', browser_instance_id: null, updated_at: '2026-09-23T00:00:00.000Z' })).toBeNull();
     expect(toSafeDto({ profile_id: PID, state: 'running', browser_instance_id: 'not-uuid', updated_at: '2026-09-23T00:00:00.000Z' })).toBeNull();
   });
+
+  it('normalizes SQLite UTC timestamps to ISO-8601 UTC', () => {
+    const dto = toSafeDto({
+      profile_id: PID,
+      browser_instance_id: null,
+      state: 'stopped',
+      updated_at: '2026-09-25 07:11:54',
+    });
+    expect(dto.updated_at).toBe('2026-09-25T07:11:54.000Z');
+  });
 });

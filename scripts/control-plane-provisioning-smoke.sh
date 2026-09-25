@@ -801,6 +801,11 @@ fi
 br_sanitized() {
   node -e "try{const o=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));if(o&&o.state)console.log('state='+o.state);else if(o&&o.error&&o.error.code)console.log('error='+o.error.code);else console.log('unparsed')}catch(e){console.log('unparsed')}" "$1" 2>/dev/null
 }
+# Validates shared chain-probe JSON (booleans/counts only): every readiness
+# stage must hold. Reads JSON from stdin, exit 0 iff all stages hold.
+probe_ok() {
+  node -e "try{const o=JSON.parse(require('fs').readFileSync(0,'utf8'));const ok=o.xvfb===1&&o.chrome>=1&&o.x11vnc===1&&o.websockify===1&&o.vnc_loopback&&o.ws_loopback&&o.sandbox_intact&&o.cdp_ready;process.exit(ok?0:1)}catch(e){process.exit(1)}"
+}
 # 1: start one profile each through the public API; no host runtime port.
 # Sequential (not parallel): two simultaneous full chains (Xvfb + Chromium
 # + x11vnc + websockify each) on a shared host spike CPU and can push both
@@ -844,6 +849,23 @@ if grep -q '"state":"running"' "$WORK/br-start-a.json" && grep -q '"state":"runn
   pass "public browser start reaches only the session-owner runtime (A+B running)"
 else
   fail "public browser start (A+B)"
+fi
+# 1b: sanitized in-container proof of all four readiness stages for A and B.
+# The shared probe uses kernel-attested comm/exe/status/sockets plus a
+# loopback CDP fetch (CloakBrowser rewrites argv, so argv matching is blind);
+# output is booleans/counts only — never argv, endpoints, tokens or raw
+# inspect. Both runtimes are fresh containers here, so both probes must hold.
+PROBE_JS="$REPO/scripts/runtime-chain-probe.js"
+PROBE_A="$(docker exec -i "$GW_A_CTR" node - running 13000 13999 < "$PROBE_JS" 2>/dev/null || true)"
+PROBE_B="$(docker exec -i "$GW_B_CTR" node - running 13000 13999 < "$PROBE_JS" 2>/dev/null || true)"
+if [ -n "$PROBE_A" ] && echo "$PROBE_A" | probe_ok \
+  && [ -n "$PROBE_B" ] && echo "$PROBE_B" | probe_ok; then
+  pass "in-container chain proof for A and B (Xvfb, CloakBrowser/CDP, x11vnc, websockify)"
+  log "chain_proof_a=$PROBE_A"
+  log "chain_proof_b=$PROBE_B"
+else
+  fail "in-container chain proof (A/B)"
+  log "chain_proof_a=${PROBE_A:-none} chain_proof_b=${PROBE_B:-none}"
 fi
 # 2: status returns only the safe DTO; nothing internal leaks. The failed
 # shape (with a stable safe failure) is also accepted — it proves terminal
@@ -899,6 +921,12 @@ if gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PA_ID/browser/stop" '{
 else
   fail "browser stop idempotence/scope"
 fi
+# 5b: no stale chain processes remain in A after stop (kernel-attested probe).
+if PROBE_A_STOPPED="$(docker exec -i "$GW_A_CTR" node - stopped < "$PROBE_JS" 2>/dev/null)"; then
+  pass "no stale chain processes in A after stop ($PROBE_A_STOPPED)"
+else
+  fail "stale chain processes in A after stop (${PROBE_A_STOPPED:-no output})"
+fi
 # 6: malformed UUID/body/query/header and missing CSRF fail safely (400/403).
 if gw_get "$GW_A_COOKIE" "/api/v1/profiles/not-a-uuid/browser/status" | grep -q "INVALID_BROWSER_INPUT" \
   && gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PA_ID/browser/start" '{"host":"evil"}' | grep -q "INVALID_BROWSER_INPUT" \
@@ -924,11 +952,21 @@ else
 fi
 gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/runtime/stop" '{}' > /dev/null
 sleep 5
+# Recreate verification (WMM-20260925-01 restart-trap fix): ensure on a
+# stopped exact-owned runtime must remove and re-create the container, never
+# `docker start` it. Container Created timestamp (not a secret) proves it.
+A_CREATED_BEFORE="$(docker inspect "$GW_A_CTR" --format '{{.Created}}' 2>/dev/null)"
 gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/runtime/ensure" '{}' > /dev/null
 if wait_gw_healthy "$GW_A_COOKIE"; then
   pass "runtime re-ensured after forced stop"
 else
   fail "runtime re-ensure after forced stop"
+fi
+A_CREATED_AFTER="$(docker inspect "$GW_A_CTR" --format '{{.Created}}' 2>/dev/null)"
+if [ -n "$A_CREATED_BEFORE" ] && [ -n "$A_CREATED_AFTER" ] && [ "$A_CREATED_BEFORE" != "$A_CREATED_AFTER" ]; then
+  pass "stop+ensure recreates (not revives) the runtime container"
+else
+  fail "runtime recreate verification"
 fi
 BR_RECONCILED="$(gw_get "$GW_A_COOKIE" "/api/v1/profiles/$PA_ID/browser/status")"
 echo "$BR_RECONCILED" > "$WORK/br-reconciled.json"

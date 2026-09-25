@@ -214,6 +214,14 @@ describe('control-plane browser lifecycle slice', () => {
     expect(serializeBrowserStatus(null)).toBeNull();
   });
 
+  it('serializer re-emits updated_at as ISO-8601 UTC', async () => {
+    const { serializeBrowserStatus } = require('../../src/control-plane/browser-serializers.js');
+    expect(serializeBrowserStatus({ ...safeDto(), updated_at: '2026-09-25 07:11:54' }))
+      .toEqual({ ...safeDto(), updated_at: '2026-09-25T07:11:54.000Z' });
+    expect(serializeBrowserStatus({ ...safeDto(), updated_at: 'not-a-time' })).toBeNull();
+    expect(serializeBrowserStatus({ ...safeDto(), updated_at: '' })).toBeNull();
+  });
+
   it('gateway uses literal browser paths and derived bearer; injection cannot change them', async () => {
     const { requestBrowserRuntime, RUNTIME_BROWSER_OPS } = require('../../src/control-plane/runtime-gateway.js');
     expect(Object.keys(RUNTIME_BROWSER_OPS).sort()).toEqual(['browserStart', 'browserStatus', 'browserStop']);

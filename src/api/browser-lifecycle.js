@@ -19,6 +19,7 @@ const express = require('express');
 const crypto = require('crypto');
 const { notFound, conflict, badRequest, badGateway, serviceUnavailable, serverError, asyncHandler } = require('./errors');
 const { createBrowserLifecycleService } = require('../browser-composition');
+const { toIsoUtc } = require('../core/iso-time');
 
 const PROFILE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_BODY_BYTES = 4 * 1024;
@@ -35,7 +36,7 @@ function toSafeDto(statusResult) {
       ? null
       : String(statusResult.browser_instance_id),
     state,
-    updated_at: typeof statusResult.updated_at === 'string' ? statusResult.updated_at : new Date().toISOString(),
+    updated_at: toIsoUtc(statusResult.updated_at),
   };
   if (dto.browser_instance_id !== null && !PROFILE_ID_RE.test(dto.browser_instance_id)) return null;
   if (state === 'failed') {

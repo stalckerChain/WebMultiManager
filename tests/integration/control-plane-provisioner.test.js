@@ -19,6 +19,7 @@ function startFakeDocker() {
     volumes: new Map(), // name -> labels (absent key = no volume)
     networks: new Map([['bridge', { Labels: {}, Containers: {} }]]), // name -> { Labels, Containers }
     containerBodies: [],
+    calls: [], // mutating Docker calls in order: 'METHOD path'
   };
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -43,6 +44,7 @@ function startFakeDocker() {
         return send(201, { Name: json.Name });
       }
       if (req.method === 'DELETE' && p.startsWith('/volumes/')) {
+        state.calls.push(`DELETE ${p}`);
         state.volumes.delete(decodeURIComponent(p.slice('/volumes/'.length)));
         return send(204);
       }
@@ -83,6 +85,7 @@ function startFakeDocker() {
         return send(200, {});
       }
       if (req.method === 'DELETE' && p.startsWith('/networks/')) {
+        state.calls.push(`DELETE ${p}`);
         state.networks.delete(decodeURIComponent(p.slice('/networks/'.length)));
         return send(204);
       }
@@ -121,6 +124,7 @@ function startFakeDocker() {
       // Start/stop/remove
       const m = p.match(/^\/containers\/([^/]+)\/(start|stop)$/);
       if (req.method === 'POST' && m) {
+        state.calls.push(`POST ${p}`);
         const entry = state.containers.get(decodeURIComponent(m[1]));
         if (!entry) return send(404, { message: 'No such container' });
         entry.info.State.Running = m[2] === 'start';
@@ -128,6 +132,7 @@ function startFakeDocker() {
         return send(204);
       }
       if (req.method === 'DELETE' && p.startsWith('/containers/')) {
+        state.calls.push(`DELETE ${p.split('?')[0]}`);
         state.containers.delete(decodeURIComponent(p.slice('/containers/'.length).split('?')[0]));
         return send(204);
       }
@@ -352,25 +357,133 @@ describe('provisioner service (fake Docker Engine)', () => {
     const prov = makeProvisioner();
     await prov.start();
     const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
-    const { deriveResourceNames } = require('../../src/control-plane/user-ids.js');
-    const names = deriveResourceNames(USER_A);
-    fake.state.containers.set(names.containerName, {
+    const { deriveResourceNames: deriveNames2 } = require('../../src/control-plane/user-ids.js');
+    const names2 = deriveNames2(USER_A);
+    fake.state.containers.set(names2.containerName, {
       info: {
         Id: 'id-foreign',
-        Name: names.containerName,
+        Name: names2.containerName,
         Config: { Labels: { 'webmm.managed-by': 'someone-else' }, Env: [] },
         State: { Running: true, Status: 'running', ExitCode: 0 },
         HostConfig: {},
       },
       config: {},
     });
-    const status = await call('getRuntimeStatus', { userId: USER_A });
-    expect(status.state).toBe('absent');
+    const status2 = await call('getRuntimeStatus', { userId: USER_A });
+    expect(status2.state).toBe('absent');
     // ensure cannot hijack the name (daemon 409 → fail closed)...
     await expect(call('ensureRuntime', { userId: USER_A })).rejects.toBeDefined();
     // ...and the foreign container was never stopped or removed.
-    const foreign = fake.state.containers.get(names.containerName);
+    const foreign = fake.state.containers.get(names2.containerName);
     expect(foreign).toBeDefined();
     expect(foreign.info.State.Running).toBe(true);
+  });
+
+  it('stopped exact v1 ensure recreates (remove+create), never docker-starts, preserves volumes/network', async () => {
+    const prov = makeProvisioner();
+    await prov.start();
+    const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
+    const { deriveResourceNames, expectedLabels } = require('../../src/control-plane/user-ids.js');
+    const svc = require('../../src/provisioner/service.js');
+    const names = deriveResourceNames(USER_A);
+    const first = await call('ensureRuntime', { userId: USER_A });
+    expect(first.state).toBe('starting');
+    // Simulate a stopped container (Docker stop → start would SIGTRAP the
+    // browser chain on the target host, so it must never be revived).
+    const entry = fake.state.containers.get(names.containerName);
+    entry.info.State = { Running: false, Status: 'exited', ExitCode: 0 };
+    const volumesBefore = new Map(fake.state.volumes);
+    const networksBefore = new Set(fake.state.networks.keys());
+    const bodiesBefore = fake.state.containerBodies.length;
+    const callsBefore = fake.state.calls.length;
+    const second = await call('ensureRuntime', { userId: USER_A });
+    expect(second.runtimeId).toBe(first.runtimeId);
+    expect(second.state).toBe('starting');
+    // Exactly one replacement container body; same server-owned contract.
+    expect(fake.state.containerBodies.length).toBe(bodiesBefore + 1);
+    expect(fake.state.containerBodies[1].Labels).toEqual(fake.state.containerBodies[0].Labels);
+    expect(fake.state.containerBodies[1].HostConfig.Tmpfs).toEqual(fake.state.containerBodies[0].HostConfig.Tmpfs);
+    // Volumes and network retained, never deleted or recreated.
+    expect(fake.state.volumes).toEqual(volumesBefore);
+    expect(new Set(fake.state.networks.keys())).toEqual(networksBefore);
+    // Call order proves remove+create: DELETE then exactly one start, and no
+    // volume/network DELETE anywhere in the run.
+    const recent = fake.state.calls.slice(callsBefore);
+    expect(recent).toEqual([
+      `DELETE /containers/${names.containerName}`,
+      `POST /containers/${names.containerName}/start`,
+    ]);
+    expect(fake.state.calls.some((c) => c.startsWith('DELETE /volumes/') || c.startsWith('DELETE /networks/'))).toBe(false);
+    // Labels still exact-owned after recreate.
+    expect(svc.webmmLabelsMatch(
+      fake.state.containers.get(names.containerName).info.Config.Labels,
+      expectedLabels(USER_A, second.runtimeId),
+    )).toBe(true);
+  });
+
+  it('failed exact v1 ensure recreates as well', async () => {
+    const prov = makeProvisioner();
+    await prov.start();
+    const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
+    const { deriveResourceNames } = require('../../src/control-plane/user-ids.js');
+    const names = deriveResourceNames(USER_A);
+    await call('ensureRuntime', { userId: USER_A });
+    fake.state.containers.get(names.containerName).info.State = { Running: false, Status: 'exited', ExitCode: 137 };
+    const bodiesBefore = fake.state.containerBodies.length;
+    const res = await call('ensureRuntime', { userId: USER_A });
+    expect(res.state).toBe('starting');
+    expect(fake.state.containerBodies.length).toBe(bodiesBefore + 1);
+    expect(fake.state.containers.get(names.containerName).info.State.Running).toBe(true);
+  });
+
+  it('parallel ensure on stopped creates exactly one replacement', async () => {
+    const prov = makeProvisioner();
+    await prov.start();
+    const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
+    const { deriveResourceNames } = require('../../src/control-plane/user-ids.js');
+    const names = deriveResourceNames(USER_A);
+    const first = await call('ensureRuntime', { userId: USER_A });
+    fake.state.containers.get(names.containerName).info.State = { Running: false, Status: 'exited', ExitCode: 0 };
+    const [r1, r2] = await Promise.all([
+      call('ensureRuntime', { userId: USER_A }),
+      call('ensureRuntime', { userId: USER_A }),
+    ]);
+    expect(r1.runtimeId).toBe(first.runtimeId);
+    expect(r2.runtimeId).toBe(first.runtimeId);
+    // Initial body + exactly one replacement; singleton + one runtime.
+    expect(fake.state.containerBodies.length).toBe(2);
+    expect(fake.state.containers.size).toBe(2);
+    expect(fake.state.containers.has(names.containerName)).toBe(true);
+  });
+
+  it('recreate fails closed on divergent volume labels, stopped container untouched', async () => {
+    const prov = makeProvisioner();
+    await prov.start();
+    const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
+    const { deriveResourceNames, expectedLabels } = require('../../src/control-plane/user-ids.js');
+    const svc = require('../../src/provisioner/service.js');
+    const names = deriveResourceNames(USER_A);
+    const labels = expectedLabels(USER_A, names.runtimeId);
+    fake.state.containers.set(names.containerName, {
+      info: {
+        Id: `id-${names.containerName}`,
+        Name: names.containerName,
+        Config: { Labels: { ...labels }, Env: ['API_TOKEN=' + 'a'.repeat(64)] },
+        State: { Running: false, Status: 'exited', ExitCode: 0 },
+        HostConfig: {},
+      },
+      config: {},
+    });
+    fake.state.networks.set(names.networkName, svc.expectedNetworkLabels(names.suffix));
+    fake.state.volumes.set(names.dataVolume, { 'webmm.managed-by': 'someone-else' });
+    fake.state.volumes.set(names.logsVolume, svc.expectedVolumeLabels('user-logs', names.suffix));
+    await expect(call('ensureRuntime', { userId: USER_A })).rejects.toMatchObject({ code: 'RUNTIME_CONFLICT' });
+    // Stopped container never deleted/started; foreign volume intact; nothing created.
+    const kept = fake.state.containers.get(names.containerName);
+    expect(kept).toBeDefined();
+    expect(kept.info.State.Running).toBe(false);
+    expect(fake.state.volumes.get(names.dataVolume)).toEqual({ 'webmm.managed-by': 'someone-else' });
+    expect(fake.state.calls.some((c) => c.startsWith('DELETE') || c.includes('/start'))).toBe(false);
+    expect(fake.state.containerBodies.length).toBe(0);
   });
 });
