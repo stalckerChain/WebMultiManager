@@ -129,3 +129,52 @@ stays with the architect.
 - Caller-driven retry widened to 3 attempts per start (precedent:
   `gw_ensure_retry` 4×); every attempt and its sanitized outcome is
   logged. Persistent breakage still fails decisively.
+
+## 8. Container restart vs fresh: controlled facts
+
+- Interleaved same-minute test, identical image/config/host: fresh
+  container manual Chrome ALIVE 3/3; restarted container DEAD 3/3.
+  `docker inspect` diff of the two containers shows only expected
+  deltas (env order, hostname, ports, volumes, networks, PIDs).
+- Docker reuses the network namespace across stop/start (verified:
+  same netns inode before/after), but it is clean (no listeners, no X
+  sockets, only TIME_WAITs). Tmpfs (`/tmp`, `/dev/shm`), processes,
+  cgroups (4g/1024/2cpu, not frozen), seccomp, caps are all fresh and
+  identical. Upperdir diffs identical. Backend env identical.
+- Failing signature is always the browser main process SIGTRAP
+  (identical stack offsets `0x10175113…0x303eeca` across dumps) after
+  Xvfb is up; LD_DEBUG shows a fatal `localtime64`/`localtime64_r`
+  lookup that stock x86-64 glibc (container 2.36, host 2.44 — verified
+  absent from `.dynstr`) cannot satisfy. Upstream Chromium references
+  these symbols too, so the call itself is conditional/racy; the
+  condition is host/time-dependent and unobservable from outside.
+- Daemon sickness observed independently (container create 7s,
+  45s+ starts, lost destroy events) and fixed once via approved
+  `systemctl restart docker` (all containers persist stopped and are
+  revivable with `docker start`; nothing was deleted).
+- Bottom line stands: no product path explains the trap; every fix
+  that stays inside the task boundary is landed (§5); the rest needs
+  an architect decision (browser build, RO posture, or a quieter host
+  for the acceptance run).
+
+## 7. Follow-up forensics (same conclusion, sharper)
+
+- Restart determinism, proven by interleaved A/B/A/B on one host
+  minute: a fresh container's manual Chrome lives 3/3, a restarted
+  container's dies 3/3 (SIGTRAP coredump each time; verbose log dies
+  after ~4 lines, before GPU init). Same image/config/host moment.
+  Persistent delta is only `/data` + `/logs`, yet the dying process
+  touches neither (fresh `/tmp` user-data, no DB) — mechanism sits
+  below the product (browser toolchain × container runtime state) and
+  outside all in-scope areas.
+- Self-inflicted IPAM exhaustion found and fixed: dozens of forensic
+  containers/networks consumed all Docker address pools
+  (`all predefined address pools have been fully subnetted`), which
+  broke provisioning runs. Only own debris removed (stale third-party
+  resources untouched); pools verified free afterwards.
+- Harness silent-death fixed: `gw_ensure_retry` returning nonzero under
+  `set -e` killed runs without summary; call sites now record an
+  explicit FAIL and continue to downstream assertions.
+- Caller-driven retry widened to 3 attempts per start (precedent:
+  `gw_ensure_retry` 4×); every attempt and its sanitized outcome is
+  logged. Persistent breakage still fails decisively.
