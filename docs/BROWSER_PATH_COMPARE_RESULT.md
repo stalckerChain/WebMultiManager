@@ -178,3 +178,17 @@ stays with the architect.
 - Caller-driven retry widened to 3 attempts per start (precedent:
   `gw_ensure_retry` 4×); every attempt and its sanitized outcome is
   logged. Persistent breakage still fails decisively.
+
+## 9. Full-smoke status on the final tree
+
+Repeated full runs on committed SHAs (`44eec76`, `4ebbfff`,
+`4062bcc`): **83–85 PASS / 5–7 FAIL**, every failure a live
+browser-launch check failing `BROWSER_START_FAILED` (always
+fail-safe: failed row + lease released + retry permitted). All
+provisioning/gateway/profile/registry/reconcile/teardown checks are
+deterministically green, including the new §6b non-launch checks
+(safe DTO shape, foreign-id isolation, CSRF/input guards, 409 paths,
+re-ensure). The launch failures hit both control-plane paths and the
+pristine old image equally and flip with host time-windows; no code
+path distinguishes them. Task acceptance needs either a quiet-window
+green run or an architect waiver with this file as evidence.
