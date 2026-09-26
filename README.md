@@ -77,13 +77,15 @@ Shared trusted automation catalogue (read-only, versioned)
     local loopback HTTP только при explicit `WEBMM_CP_DEV_MODE=true`);
     final Linux Docker smoke 94/0, foreign Upgrades закрываются до auth/ticket/
     runtime work);
-   срез `WMM-20260926-02` (на ревью, rev3): пользовательский proxy-каталог
+    срез `WMM-20260926-02` (accepted, rev3; финальный Linux Docker smoke
+    109/0): пользовательский proxy-каталог
    `GET|POST|PUT|DELETE /api/v1/proxies*` только в runtime session-пользователя
    (строгие схемы, owner DTO с парой, plaintext `username`/`password` в per-user
    runtime SQLite без отдельного шифрования, защита `PROXY_IN_USE`, inline
    credentialed `--proxy-server` только для приватного CloakBrowser-процесса,
    start-time check сохранён, без check/rotation/import/distribution);
-  детали и smoke — в [docs/CONTROL_PLANE_PROVISIONING_RESULT.md](docs/CONTROL_PLANE_PROVISIONING_RESULT.md),
+   proxy evidence — в [docs/PROXY_CATALOGUE_RESULT.md](docs/PROXY_CATALOGUE_RESULT.md),
+   детали provisioning — в [docs/CONTROL_PLANE_PROVISIONING_RESULT.md](docs/CONTROL_PLANE_PROVISIONING_RESULT.md),
   развёртывание — в [docs/DEPLOY.md](docs/DEPLOY.md))
 - **User runtime container** — изолированная среда WebMM одного пользователя;
   Docker обязателен, runtime не получает Docker socket

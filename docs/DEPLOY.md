@@ -70,7 +70,8 @@ production-конфигурацией.
 - Закрытый VNC port
 - Backup SQLite и persistent configuration
 - Graceful shutdown: блокировка новых starts → остановка managed instances → Promise.allSettled → очистка → DB close → exit
-- Secret storage: ключи шифрования вне БД и backup
+- Для иных зашифрованных секретов ключи хранятся вне БД и backup; это не
+  относится к принятой plaintext proxy-паре в per-user runtime SQLite.
 
 ## LocalXvfbRuntime (внутренний browser runtime user container, Linux-only)
 

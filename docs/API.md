@@ -287,7 +287,7 @@ rejection. До production acceptance остаются обязательные 
 final-SHA Linux proof в `WMM-20260926-01`. Детали:
 `docs/STREAM_GATEWAY_RESULT.md`.
 
-### User proxy catalogue (WMM-20260926-02, pending review)
+### User proxy catalogue (WMM-20260926-02 rev3, accepted)
 
 Первый proxy vertical slice поверх той же модели (сессия + CSRF, только
 runtime session-пользователя, литеральный map gateway). Проверка доступности,

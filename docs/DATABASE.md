@@ -46,7 +46,8 @@ plaintext `username TEXT` / `password TEXT` в per-user runtime SQLite.
 - Persistent state не принадлежит disposable runtime/container
 - Browser instance содержит уникальный `browserInstanceId`
 - Один активный lease на `profileId` (manual или automation)
-- Секреты хранятся зашифрованным ключом, который не попадает в БД и backup
+- Для секретов, кроме явно описанной выше proxy-пары, применяется отдельная
+  encryption-at-rest policy: ключ не попадает в БД и backup.
 
 ## Целевые сущности
 

@@ -18,7 +18,18 @@
 8. ~~Manual browser lifecycle slice (WMM-20260922-03): `POST|GET /api/v1/profiles/:id/browser/{start|stop|status}` в свой runtime, durable lease + reconcile в runtime-SQLite, safe DTO, миграция Profiles Start/Stop/Status на v1~~ ✅ — public routes/UI, durable lease/reconcile, legacy post-start parity, concurrency fixes и live Docker proof приняты через WMM-20260925-01.
 9. ~~CloakBrowser Docker launch parity and final acceptance (WMM-20260925-01)~~ ✅ — фактический Phase-0 compose/provisioner parity сравнен; `noexec` опровергнут как причина и сохранён. Исправлен restart trap: stopped/failed runtime пересоздаётся с сохранением `/data`, `/logs` и сети, без `docker start` старого контейнера. Final Linux Docker smoke **93/0**, Phase-0 smoke **19/19**; Docker/sandbox boundary не ослаблялся. Evidence: [CLOAKBROWSER_LAUNCH_PARITY_RESULT.md](docs/CLOAKBROWSER_LAUNCH_PARITY_RESULT.md).
 10. ~~Authenticated noVNC stream gateway (WMM-20260925-02 + WMM-20260926-01)~~ ✅ — ticket, gateway, private bridge and viewer accepted. Production требует exact HTTPS `WEBMM_CP_PUBLIC_ORIGIN`; foreign/query/malformed public Upgrade закрывается до auth/ticket/runtime. Final Linux Docker smoke **94/0**; evidence: [STREAM_GATEWAY_RESULT.md](docs/STREAM_GATEWAY_RESULT.md).
-11. User proxy catalogue CRUD (WMM-20260926-02 rev3, на ревью, не accepted) — `GET|POST|PUT|DELETE /api/v1/proxies*` только в runtime session-пользователя, owner DTO с парой (plaintext в per-user runtime SQLite, без отдельного шифрования), `PROXY_IN_USE`, inline credentialed argv только для приватного CloakBrowser-процесса, start-time check, v1-only каталог и restart-required UX. Check/rotation/import/export/distribution остаются отдельными задачами с SSRF/outbound threat model.
+11. ~~User proxy catalogue CRUD (WMM-20260926-02 rev3)~~ ✅ — owner-scoped
+    `GET|POST|PUT|DELETE /api/v1/proxies*`, plaintext `username/password` в
+    per-user runtime SQLite, `PROXY_IN_USE`, приватный credentialed argv
+    CloakBrowser, start-time check и v1-only UI. Финальный Linux Docker smoke:
+    **109/0**; evidence: [PROXY_CATALOGUE_RESULT.md](docs/PROXY_CATALOGUE_RESULT.md).
+    Check/rotation/import/export/distribution остаются отдельными задачами с
+    SSRF/outbound threat model.
+12. Dev Docker workflow для UI/API: переиспользовать стабильный runtime image,
+    монтировать изменяемый код в development composition и оставить
+    production Docker build/smoke обязательными; отдельно обновить
+    `docs/AGENTS_DEVELOPER.md`, чтобы UI/API-правки не требовали пересборки
+    production image на каждой итерации.
 
 ## Browser runtime
 

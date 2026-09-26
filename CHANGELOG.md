@@ -6,6 +6,27 @@
 
 ## Unreleased
 
+### Added (WMM-20260926-02 rev3, ACCEPTED: user proxy catalogue)
+
+- Owner-scoped `GET|POST|PUT|DELETE /api/v1/proxies*` через существующий
+  session-derived, fixed-operation runtime gateway; numeric IDs остаются
+  локальными для per-user runtime SQLite, а CSRF, allowlist и `PROXY_IN_USE`
+  сохранены.
+- Proxy `username/password` — plaintext в isolated per-user runtime SQLite:
+  proxy-only encryption, `WEBMM_DATA_ENCRYPTION_KEY`, cipher schema и
+  migration/fallback logic удалены. Владелец видит, заменяет или явно очищает
+  свою пару; credentials не попадают в logs, audit, errors, URLs, events,
+  browser storage или smoke evidence.
+- Browser Start сохраняет проверку proxy и передаёт доказанный Phase-0 private
+  CloakBrowser argv `--proxy-server=<type>://<user>:<pass>@<host>:<port>`;
+  argv никогда не логируется и не экспонируется. Отдельные check, rotation,
+  import/export и distribution не добавлялись.
+- Финальное доказательство на Linux Docker: implementation SHA
+  `446cbb269ea30d95280561c26bc086b74f6d9284`, runtime image digest
+  `sha256:afb2318353903c1bf233f1728a6b8a4c832f9e4aad3d4e5913f05eb62e8481cd`,
+  `control-plane-provisioning-smoke.sh` — **109 PASS / 0 FAIL**. Подробности:
+  `docs/PROXY_CATALOGUE_RESULT.md`.
+
 ### Added (WMM-20260925-02 + WMM-20260926-01, ACCEPTED: authenticated noVNC stream gateway)
 
 - One-use 60-second stream tickets, stored only as SHA-256 hashes in additive

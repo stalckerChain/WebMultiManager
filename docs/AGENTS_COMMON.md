@@ -92,11 +92,17 @@ Phase 0 подтвердил жизнеспособность Xvfb, headful Cloa
 4. Automation source монтируется read-only; runtime output и logs пишутся отдельно.
 5. Browser и automation processes не получают Docker socket.
 6. Контейнеры и процессы запускаются без root, privileged mode и лишних Linux capabilities, если отдельное доказанное требование не устанавливает обратное.
-7. Пароли, API tokens, cookies, proxy credentials, seed phrases и private keys не попадают в Git, URL, process arguments, отчёты и логи.
-8. Proxy credentials не передаются в `--proxy-server=user:password@host` в production.
+7. Пароли, API tokens, cookies, proxy credentials, seed phrases и private keys не попадают в Git, URL, отчёты и логи.
+8. Единственное исключение для proxy credentials: принятый WMM-20260926-02
+   передаёт их в приватный, никогда не логируемый argv CloakBrowser как
+   `--proxy-server=<type>://<user>:<pass>@<host>:<port>`. Этот argv не
+   возвращается API, не попадает в события и не является общим правилом для
+   других секретов.
 9. Все пути нормализуются и проверяются на выход из разрешённых roots, symlink escape и traversal.
 10. Внешний automation code считается доверенным только в MVP. Поддержка недоверенного загружаемого кода требует отдельной threat model и sandbox.
-11. Секреты в БД защищаются согласно требованиям `TS.md`; ключ шифрования хранится вне БД и backup.
+11. Секреты в БД защищаются согласно требованиям `TS.md`; принятая plaintext
+    proxy-пара в isolated per-user runtime SQLite описана как исключение в
+    `TS.md` и не требует отдельного ключа шифрования.
 12. Любое ослабление origin, TLS, auth или network binding должно быть помечено как dev/spike-only.
 
 При затрагивании auth, tenant isolation, secret storage, CDP exposure, arbitrary code execution или container privileges агент обязан явно описать угрозы и решение до реализации.

@@ -547,22 +547,27 @@ Runtime применяет настройки до передачи instance п�
 
 ### 11.1. Возможности
 
-- CRUD proxy configurations;
-- HTTP/HTTPS/SOCKS support только для реально проверенных schemes;
-- проверка доступности;
-- определение external IP и при необходимости timezone/location;
-- привязка к профилям;
-- controlled rotation URL;
-- понятные ошибки authentication, timeout, connection refused и unsupported scheme.
+Принятый первый slice — owner-scoped CRUD proxy configurations и привязка к
+профилям. Поддерживаются только проверенные `http`, `https` и `socks5`.
+Проверка доступности выполняется только в составе browser Start; отдельные
+check, external IP/timezone/location, rotation URL, import/export и
+distribution — будущие задачи с отдельной SSRF/outbound threat model.
 
 ### 11.2. Безопасность
 
-- Credentials маскируются в API и UI.
-- Полный proxy URL не логируется.
-- Credentials не передаются в browser argv.
-- Check и rotation защищены от SSRF: запрещены loopback, link-local, private и metadata addresses, если пользователь явно не работает в доверенной private deployment и это не включено отдельной настройкой.
-- Redirects проходят повторную проверку.
-- DNS resolution и proxy behavior не должны позволять обход allow/deny policy.
+- Аутентифицированный владелец получает и редактирует свои `username/password`
+  только через owner-scoped proxy API; другая session/runtime никогда не
+  получает чужую запись. Поля не сохраняются в browser storage.
+- Полный proxy URL и credentials не логируются и не попадают в audit, ошибки,
+  URL, events или evidence.
+- Для запуска браузера WMM-20260926-02 разрешает ровно приватный, никогда не
+  логируемый argv CloakBrowser:
+  `--proxy-server=<type>://<user>:<pass>@<host>:<port>`; без пары —
+  `--proxy-server=<type>://<host>:<port>`. Это исключение не распространяется
+  на другие secrets или публичные интерфейсы.
+- Standalone check/rotation отсутствуют до отдельной SSRF/outbound policy;
+  будущие redirects, DNS resolution и proxy behavior не должны позволять
+  обход allow/deny policy.
 
 ### 11.3. Runtime
 
@@ -993,7 +998,9 @@ Revision или updatedAt позволяет клиенту игнорирова
 
 ### 20.4. Secrets
 
-До внешнего production-доступа чувствительные значения в DB MUST шифроваться authenticated encryption. Master key:
+До внешнего production-доступа чувствительные значения в DB MUST шифроваться
+authenticated encryption, кроме принятой в §11 proxy-пары `username/password`
+в isolated per-user runtime SQLite. Для остальных секретов master key:
 
 - передаётся через secret manager/file permission boundary;
 - не хранится в SQLite;
@@ -1244,13 +1251,13 @@ Logs MAY исключаться либо иметь отдельную policy.
 
 ### 25.5. Proxies
 
-- CRUD;
-- masked credentials;
-- check result;
-- last checked time;
-- latency/external IP без раскрытия auth;
-- назначенные профили;
-- rotation action с подтверждением при необходимости.
+- owner-scoped CRUD и назначение профилям;
+- edit form получает сохранённые `username/password` владельца: password
+  скрыт контролом по умолчанию, но пользователь может его посмотреть, изменить
+  или явно очистить;
+- restart-required notice при смене proxy у уже запущенного профиля;
+- standalone check result, last-checked time, latency/external IP и rotation
+  action намеренно отсутствуют до отдельной задачи.
 
 ### 25.6. Extensions
 
