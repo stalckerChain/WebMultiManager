@@ -155,6 +155,7 @@ MultiManager Server **не включает**:
 | [docs/API.md](docs/API.md) | API MultiManager Server (статус: не реализован) |
 | [docs/DATABASE.md](docs/DATABASE.md) | База данных (статус: не реализована) |
 | [docs/DEPLOY.md](docs/DEPLOY.md) | Развёртывание (статус: не реализовано) |
+| [docs/DEV.md](docs/DEV.md) | Локальный быстрый Docker development workflow |
 | [docs/history/](docs/history/README.md) | Исследования и Phase 0 |
 | [docs/legacy/](docs/legacy/README.md) | Legacy desktop-документация |
 | [ToDo.md](ToDo.md) | Будущие задачи |

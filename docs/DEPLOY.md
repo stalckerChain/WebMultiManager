@@ -47,6 +47,11 @@ production-конфигурацией.
 
 ## Требования production deployment
 
+Локальный bind-mounted development workflow описан отдельно в
+[DEV.md](DEV.md). Он запускается только явным `compose.dev.yaml` override и
+не является production deployment: обычный `compose.yaml` остаётся
+self-contained, без source mounts и Node watch.
+
 - Reverse proxy с TLS termination
 - `WEBMM_CP_PUBLIC_ORIGIN` с одним точным публичным HTTPS origin (без path,
   query, fragment, credentials, wildcard или списка). Control plane не

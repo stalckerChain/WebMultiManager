@@ -9,6 +9,9 @@
 3. Проверить `git status`, текущую ветку, структуру проекта и наличие зависимостей.
 4. Проверить упомянутые в плане файлы и все usages изменяемых contracts.
 5. Сообщить о противоречии между `TASK.md`, `TS.md` и кодом до выполнения зависимой части.
+6. Для GUI/control-plane JS изменений применять [DEV.md](DEV.md): fast dev
+   workflow не заменяет clean production build и target Docker smoke. В
+   финальном отчёте явно указать режим каждого evidence (dev или production).
 
 ## 2. Реализация
 
