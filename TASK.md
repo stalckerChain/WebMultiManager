@@ -1,243 +1,152 @@
-# TASK — Stream Gateway Security Closure and Final Acceptance
+# TASK — User Proxy Catalogue: CRUD, Protected Credentials and Profile Assignment
 
 | Field | Value |
 |---|---|
-| Task ID | WMM-20260926-01 |
+| Task ID | WMM-20260926-02 |
 | Revision | 1 |
-| Status | ACCEPTED — 2026-09-26 |
+| Status | PLANNED |
 | Branch | main |
-| Required predecessor | WMM-20260925-02 implementation at `ef3f5d5` |
-| Final implementation SHA | `28a1139f4b80f9093dce9eeb6823a388969953c3` |
-| Acceptance/evidence SHA | `19f3776` |
+| Required predecessor | WMM-20260925-02 and WMM-20260926-01 accepted stream gateway |
 
-## Acceptance record
+## 1. Goal
 
-**Architect decision: ACCEPTED, 2026-09-26.** Review confirmed the two
-original blockers are closed: production stream gateway fails closed without
-one exact configured public Origin, and every foreign/query/malformed public
-Upgrade is rejected and socket-closed before session, ticket or runtime work.
+A signed-in user can create, view, edit and delete only their own HTTP, HTTPS and SOCKS5 proxy configurations in browser UI, then assign one to only their own profile. Proxy password never returns to browser, API response, UI, log or URL; it is encrypted in runtime SQLite. When proxy changes on a running profile, UI states it applies only after Stop then Start; current browser retains its start-time proxy snapshot.
 
-Final target Linux Docker evidence on implementation SHA `28a1139` reports
-`94 PASS / 0 FAIL`. Independent focused verification reports 44/44 stream
-tests passed; lint has 0 errors (73 documented pre-existing warnings); GUI
-production build and `git diff --check` pass. No security/topology regression
-was identified.
+This is the first proxy vertical slice. Network check, rotation and import are intentionally not included: they require a separate SSRF and outbound-network threat model.
 
-## 1. Почему нужна эта задача
+## 2. Verified current base
 
-В WMM-20260925-02 уже реализованы one-use stream ticket, public noVNC WSS
-gateway, private runtime bridge и Vue viewer. Реализация не принята: review
-нашёл два security blocker'а, а приложенный Linux smoke был выполнен из
-uncommitted working tree до final SHA.
+- Control plane publishes only the safe reference read GET /api/v1/proxies through the fixed allowlist in src/control-plane/routes.js and src/control-plane/runtime-gateway.js.
+- src/control-plane/profile-serializers.js serializeProxy excludes username, password, rotation URL and last_ip. ProfileModal already reads refs via gui/src/renderer/stores/profiles.js.
+- Legacy src/api/proxies.js, src/db/queries.js createProxyQueries and old Proxies.vue, ProxyModal.vue, stores/proxies.js use legacy /api/proxies, return raw credentials, and invoke import/check/distribution. They are desktop material, not server API; they cannot be mounted or forwarded.
+- gui/src/renderer/router.js currently maps /proxies to NotAvailable.vue.
+- TS section 11 requires CRUD and assignment; sections 11.2 and 23.2 require redaction, no credentials in argv and SSRF protection for check/rotation; section 11.3 requires start-time snapshot. docs/DATABASE.md requires encrypted secrets with a key outside DB and backup.
+- Profile API already accepts proxy_id as positive integer or null and validates references only in the owner runtime. Preserve that behaviour.
 
-Эта задача **не строит stream заново**. Она закрывает ровно эти известные
-дефекты, подтверждает их тестами и даёт final committed-SHA evidence.
+## 3. Scope
 
-## 2. Подтверждённая текущая база
+### In scope
 
-- Public gateway: `src/control-plane/stream-gateway.js`,
-  `GET /api/v1/browser-stream`.
-- Ticket repository: `src/control-plane/stream-tickets.js`; token хранится
-  только как SHA-256, TTL 60 seconds, consume atomic.
-- Private bridge: `src/api/stream-bridge.js`; он один может dial
-  runtime-local `ws://127.0.0.1:<allocated-port>` websockify.
-- Control-plane bootstrap: `scripts/webmm-control-plane.js`.
-- Current implementation commits: `32b51d9`, `ef3f5d5`.
-- Existing focused tests: `tests/unit/stream-gateway.test.js`,
-  `tests/unit/stream-bridge.test.js`,
-  `tests/unit/control-plane-stream-tickets.test.js`,
-  `tests/integration/control-plane-browser.test.js`.
+1. Session and CSRF protected proxy CRUD over a narrow, fixed control-plane to current-user-runtime channel.
+2. Runtime-local repository, validation and duplicate policy.
+3. Write-only username/password; read DTO exposes has_auth only.
+4. Encryption at rest for proxy credentials only, using a new required fail-closed deployment key; decryption happens only inside trusted runtime immediately before use.
+5. Browser /proxies catalogue and v1-only form/store. Existing profile picker remains compatible.
+6. Assignment using existing profile create/update, PROXY_IN_USE delete protection and restart-required UX for running profile.
+7. Tests, Linux Docker smoke extension and factual API, DB, deployment and user docs.
 
-Do not remove or redesign ticket binding, derived runtime Bearer, private
-bridge, loopback target validation, user isolation, existing lifecycle routes,
-Docker topology, browser sandbox or GUI noVNC flow.
+### Explicitly out of scope
 
-## 3. Required outcome
+- Availability check, external IP/timezone/location, rotation URL or call, redirects, DNS policy, trusted-private setting and all SSRF egress. Do not expose old check, import, distribute, distribute preview, rotateProxy or getTimezoneByIp operations.
+- Bulk import/export/deletion/distribution, proxy sharing, operator catalogue, quota or billing.
+- Extensions, cookies, automation, browser lifecycle redesign and one-browser-per-user product limit.
+- Migration of unrelated legacy profile/account secrets. Do not claim that all inherited DB data becomes encrypted.
 
-After this task, the product must be able to claim the following precisely:
+## 4. Public contract
 
-1. Production control plane does not start stream gateway unless one exact
-   public HTTPS Origin is configured.
-2. Every WebSocket upgrade on the public control-plane listener is either the
-   one allowed stream endpoint or is actively rejected and socket-closed; a
-   random path cannot retain a file descriptor.
-3. A same-origin authenticated user can obtain one ticket and view only their
-   running browser. Different users, expired/replayed tickets and all malformed
-   upgrades remain denied.
-4. The final committed SHA, not an uncommitted working tree, passes the target
-   Linux Docker smoke with `FAIL=0`.
+Add exactly these v1 routes. Owner and runtime target derive only from verified session. Mutations require existing CSRF. If runtime is not running, return existing 409 RUNTIME_NOT_READY and never start it.
 
-## 4. Mandatory corrections
+| Method/path | Request | Success |
+|---|---|---|
+| GET /proxies | none | 200 Proxy list |
+| GET /proxies/:proxyId | none | 200 Proxy |
+| POST /proxies | ProxyWrite | 201 Proxy |
+| PUT /proxies/:proxyId | ProxyUpdate | 200 Proxy |
+| DELETE /proxies/:proxyId | none | 204 |
 
-### 4.1 Fail closed public Origin configuration
+proxyId must be canonical positive decimal integer. Reject signs, whitespace, decimals, zero, overflow, path tricks and query routes as 400 INVALID_PROXY_INPUT before runtime contact. Caller cannot select user, runtime host/port, bearer, path, method, query, forwarded headers or URL.
 
-Production public gateway MUST require `WEBMM_CP_PUBLIC_ORIGIN`.
+The only read DTO contains id, type, host, port, has_auth, is_active, created_at and updated_at. Never return username, password, cipher/key version, rotation URL, last_ip, last_checked_at, filesystem/process/runtime data or raw legacy row, including errors and audit logs.
 
-- It must be a single absolute HTTPS origin: scheme `https:`, no path beyond
-  optional trailing slash, no query, fragment, credentials, wildcard or list.
-- Normalize once at boot and compare a browser `Origin` by exact normalized
-  origin, not host-only matching.
-- The incoming `Host` must equal the configured origin host and port.
-- Missing, malformed, HTTP, wildcard, multi-origin or mismatched configuration
-  fails control-plane startup before listening; it must not silently use the
-  old host-match fallback.
-- Browser stream upgrades require an `Origin`. Missing Origin is denied.
-- Local non-TLS development is permitted only under an explicit existing/new
-  development flag with an exact `http://localhost[:port]`,
-  `http://127.0.0.1[:port]` or `http://[::1][:port]` origin. It must never
-  be enabled merely because production configuration is absent. Document its
-  name and default false value.
-- Add the production variable to the real compose/environment template and
-  deployment docs. Do not put secrets in it.
+ProxyWrite accepts exactly type, host, port, optional username, optional password and optional is_active; unknown keys reject. Type is http, https or socks5; host is normalized DNS name or IP literal only, without scheme/path/userinfo/control chars/whitespace; port is integer 1 through 65535; is_active is boolean. Validation performs no DNS or network I/O. Normalized host plus port is unique inside one runtime, never globally.
 
-Do not rely on reverse-proxy documentation for this rule: the Node control
-plane must enforce it itself.
+For PUT, omitted fields remain unchanged. Credential fields change only when present; null explicitly clears. Username and password must both be present or absent; reject one-sided request or result. Do not interpret empty string as unchanged.
 
-### 4.2 Reject every foreign public Upgrade
+Stable errors: 400 INVALID_PROXY_INPUT, 404 PROXY_NOT_FOUND, 409 PROXY_DUPLICATE, 409 PROXY_IN_USE, and existing 503 RUNTIME_UNAVAILABLE. Error message cannot echo supplied host or credentials.
 
-In `attachStreamGateway()`, replace the current silent return for a path other
-than exactly `/api/v1/browser-stream` or any query string.
+## 5. Security, persistence and routing
 
-- Write a minimal fixed HTTP rejection (400 or 404; select one and document
-  it), set `Connection: close`, then destroy the socket.
-- Do this before `WebSocketServer.handleUpgrade`, session lookup, ticket
-  parsing, rate-limit accounting or runtime contact.
-- A malformed URL and all non-stream paths receive the same bounded close
-  treatment. They must not be passed to another public upgrade handler unless
-  an explicitly documented public WS endpoint owns that exact path.
-- Preserve the legacy/private runtime `/ws` and
-  `/api/browser-lifecycle/.../stream-bridge/...` dispatch in their own server
-  contexts. Do not accidentally make their paths public control-plane routes.
-- Ensure timers/listeners are cleared on rejection and a client that sends
-  many foreign upgrades cannot retain sockets or bypass rate limits.
+Implement a runtime-private proxy adapter/service. Do not publish or mutate legacy src/api/proxies.js. Its routes require derived runtime Bearer and allow exactly the five operations above. Extend RUNTIME_PROFILE_OPS, isAllowedRuntimePath and isAllowedRuntimeMethod only with literal proxy mappings. Preserve existing profile/browser/stream allowlists. Control plane revalidates path, method and body bound no greater than profile CRUD 64 KiB, then uses a dedicated safe proxy serializer for every upstream response.
 
-### 4.3 Final evidence accuracy
+Repository is local to each user runtime. No user_id, cross-runtime lookup or generic reverse proxy. Before delete, check profiles with equal proxy_id; return PROXY_IN_USE and never clear assignments implicitly. A foreign user's numeric ID is simply absent from current runtime.
 
-Do not delete the preliminary record in
-`docs/STREAM_GATEWAY_RESULT.md`. Preserve it as historical evidence and
-append a new final subsection only after the live final run.
+New or updated credentials cannot use plaintext proxies.username/password. Implement a small internal crypto module using Node built-ins and authenticated encryption, AES-256-GCM or equally reviewable AEAD, fresh random nonce and versioned ciphertext envelope. WEBMM_DATA_ENCRYPTION_KEY is required in runtime environment only, documented as strict base64 or hex containing at least 32 random bytes. Missing, malformed or short key fails configuration/startup closed. Never derive it from WEBMM_RUNTIME_AUTH_KEY.
 
-The final subsection MUST state:
+Use additive, idempotent SQLite migration following existing conventions: encrypted credentials plus envelope/key version, legacy columns retained only for read compatibility. New writes never write plaintext legacy columns. Do not bulk rewrite legacy rows. On explicit successful authenticated update of legacy plaintext credentials, transactionally encrypt and clear old columns. Legacy credentials without usable data key fail closed; never return or launch them as plaintext.
 
-- UTC timestamp; full final implementation SHA; immutable runtime image digest
-  and control-plane image digest;
-- Linux/Docker/Compose/Node versions;
-- exact smoke command and exact PASS/FAIL result;
-- proof of configured public Origin, rejected missing/wrong Origin, rejected
-  foreign upgrade and no retained socket leak;
-- public two-user ticket/WSS/bridge proof, replay/expiry proof, Stop/reconnect
-  proof and retained no-public-CDP/VNC/websockify/security checks;
-- sanitized teardown result and a statement that no ticket, cookie, endpoint,
-  credentials, raw inspect, argv or container ID was recorded.
+Document key-loss recovery: encrypted values cannot be recovered without external retained key. Do not log key, plaintext, nonce or ciphertext. Browser process argv remains credential-free; preserve or fix internal proxy authentication instead of user:password at proxy-server argv.
 
-Only a smoke started from the final committed SHA qualifies. If source changes
-after it, rerun the smoke. Do not write `ACCEPTED`; developer handoff is
-`READY_FOR_REVIEW`.
+## 6. UI and lifecycle
 
-## 5. Exact implementation plan
+Replace /proxies NotAvailable route with server-compatible catalogue. Refactor/rewrite proxy store/form to use shared client and only v1 routes. No Electron, Node, localStorage or legacy API imports.
 
-1. Record `git status`, current SHA and existing test baseline. Read all
-   files named in §2 plus `compose.yaml`, `.env.example`,
-   `docs/DEPLOY.md`, `docs/API.md` and the control-plane test helpers.
-2. Write failing focused tests first:
-   - startup fails without/with malformed/wildcard/non-HTTPS production Origin;
-   - a correct configured Origin + matching Host succeeds;
-   - missing Origin, wrong scheme/origin and mismatched Host deny before
-     session/ticket/runtime work;
-   - explicit local-development exception succeeds only for allowed loopback
-     origin and fails when the flag is absent;
-   - every foreign/malformed/query Upgrade gets a bounded rejection and server
-     socket/client count returns to baseline; no bridge dial occurs.
-3. Implement one small Origin-policy parser/validator in the control-plane
-   stream gateway or a narrowly named helper. Do not duplicate policy between
-   bootstrap and gateway; bootstrap validates it by constructing the gateway.
-4. Implement the bounded foreign-Upgrade rejection. Keep the public path
-   literal and use no user-controlled forwarding.
-5. Update production compose/template/deployment configuration so an operator
-   cannot launch an apparently working production control plane without the
-   mandatory Origin.
-6. Extend `scripts/control-plane-provisioning-smoke.sh`; never replace
-   existing checks. Add final assertions for absent/wrong Origin, foreign
-   Upgrade closure and repeated foreign-upgrade cleanup without printing
-   sensitive data.
-7. Run all checks in §6. Fix only failures caused by this task. Existing
-   documented Windows-only baseline failures may be reported, but any new
-   stream failure blocks the handoff.
-8. Run final Linux Docker smoke after committing the implementation. Append
-   factual final evidence, update docs/statuses, commit those documentation
-   changes, then rerun `git diff --check`. If documentation commit changes
-   smoke-covered source/config, repeat the smoke.
+Screen provides refresh, create, edit and guarded single delete only. Form has type, host, port, optional username/password and active. Edit shows blank credentials plus has_auth; submit preserves them unless user explicitly chooses clear credentials. Do not render check, rotation, import, distribution, external IP/location, bulk actions or working state. Map stable errors without request data.
 
-## 6. Required verification
+Keep profile picker on GET v1 proxies. When running profile changes proxy_id, show translated restart-required notice; never auto-stop/start. Verify active browser keeps old proxy snapshot after proxy record edit.
+
+## 7. Ordered implementation plan
+
+1. Record clean baseline; search every caller of proxy queries/router, launch/auth, validators/serializers, adapter, provisioner env/compose and smoke helpers.
+2. Write failing focused tests for contracts and negative cases below.
+3. Add encryption config/module and additive migration. Wire WEBMM_DATA_ENCRYPTION_KEY into runtime provisioner, compose and .env.example by variable name only.
+4. Add runtime-private repository/service and five literal authenticated routes. Use transactions for legacy secret transition and in-use delete.
+5. Add public validators, safe serializer, error mapper and five routes; extend only literal gateway operation map.
+6. Preserve profile routes for assignment; add restart UX and reference refresh.
+7. Replace web proxy screen/store/form with v1-only flow. Do not delete legacy code unless imports/tests prove unused.
+8. After actual verification update docs/API.md, docs/DATABASE.md, docs/DEPLOY.md, README.md, ToDo.md, CHANGELOG.md and sanitized evidence if needed. Do not mark accepted.
+9. Commit implementation, then run final target Linux smoke at that SHA. Rerun if smoke-covered source/config changes.
+
+## 8. Required tests and commands
+
+Focused tests must prove:
+
+1. Two users independently CRUD proxies; A cannot list/read/update/delete/assign B guessed ID.
+2. Unauthenticated reads and invalid/missing CSRF mutations deny before runtime contact.
+3. Strict type/host/port/body/ID validation, unknown key rejection, duplicate normalization, partial update, explicit clear and one-sided auth rejection; no DNS/network call.
+4. JSON, errors, Pino sink, DOM and store omit credentials, ciphertext/key material and full proxy URL.
+5. Encryption round-trip, fresh nonce, tamper/wrong-key rejection, missing/malformed key fail closed, idempotent migration and explicit legacy update; DB inspection proves submitted plaintext absent after new write.
+6. Adapter rejects wrong Bearer, non-allowlisted method/path/query, generic forwarding and oversized body; target remains derived owner alias.
+7. Referenced delete returns 409 PROXY_IN_USE; assignment is owner-scoped; running profile shows restart notice and preserves active snapshot.
+8. Web form makes v1 calls only; legacy import/check/distribution/rotation remains unmounted.
+9. Existing profile, lifecycle, stream ticket/gateway and two-user isolation suites remain green.
 
 Run and report exact totals:
 
-```text
-npx vitest run tests/unit/control-plane-stream-tickets.test.js tests/unit/stream-gateway.test.js tests/unit/stream-bridge.test.js tests/integration/control-plane-browser.test.js
-npm test
-npm run lint
-npm run typecheck
-npm --prefix gui ci
-npm --prefix gui run build
-docker compose config --quiet
-git diff --check
-WEBMM_RUNTIME_IMAGE=<final-immutable-image> scripts/control-plane-provisioning-smoke.sh
-```
+    npx vitest run <new proxy focused unit/integration tests> tests/unit/control-plane-profile-serializers.test.js tests/unit/runtime-gateway.test.js tests/integration/control-plane-profile-api.test.js tests/integration/control-plane-browser.test.js tests/unit/stream-gateway.test.js
+    npm test
+    npm run lint
+    npm run typecheck
+    npm --prefix gui ci
+    npm --prefix gui run build
+    docker compose config --quiet
+    git diff --check
+    WEBMM_RUNTIME_IMAGE=<final-immutable-image> scripts/control-plane-provisioning-smoke.sh
 
-The last command runs on the target Linux Docker host and is mandatory. Never
-run Docker prune, remove foreign resources, restart Docker or relax sandbox/
-network policy to make it pass.
+Final Linux Docker smoke is mandatory and extends accepted checks with sanitized CRUD, owner isolation, no-secret/no-argv and profile-assignment proof. Never use real proxy credentials, Docker prune, foreign cleanup or relaxed sandbox/network policy.
 
-## 7. Acceptance criteria
+## 9. Acceptance criteria
 
-The result is ready for architect review only when all are satisfied:
+1. Signed-in user completes scoped CRUD in browser and assigns created proxy to own profile through v1 only.
+2. Session, CSRF and tenant isolation are proven; no input selects another runtime or generic upstream.
+3. Credentials are write-only and absent from DTO/UI/logs/URLs/argv; new/updated data is authenticated-encrypted under required external key. Tamper or absent key fails closed.
+4. Legacy raw proxy API/UI is not exposed by browser/control plane; check/import/rotation/distribution remain unavailable.
+5. Referenced delete is refused; active instance retains proxy snapshot and UI tells user to restart.
+6. CDP/VNC/websockify/runtime ports and Docker details remain private; Docker-first hardening is unchanged.
+7. Focused/full tests, lint/typecheck, GUI build, compose config and diff check pass. Final Linux smoke from final committed SHA reports FAIL=0 and is sanitized.
+8. Docs distinguish CRUD slice from deferred check/rotation/import and encryption limitations.
 
-1. Control plane fails before listen without a valid exact production Origin;
-   no implicit Host-match or wildcard fallback exists.
-2. Valid same-origin browser WSS works; missing/wrong Origin and Host fail
-   before ticket consumption or bridge dial.
-3. A random path, query-bearing stream path and malformed Upgrade receive an
-   explicit bounded rejection and leave no retained socket; repeated attempts
-   do not create a resource leak.
-4. Ticket stays 32-byte random/base64url, hash-only, session/user/profile/
-   instance-bound, 60-second and one-use. Token never appears in URL, storage,
-   logs, errors or evidence.
-5. User A cannot view/inject/replay User B's instance. Two authorised users
-   stream concurrently through their own private runtimes.
-6. Stop/logout/expiry/replay/crash/recreate close or revoke only affected
-   streams. Viewer close still does not stop the browser or release lease.
-7. noVNC GUI build succeeds from clean lockfile install; reconnect obtains a
-   fresh ticket and no internal endpoint is rendered.
-8. Final target Linux Docker smoke on final committed SHA reports `FAIL=0`;
-   evidence is sanitized and contains all §4.3 facts.
-9. Security invariants remain: Docker-first per-user runtime, no runtime host
-   port/CDP/VNC/websockify exposure, non-root, read-only rootfs, CapDrop ALL,
-   no-new-privileges, seccomp v2 and no Docker socket in control plane/runtime.
+## 10. Risks, rollback and handoff
 
-## 8. Documentation and handoff
+Key loss makes encrypted credentials unrecoverable; backup/restore instructions are mandatory and key rotation is out of scope. If config/migration fails, fail closed rather than plaintext fallback. Rollback retains additive schema; older runtime fails closed for encrypted rows. Existing plaintext rows are not silently destroyed/bulk-migrated; they encrypt only on explicit successful update.
 
-After actual final verification update:
+    READY_FOR_REVIEW
+    Task: WMM-20260926-02
+    Branch: main
+    Final SHA: <full SHA>
+    Changes: <short factual list>
+    Migration: <schema version/columns and legacy-row behavior>
+    Verification: <each command and exact total>
+    Linux smoke: <image digest, PASS/FAIL>
+    Blockers: none | <explicit list>
 
-- `docs/STREAM_GATEWAY_RESULT.md` — append final evidence; retain preliminary
-  attempt and uncertainty;
-- `docs/API.md`, `docs/DEPLOY.md`, `README.md` — only factual accepted
-  stream behavior and mandatory Origin configuration;
-- `docs/DATABASE.md` if schema/retention changed;
-- `CHANGELOG.md` and `ToDo.md` only after architect acceptance.
-
-Developer handoff format:
-
-```text
-READY_FOR_REVIEW
-Task: WMM-20260926-01
-Branch: main
-Final SHA: <full SHA>
-Changes: <short list>
-Verification: <each command and exact total>
-Linux smoke: <image digest, PASS/FAIL>
-Blockers: none | <explicit list>
-```
-
-Do not mark the task accepted. Any failed live smoke, configuration bypass,
-token/endpoint leak, foreign-upgrade socket retention or security regression is
-a blocker, not a reason to weaken the design.
+Plaintext new credential storage, secret leak, cross-user route, bypassed CSRF, implicit runtime start, generic forwarding, disabled boundary or failed Linux smoke is a blocker.
