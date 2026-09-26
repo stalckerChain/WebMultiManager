@@ -6,7 +6,7 @@
 
 ## Unreleased
 
-### Added (WMM-20260925-02, implementation complete; acceptance moved to WMM-20260926-01)
+### Added (WMM-20260925-02 + WMM-20260926-01, ACCEPTED: authenticated noVNC stream gateway)
 
 - One-use 60-second stream tickets, stored only as SHA-256 hashes in additive
   control-plane SQLite migration; session/user/profile/instance binding,
@@ -20,11 +20,12 @@
   and close behaviour. Preliminary Linux Docker smoke from the implementation
   working tree recorded `94 PASS / 0 FAIL`: two isolated streams bridged
   concurrently and replay was rejected.
-- This is not accepted production behaviour yet: review found that an absent
-  configured public Origin fails open and unknown public Upgrade paths are not
-  closed. The final-SHA Linux proof is also still required. These closure items
-  are the separate current task `WMM-20260926-01`.
-- Evidence and review boundary: `docs/STREAM_GATEWAY_RESULT.md`.
+- WMM-20260926-01 closed review findings: one exact `WEBMM_CP_PUBLIC_ORIGIN`
+  is mandatory before public listener startup (HTTPS in production; explicit
+  loopback development mode only), and every foreign/query/malformed public
+  Upgrade is rejected with bounded `404 + Connection: close` before gateway
+  work. Final target Linux Docker evidence on `28a1139` is **94 PASS / 0 FAIL**.
+- Accepted evidence: `docs/STREAM_GATEWAY_RESULT.md`.
 
 ### Added (WMM-20260925-01, ACCEPTED: launch parity + restart-trap fix)
 

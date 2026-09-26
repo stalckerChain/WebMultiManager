@@ -4,9 +4,24 @@
 |---|---|
 | Task ID | WMM-20260926-01 |
 | Revision | 1 |
-| Status | READY FOR REVIEW |
+| Status | ACCEPTED — 2026-09-26 |
 | Branch | main |
 | Required predecessor | WMM-20260925-02 implementation at `ef3f5d5` |
+| Final implementation SHA | `28a1139f4b80f9093dce9eeb6823a388969953c3` |
+| Acceptance/evidence SHA | `19f3776` |
+
+## Acceptance record
+
+**Architect decision: ACCEPTED, 2026-09-26.** Review confirmed the two
+original blockers are closed: production stream gateway fails closed without
+one exact configured public Origin, and every foreign/query/malformed public
+Upgrade is rejected and socket-closed before session, ticket or runtime work.
+
+Final target Linux Docker evidence on implementation SHA `28a1139` reports
+`94 PASS / 0 FAIL`. Independent focused verification reports 44/44 stream
+tests passed; lint has 0 errors (73 documented pre-existing warnings); GUI
+production build and `git diff --check` pass. No security/topology regression
+was identified.
 
 ## 1. Почему нужна эта задача
 

@@ -421,9 +421,9 @@ final proof: `docs/CLOAKBROWSER_LAUNCH_PARITY_RESULT.md`.
 - ~~Manual browser lifecycle/lease vertical slice (start/stop/status, durable lease, reconcile)~~ ✅ — accepted with final live Docker proof in WMM-20260925-01
 - ~~CloakBrowser Docker launch parity and final acceptance (WMM-20260925-01)~~ ✅ — 93/0 control-plane and 19/19 Phase-0 Linux Docker smoke
 - Browser clean/type, bulk browser actions, CDP-команды, automation leases/runs/scheduler
-- Stream gateway/noVNC implementation complete, but production acceptance is
-  blocked by WMM-20260926-01 (mandatory fail-closed Origin configuration,
-  foreign Upgrade rejection and final-SHA Linux proof)
+- ~~Stream gateway/noVNC routing~~ ✅ — accepted in WMM-20260925-02 +
+  WMM-20260926-01: exact Origin enforced fail-closed, foreign Upgrade closed,
+  final Linux Docker smoke 94/0
 - GUI-экраны и self-service администрация пользователей
 - Shared read-only automation catalogue delivery/versioning
 - Health checks

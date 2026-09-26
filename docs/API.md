@@ -250,7 +250,7 @@ pkill/wildcard).
 (409), `RUNTIME_UNAVAILABLE` (503: timeout/disconnect/malformed/
 oversized/non-allowlisted; без токена/URL/IP/container ID/raw body/stack).
 
-### Interactive browser stream (WMM-20260925-02, implementation complete; not accepted)
+### Interactive browser stream (WMM-20260925-02 + WMM-20260926-01, ACCEPTED)
 
 `POST /api/v1/profiles/:profileId/browser/stream-ticket` требует session,
 CSRF, UUID и строго пустой JSON-object до 4 KiB; query запрещён. Маршрут

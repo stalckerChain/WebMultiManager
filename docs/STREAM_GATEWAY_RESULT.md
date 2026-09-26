@@ -1,15 +1,15 @@
 # Stream Gateway Result
 
-## Review status — not accepted
+## Review status — accepted
 
 `WMM-20260925-02` implementation was committed as `32b51d9` and `ef3f5d5`.
 The smoke below was executed from the preceding implementation working tree,
 not a final committed SHA, so it is retained as preliminary evidence only.
 Independent review found two acceptance blockers: production must fail closed
 when `WEBMM_CP_PUBLIC_ORIGIN` is absent, and every foreign public Upgrade path
-must be explicitly rejected and closed. The closure and final target-host proof
-are scoped to current task `WMM-20260926-01`. No production acceptance is
-claimed by this document.
+must be explicitly rejected and closed. WMM-20260926-01 closed both findings;
+the final target-host proof below passed. Architect acceptance was recorded on
+2026-09-26. This preliminary record remains intact for forensics.
 
 ## Scope
 
@@ -40,7 +40,7 @@ The temporary verification tag was built from the repository Dockerfile and
 was not a change to runtime topology, Dockerfile policy or the existing image.
 Ticket values and private endpoints are absent from this record.
 
-## Final Linux Docker Evidence — READY FOR REVIEW
+## Final Linux Docker Evidence — ACCEPTED
 
 - UTC timestamp: `2026-09-25T21:35:40Z`
 - Final implementation SHA: `28a1139f4b80f9093dce9eeb6823a388969953c3`
@@ -58,4 +58,4 @@ no-new-privileges, seccomp and no-Docker-socket boundaries. Teardown was scoped
 to smoke resources. This evidence records no ticket, cookie, endpoint,
 credential, raw inspect output, argv or container ID.
 
-This is developer evidence only. The task is `READY_FOR_REVIEW`, not accepted.
+This final evidence was independently reviewed and accepted on 2026-09-26.
