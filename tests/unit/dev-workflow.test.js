@@ -39,8 +39,14 @@ describe('development Docker workflow contract', () => {
     expect(wrapper).toContain('WEBMM_PROVISIONER_SOCKET="$FIXTURE_DIR/provisioner.sock"');
     expect(wrapper).toContain('WEBMM_SOCKET_GID="$FIXTURE_GID"');
     expect(wrapper).toContain("command -v node >/dev/null 2>&1");
+    expect(wrapper).toContain('umask 077');
+    expect(wrapper.indexOf('umask 077')).toBeLessThan(wrapper.indexOf('STATE_FILE='));
     expect(wrapper).toContain('chmod 600 "$STATE_FILE"');
     expect(wrapper).toContain('stop_fixture');
+    expect(wrapper).toContain('require_host_prerequisites');
+    expect(wrapper).toContain('require_up_prerequisites');
+    expect(wrapper).toContain('require_production_prerequisites');
+    expect(wrapper).toMatch(/down\)\s+require_host_prerequisites/s);
     expect(wrapper).toContain('runtime image is unavailable');
     expect(wrapper).toContain('WEBMM_CP_PUBLIC_ORIGIN=http://127.0.0.1:5173');
     expect(wrapper).toContain("labels\" = 'control-plane operator v1'");

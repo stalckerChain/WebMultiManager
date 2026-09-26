@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Local control-plane edit loop. It never manages user runtimes or global Docker state.
 set -euo pipefail
+umask 077
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 COMPOSE=(docker compose -f "$REPO/compose.yaml")
@@ -19,18 +20,23 @@ fail() {
   exit 1
 }
 
-require_common_prerequisites() {
+require_host_prerequisites() {
   [ "$(uname -s)" = "Linux" ] || fail 'Linux Docker host required'
-  command -v node >/dev/null 2>&1 || fail 'node is required for the development provisioner fixture'
   command -v docker >/dev/null 2>&1 || fail 'docker is required'
   docker info >/dev/null 2>&1 || fail 'Docker daemon is unavailable'
   docker compose version >/dev/null 2>&1 || fail 'Docker Compose v2 is required'
   [ -f "$REPO/compose.yaml" ] && [ -f "$REPO/compose.dev.yaml" ] && [ -f "$REPO/scripts/webmm-control-plane.js" ] || fail 'run from a complete WebMM source checkout'
+}
+
+require_up_prerequisites() {
+  require_host_prerequisites
+  command -v node >/dev/null 2>&1 || fail 'node is required for the development provisioner fixture'
   docker image inspect "$RUNTIME_IMAGE" >/dev/null 2>&1 || fail "runtime image is unavailable: $RUNTIME_IMAGE"
 }
 
 require_production_prerequisites() {
-  require_common_prerequisites
+  require_host_prerequisites
+  docker image inspect "$RUNTIME_IMAGE" >/dev/null 2>&1 || fail "runtime image is unavailable: $RUNTIME_IMAGE"
   [ -n "${WEBMM_PROVISIONER_TOKEN:-}" ] || fail 'WEBMM_PROVISIONER_TOKEN is required'
   [ -n "${WEBMM_RUNTIME_AUTH_KEY:-}" ] || fail 'WEBMM_RUNTIME_AUTH_KEY is required'
   [ -S /run/webmm/provisioner.sock ] || fail 'provisioner socket is unavailable: /run/webmm/provisioner.sock'
@@ -92,24 +98,24 @@ dev_compose() {
 
 case "${1:-}" in
   up)
-    require_common_prerequisites
+    require_up_prerequisites
     check_control_plane_ownership
     start_fixture
     printf 'Switching %s into development mode with read-only source mounts and Node watch.\n' "$CONTAINER"
     if ! dev_compose up -d --no-deps --force-recreate "$SERVICE"; then stop_fixture; exit 1; fi
     ;;
   logs)
-    require_common_prerequisites
+    require_host_prerequisites
     check_control_plane_ownership
     dev_compose logs --tail=200 "$SERVICE"
     ;;
   status)
-    require_common_prerequisites
+    require_host_prerequisites
     check_control_plane_ownership
     dev_compose ps "$SERVICE"
     ;;
   down)
-    require_common_prerequisites
+    require_host_prerequisites
     check_control_plane_ownership
     dev_compose rm -sf "$SERVICE"
     stop_fixture
