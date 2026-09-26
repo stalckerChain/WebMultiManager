@@ -15,7 +15,7 @@ services:
         source: ./scripts/webmm-control-plane.js
         target: /app/scripts/webmm-control-plane.js
         read_only: true
-    command: ["--watch", "scripts/webmm-control-plane.js"]
+    entrypoint: ["node", "--watch", "scripts/webmm-control-plane.js"]
     environment:
       NODE_ENV: development
       WEBMM_CP_DEV_MODE: "true"

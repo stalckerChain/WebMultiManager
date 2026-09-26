@@ -21,6 +21,7 @@ fail() {
 
 require_common_prerequisites() {
   [ "$(uname -s)" = "Linux" ] || fail 'Linux Docker host required'
+  command -v node >/dev/null 2>&1 || fail 'node is required for the development provisioner fixture'
   command -v docker >/dev/null 2>&1 || fail 'docker is required'
   docker info >/dev/null 2>&1 || fail 'Docker daemon is unavailable'
   docker compose version >/dev/null 2>&1 || fail 'Docker Compose v2 is required'
