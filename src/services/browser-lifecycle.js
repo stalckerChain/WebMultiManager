@@ -387,12 +387,30 @@ class BrowserLifecycleService {
           }
         }
 
+        // WMM-20260926-02: credentials are decrypted inside the trusted
+        // runtime immediately before use and never logged. Legacy plaintext
+        // rows fail closed here instead of launching with raw secrets.
+        let proxyAuth = { username: null, password: null };
+        try {
+          proxyAuth = typeof proxyQueries.getProxyAuth === 'function'
+            ? proxyQueries.getProxyAuth(proxy)
+            : { username: proxy.username || null, password: proxy.password || null };
+        } catch {
+          if (durable && lc) {
+            try { lc.settleTerminal(durableInstanceId, { state: 'failed', failureCode: 'BROWSER_START_FAILED', failureMessage: 'Browser failed to start' }); } catch { /* ignore */ }
+            durable = false;
+          }
+          this._resetProjectionToStopped(profileId, profileLogger, logQueries);
+          logQueries.add(profileId, 'error', 'Прокси недоступен', { error: 'credential unavailable' });
+          throw new BrowserStartFailedError('Прокси недоступен');
+        }
+
         const checkResult = await checkProxy({
           type: proxy.type,
           host: proxy.host,
           port: proxy.port,
-          username: proxy.username,
-          password: proxy.password,
+          username: proxyAuth.username,
+          password: proxyAuth.password,
         });
 
         if (!checkResult.ok) {
@@ -806,13 +824,14 @@ class BrowserLifecycleService {
       '--fingerprint-storage-quota=10240',
     ];
 
+    // WMM-20260926-02: browser argv stays credential-free. Only
+    // scheme://host:port is passed; proxy credentials (decrypted solely for
+    // internal checkProxy use above) never reach process arguments, logs or
+    // the public DTO.
     if (profile.proxy_id) {
       const proxy = proxyQueries.getById(profile.proxy_id);
       if (proxy) {
-        const proxyUrl = proxy.username
-          ? `${proxy.type}://${proxy.username}:${proxy.password}@${proxy.host}:${proxy.port}`
-          : `${proxy.type}://${proxy.host}:${proxy.port}`;
-        args.push(`--proxy-server=${proxyUrl}`);
+        args.push(`--proxy-server=${proxy.type}://${proxy.host}:${proxy.port}`);
       }
     }
 

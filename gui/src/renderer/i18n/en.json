@@ -112,7 +112,8 @@
       "walletPassword": "Wallet Password",
       "profilePath": "External Profile Path",
       "profilePathPlaceholder": "Empty = default path",
-      "profilePathHint": "Absolute path to browser profile folder (user-data-dir). For profiles imported from stAuto0."
+      "profilePathHint": "Absolute path to browser profile folder (user-data-dir). For profiles imported from stAuto0.",
+      "proxyRestartRequired": "Proxy change applies after browser Stop then Start"
     },
     "browserBusy": "Profile browser is already busy",
     "browserStartFailed": "Browser failed to start",
@@ -163,7 +164,25 @@
       "connection": "Connection",
       "rotation": "Rotation",
       "ping": "Ping",
-      "profiles": "Profiles"
+      "profiles": "Profiles",
+      "auth": "Auth"
+    },
+    "active": "Active",
+    "inactive": "Inactive",
+    "hasAuth": "With auth",
+    "inUse": "Proxy is assigned to profiles and cannot be deleted",
+    "deleteError": "Failed to delete proxy",
+    "saveError": "Failed to save proxy",
+    "form": {
+      "type": "Type",
+      "host": "Host",
+      "port": "Port",
+      "username": "Username",
+      "password": "Password",
+      "active": "Active",
+      "clearCredentials": "Clear stored credentials",
+      "keepPlaceholder": "leave unchanged",
+      "authPairRequired": "Username and password must be provided together"
     }
   },
   "extensions": {
@@ -336,7 +355,10 @@
     "error": "Error",
     "retry": "Retry",
     "notAvailableYet": "Not available yet",
-    "notAvailableHint": "This section moves to the control-plane API in a later task."
+    "notAvailableHint": "This section moves to the control-plane API in a later task.",
+    "refresh": "Refresh",
+    "edit": "Edit",
+    "actions": "Actions"
   },
   "scheduler": {
     "saveAsSchedule": "Save as Schedule",

@@ -6,7 +6,11 @@ const { ApiError } = require('../api/errors');
 
 const profileInfoRouter = require('../api/profile-info');
 const profilesRouter = require('../api/profiles');
-const proxiesRouter = require('../api/proxies');
+// WMM-20260926-02: runtime-private proxy CRUD adapter. The legacy desktop
+// router (src/api/proxies.js) is retained on disk for history/tests but is
+// NOT mounted: it returns raw credentials and exposes check/import/
+// distribute/rotation, which have no server contract in this slice.
+const proxiesRouter = require('../api/proxies-runtime');
 const cookiesRouter = require('../api/cookies');
 const browserRouter = require('../api/browser');
 const browserLifecycleRouter = require('../api/browser-lifecycle');

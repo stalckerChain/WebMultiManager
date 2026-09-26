@@ -190,7 +190,7 @@ function ownershipConflict(what) {
  * could hit runtime B (token mismatch → 503). Unique per-user aliases keep
  * simultaneous multi-user routing deterministic.
  */
-function buildContainerConfig({ names, labels, seccompJson, configBind, automationBind, apiToken }) {
+function buildContainerConfig({ names, labels, seccompJson, configBind, automationBind, apiToken, dataEncryptionKey }) {
   const binds = [
     `${names.dataVolume}:/data`,
     `${names.logsVolume}:/logs`,
@@ -209,6 +209,10 @@ function buildContainerConfig({ names, labels, seccompJson, configBind, automati
         'MM_LISTEN_HOST=0.0.0.0',
         'NODE_ENV=production',
         `API_TOKEN=${apiToken}`,
+        // WMM-20260926-02: proxy credential encryption key for the runtime
+        // SQLite. Variable name only in docs/logs; the value travels only
+        // through this server-owned Env, never through browser input.
+        `WEBMM_DATA_ENCRYPTION_KEY=${dataEncryptionKey}`,
       ],
       Entrypoint: ['/app/scripts/container-entrypoint.sh'],
       Labels: labels,
@@ -256,11 +260,12 @@ function resolveBinds(names) {
   return { automationBind: path.resolve(AUTOMATION_ROOT), configBind };
 }
 
-function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerSocket, authToken, seccomp, runtimeAuthKey }) {
+function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerSocket, authToken, seccomp, runtimeAuthKey, dataEncryptionKey }) {
   const logger = getLogger();
   const locks = new Map();
   const sec = seccomp || loadSeccompProfile();
   const configuredRuntimeKey = runtimeAuthKey !== undefined ? runtimeAuthKey : (process.env.WEBMM_RUNTIME_AUTH_KEY || null);
+  const configuredDataKey = dataEncryptionKey !== undefined ? dataEncryptionKey : (process.env.WEBMM_DATA_ENCRYPTION_KEY || null);
 
   function resolveRuntimeKey() {
     const key = configuredRuntimeKey !== null && configuredRuntimeKey !== undefined
@@ -272,6 +277,24 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
       throw err;
     }
     return key;
+  }
+
+  // WMM-20260926-02: the proxy credential encryption key is required in the
+  // runtime environment. Missing/malformed/short fails ensure closed before
+  // any Docker mutation. The raw value is never logged.
+  function resolveDataEncryptionKey() {
+    const raw = configuredDataKey !== null && configuredDataKey !== undefined
+      ? configuredDataKey
+      : (process.env.WEBMM_DATA_ENCRYPTION_KEY || null);
+    try {
+      const { parseDataEncryptionKey } = require('../db/proxy-crypto');
+      parseDataEncryptionKey(raw);
+    } catch {
+      const err = new Error('Provisioning failed: data encryption key is not configured (WEBMM_DATA_ENCRYPTION_KEY, base64 or hex with at least 32 random bytes)');
+      err.code = 'PROVISIONING_FAILED';
+      throw err;
+    }
+    return String(raw);
   }
 
   function locked(userId, fn) {
@@ -529,10 +552,10 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
     } catch { /* ignore */ }
   }
 
-  async function createV1Container({ names, labels, apiToken }) {
+  async function createV1Container({ names, labels, apiToken, dataEncryptionKey }) {
     const { automationBind, configBind } = resolveBinds(names);
     const { name, body } = buildContainerConfig({
-      names, labels, seccompJson: sec.json, configBind, automationBind, apiToken,
+      names, labels, seccompJson: sec.json, configBind, automationBind, apiToken, dataEncryptionKey,
     });
     const createRes = await docker('POST', `/containers/create?name=${encodeURIComponent(name)}`, body);
     if (createRes.status === 409) throw ownershipConflict(`container ${name}`);
@@ -545,7 +568,8 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
     }
     const env = (info && info.Config && info.Config.Env) || body.Env || [];
     const hasToken = Array.isArray(env) && env.some((e) => String(e).startsWith('API_TOKEN='));
-    if (!hasToken) {
+    const hasDataKey = Array.isArray(env) && env.some((e) => String(e).startsWith('WEBMM_DATA_ENCRYPTION_KEY='));
+    if (!hasToken || !hasDataKey) {
       await docker('DELETE', `/containers/${encodeURIComponent(name)}?force=1`, undefined).catch(() => {});
       throw Object.assign(new Error('Runtime token verification failed'), { code: 'PROVISIONING_FAILED' });
     }
@@ -556,6 +580,7 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
     assertValidUserId(userId);
     return locked(userId, async () => {
       const runtimeKey = resolveRuntimeKey();
+      const dataEncryptionKey = resolveDataEncryptionKey();
       const apiToken = deriveRuntimeApiToken(userId, runtimeKey);
       const names = deriveResourceNames(userId);
       const labels = expectedLabels(userId, names.runtimeId);
@@ -602,7 +627,7 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
             // (running/stopping/exited/created); browser/lease recovery is
             // owned by boot reconcile in the fresh container.
             await removeVerifiedContainer(names.containerName);
-            await createV1Container({ names, labels, apiToken });
+            await createV1Container({ names, labels, apiToken, dataEncryptionKey });
             created.container = true;
             const start = await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/start`, undefined);
             if (start.status !== 204 && start.status !== 304) {
@@ -637,7 +662,7 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
             await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/stop?t=${STOP_TIMEOUT_SECS}`, undefined).catch(() => {});
           }
           await docker('DELETE', `/containers/${encodeURIComponent(names.containerName)}?force=1`, undefined);
-          await createV1Container({ names, labels, apiToken });
+          await createV1Container({ names, labels, apiToken, dataEncryptionKey });
           created.container = true;
           const start = await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/start`, undefined);
           if (start.status !== 204 && start.status !== 304) {
@@ -664,7 +689,7 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
         created.data = d.created;
         const l = await ensureVolume(names.logsVolume, 'user-logs', names.suffix);
         created.logs = l.created;
-        await createV1Container({ names, labels, apiToken });
+        await createV1Container({ names, labels, apiToken, dataEncryptionKey });
         created.container = true;
         const start = await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/start`, undefined);
         if (start.status !== 204 && start.status !== 304) {

@@ -287,6 +287,52 @@ rejection. До production acceptance остаются обязательные 
 final-SHA Linux proof в `WMM-20260926-01`. Детали:
 `docs/STREAM_GATEWAY_RESULT.md`.
 
+### User proxy catalogue (WMM-20260926-02, pending review)
+
+Первый proxy vertical slice поверх той же модели (сессия + CSRF, только
+runtime session-пользователя, литеральный map gateway). Проверка доступности,
+ротация, импорт/экспорт и distribution намеренно отсутствуют — для них нужен
+отдельный SSRF/outbound threat model.
+
+Публичные операции (`userId` только из сессии; registry не `running` →
+`409 RUNTIME_NOT_READY` без upstream и без автостарта; query запрещён):
+
+- `GET /api/v1/proxies` → `[{...}]` (только свои записи);
+- `GET /api/v1/proxies/:proxyId` (канонический положительный integer, иначе
+  `400 INVALID_PROXY_INPUT`);
+- `POST /api/v1/proxies` → `201` (строгая схема; неизвестные поля, в том
+  числе `proxy_rotation_url`, → `400`);
+- `PUT /api/v1/proxies/:proxyId` → `200` (опущенные поля сохраняются;
+  credentials меняются только парой, явный `null`/`null` — очистка);
+- `DELETE /api/v1/proxies/:proxyId` → `204` (назначенный профилям —
+  `409 PROXY_IN_USE` без неявной очистки назначений).
+
+Read DTO — только `{ id, type, host, port, has_auth, is_active, created_at,
+updated_at }`. `username`/`password`, шифротекст, версия ключа, rotation URL,
+`last_ip`, пути, PID/CDP/VNC/argv и Docker-метаданные не возвращаются никогда,
+включая ошибки и логи. `ProxyWrite` принимает ровно `type` (`http|https|
+socks5`), `host` (нормализованное DNS-имя или IP-литерал без схемы/пути/
+userinfo/пробелов), `port` (`1..65535`), опциональную пару
+`username`/`password` (только вместе) и `is_active`. Валидация не выполняет
+DNS или сетевых вызовов; `host+port` уникален в пределах одного runtime.
+Сообщения ошибок не повторяют host и credentials.
+
+Стабильные ошибки: `INVALID_PROXY_INPUT` (400), `PROXY_NOT_FOUND` (404),
+`PROXY_DUPLICATE` (409: нормализованный `host:port` занят),
+`PROXY_IN_USE` (409), `RUNTIME_NOT_READY` (409), `RUNTIME_UNAVAILABLE` (503).
+
+Upstream — пять литеральных операций runtime-адаптера (`getProxy`,
+`createProxy`, `updateProxy`, `deleteProxy` плюс существующий `listProxies`);
+тела до 64 KiB, ответы до 256 KiB, фиксированные заголовки, без query/
+redirect/upgrade/WebSocket/wildcard. Назначение `proxy_id` — существующие
+profile create/update (owner-scoped, `PROFILE_REFERENCE_NOT_FOUND` для чужих
+ID). Смена proxy у запущенного профиля не останавливает/стартует браузер:
+активный instance хранит стартовый snapshot, UI показывает restart-required
+уведомление.
+
+Явно НЕ exposed: check, external IP/timezone/location, rotation URL/call,
+import/export, distribution, sharing, quota/billing, bulk-операции.
+
 ## Legacy API
 
 Старый desktop API сохранён в

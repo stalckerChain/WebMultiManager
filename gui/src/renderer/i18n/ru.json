@@ -112,7 +112,8 @@
       "walletPassword": "Пароль кошелька",
       "profilePath": "Внешний путь профиля",
       "profilePathPlaceholder": "Пусто = стандартный путь",
-      "profilePathHint": "Абсолютный путь к папке браузерного профиля (user-data-dir). Для импортированных из stAuto0 профилей."
+      "profilePathHint": "Абсолютный путь к папке браузерного профиля (user-data-dir). Для импортированных из stAuto0 профилей.",
+      "proxyRestartRequired": "Прокси изменится после остановки и запуска браузера"
     },
     "browserBusy": "Браузер профиля уже занят",
     "browserStartFailed": "Не удалось запустить браузер",
@@ -163,7 +164,25 @@
       "connection": "Подключение",
       "rotation": "Ротация",
       "ping": "Пинг",
-      "profiles": "Профили"
+      "profiles": "Профили",
+      "auth": "Авторизация"
+    },
+    "active": "Активен",
+    "inactive": "Неактивен",
+    "hasAuth": "С авторизацией",
+    "inUse": "Прокси назначен профилям и не может быть удалён",
+    "deleteError": "Ошибка удаления прокси",
+    "saveError": "Ошибка сохранения прокси",
+    "form": {
+      "type": "Тип",
+      "host": "Хост",
+      "port": "Порт",
+      "username": "Имя пользователя",
+      "password": "Пароль",
+      "active": "Активен",
+      "clearCredentials": "Очистить сохранённую авторизацию",
+      "keepPlaceholder": "оставить без изменений",
+      "authPairRequired": "Имя пользователя и пароль указываются только вместе"
     }
   },
   "extensions": {
@@ -336,7 +355,10 @@
     "error": "Ошибка",
     "retry": "Повторить",
     "notAvailableYet": "Пока недоступно",
-    "notAvailableHint": "Этот раздел переедет на control-plane API в одной из следующих задач."
+    "notAvailableHint": "Этот раздел переедет на control-plane API в одной из следующих задач.",
+    "refresh": "Обновить",
+    "edit": "Редактировать",
+    "actions": "Действия"
   },
   "scheduler": {
     "saveAsSchedule": "Сохранить как расписание",

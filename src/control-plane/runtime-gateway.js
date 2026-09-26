@@ -51,6 +51,10 @@ const RUNTIME_PROFILE_OPS = Object.freeze({
   assignEmail: Object.freeze({ method: 'POST', path: '/api/profiles/:profileId/assign-email' }),
   deleteProfile: Object.freeze({ method: 'DELETE', path: '/api/profiles/:profileId' }),
   listProxies: Object.freeze({ method: 'GET', path: '/api/proxies' }),
+  getProxy: Object.freeze({ method: 'GET', path: '/api/proxies/:proxyId' }),
+  createProxy: Object.freeze({ method: 'POST', path: '/api/proxies' }),
+  updateProxy: Object.freeze({ method: 'PUT', path: '/api/proxies/:proxyId' }),
+  deleteProxy: Object.freeze({ method: 'DELETE', path: '/api/proxies/:proxyId' }),
   listExtensions: Object.freeze({ method: 'GET', path: '/api/extensions' }),
 });
 
@@ -109,11 +113,24 @@ function gatewayUpstreamError(status, body) {
   return err;
 }
 
+const PROXY_ID_RE = /^[1-9][0-9]*$/;
+
+function isCanonicalGatewayProxyId(value) {
+  if (!PROXY_ID_RE.test(String(value))) return false;
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n <= 2147483647;
+}
+
 function isAllowedRuntimePath(path) {
   if (path === '/api/profiles' || path === '/api/profiles/batch'
     || path === '/api/proxies' || path === '/api/extensions') {
     return true;
   }
+  // WMM-20260926-02: literal proxy detail paths with a canonical positive
+  // integer only. Signs, decimals, zero, overflow and path tricks are not
+  // allowlisted here; the router rejects them before any runtime contact.
+  const px = String(path || '').match(/^\/api\/proxies\/([^/]+)$/);
+  if (px) return isCanonicalGatewayProxyId(px[1]);
   const m = path.match(/^\/api\/profiles\/([^/]+)(\/(regenerate|assign-email))?$/);
   if (!m) return false;
   if (!PROFILE_ID_RE.test(m[1])) return false;
@@ -125,7 +142,11 @@ function isAllowedRuntimeMethod(method, path) {
   const m = String(method || '').toUpperCase();
   if (path === '/api/profiles') return m === 'GET' || m === 'POST';
   if (path === '/api/profiles/batch') return m === 'POST';
-  if (path === '/api/proxies' || path === '/api/extensions') return m === 'GET';
+  if (path === '/api/proxies') return m === 'GET' || m === 'POST';
+  if (path === '/api/extensions') return m === 'GET';
+  if (/^\/api\/proxies\/[^/]+$/.test(String(path || ''))) {
+    return m === 'GET' || m === 'PUT' || m === 'DELETE';
+  }
   const pm = path.match(/^\/api\/profiles\/[^/]+(\/([^/]+))?$/);
   if (!pm) return false;
   const suffix = pm[2] || '';
@@ -233,6 +254,7 @@ function requestRuntime({
   host,
   op,
   profileId,
+  proxyId,
   body,
   timeoutMs = RUNTIME_PROFILE_TIMEOUT_MS,
   responseLimit = RUNTIME_PROFILE_MAX_RESPONSE_BYTES,
@@ -256,6 +278,16 @@ function requestRuntime({
     path = path.replace(':profileId', encodeURIComponent(profileId.toLowerCase()));
   } else if (profileId !== undefined) {
     return Promise.reject(gatewayUnavailable('unexpected profile id'));
+  }
+  // WMM-20260926-02: proxy detail paths substitute one canonical positive
+  // integer only; nothing else influences the upstream path.
+  if (path.includes(':proxyId')) {
+    if (!isCanonicalGatewayProxyId(proxyId)) {
+      return Promise.reject(gatewayUnavailable('invalid proxy id'));
+    }
+    path = path.replace(':proxyId', encodeURIComponent(String(Number(proxyId))));
+  } else if (proxyId !== undefined) {
+    return Promise.reject(gatewayUnavailable('unexpected proxy id'));
   }
   if (!isAllowedRuntimePath(path) || !isAllowedRuntimeMethod(def.method, path)) {
     return Promise.reject(gatewayUnavailable('forbidden target'));
@@ -536,6 +568,9 @@ module.exports = {
   RUNTIME_PROFILE_BATCH_MAX_BODY_BYTES,
   RUNTIME_PROFILE_MAX_RESPONSE_BYTES,
   RUNTIME_PROFILE_OPS,
+  isAllowedRuntimePath,
+  isAllowedRuntimeMethod,
+  isCanonicalGatewayProxyId,
   requestRuntime,
   RUNTIME_BROWSER_TIMEOUT_MS,
   RUNTIME_BROWSER_START_TIMEOUT_MS,

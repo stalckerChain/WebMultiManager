@@ -94,6 +94,25 @@ describe('Browser start — anti-detect args (real _buildArgs)', () => {
     );
     expect(withoutProxy.some((a) => a.startsWith('--proxy-server='))).toBe(false);
   });
+
+  it('keeps browser argv credential-free for auth proxies (WMM-20260926-02)', () => {
+    const { service } = createServiceWithQueries();
+    const args = service._buildArgs(
+      baseProfile({ proxy_id: 'px' }),
+      {
+        getById: () => ({
+          type: 'http', host: 'h.example', port: 8080,
+          username: 'should-not-appear', password: 'should-not-appear-either',
+          username_enc: 'c2hvdWxkLW5vdC1hcHBlYXI=', password_enc: 'c2hvdWxkLW5vdC1hcHBlYXI=',
+        }),
+      },
+      'Asia/Bishkek', null, { add: vi.fn() },
+    );
+    expect(args).toContain('--proxy-server=http://h.example:8080');
+    const joined = args.join(' ');
+    expect(joined).not.toContain('should-not-appear');
+    expect(joined).not.toContain('@h.example');
+  });
 });
 
 describe('Browser start — CDP-ready before running, cookies after', () => {

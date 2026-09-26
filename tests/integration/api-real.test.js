@@ -61,6 +61,11 @@ beforeAll(async () => {
   const { initDatabase } = require('../../src/db');
   const { app } = require('../../src/core/app');
 
+  // WMM-20260926-02: disposable proxy-encryption key for the v1 runtime
+  // CRUD below (never a real credential).
+  if (!process.env.WEBMM_DATA_ENCRYPTION_KEY) {
+    process.env.WEBMM_DATA_ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
+  }
   setToken(TEST_TOKEN);
   db = initDatabase();
 
@@ -444,10 +449,10 @@ describe('Profiles Batch', () => {
   });
 });
 
-describe('Proxies', () => {
+describe('Proxies (runtime-private v1 CRUD, WMM-20260926-02)', () => {
   let createdProxyId;
 
-  it('POST /api/proxies creates proxy', async () => {
+  it('POST /api/proxies creates proxy with encrypted credentials and safe DTO', async () => {
     const res = await request('POST', '/api/proxies', {
       type: 'socks5',
       host: 'proxy.example.com',
@@ -459,31 +464,34 @@ describe('Proxies', () => {
     expect(res.body.id).toBeTruthy();
     expect(res.body.host).toBe('proxy.example.com');
     expect(res.body.port).toBe(1080);
-    expect(res.body.username).toBe('user');
-    expect(res.body.password).toBe('pass');
-    expect(res.body.username).not.toMatch(/^aes-256-gcm:/);
-    expect(res.body.password).not.toMatch(/^aes-256-gcm:/);
+    expect(res.body.has_auth).toBe(true);
+    expect(res.body.username).toBeUndefined();
+    expect(res.body.password).toBeUndefined();
+    expect(res.body.username_enc).toBeUndefined();
+    expect(JSON.stringify(res.body)).not.toContain('pass');
     createdProxyId = res.body.id;
+    const row = db.prepare('SELECT username, password, username_enc, password_enc FROM proxies WHERE id = ?').get(createdProxyId);
+    expect(row.username).toBeNull();
+    expect(row.password).toBeNull();
+    expect(row.username_enc).toBeTruthy();
+    expect(row.password_enc).toBeTruthy();
   });
 
-  it('POST /api/proxies/import bulk imports', async () => {
-    const suffix = Date.now();
-    const res = await request('POST', '/api/proxies/import', {
-      text: `socks5://u1:p1@import-host-1-${suffix}:1080\nhttp://import-host-2-${suffix}:8080\nhttps://user:pass@import-host-3-${suffix}:443`,
-    });
-    expect(res.status).toBe(201);
-    expect(res.body.count).toBe(3);
-    expect(res.body.duplicate_count).toBe(0);
-    expect(res.body.proxies.length).toBe(3);
+  it('legacy check/import/distribution/timezone routes are not exposed', async () => {
+    expect((await request('POST', '/api/proxies/import', { text: 'http://h:8080' })).status).toBe(404);
+    expect((await request('POST', `/api/proxies/${createdProxyId}/check`)).status).toBe(404);
+    expect((await request('POST', '/api/proxies/distribute', {})).status).toBe(404);
+    expect((await request('GET', `/api/proxies/${createdProxyId}/timezone`)).status).toBe(404);
   });
 
-  it('GET /api/proxies returns list', async () => {
+  it('GET /api/proxies returns safe list', async () => {
     const res = await request('GET', '/api/proxies');
     expect(res.status).toBe(200);
-    expect(res.body.length).toBeGreaterThanOrEqual(4);
+    expect(res.body.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(res.body)).not.toContain('pass');
   });
 
-  it('PUT /api/proxies/:id updates proxy', async () => {
+  it('PUT /api/proxies/:id updates proxy without leaking credentials', async () => {
     const res = await request('PUT', `/api/proxies/${createdProxyId}`, {
       host: 'proxy.example.com',
       port: 1080,
@@ -492,21 +500,26 @@ describe('Proxies', () => {
     });
     expect(res.status).toBe(200);
     expect(res.body.host).toBe('proxy.example.com');
-    expect(res.body.username).toBe('new-user');
-    expect(res.body.password).toBe('new-pass');
-    expect(res.body.username).not.toMatch(/^aes-256-gcm:/);
-    expect(res.body.password).not.toMatch(/^aes-256-gcm:/);
+    expect(res.body.has_auth).toBe(true);
+    expect(res.body.username).toBeUndefined();
+    expect(JSON.stringify(res.body)).not.toContain('new-pass');
   });
 
-  it('POST /api/proxies normalizes host (trim + lowercase)', async () => {
+  it('POST /api/proxies lowercases host and rejects padded host', async () => {
     const suffix = Date.now();
     const res = await request('POST', '/api/proxies', {
       type: 'http',
-      host: `  Case-Host-${suffix}.COM  `,
+      host: `Case-Host-${suffix}.COM`,
       port: 9090,
     });
     expect(res.status).toBe(201);
     expect(res.body.host).toBe(`case-host-${suffix}.com`);
+    const padded = await request('POST', '/api/proxies', {
+      type: 'http',
+      host: `  Case-Host-${suffix}.COM  `,
+      port: 9090,
+    });
+    expect(padded.status).toBe(400);
     await request('DELETE', `/api/proxies/${res.body.id}`).catch(() => {});
   });
 
@@ -525,7 +538,7 @@ describe('Proxies', () => {
       port: 7070,
     });
     expect(res.status).toBe(409);
-    expect(res.body.error).toBe('Прокси с таким host:port уже существует');
+    expect(res.body.code).toBe('PROXY_DUPLICATE');
 
     await request('DELETE', `/api/proxies/${first.body.id}`).catch(() => {});
   });
@@ -550,7 +563,7 @@ describe('Proxies', () => {
       port: 8080,
     });
     expect(res.status).toBe(409);
-    expect(res.body.error).toBe('Прокси с таким host:port уже существует');
+    expect(res.body.code).toBe('PROXY_DUPLICATE');
 
     const after = await request('GET', `/api/proxies/${b.body.id}`);
     expect(after.status).toBe(200);
@@ -559,16 +572,6 @@ describe('Proxies', () => {
 
     await request('DELETE', `/api/proxies/${a.body.id}`).catch(() => {});
     await request('DELETE', `/api/proxies/${b.body.id}`).catch(() => {});
-  });
-
-  it('GET /api/proxies/:id/timezone returns error when no last_ip', async () => {
-    const res = await request('GET', `/api/proxies/${createdProxyId}/timezone`);
-    expect(res.status).toBe(502);
-  });
-
-  it('GET /api/proxies/:id/timezone returns 404 for unknown proxy', async () => {
-    const res = await request('GET', '/api/proxies/99999/timezone');
-    expect(res.status).toBe(404);
   });
 
   it('DELETE /api/proxies/:id cleans up test proxy', async () => {

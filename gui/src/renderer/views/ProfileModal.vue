@@ -48,7 +48,7 @@
           <a-form-item :label="t('profiles.modal.selectProxy')">
             <a-select v-model:value="form.proxy_id" :placeholder="t('profiles.modal.noProxy')" allow-clear>
               <a-select-option v-for="p in profilesStore.proxyRefs" :key="p.id" :value="p.id">
-                {{ p.type }}://{{ p.host }}{{ p.location ? ` - ${p.location}` : '' }} ({{ getAccountsCount(p.id) }})
+                {{ p.type }}://{{ p.host }}:{{ p.port }} ({{ getAccountsCount(p.id) }})
               </a-select-option>
             </a-select>
           </a-form-item>

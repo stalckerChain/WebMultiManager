@@ -20,7 +20,12 @@
  *   POST   /api/v1/profiles/:profileId/regenerate
  *   POST   /api/v1/profiles/:profileId/assign-email
  *   DELETE /api/v1/profiles/:profileId
+ *   User proxy catalogue (WMM-20260926-02, session-owner runtime only):
  *   GET    /api/v1/proxies
+ *   GET    /api/v1/proxies/:proxyId
+ *   POST   /api/v1/proxies
+ *   PUT    /api/v1/proxies/:proxyId
+ *   DELETE /api/v1/proxies/:proxyId
  *   GET    /api/v1/extensions
  *   Browser lifecycle slice (WMM-20260922-03, session-owner runtime only):
  *   POST   /api/v1/profiles/:profileId/browser/start
@@ -57,6 +62,8 @@ const {
 } = require('./runtime-gateway');
 const profileSerializers = require('./profile-serializers');
 const profileValidation = require('./profile-validation');
+const proxyValidation = require('./proxy-validation');
+const proxySerializers = require('./proxy-serializers');
 const browserSerializers = require('./browser-serializers');
 const streamTickets = require('./stream-tickets');
 
@@ -595,12 +602,146 @@ function createControlPlaneRouter(options = {}) {
     if (!ctx) return;
     try {
       const upstream = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'listProxies' });
-      const list = profileSerializers.serializeProxyList(upstream.body);
+      const list = proxySerializers.serializeProxyList(upstream.body);
       if (!list) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
       audit('proxy_refs', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
       return res.json(list);
     } catch (err) {
       return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_refs' });
+    }
+  });
+
+  // --- User proxy catalogue (WMM-20260926-02 §4) -----------------------------
+  // Five literal operations onto the session owner's runtime only. proxyId
+  // is canonical (positive decimal integer) and validated before any runtime
+  // contact; caller selects nothing else. Mutations require CSRF. Bodies are
+  // revalidated here (strict schemas, unknown keys rejected) and bounded to
+  // the profile CRUD limit. Every upstream response passes through the
+  // dedicated safe proxy serializer; stable errors only.
+  function sendProxyError(res, err, { userId, correlation, action }) {
+    if (err && err.code === 'INVALID_PROXY_INPUT') {
+      audit(action, { userId, correlation, result: 'invalid_input' });
+      return res.status(400).json({ error: { code: 'INVALID_PROXY_INPUT', message: 'Invalid proxy input' } });
+    }
+    if (err && err.code === 'RUNTIME_UPSTREAM') {
+      const st = err.upstreamStatus;
+      const upstreamCode = err.upstreamBody && typeof err.upstreamBody === 'object'
+        ? err.upstreamBody.code || (err.upstreamBody.error && err.upstreamBody.error.code)
+        : null;
+      if (st === 404 || upstreamCode === 'PROXY_NOT_FOUND') {
+        audit(action, { userId, correlation, result: 'not_found' });
+        return res.status(404).json({ error: { code: 'PROXY_NOT_FOUND', message: 'Proxy not found' } });
+      }
+      if (st === 409 && upstreamCode === 'PROXY_IN_USE') {
+        audit(action, { userId, correlation, result: 'in_use' });
+        return res.status(409).json({ error: { code: 'PROXY_IN_USE', message: 'Proxy is assigned to profiles' } });
+      }
+      if (st === 409) {
+        audit(action, { userId, correlation, result: 'duplicate' });
+        return res.status(409).json({ error: { code: 'PROXY_DUPLICATE', message: 'Proxy already exists' } });
+      }
+      if (st === 400) {
+        audit(action, { userId, correlation, result: 'invalid_input' });
+        return res.status(400).json({ error: { code: 'INVALID_PROXY_INPUT', message: 'Invalid proxy input' } });
+      }
+      audit(action, { userId, correlation, result: 'unavailable' });
+      return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+    }
+    audit(action, { userId, correlation, result: 'unavailable' });
+    return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+  }
+
+  function checkProxyBodyLimit(body) {
+    return profileValidation.bodyByteSize(body) <= RUNTIME_PROFILE_MAX_BODY_BYTES;
+  }
+
+  function rejectProxyQuery(req) {
+    if (req.query && Object.keys(req.query).length > 0) throw proxyValidation.invalidProxyInput('Query parameters are not accepted');
+  }
+
+  router.get('/proxies/:proxyId', requireSession, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    let proxyId;
+    try {
+      rejectProxyQuery(req);
+      proxyId = proxyValidation.parseProxyIdOrThrow(req.params.proxyId);
+    } catch (err) {
+      return sendProxyError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_get' });
+    }
+    try {
+      const upstream = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'getProxy', proxyId });
+      const item = proxySerializers.serializeProxyRecord(upstream.body);
+      if (!item) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('proxy_get', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.json(item);
+    } catch (err) {
+      return sendProxyError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_get' });
+    }
+  });
+
+  router.post('/proxies', requireSession, requireCsrf, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    let data;
+    try {
+      rejectProxyQuery(req);
+      if (!checkProxyBodyLimit(req.body)) throw proxyValidation.invalidProxyInput('Body too large');
+      data = proxyValidation.parseOrThrow(proxyValidation.proxyWriteSchema, req.body);
+    } catch (err) {
+      return sendProxyError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_create' });
+    }
+    try {
+      const upstream = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'createProxy', body: data });
+      const item = proxySerializers.serializeProxyRecord(upstream.body);
+      if (!item) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('proxy_create', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.status(201).json(item);
+    } catch (err) {
+      return sendProxyError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_create' });
+    }
+  });
+
+  router.put('/proxies/:proxyId', requireSession, requireCsrf, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    let proxyId;
+    let data;
+    try {
+      rejectProxyQuery(req);
+      proxyId = proxyValidation.parseProxyIdOrThrow(req.params.proxyId);
+      if (!checkProxyBodyLimit(req.body)) throw proxyValidation.invalidProxyInput('Body too large');
+      data = proxyValidation.parseOrThrow(proxyValidation.proxyUpdateSchema, req.body);
+    } catch (err) {
+      return sendProxyError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_update' });
+    }
+    try {
+      const upstream = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'updateProxy', proxyId, body: data });
+      const item = proxySerializers.serializeProxyRecord(upstream.body);
+      if (!item) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('proxy_update', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.json(item);
+    } catch (err) {
+      return sendProxyError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_update' });
+    }
+  });
+
+  router.delete('/proxies/:proxyId', requireSession, requireCsrf, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    let proxyId;
+    try {
+      rejectProxyQuery(req);
+      proxyId = proxyValidation.parseProxyIdOrThrow(req.params.proxyId);
+    } catch (err) {
+      return sendProxyError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_delete' });
+    }
+    try {
+      await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'deleteProxy', proxyId });
+      audit('proxy_delete', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.status(204).send();
+    } catch (err) {
+      return sendProxyError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_delete' });
     }
   });
 

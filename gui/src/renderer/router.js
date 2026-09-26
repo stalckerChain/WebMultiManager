@@ -4,19 +4,19 @@ import Settings from './views/Settings.vue';
 import Login from './views/Login.vue';
 import NotAvailable from './views/NotAvailable.vue';
 import BrowserStream from './views/BrowserStream.vue';
+import Proxies from './views/Proxies.vue';
 import { useAppStore } from './stores/app.js';
 
-// Deferred screens (WMM-20260922-02 P2): proxy catalogue management,
-// extension catalogue management and automation are separate later tasks.
-// Their legacy views are not mounted for the web user: the routes below
-// render a neutral "not available yet" screen instead of calling legacy
-// runtime endpoints that the control plane does not publish.
+// Deferred screens: extension catalogue management and automation are
+// separate later tasks. The proxy catalogue (WMM-20260926-02) is served by
+// the versioned control-plane API; legacy proxy views calling the old
+// runtime endpoints stay unmounted.
 const routes = [
   { path: '/', redirect: '/profiles' },
   { path: '/login', name: 'login', component: Login, meta: { public: true } },
   { path: '/profiles', name: 'profiles', component: Profiles },
   { path: '/profiles/:profileId/browser', name: 'browser-stream', component: BrowserStream, props: true },
-  { path: '/proxies', name: 'proxies', component: NotAvailable, meta: { unavailable: true } },
+  { path: '/proxies', name: 'proxies', component: Proxies },
   { path: '/extensions', name: 'extensions', component: NotAvailable, meta: { unavailable: true } },
   { path: '/settings', name: 'settings', component: Settings },
   { path: '/automation/matrix', name: 'automation-matrix', component: NotAvailable, meta: { unavailable: true } },

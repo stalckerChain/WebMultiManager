@@ -215,9 +215,54 @@ function emailConflict(email, owner) {
 }
 
 function createProxyQueries(db) {
-  const insert = db.prepare(`
+  const { PROXY_ENC_VERSION, encryptProxyField, decryptProxyField } = require('./proxy-crypto');
+
+  function invalidProxyInput(message) {
+    const err = new Error(message || 'Invalid proxy input');
+    err.code = 'INVALID_PROXY_INPUT';
+    return err;
+  }
+
+  // Both-or-neither for credential pairs. undefined/undefined = no
+  // credentials (create) or unchanged (update with allowUnchanged);
+  // null/null = explicit clear; non-empty string pair = replace. Empty
+  // strings are rejected (never treated as unchanged).
+  function normalizeCredentialPair(username, password, { allowUnchanged }) {
+    const uUndef = username === undefined;
+    const pUndef = password === undefined;
+    if (uUndef && pUndef) {
+      return { mode: allowUnchanged ? 'unchanged' : 'none' };
+    }
+    if (username === null && password === null) return { mode: 'clear' };
+    if (typeof username === 'string' && typeof password === 'string'
+      && username.length > 0 && password.length > 0) {
+      return { mode: 'replace', username, password };
+    }
+    throw invalidProxyInput('Username and password must both be present or absent');
+  }
+
+  function encryptPair(username, password) {
+    // Throws INVALID_DATA_ENCRYPTION_KEY fail-closed when the deployment key
+    // is missing/malformed/short. Never writes plaintext on failure.
+    return {
+      usernameEnc: encryptProxyField(username),
+      passwordEnc: encryptProxyField(password),
+    };
+  }
+
+  // Legacy desktop insert: plaintext credentials, rotation URL and location
+  // pass through exactly as the inherited router/tests expect. This path is
+  // desktop material only; the versioned server runtime uses insertSecure.
+  const insertLegacy = db.prepare(`
     INSERT INTO proxies (type, host, port, username, password, proxy_rotation_url, location)
     VALUES (?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  // WMM-20260926-02 server insert: credentials are encrypted, plaintext
+  // legacy columns stay NULL, rotation/location are never stored.
+  const insertSecure = db.prepare(`
+    INSERT INTO proxies (type, host, port, username, password, username_enc, password_enc, enc_version, proxy_rotation_url, location, is_active)
+    VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?)
   `);
 
   const getById = db.prepare('SELECT * FROM proxies WHERE id = ?');
@@ -227,10 +272,11 @@ function createProxyQueries(db) {
   const deleteById = db.prepare('DELETE FROM proxies WHERE id = ?');
   const findByHostPort = db.prepare('SELECT * FROM proxies WHERE LOWER(TRIM(host)) = ? AND port = ?');
   const getUsedIds = db.prepare('SELECT DISTINCT proxy_id FROM profiles WHERE proxy_id IS NOT NULL');
+  const countRefs = db.prepare('SELECT COUNT(*) AS n FROM profiles WHERE proxy_id = ?');
 
   return {
     create(data) {
-      const result = insert.run(
+      const result = insertLegacy.run(
         data.type,
         data.host,
         data.port,
@@ -238,6 +284,31 @@ function createProxyQueries(db) {
         data.password || null,
         data.proxy_rotation_url || null,
         data.location || null
+      );
+      return getById.get(result.lastInsertRowid);
+    },
+
+    createSecure(data) {
+      const pair = normalizeCredentialPair(data.username, data.password, { allowUnchanged: false });
+      let usernameEnc = null;
+      let passwordEnc = null;
+      let encVersion = null;
+      if (pair.mode === 'none') {
+        // No credentials: all four columns stay NULL via the INSERT.
+      } else if (pair.mode === 'replace') {
+        const enc = encryptPair(pair.username, pair.password);
+        usernameEnc = enc.usernameEnc;
+        passwordEnc = enc.passwordEnc;
+        encVersion = PROXY_ENC_VERSION;
+      }
+      const result = insertSecure.run(
+        data.type,
+        data.host,
+        data.port,
+        usernameEnc,
+        passwordEnc,
+        encVersion,
+        data.is_active === undefined || data.is_active === null ? 1 : (data.is_active ? 1 : 0)
       );
       return getById.get(result.lastInsertRowid);
     },
@@ -256,7 +327,7 @@ function createProxyQueries(db) {
         type: row.type,
         host: row.host,
         port: row.port,
-        has_auth: !!(row.username || row.password),
+        has_auth: !!(row.username_enc || row.password_enc || row.username || row.password),
         proxy_rotation_url: row.proxy_rotation_url,
         last_ip: row.last_ip,
         last_checked_at: row.last_checked_at,
@@ -265,6 +336,65 @@ function createProxyQueries(db) {
         created_at: row.created_at,
         updated_at: row.updated_at,
       }));
+    },
+
+    hasProxyAuth(row) {
+      if (!row || typeof row !== 'object') return false;
+      return !!(row.username_enc || row.password_enc || row.username || row.password);
+    },
+
+    // Internal credential access only. Decrypts inside the trusted runtime
+    // immediately before use. Fail-closed: encrypted rows need a usable data
+    // key; legacy plaintext rows are never returned or launched (caller must
+    // re-save credentials through an authenticated update, which encrypts).
+    getProxyAuth(row) {
+      if (!row || typeof row !== 'object') throw invalidProxyInput('Proxy not found');
+      if (row.username_enc || row.password_enc) {
+        try {
+          return {
+            username: row.username_enc ? decryptProxyField(row.username_enc) : null,
+            password: row.password_enc ? decryptProxyField(row.password_enc) : null,
+          };
+        } catch (err) {
+          if (err && err.code === 'INVALID_DATA_ENCRYPTION_KEY') throw err;
+          const blocked = new Error('Proxy credentials are unavailable');
+          blocked.code = 'PROXY_CRYPTO_ERROR';
+          throw blocked;
+        }
+      }
+      if (row.username || row.password) {
+        const blocked = new Error('Legacy proxy credentials require explicit re-save before use');
+        blocked.code = 'PROXY_LEGACY_AUTH_BLOCKED';
+        throw blocked;
+      }
+      return { username: null, password: null };
+    },
+
+    // Credential-free server-computed proxy URL for browser argv and logs.
+    proxyUrlWithoutAuth(row) {
+      if (!row || typeof row !== 'object') throw invalidProxyInput('Proxy not found');
+      return `${row.type}://${row.host}:${row.port}`;
+    },
+
+    toSafeRecord(row) {
+      if (!row || typeof row !== 'object' || row.id === undefined || row.id === null) return null;
+      if (typeof row.type !== 'string' || typeof row.host !== 'string') return null;
+      if (!Number.isInteger(row.port)) return null;
+      return {
+        id: row.id,
+        type: row.type,
+        host: row.host,
+        port: row.port,
+        has_auth: !!(row.username_enc || row.password_enc || row.username || row.password),
+        is_active: row.is_active === 0 || row.is_active === false ? false : true,
+        created_at: typeof row.created_at === 'string' ? row.created_at : null,
+        updated_at: typeof row.updated_at === 'string' ? row.updated_at : null,
+      };
+    },
+
+    countReferences(proxyId) {
+      const row = countRefs.get(proxyId);
+      return row ? row.n : 0;
     },
 
     updateLastIp(id, ip) {
@@ -295,6 +425,8 @@ function createProxyQueries(db) {
     },
 
     update(id, data) {
+      // Legacy desktop update: COALESCE semantics, one-sided credentials
+      // allowed, rotation/location pass through. Server v1 uses updateSecure.
       db.prepare(`
         UPDATE proxies
         SET type = COALESCE(?, type),
@@ -318,6 +450,64 @@ function createProxyQueries(db) {
         id
       );
       return getById.get(id);
+    },
+
+    updateSecure(id, data) {
+      // WMM-20260926-02: three-state credential semantics run inside one
+      // transaction with the row read. Explicit credential replacement
+      // encrypts the new pair and clears legacy plaintext atomically; an
+      // explicit clear nulls all four columns. Unrelated updates never touch
+      // stored credentials and never bulk-migrate legacy rows.
+      const tx = db.transaction((proxyId, patch) => {
+        const current = getById.get(proxyId);
+        if (!current) return null;
+        const pair = normalizeCredentialPair(patch.username, patch.password, { allowUnchanged: true });
+        let usernameEnc = current.username_enc || null;
+        let passwordEnc = current.password_enc || null;
+        let encVersion = current.enc_version === undefined ? null : current.enc_version;
+        let legacyUsername = current.username === undefined ? null : current.username;
+        let legacyPassword = current.password === undefined ? null : current.password;
+        if (pair.mode === 'replace') {
+          const enc = encryptPair(pair.username, pair.password);
+          usernameEnc = enc.usernameEnc;
+          passwordEnc = enc.passwordEnc;
+          encVersion = PROXY_ENC_VERSION;
+          legacyUsername = null;
+          legacyPassword = null;
+        } else if (pair.mode === 'clear') {
+          usernameEnc = null;
+          passwordEnc = null;
+          encVersion = null;
+          legacyUsername = null;
+          legacyPassword = null;
+        }
+        db.prepare(`
+          UPDATE proxies
+          SET type = COALESCE(?, type),
+              host = COALESCE(?, host),
+              port = COALESCE(?, port),
+              username = ?,
+              password = ?,
+              username_enc = ?,
+              password_enc = ?,
+              enc_version = ?,
+              is_active = COALESCE(?, is_active)
+          WHERE id = ?
+        `).run(
+          patch.type || null,
+          patch.host || null,
+          patch.port || null,
+          legacyUsername,
+          legacyPassword,
+          usernameEnc,
+          passwordEnc,
+          encVersion,
+          patch.is_active !== undefined ? (patch.is_active ? 1 : 0) : null,
+          proxyId
+        );
+        return getById.get(proxyId);
+      });
+      return tx(id, data);
     },
   };
 }

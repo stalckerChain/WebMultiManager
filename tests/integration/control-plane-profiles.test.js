@@ -425,8 +425,9 @@ describe('control-plane profile slice', () => {
   it('gateway operation map stays finite and literal', async () => {
     const gw = require('../../src/control-plane/runtime-gateway.js');
     expect(Object.keys(gw.RUNTIME_PROFILE_OPS).sort()).toEqual([
-      'assignEmail', 'batchCreate', 'createProfile', 'deleteProfile', 'getProfile',
-      'listExtensions', 'listProxies', 'listProfiles', 'regenerate', 'updateProfile',
+      'assignEmail', 'batchCreate', 'createProfile', 'createProxy', 'deleteProfile', 'deleteProxy',
+      'getProfile', 'getProxy', 'listExtensions', 'listProxies', 'listProfiles',
+      'regenerate', 'updateProfile', 'updateProxy',
     ].sort());
     expect(gw.RUNTIME_PROFILE_MAX_BODY_BYTES).toBe(64 * 1024);
     expect(gw.RUNTIME_PROFILE_BATCH_MAX_BODY_BYTES).toBe(1024 * 1024);

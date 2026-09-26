@@ -200,8 +200,9 @@ afterEach(async () => {
 });
 
 const TEST_RUNTIME_KEY = 'provisioner-legacy-test-master-key-0123456789abcdef';
+const TEST_DATA_KEY = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'; // WMM-20260926-02: disposable proxy-encryption key for fake-Docker tests
 function makeProvisioner() {
-  return createProvisioner({ dockerSocket: fake.sock, provisionerSocket: provSock, authToken: 'test-token-12345678', runtimeAuthKey: TEST_RUNTIME_KEY });
+  return createProvisioner({ dockerSocket: fake.sock, provisionerSocket: provSock, authToken: 'test-token-12345678', runtimeAuthKey: TEST_RUNTIME_KEY, dataEncryptionKey: TEST_DATA_KEY });
 }
 
 // Fresh module with env-captured removal bounds (REMOVE_* consts are read at
@@ -212,7 +213,7 @@ function makeProvisionerWithEnv(env) {
   const saved = {};
   for (const k of Object.keys(env)) { saved[k] = process.env[k]; process.env[k] = String(env[k]); }
   const svc = require('../../src/provisioner/service.js');
-  const prov = svc.createProvisioner({ dockerSocket: fake.sock, provisionerSocket: provSock, authToken: 'test-token-12345678', runtimeAuthKey: TEST_RUNTIME_KEY });
+  const prov = svc.createProvisioner({ dockerSocket: fake.sock, provisionerSocket: provSock, authToken: 'test-token-12345678', runtimeAuthKey: TEST_RUNTIME_KEY, dataEncryptionKey: TEST_DATA_KEY });
   for (const k of Object.keys(env)) {
     if (saved[k] === undefined) delete process.env[k];
     else process.env[k] = saved[k];
@@ -264,10 +265,12 @@ describe('provisioner service (fake Docker Engine)', () => {
       expect(bind).not.toContain('/var/run/docker.sock');
     }
     expect(body.HostConfig.Binds.some((b) => b.endsWith(':/automation:ro'))).toBe(true);
-    // v1 Env carries exactly the derived API_TOKEN and no other secret.
+    // v1 Env carries the derived API_TOKEN plus the server-owned proxy
+    // data key (WMM-20260926-02), and no other secret.
     const tokenEntries = body.Env.filter((e) => String(e).startsWith('API_TOKEN='));
     expect(tokenEntries).toHaveLength(1);
     expect(tokenEntries[0].slice('API_TOKEN='.length)).toMatch(/^[0-9a-f]{64}$/);
+    expect(body.Env).toContain(`WEBMM_DATA_ENCRYPTION_KEY=${TEST_DATA_KEY}`);
     expect(JSON.stringify(body.Env)).not.toMatch(/SECRET|PASSWORD/i);
     // Unique per-user DNS alias (never the shared bare `runtime`).
     const { runtimeAliasForUser } = require('../../src/control-plane/user-ids.js');

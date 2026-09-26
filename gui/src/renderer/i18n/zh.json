@@ -112,7 +112,8 @@
       "walletPassword": "钱包密码",
       "profilePath": "外部配置文件路径",
       "profilePathPlaceholder": "空 = 默认路径",
-      "profilePathHint": "浏览器配置文件文件夹的绝对路径(user-data-dir)。适用于从stAuto0导入的配置文件。"
+      "profilePathHint": "浏览器配置文件文件夹的绝对路径(user-data-dir)。适用于从stAuto0导入的配置文件。",
+      "proxyRestartRequired": "代理更改将在浏览器停止并重新启动后生效"
     },
     "browserBusy": "浏览器正忙",
     "browserStartFailed": "浏览器启动失败",
@@ -163,7 +164,25 @@
       "connection": "连接",
       "rotation": "轮换",
       "ping": "延迟",
-      "profiles": "配置文件"
+      "profiles": "配置文件",
+      "auth": "认证"
+    },
+    "active": "启用",
+    "inactive": "停用",
+    "hasAuth": "含认证",
+    "inUse": "代理已分配给配置文件，无法删除",
+    "deleteError": "删除代理失败",
+    "saveError": "保存代理失败",
+    "form": {
+      "type": "类型",
+      "host": "主机",
+      "port": "端口",
+      "username": "用户名",
+      "password": "密码",
+      "active": "启用",
+      "clearCredentials": "清除已保存的认证信息",
+      "keepPlaceholder": "保持不变",
+      "authPairRequired": "用户名和密码必须同时填写"
     }
   },
   "extensions": {
@@ -335,7 +354,10 @@
     "success": "成功",
     "error": "错误",
     "notAvailableYet": "暂不可用",
-    "notAvailableHint": "此部分将在后续任务中迁移到 control-plane API。"
+    "notAvailableHint": "此部分将在后续任务中迁移到 control-plane API。",
+    "refresh": "刷新",
+    "edit": "编辑",
+    "actions": "操作"
   },
   "scheduler": {
     "saveAsSchedule": "保存为计划",

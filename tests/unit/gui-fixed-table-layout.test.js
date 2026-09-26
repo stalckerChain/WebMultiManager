@@ -77,11 +77,19 @@ describe('gui fixed table layout contract', () => {
     for (const p of [profilesPath, proxiesPath]) {
       const content = read(p);
       expect(content).toMatch(/pageSizeOptions:\s*\['10',\s*'20',\s*'50',\s*'100'\]/);
-      expect(content).toMatch(/row-selection/);
-      expect(content).toMatch(/:row-selection="rowSelection"/);
       expect(content).toMatch(/handleTableChange/);
       expect(content).toMatch(/@change="handleTableChange"/);
     }
+    // Profiles keeps multi-select; the v1 proxy catalogue (WMM-20260926-02)
+    // is refresh/create/edit/guarded-single-delete only, so Proxies carries
+    // no row selection or bulk/check/distribute/import UI.
+    const profiles = read(profilesPath);
+    expect(profiles).toMatch(/row-selection/);
+    expect(profiles).toMatch(/:row-selection="rowSelection"/);
+    const proxies = read(proxiesPath);
+    expect(proxies).not.toMatch(/row-selection/);
+    expect(proxies).not.toMatch(/selectedRowKeys/);
+    expect(proxies).not.toMatch(/distribute|bulkImport|importBulk|handleCheck|previewDistribution/);
   });
 
   it('Layout.vue сохраняет внешний scroll для остальных routes', () => {

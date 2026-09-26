@@ -59,6 +59,9 @@ pass() { PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: $1" | tee -a "$REPORT"; }
 fail() { FAIL_COUNT=$((FAIL_COUNT + 1)); echo "FAIL: $1" | tee -a "$REPORT"; }
 
 export WEBMM_API_TOKEN="$TOKEN"
+# WMM-20260926-02: disposable proxy-encryption key for the harness runtime
+# (never a real credential; never printed to the sanitized report).
+export WEBMM_DATA_ENCRYPTION_KEY="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
 export WEBMM_HOST_PORT="$HOST_PORT"
 export WEBMM_IMAGE_TAG="$IMAGE_TAG"
 export WEBMM_USER_ID="disposable-smoke-user"

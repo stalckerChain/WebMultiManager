@@ -83,7 +83,6 @@
           <template v-if="column.key === 'proxy'">
             <div v-if="record.proxy_id && getProxyById(record.proxy_id)">
               <div class="text-xs font-mono">{{ getProxyById(record.proxy_id).host }}:{{ getProxyById(record.proxy_id).port }}</div>
-              <div v-if="getProxyById(record.proxy_id).location" class="text-xs text-slate-500">{{ getProxyById(record.proxy_id).location }}</div>
             </div>
             <span v-else class="text-slate-500">—</span>
           </template>
@@ -375,7 +374,16 @@ async function handleOneClick() {
 
 async function handleSave(values) {
   if (editingProfile.value) {
+    // WMM-20260926-02: proxy changes never auto-stop/start. When the running
+    // profile's proxy assignment changes, the active browser keeps its
+    // start-time snapshot; tell the user a restart is required.
+    const prevProxy = editingProfile.value.proxy_id === undefined ? null : editingProfile.value.proxy_id;
+    const nextProxy = values.proxy_id === undefined ? prevProxy : values.proxy_id;
+    const wasRunning = editingProfile.value.status === 'running' || editingProfile.value.status === 'starting';
     await profilesStore.update(editingProfile.value.id, values);
+    if (wasRunning && nextProxy !== prevProxy) {
+      message.warning(t('profiles.modal.proxyRestartRequired'));
+    }
   } else {
     await profilesStore.create(values);
   }

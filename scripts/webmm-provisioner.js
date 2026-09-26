@@ -16,12 +16,15 @@
  *   WEBMM_CONFIG_ROOT         optional operator config root
  *   WEBMM_SECCOMP_PROFILE     default ./seccomp/webmm-user-runtime-v2.json
  *   WEBMM_RUNTIME_AUTH_KEY    per-deployment master key (min 32 bytes, required)
+ *   WEBMM_DATA_ENCRYPTION_KEY proxy credential encryption key (base64 or hex
+ *                             with at least 32 random bytes, required)
  */
 
 const fs = require('fs');
 const path = require('path');
 const { createProvisioner } = require('../src/provisioner/service');
 const { assertValidRuntimeAuthKey } = require('../src/runtime-auth');
+const { parseDataEncryptionKey } = require('../src/db/proxy-crypto');
 
 async function main() {
   const socketPath = process.env.WEBMM_PROVISIONER_SOCKET || '/run/webmm/provisioner.sock';
@@ -36,6 +39,14 @@ async function main() {
     assertValidRuntimeAuthKey(runtimeAuthKey);
   } catch {
     process.stderr.write('webmm-provisioner: WEBMM_RUNTIME_AUTH_KEY is required (min 32 bytes entropy), fails closed\n');
+    process.exit(1);
+  }
+  // WMM-20260926-02: proxy credential key fails the provisioner startup
+  // closed when missing/malformed/short; the value itself is never printed.
+  try {
+    parseDataEncryptionKey(process.env.WEBMM_DATA_ENCRYPTION_KEY);
+  } catch {
+    process.stderr.write('webmm-provisioner: WEBMM_DATA_ENCRYPTION_KEY is required (base64 or hex with at least 32 random bytes), fails closed\n');
     process.exit(1);
   }
   if (!fs.existsSync(dockerSocket)) {
