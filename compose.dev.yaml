@@ -2,6 +2,11 @@
 services:
   control-plane:
     volumes:
+      # Replaces the production socket source with the disposable fixture
+      # socket while preserving the in-container contract.
+      - type: bind
+        source: ${WEBMM_CP_DEV_SOCKET_DIR:?WEBMM_CP_DEV_SOCKET_DIR is set only by scripts/webmm-dev.sh}/provisioner.sock
+        target: /run/webmm/provisioner.sock
       - type: bind
         source: ./src
         target: /app/src

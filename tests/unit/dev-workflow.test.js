@@ -17,6 +17,8 @@ describe('development Docker workflow contract', () => {
     expect(productionCompose).toContain('NODE_ENV: production');
     expect(developmentCompose).toContain('target: /app/src');
     expect(developmentCompose).toContain('target: /app/scripts/webmm-control-plane.js');
+    expect(developmentCompose).toContain('WEBMM_CP_DEV_SOCKET_DIR');
+    expect(developmentCompose).toContain('target: /run/webmm/provisioner.sock');
     expect(developmentCompose).toContain('read_only: true');
     expect(developmentCompose).toContain('command: ["--watch", "scripts/webmm-control-plane.js"]');
     expect(developmentCompose).toContain('WEBMM_CP_PUBLIC_ORIGIN: http://127.0.0.1:5173');
@@ -32,9 +34,11 @@ describe('development Docker workflow contract', () => {
   });
 
   it('limits lifecycle commands to the exact labelled control-plane container', () => {
-    expect(wrapper).toContain('WEBMM_PROVISIONER_TOKEN is required');
-    expect(wrapper).toContain('WEBMM_RUNTIME_AUTH_KEY is required');
-    expect(wrapper).toContain('provisioner socket is unavailable');
+    expect(wrapper).toContain('mktemp -d /tmp/webmm-dev-XXXXXX');
+    expect(wrapper).toContain('WEBMM_PROVISIONER_SOCKET="$FIXTURE_DIR/provisioner.sock"');
+    expect(wrapper).toContain('WEBMM_SOCKET_GID="$FIXTURE_GID"');
+    expect(wrapper).toContain('chmod 600 "$STATE_FILE"');
+    expect(wrapper).toContain('stop_fixture');
     expect(wrapper).toContain('runtime image is unavailable');
     expect(wrapper).toContain('WEBMM_CP_PUBLIC_ORIGIN=http://127.0.0.1:5173');
     expect(wrapper).toContain("labels\" = 'control-plane operator v1'");

@@ -7,11 +7,10 @@ Docker. Production compose остаётся self-contained и не монтир�
 ## Предпосылки
 
 - Docker Engine и Compose v2 доступны текущему пользователю;
-- запущен host-side `webmm-provisioner`, а `/run/webmm/provisioner.sock`
-  доступен control-plane socket group;
-- локально экспортированы operator-переменные `WEBMM_PROVISIONER_TOKEN` и
-  `WEBMM_RUNTIME_AUTH_KEY`; не записывайте их в Git, терминальный лог,
-  task report или документацию;
+- для `up` wrapper сам создаёт disposable provisioner fixture в `/tmp` с
+  одноразовыми секретами и current GID; его socket монтируется в существующий
+  `/run/webmm/provisioner.sock` contract контейнера. Host service, изменение
+  host `/run/webmm` и operator secrets не нужны;
 - локальный immutable runtime image доступен как
   `webmm/user-runtime:wmm-20260926-02r3ui` либо задан через
   `WEBMM_RUNTIME_IMAGE`.
@@ -48,6 +47,9 @@ scripts/webmm-dev.sh production
 Команда запускает только `compose.yaml`; в resulting container отсутствуют
 host source mounts и watch command. Production требует собственный exact
 HTTPS `WEBMM_CP_PUBLIC_ORIGIN`, как описано в [DEPLOY.md](DEPLOY.md).
+Для production по-прежнему нужны локальные operator `WEBMM_PROVISIONER_TOKEN`,
+`WEBMM_RUNTIME_AUTH_KEY` и host-side provisioner socket; они не попадают в
+fixture, Git или логи.
 
 ## Когда Пересобирать
 
