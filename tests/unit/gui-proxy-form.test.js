@@ -12,31 +12,43 @@ import {
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
 describe('proxy form helpers (rev3 owner model)', () => {
-  it('blankEditForm never renders stored credentials, keeps hasAuth flag', () => {
+  it('blankEditForm prefills the owner pair for viewing and editing', () => {
     const form = blankEditForm({ id: 3, type: 'http', host: 'h.example', port: 8080, username: 'owner-u', password: 'owner-p', has_auth: true, is_active: true });
-    expect(form.username).toBe('');
-    expect(form.password).toBe('');
+    expect(form.username).toBe('owner-u');
+    expect(form.password).toBe('owner-p');
     expect(form.hasAuth).toBe(true);
     expect(form.host).toBe('h.example');
     const fresh = blankEditForm(null);
-    expect(fresh).toMatchObject({ id: null, hasAuth: false, is_active: true });
+    expect(fresh).toMatchObject({ id: null, username: '', password: '', hasAuth: false, is_active: true });
+    const noAuth = blankEditForm({ id: 4, type: 'http', host: 'h', port: 1, username: null, password: null, has_auth: false, is_active: true });
+    expect(noAuth.username).toBe('');
+    expect(noAuth.password).toBe('');
   });
 
-  it('credentialPatch keeps, replaces or explicitly clears; rejects one-sided', () => {
-    expect(credentialPatch({ username: '', password: '', clearCredentials: false })).toEqual({});
-    expect(credentialPatch({ username: 'u', password: 'p', clearCredentials: false })).toEqual({ username: 'u', password: 'p' });
-    expect(credentialPatch({ username: '', password: '', clearCredentials: true })).toEqual({ username: null, password: null });
-    expect(() => credentialPatch({ username: 'u', password: '', clearCredentials: false })).toThrowError(expect.objectContaining({ code: 'AUTH_PAIR_REQUIRED' }));
+  it('credentialPatch replaces, clears explicitly, allows absent only on create', () => {
+    expect(credentialPatch({ username: 'u', password: 'p', clearCredentials: false, allowAbsent: true }))
+      .toEqual({ username: 'u', password: 'p' });
+    expect(credentialPatch({ username: '', password: '', clearCredentials: false, allowAbsent: true })).toEqual({});
+    expect(credentialPatch({ username: '', password: '', clearCredentials: true, allowAbsent: false }))
+      .toEqual({ username: null, password: null });
+    // Edit mode: erased or one-sided fields reject without the clear action.
+    expect(() => credentialPatch({ username: 'u', password: '', clearCredentials: false, allowAbsent: false }))
+      .toThrowError(expect.objectContaining({ code: 'AUTH_PAIR_REQUIRED' }));
+    expect(() => credentialPatch({ username: '', password: '', clearCredentials: false, allowAbsent: false }))
+      .toThrowError(expect.objectContaining({ code: 'AUTH_PAIR_REQUIRED' }));
   });
 
-  it('build payloads carry the pair only when intended', () => {
+  it('build payloads carry the visible pair; edit keeps it unless cleared', () => {
     expect(buildCreatePayload({ type: 'http', host: 'h', port: 1, username: 'u', password: 'p', is_active: true }))
       .toMatchObject({ username: 'u', password: 'p' });
     expect(buildCreatePayload({ type: 'http', host: 'h', port: 1, username: '', password: '', is_active: false }))
       .not.toHaveProperty('username');
-    expect(buildUpdatePayload({ type: 'http', host: 'h', port: 1, username: '', password: '', is_active: true }, { clearCredentials: false }))
-      .not.toHaveProperty('username');
-    expect(buildUpdatePayload({ type: 'http', host: 'h', port: 1, username: '', password: '', is_active: true }, { clearCredentials: true }))
+    // Prefilled edit submit preserves the pair.
+    expect(buildUpdatePayload({ type: 'http', host: 'h', port: 1, username: 'owner-u', password: 'owner-p', is_active: true }, { clearCredentials: false }))
+      .toMatchObject({ username: 'owner-u', password: 'owner-p' });
+    expect(buildUpdatePayload({ type: 'http', host: 'h', port: 1, username: 'n-u', password: 'n-p', is_active: true }, { clearCredentials: false }))
+      .toMatchObject({ username: 'n-u', password: 'n-p' });
+    expect(buildUpdatePayload({ type: 'http', host: 'h', port: 1, username: 'owner-u', password: 'owner-p', is_active: true }, { clearCredentials: true }))
       .toMatchObject({ username: null, password: null });
   });
 

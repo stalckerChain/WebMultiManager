@@ -1,9 +1,8 @@
 // WMM-20260926-02 rev3: pure proxy form helpers (no Vue, no storage, no
-// network). The edit form is prefilled only from the owner API response:
-// stored credentials are never rendered into blank inputs; the update
-// payload omits credentials unless the user typed a complete pair or
-// explicitly chose to clear them. Nothing here touches localStorage, query
-// strings, console or any browser storage.
+// network). The owner sees and edits their own credentials: the edit form
+// is prefilled from the owner API response and submits the visible pair.
+// Clearing is an explicit checkbox action sending null/null. Nothing here
+// touches browser storage, query strings, console or unrelated endpoints.
 
 export function blankEditForm(proxy) {
   if (proxy) {
@@ -12,8 +11,10 @@ export function blankEditForm(proxy) {
       type: proxy.type || 'socks5',
       host: proxy.host || '',
       port: proxy.port || 1080,
-      username: '',
-      password: '',
+      // Owner prefill (rev3 §3.1): the authenticated owner reads their own
+      // stored pair into editable inputs; missing pair stays blank.
+      username: typeof proxy.username === 'string' ? proxy.username : '',
+      password: typeof proxy.password === 'string' ? proxy.password : '',
       is_active: proxy.is_active !== false,
       hasAuth: proxy.has_auth === true,
     };
@@ -21,28 +22,19 @@ export function blankEditForm(proxy) {
   return { id: null, type: 'socks5', host: '', port: 1080, username: '', password: '', is_active: true, hasAuth: false };
 }
 
-export function bothTyped(username, password) {
-  return username !== '' && password !== '';
-}
-
-export function neitherTyped(username, password) {
-  return username === '' && password === '';
-}
-
-// Throws { code: 'AUTH_PAIR_REQUIRED' } on one-sided input. Returns the
-// credential patch: {} (keep), { username, password } (replace) or
-// { username: null, password: null } (explicit clear).
-export function credentialPatch({ username, password, clearCredentials }) {
-  const typedUser = username !== '';
-  const typedPass = password !== '';
-  if (typedUser !== typedPass) {
-    const err = new Error('Username and password must be provided together');
-    err.code = 'AUTH_PAIR_REQUIRED';
-    throw err;
-  }
+// Credential patch for submit. Throws { code: 'AUTH_PAIR_REQUIRED' } when
+// the visible fields are one-sided or both erased without the explicit
+// clear action. allowAbsent (create mode only) permits a credential-less
+// proxy; edit mode requires the complete pair unless cleared.
+export function credentialPatch({ username, password, clearCredentials, allowAbsent }) {
   if (clearCredentials) return { username: null, password: null };
-  if (typedUser && typedPass) return { username, password };
-  return {};
+  const hasUser = typeof username === 'string' && username.length > 0;
+  const hasPass = typeof password === 'string' && password.length > 0;
+  if (hasUser && hasPass) return { username, password };
+  if (!hasUser && !hasPass && allowAbsent) return {};
+  const err = new Error('Username and password must be provided together');
+  err.code = 'AUTH_PAIR_REQUIRED';
+  throw err;
 }
 
 export function buildCreatePayload(form) {
@@ -52,7 +44,7 @@ export function buildCreatePayload(form) {
     port: form.port,
     is_active: form.is_active,
   };
-  Object.assign(payload, credentialPatch({ username: form.username, password: form.password, clearCredentials: false }));
+  Object.assign(payload, credentialPatch({ username: form.username, password: form.password, clearCredentials: false, allowAbsent: true }));
   return payload;
 }
 
@@ -63,6 +55,6 @@ export function buildUpdatePayload(form, { clearCredentials }) {
     port: form.port,
     is_active: form.is_active,
   };
-  Object.assign(payload, credentialPatch({ username: form.username, password: form.password, clearCredentials }));
+  Object.assign(payload, credentialPatch({ username: form.username, password: form.password, clearCredentials, allowAbsent: false }));
   return payload;
 }

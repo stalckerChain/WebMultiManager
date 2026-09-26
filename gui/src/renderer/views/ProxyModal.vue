@@ -24,10 +24,10 @@
       </div>
       <div class="grid grid-cols-2 gap-3">
         <a-form-item :label="t('proxies.form.username')">
-          <a-input v-model:value="form.username" :placeholder="proxy && form.hasAuth ? t('proxies.form.keepPlaceholder') : ''" />
+          <a-input v-model:value="form.username" />
         </a-form-item>
         <a-form-item :label="t('proxies.form.password')">
-          <a-input-password v-model:value="form.password" :placeholder="proxy && form.hasAuth ? t('proxies.form.keepPlaceholder') : ''" />
+          <a-input-password v-model:value="form.password" />
         </a-form-item>
       </div>
       <a-form-item v-if="proxy && form.hasAuth">
@@ -62,8 +62,9 @@ const form = ref(null);
 const clearCredentials = ref(false);
 
 watch(() => props.open, (val) => {
-  // Prefilled only from the owner API response; stored credentials stay
-  // blank in the inputs (see blankEditForm) and are never rendered.
+  // Owner prefill (rev3 §3.1): the edit form shows the stored pair from the
+  // owner API response for viewing and editing. Nothing is written to
+  // browser storage; see gui proxy-form tests.
   if (val) {
     form.value = blankEditForm(props.proxy);
     clearCredentials.value = false;
