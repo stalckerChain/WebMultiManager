@@ -815,13 +815,18 @@ PX_PASS_A="$(randhex 12)"
 PX_PASS_B="$(randhex 12)"
 PX_HOST_A="px-smoke-a-$NS.example"
 PX_HOST_B="px-smoke-b-$NS.example"
-gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/proxies" "{\"type\":\"http\",\"host\":\"$PX_HOST_A\",\"port\":8080,\"username\":\"smoke-user-a\",\"password\":\"$PX_PASS_A\",\"is_active\":true}" > "$WORK/px-a.json"
-gw_post "$GW_B_COOKIE" "$GW_B_CSRF" "/api/v1/proxies" "{\"type\":\"socks5\",\"host\":\"$PX_HOST_B\",\"port\":1080}" > "$WORK/px-b.json"
+PX_A_CODE="$(curl -s -o "$WORK/px-a.json" -w '%{http_code}' -H "Cookie: webmm_session=$GW_A_COOKIE" -H "X-CSRF-Token: $GW_A_CSRF" -H 'Content-Type: application/json' -X POST "$SINGLETON_API/api/v1/proxies" -d "{\"type\":\"http\",\"host\":\"$PX_HOST_A\",\"port\":8080,\"username\":\"smoke-user-a\",\"password\":\"$PX_PASS_A\",\"is_active\":true}")"
+PX_B_CODE="$(curl -s -o "$WORK/px-b.json" -w '%{http_code}' -H "Cookie: webmm_session=$GW_B_COOKIE" -H "X-CSRF-Token: $GW_B_CSRF" -H 'Content-Type: application/json' -X POST "$SINGLETON_API/api/v1/proxies" -d "{\"type\":\"socks5\",\"host\":\"$PX_HOST_B\",\"port\":1080}")"
 PX_A_ID="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/px-a.json','utf8')).id||'')" 2>/dev/null)"
 PX_B_ID="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/px-b.json','utf8')).id||'')" 2>/dev/null)"
 if [ -n "$PX_A_ID" ] && [ -n "$PX_B_ID" ] && [ "$PX_A_ID" != "$PX_B_ID" ]; then
   pass "public proxy create for A (auth) and B (no auth)"
 else
+  # Sanitized diagnostics only: HTTP codes + stable error codes, never bodies
+  # (request passwords must not reach any log).
+  PX_A_ERR="$(node -e "try{console.log(JSON.parse(require('fs').readFileSync('$WORK/px-a.json','utf8')).error.code||'')}catch(e){console.log('unparsed')}")"
+  PX_B_ERR="$(node -e "try{console.log(JSON.parse(require('fs').readFileSync('$WORK/px-b.json','utf8')).error.code||'')}catch(e){console.log('unparsed')}")"
+  log "proxy-create-debug codes=$PX_A_CODE/$PX_B_CODE errors=$PX_A_ERR/$PX_B_ERR"
   fail "public proxy create"
 fi
 export PX_PASS_A PX_PASS_B
