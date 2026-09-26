@@ -13,6 +13,29 @@
    workflow не заменяет clean production build и target Docker smoke. В
    финальном отчёте явно указать режим каждого evidence (dev или production).
 
+### Fast dev workflow — обязательный порядок
+
+Если задача меняет только Vue GUI или `src/control-plane/**`, разработчик
+сначала обязан прочитать `docs/DEV.md` и использовать `scripts/webmm-dev.sh`
+и host Vite. Нельзя запускать production image rebuild или полный Docker smoke
+после каждой мелкой правки; они нужны только для Docker/runtime/dependency
+изменений и финальной приёмки.
+
+Перед объявлением Docker/dev blocker разработчик обязан:
+
+1. Проверить существующие smoke scripts и dev wrapper на уже реализованный
+   scoped fixture/паттерн, а не выводить необходимость root/sudo из одного
+   production пути вроде `/run/webmm/provisioner.sock`.
+2. Выполнить подходящую локальную попытку и приложить точную команду и
+   санитизированный stderr. Формулировки «нужен root» или «не могу запустить
+   Docker» без такой попытки не являются blocker.
+3. Не ставить systemd service, не менять host `/run`, не делать prune и не
+   удалять неизвестные `webmm-*` ресурсы без отдельного согласования.
+
+Для финального `READY_FOR_REVIEW` bind-mounted/watch dev proof всегда
+отделяется от clean production build и target Linux smoke. Dev workflow не
+даёт права пропустить production gate или объявить его пройденным.
+
 ## 2. Реализация
 
 - Следовать согласованным требованиям и порядку `TASK.md`.

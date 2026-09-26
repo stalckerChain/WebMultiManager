@@ -25,10 +25,11 @@
     **109/0**; evidence: [PROXY_CATALOGUE_RESULT.md](docs/PROXY_CATALOGUE_RESULT.md).
     Check/rotation/import/export/distribution остаются отдельными задачами с
     SSRF/outbound threat model.
-12. **Текущая задача: WMM-20260926-03** — Dev Docker workflow для UI/API:
-    стабильный runtime image, read-only source bind mount + Node watch для
-    control plane, host Vite same-origin proxy и обязательный clean production
-    build/smoke перед приёмкой. Требования — в [TASK.md](TASK.md).
+12. ~~Dev Docker workflow для UI/API (WMM-20260926-03)~~ ✅ — стабильный
+    runtime image, read-only source bind mount + Node watch для control plane,
+    host Vite same-origin proxy и обязательный clean production build/smoke
+    перед приёмкой. [DEV.md](docs/DEV.md) и `AGENTS_DEVELOPER.md` задают
+    постоянный fast-loop/final-gate порядок.
 
 ## Browser runtime
 

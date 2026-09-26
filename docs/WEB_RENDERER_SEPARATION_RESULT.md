@@ -12,6 +12,11 @@
 
 Separate Vue Web UI from Electron desktop app. Result is browser-compatible SPA with no IPC/preload/Electron runtime.
 
+> Current note: paragraphs below record the 2026-09-11 migration result.
+> `VITE_API_BASE` and `getResolverError()` were intentionally removed by
+> WMM-20260926-03: current local development uses Vite same-origin `/api`
+> proxy only. See [DEV.md](DEV.md) for the active contract.
+
 ## Round 3 Changes (this commit)
 
 1. **app.js init()** — uses `getHttpBase()` from endpoint resolver for health URL, not hardcoded `/api/health`. Correctly resolves to VITE_API_BASE when override is set.

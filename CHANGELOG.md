@@ -6,6 +6,24 @@
 
 ## Unreleased
 
+### Added (WMM-20260926-03, ACCEPTED: fast Docker development workflow)
+
+- `compose.dev.yaml` overrides only the existing control-plane service with
+  read-only `src`/entry mounts, a disposable user-owned provisioner fixture
+  and real `node --watch`; production `compose.yaml` and Dockerfile remain
+  self-contained and unchanged.
+- `scripts/webmm-dev.sh` provides scoped `up|logs|status|down|production`.
+  It uses temporary per-user secrets with `umask 077`, validates exact
+  container ownership and never prunes, deletes volumes or touches foreign
+  Docker resources. Cleanup does not depend on a runtime image being present.
+- Host Vite proxies same-origin `/api` HTTP and WebSocket traffic only to a
+  validated loopback control-plane target. `docs/DEV.md` and developer rules
+  define the fast-loop versus clean-production-acceptance boundary.
+- Evidence: live Linux watch reload `PID 13 → 63 → 113` with scoped cleanup;
+  focused workflow tests **10/10**. Clean production proof remains the
+  unchanged Docker smoke **109 PASS / 0 FAIL** from `51c4e87` because later
+  commits modify only dev-only files and tests.
+
 ### Added (WMM-20260926-02 rev3, ACCEPTED: user proxy catalogue)
 
 - Owner-scoped `GET|POST|PUT|DELETE /api/v1/proxies*` через существующий
