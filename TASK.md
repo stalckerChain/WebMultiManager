@@ -1,118 +1,134 @@
-# TASK — User Proxy Catalogue: CRUD, Protected Credentials and Profile Assignment
+# TASK — Коррекция proxy catalogue: проверенный запуск с auth и отказ от proxy-only encryption
 
 | Field | Value |
 |---|---|
 | Task ID | WMM-20260926-02 |
-| Revision | 1 |
-| Status | PLANNED |
+| Revision | 3 |
+| Status | PLANNED — correction of implementation under review |
 | Branch | main |
-| Required predecessor | WMM-20260925-02 and WMM-20260926-01 accepted stream gateway |
+| Current implementation baseline | 2f8fdf022315e248dec8b0fe7de5d48b801f57a4 |
+| Predecessor | Accepted WMM-20260925-02 + WMM-20260926-01 stream gateway |
 
-## 1. Goal
+## 1. Зачем нужна revision 3
 
-A signed-in user can create, view, edit and delete only their own HTTP, HTTPS and SOCKS5 proxy configurations in browser UI, then assign one to only their own profile. Proxy password never returns to browser, API response, UI, log or URL; it is encrypted in runtime SQLite. When proxy changes on a running profile, UI states it applies only after Stop then Start; current browser retains its start-time proxy snapshot.
+Разработчик уже реализовал user proxy catalogue на свежем baseline. Его control-plane isolation, fixed runtime allowlist, CSRF, v1 GUI and deletion protection являются базой этой revision и не должны переписываться.
 
-This is the first proxy vertical slice. Network check, rotation and import are intentionally not included: they require a separate SSRF and outbound-network threat model.
+После реализации владелец продукта уточнил два обязательных решения:
 
-## 2. Verified current base
+1. Proxy credentials не требуют encryption-at-rest в текущем новом Docker-first продукте. Proxy-only encryption key не нужен и должен быть полностью удалён.
+2. Любой фактически используемый proxy имеет username/password. Пользователь видит и редактирует свои credentials. При browser Start CloakBrowser получает проверенный Phase-0 inline proxy argument, включая credentials. Start-time proxy check сохраняется.
 
-- Control plane publishes only the safe reference read GET /api/v1/proxies through the fixed allowlist in src/control-plane/routes.js and src/control-plane/runtime-gateway.js.
-- src/control-plane/profile-serializers.js serializeProxy excludes username, password, rotation URL and last_ip. ProfileModal already reads refs via gui/src/renderer/stores/profiles.js.
-- Legacy src/api/proxies.js, src/db/queries.js createProxyQueries and old Proxies.vue, ProxyModal.vue, stores/proxies.js use legacy /api/proxies, return raw credentials, and invoke import/check/distribution. They are desktop material, not server API; they cannot be mounted or forwarded.
-- gui/src/renderer/router.js currently maps /proxies to NotAvailable.vue.
-- TS section 11 requires CRUD and assignment; sections 11.2 and 23.2 require redaction, no credentials in argv and SSRF protection for check/rotation; section 11.3 requires start-time snapshot. docs/DATABASE.md requires encrypted secrets with a key outside DB and backup.
-- Profile API already accepts proxy_id as positive integer or null and validates references only in the owner runtime. Preserve that behaviour.
+Это не новая задача и не новый proxy design. Это точечное исправление WMM-20260926-02 до приемки. Не создавать новый каталог, вторую CRUD-модель, отдельный DB migration framework или отдельную задачу.
 
-## 3. Scope
+## 2. Что уже сделано и сохраняется
 
-### In scope
+Следующее существует на baseline и должно остаться функционально эквивалентным:
 
-1. Session and CSRF protected proxy CRUD over a narrow, fixed control-plane to current-user-runtime channel.
-2. Runtime-local repository, validation and duplicate policy.
-3. Write-only username/password; read DTO exposes has_auth only.
-4. Encryption at rest for proxy credentials only, using a new required fail-closed deployment key; decryption happens only inside trusted runtime immediately before use.
-5. Browser /proxies catalogue and v1-only form/store. Existing profile picker remains compatible.
-6. Assignment using existing profile create/update, PROXY_IN_USE delete protection and restart-required UX for running profile.
-7. Tests, Linux Docker smoke extension and factual API, DB, deployment and user docs.
+- Public v1 CRUD routes under /api/v1/proxies in src/control-plane/routes.js.
+- Runtime-private CRUD adapter src/api/proxies-runtime.js mounted in src/core/app.js instead of legacy src/api/proxies.js.
+- Literal operation map and fixed method/path validation in src/control-plane/runtime-gateway.js. No generic reverse proxy or caller-selected upstream is allowed.
+- Session-derived owner runtime target, derived runtime Bearer, current session CSRF for mutations, 409 RUNTIME_NOT_READY without implicit runtime start.
+- Per-user container and per-user runtime SQLite. Numeric proxy ids are local to a runtime; control plane must always route by current verified session.
+- Strict proxy id, host, port, scheme, unknown-field and body-size validation; one-sided username/password input remains invalid.
+- PROXY_IN_USE: deleting a proxy assigned to a profile returns 409 and never silently clears profile proxy_id.
+- Standalone browser proxy screen, v1-only client/store/routes and profile reference picker; legacy desktop /api/proxies and its import/check/distribute UI remain unmounted.
+- Running profile proxy reassignment does not stop/restart browser; UI says Stop then Start is required. Active instance retains start-time configuration.
+- No direct CDP, VNC, websockify, runtime host port, Docker metadata or generic runtime API becomes public.
 
-### Explicitly out of scope
+Do not remove, weaken or rename any of these contracts while making this correction.
 
-- Availability check, external IP/timezone/location, rotation URL or call, redirects, DNS policy, trusted-private setting and all SSRF egress. Do not expose old check, import, distribute, distribute preview, rotateProxy or getTimezoneByIp operations.
-- Bulk import/export/deletion/distribution, proxy sharing, operator catalogue, quota or billing.
-- Extensions, cookies, automation, browser lifecycle redesign and one-browser-per-user product limit.
-- Migration of unrelated legacy profile/account secrets. Do not claim that all inherited DB data becomes encrypted.
+## 3. Required final user behaviour
 
-## 4. Public contract
+### 3.1 Owner proxy CRUD
 
-Add exactly these v1 routes. Owner and runtime target derive only from verified session. Mutations require existing CSRF. If runtime is not running, return existing 409 RUNTIME_NOT_READY and never start it.
+An authenticated user can create, list, open, edit and delete only proxies in their own runtime. The owner proxy response and form contain:
 
-| Method/path | Request | Success |
-|---|---|---|
-| GET /proxies | none | 200 Proxy list |
-| GET /proxies/:proxyId | none | 200 Proxy |
-| POST /proxies | ProxyWrite | 201 Proxy |
-| PUT /proxies/:proxyId | ProxyUpdate | 200 Proxy |
-| DELETE /proxies/:proxyId | none | 204 |
+- id, type, host, port, username, password, has_auth, is_active, created_at, updated_at.
 
-proxyId must be canonical positive decimal integer. Reject signs, whitespace, decimals, zero, overflow, path tricks and query routes as 400 INVALID_PROXY_INPUT before runtime contact. Caller cannot select user, runtime host/port, bearer, path, method, query, forwarded headers or URL.
+The owner sees existing username/password when editing, can change both, and can clear both. Credentials remain a pair: both non-empty or both null/absent. A proxy without credentials remains technically allowed but is not the normal product flow.
 
-The only read DTO contains id, type, host, port, has_auth, is_active, created_at and updated_at. Never return username, password, cipher/key version, rotation URL, last_ip, last_checked_at, filesystem/process/runtime data or raw legacy row, including errors and audit logs.
+Another user never receives these records because their request routes to their own container/runtime DB. Control plane session routing and runtime Bearer checks remain mandatory defence of that container boundary.
 
-ProxyWrite accepts exactly type, host, port, optional username, optional password and optional is_active; unknown keys reject. Type is http, https or socks5; host is normalized DNS name or IP literal only, without scheme/path/userinfo/control chars/whitespace; port is integer 1 through 65535; is_active is boolean. Validation performs no DNS or network I/O. Normalized host plus port is unique inside one runtime, never globally.
+Credentials and complete proxy URL are never written to:
 
-For PUT, omitted fields remain unchanged. Credential fields change only when present; null explicitly clears. Username and password must both be present or absent; reject one-sided request or result. Do not interpret empty string as unchanged.
+- Pino, audit or profile logs;
+- HTTP/WebSocket error body;
+- query string, location, browser-stream ticket, frontend localStorage or browser console;
+- public events, status DTOs, CDP/VNC/noVNC data;
+- process-error diagnostics or smoke evidence.
 
-Stable errors: 400 INVALID_PROXY_INPUT, 404 PROXY_NOT_FOUND, 409 PROXY_DUPLICATE, 409 PROXY_IN_USE, and existing 503 RUNTIME_UNAVAILABLE. Error message cannot echo supplied host or credentials.
+The owner API response and the exact private CloakBrowser argv are the only intentional places that contain credentials.
 
-## 5. Security, persistence and routing
+### 3.2 Browser Start and proxy auth
 
-Implement a runtime-private proxy adapter/service. Do not publish or mutate legacy src/api/proxies.js. Its routes require derived runtime Bearer and allow exactly the five operations above. Extend RUNTIME_PROFILE_OPS, isAllowedRuntimePath and isAllowedRuntimeMethod only with literal proxy mappings. Preserve existing profile/browser/stream allowlists. Control plane revalidates path, method and body bound no greater than profile CRUD 64 KiB, then uses a dedicated safe proxy serializer for every upstream response.
+Keep the existing browser Start sequence. When profile has proxy_id:
 
-Repository is local to each user runtime. No user_id, cross-runtime lookup or generic reverse proxy. Before delete, check profiles with equal proxy_id; return PROXY_IN_USE and never clear assignments implicitly. A foreign user's numeric ID is simply absent from current runtime.
+1. Read the proxy only from that same runtime SQLite.
+2. Run existing checkProxy using type, host, port, username and password.
+3. If check fails, do not start browser; preserve existing safe BROWSER_START_FAILED result and never include credentials in message/log metadata.
+4. If check succeeds, build CloakBrowser argument:
+   - with credentials: --proxy-server=<type>://<username>:<password>@<host>:<port>
+   - without credentials: --proxy-server=<type>://<host>:<port>
+5. Pass the computed argument unchanged to the CloakBrowser child. Do not log the argument or expose argv through API/runtime event.
+6. Existing rotation does not apply to v1-created proxy because v1 does not accept/store rotation URL. Do not add rotation/check buttons or endpoints in this correction.
 
-New or updated credentials cannot use plaintext proxies.username/password. Implement a small internal crypto module using Node built-ins and authenticated encryption, AES-256-GCM or equally reviewable AEAD, fresh random nonce and versioned ciphertext envelope. WEBMM_DATA_ENCRYPTION_KEY is required in runtime environment only, documented as strict base64 or hex containing at least 32 random bytes. Missing, malformed or short key fails configuration/startup closed. Never derive it from WEBMM_RUNTIME_AUTH_KEY.
+This exact inline credential form was proven in docs/history/phase0/SPIKE_RESULT_PHASE0B.md on the project CloakBrowser setup: credentialed HTTP proxy changed browser external IP; wrong credentials caused predictable auth failure. Restore the same source-level construction from baseline fdaa06c in src/services/browser-lifecycle.js; do not substitute an untested wrapper or invented auth transport.
 
-Use additive, idempotent SQLite migration following existing conventions: encrypted credentials plus envelope/key version, legacy columns retained only for read compatibility. New writes never write plaintext legacy columns. Do not bulk rewrite legacy rows. On explicit successful authenticated update of legacy plaintext credentials, transactionally encrypt and clear old columns. Legacy credentials without usable data key fail closed; never return or launch them as plaintext.
+### 3.3 Encryption removal
 
-Document key-loss recovery: encrypted values cannot be recovered without external retained key. Do not log key, plaintext, nonce or ciphertext. Browser process argv remains credential-free; preserve or fix internal proxy authentication instead of user:password at proxy-server argv.
+This is a new product. There are no production customer records, no legacy compatibility requirement and no data migration.
 
-## 6. UI and lifecycle
+Remove completely:
 
-Replace /proxies NotAvailable route with server-compatible catalogue. Refactor/rewrite proxy store/form to use shared client and only v1 routes. No Electron, Node, localStorage or legacy API imports.
+- src/db/proxy-crypto.js;
+- WEBMM_DATA_ENCRYPTION_KEY from runtime/provisioner/compose/environment templates, smoke scripts, tests, docs and code;
+- username_enc, password_enc and enc_version from new schema and schema migration logic;
+- encrypted create/update/query helpers and crypto-specific errors/tests;
+- encrypted-at-rest claims in README, API, DB, DEPLOY, ToDo and Changelog.
 
-Screen provides refresh, create, edit and guarded single delete only. Form has type, host, port, optional username/password and active. Edit shows blank credentials plus has_auth; submit preserves them unless user explicitly chooses clear credentials. Do not render check, rotation, import, distribution, external IP/location, bulk actions or working state. Map stable errors without request data.
+Use existing proxies.username and proxies.password plaintext fields for v1 create, read and update. The new runtime proxy repository may reuse normal query helpers but must preserve the v1 validation, ownership boundary and safe error handling.
 
-Keep profile picker on GET v1 proxies. When running profile changes proxy_id, show translated restart-required notice; never auto-stop/start. Verify active browser keeps old proxy snapshot after proxy record edit.
+Do not write an upgrade migration, decrypt existing ciphertext, retain unused cipher columns or add fallback/key-loss behaviour. A fresh runtime schema must have no encryption fields. No destructive conversion or compatibility feature is needed.
 
-## 7. Ordered implementation plan
+## 4. Exact implementation plan
 
-1. Record clean baseline; search every caller of proxy queries/router, launch/auth, validators/serializers, adapter, provisioner env/compose and smoke helpers.
-2. Write failing focused tests for contracts and negative cases below.
-3. Add encryption config/module and additive migration. Wire WEBMM_DATA_ENCRYPTION_KEY into runtime provisioner, compose and .env.example by variable name only.
-4. Add runtime-private repository/service and five literal authenticated routes. Use transactions for legacy secret transition and in-use delete.
-5. Add public validators, safe serializer, error mapper and five routes; extend only literal gateway operation map.
-6. Preserve profile routes for assignment; add restart UX and reference refresh.
-7. Replace web proxy screen/store/form with v1-only flow. Do not delete legacy code unless imports/tests prove unused.
-8. After actual verification update docs/API.md, docs/DATABASE.md, docs/DEPLOY.md, README.md, ToDo.md, CHANGELOG.md and sanitized evidence if needed. Do not mark accepted.
-9. Commit implementation, then run final target Linux smoke at that SHA. Rerun if smoke-covered source/config changes.
+1. Record git status and baseline SHA. Read the files named in sections 2 and 3 before editing.
+2. Remove crypto module/imports, key validation, key propagation and all cipher columns/migration logic. Search repository for WEBMM_DATA_ENCRYPTION_KEY, username_enc, password_enc, enc_version, createSecure, updateSecure, getProxyAuth and proxy crypto error codes; remove every production, test, smoke and documentation reference.
+3. Make runtime CRUD use plaintext username/password fields. GET list/detail returns the complete owner DTO. POST and PUT store/update the pair according to existing strict pair semantics. Clear pair only on explicit null/null update.
+4. Restore original credentialed proxy string in BrowserLifecycleService build args exactly as section 3.2. Start-time check passes same credentials. Check errors and all process logs must stay sanitized.
+5. Keep the narrow runtime adapter and control-plane fixed mappings. Update dedicated serializer so it intentionally includes username/password only in owner proxy list/detail response; error mapper and audit payload never include them.
+6. Update proxy form: owner sees prefilled credentials in edit mode; can change/clear them; no browser storage. Keep only refresh/create/edit/single-delete controls.
+7. Update all factual documentation to the final model: owner-readable plaintext credentials in per-user runtime SQLite; inline auth argv private to process; credentials absent from logs/errors/URLs/cross-user API; start-time check remains; standalone check/rotation/import/distribution remain deferred.
+8. Run required tests. Commit implementation before final Linux Docker smoke. Smoke must use disposable test credentials, sanitize output and prove auth proxy argument/result without emitting the pair.
 
-## 8. Required tests and commands
+## 5. Forbidden changes
 
-Focused tests must prove:
+- Do not expose legacy desktop router src/api/proxies.js or its check/import/distribute endpoints.
+- Do not add a generic runtime gateway, arbitrary host, port, URL, query, method, header or user selection.
+- Do not make proxy rows shared across users or move them to control-plane DB.
+- Do not reintroduce proxy-only encryption, KMS, key rotation or DB encryption framework.
+- Do not remove start-time check, PROXY_IN_USE, CSRF, session isolation, runtime auth, Docker hardening or restart notice.
+- Do not log credentials or complete credentialed URL to prove that launch works.
+- Do not modify unrelated profile/account secret storage in this task.
+- Do not run destructive Docker cleanup, Docker prune, reset or migration commands.
 
-1. Two users independently CRUD proxies; A cannot list/read/update/delete/assign B guessed ID.
-2. Unauthenticated reads and invalid/missing CSRF mutations deny before runtime contact.
-3. Strict type/host/port/body/ID validation, unknown key rejection, duplicate normalization, partial update, explicit clear and one-sided auth rejection; no DNS/network call.
-4. JSON, errors, Pino sink, DOM and store omit credentials, ciphertext/key material and full proxy URL.
-5. Encryption round-trip, fresh nonce, tamper/wrong-key rejection, missing/malformed key fail closed, idempotent migration and explicit legacy update; DB inspection proves submitted plaintext absent after new write.
-6. Adapter rejects wrong Bearer, non-allowlisted method/path/query, generic forwarding and oversized body; target remains derived owner alias.
-7. Referenced delete returns 409 PROXY_IN_USE; assignment is owner-scoped; running profile shows restart notice and preserves active snapshot.
-8. Web form makes v1 calls only; legacy import/check/distribution/rotation remains unmounted.
-9. Existing profile, lifecycle, stream ticket/gateway and two-user isolation suites remain green.
+## 6. Tests and evidence required
+
+Add or update tests for all of the following:
+
+1. Owner list/detail response includes correct username/password; other user cannot read the owner proxy even if their own runtime has same numeric id.
+2. Owner creates, edits and explicitly clears complete credential pair; one-sided, empty, malformed and unknown-field inputs reject before runtime contact.
+3. UI edit form is prefilled only from owner response, saves pair correctly and never puts credentials in localStorage/query/browser console.
+4. BrowserLifecycleService builds exactly the two forms from section 3.2. Unit test asserts credentialed argv is supplied to spawn and no logging call contains username, password or full credentialed URL.
+5. Start-time check receives pair; check failure blocks start with safe generic message. Tests never contact real proxy.
+6. Pino/audit/profile logs, public error DTOs, stream ticket paths and smoke output omit credentials/full URL. Test both a successful auth proxy start double and a failed check.
+7. Existing cross-user route isolation, CSRF before runtime contact, canonical ID/path allowlist, RUNTIME_NOT_READY, duplicate handling, PROXY_IN_USE and profile assignment/restart-notice tests remain green.
+8. Fresh SQLite schema test proves no WEBMM_DATA_ENCRYPTION_KEY requirement and no username_enc, password_enc or enc_version columns/migration paths remain.
+9. Existing profile, browser lifecycle and stream gateway focused tests remain green.
 
 Run and report exact totals:
 
-    npx vitest run <new proxy focused unit/integration tests> tests/unit/control-plane-profile-serializers.test.js tests/unit/runtime-gateway.test.js tests/integration/control-plane-profile-api.test.js tests/integration/control-plane-browser.test.js tests/unit/stream-gateway.test.js
+    npx vitest run <proxy CRUD and owner-credential tests> tests/unit/browser-start-await.test.js tests/unit/runtime-gateway.test.js tests/integration/control-plane-proxy-api.test.js tests/integration/control-plane-browser.test.js tests/unit/stream-gateway.test.js
     npm test
     npm run lint
     npm run typecheck
@@ -122,31 +138,32 @@ Run and report exact totals:
     git diff --check
     WEBMM_RUNTIME_IMAGE=<final-immutable-image> scripts/control-plane-provisioning-smoke.sh
 
-Final Linux Docker smoke is mandatory and extends accepted checks with sanitized CRUD, owner isolation, no-secret/no-argv and profile-assignment proof. Never use real proxy credentials, Docker prune, foreign cleanup or relaxed sandbox/network policy.
+Final target Linux Docker smoke is mandatory, runs from final committed SHA and reports FAIL=0. It must prove two-user isolation, owner credential CRUD, browser Start with disposable credentialed proxy and no credentials/full URL in its captured output. If source/config changes after smoke, rerun it.
 
-## 9. Acceptance criteria
+## 7. Acceptance criteria
 
-1. Signed-in user completes scoped CRUD in browser and assigns created proxy to own profile through v1 only.
-2. Session, CSRF and tenant isolation are proven; no input selects another runtime or generic upstream.
-3. Credentials are write-only and absent from DTO/UI/logs/URLs/argv; new/updated data is authenticated-encrypted under required external key. Tamper or absent key fails closed.
-4. Legacy raw proxy API/UI is not exposed by browser/control plane; check/import/rotation/distribution remain unavailable.
-5. Referenced delete is refused; active instance retains proxy snapshot and UI tells user to restart.
-6. CDP/VNC/websockify/runtime ports and Docker details remain private; Docker-first hardening is unchanged.
-7. Focused/full tests, lint/typecheck, GUI build, compose config and diff check pass. Final Linux smoke from final committed SHA reports FAIL=0 and is sanitized.
-8. Docs distinguish CRUD slice from deferred check/rotation/import and encryption limitations.
+Developer may return READY_FOR_REVIEW only when every item is true:
 
-## 10. Risks, rollback and handoff
+1. Existing v1 CRUD/control-plane isolation/CSRF/fixed allowlist/PROXY_IN_USE/UI/profile assignment behaviour from section 2 still works.
+2. Owner sees and edits their own username/password. Other session/container cannot receive those credentials or proxy rows.
+3. New product uses only plaintext username/password fields in per-user runtime SQLite. No proxy crypto module, encryption key, cipher field, migration, configuration, deployment wiring, smoke probe, test or documentation claim remains.
+4. Credentialed proxy browser launch uses the exact proven inline CloakBrowser argument and start-time check uses same pair. No-auth form still works.
+5. Credentials and complete proxy URL never appear in logs, audit, errors, query strings, stream, browser storage, public events or final evidence. Browser argv itself is never logged/exposed.
+6. Standalone check/rotation/import/distribution stay unavailable. Existing check only runs as part of browser Start.
+7. Docker-first constraints remain unchanged: one runtime container/user, no Docker socket in runtime, non-root, read-only rootfs, CapDrop ALL, no-new-privileges, seccomp, no public runtime/CDP/VNC/websockify ports.
+8. All required verification passes and Linux Docker smoke final result is FAIL=0.
 
-Key loss makes encrypted credentials unrecoverable; backup/restore instructions are mandatory and key rotation is out of scope. If config/migration fails, fail closed rather than plaintext fallback. Rollback retains additive schema; older runtime fails closed for encrypted rows. Existing plaintext rows are not silently destroyed/bulk-migrated; they encrypt only on explicit successful update.
+## 8. Handoff
 
     READY_FOR_REVIEW
-    Task: WMM-20260926-02
+    Task: WMM-20260926-02 revision 3
     Branch: main
     Final SHA: <full SHA>
-    Changes: <short factual list>
-    Migration: <schema version/columns and legacy-row behavior>
+    Kept from baseline: <v1 isolation/CSRF/allowlist/UI list>
+    Removed: <all encryption-key/cipher pieces>
+    Restored: <credentialed inline CloakBrowser argv and start check>
     Verification: <each command and exact total>
-    Linux smoke: <image digest, PASS/FAIL>
+    Linux smoke: <immutable image digest, PASS/FAIL>
     Blockers: none | <explicit list>
 
-Plaintext new credential storage, secret leak, cross-user route, bypassed CSRF, implicit runtime start, generic forwarding, disabled boundary or failed Linux smoke is a blocker.
+Do not write ACCEPTED. Any credential leak outside the owner response/private argv, cross-user routing failure, omitted start check, retained proxy encryption artefact or failed target smoke is a blocker.
