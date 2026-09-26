@@ -204,9 +204,6 @@ function createTables(db) {
       port INTEGER NOT NULL,
       username TEXT,
       password TEXT,
-      username_enc TEXT,
-      password_enc TEXT,
-      enc_version INTEGER,
       proxy_rotation_url TEXT,
       last_ip TEXT,
       last_checked_at DATETIME,
@@ -319,19 +316,6 @@ function migrateTables(db) {
     const proxyColumns = db.pragma('table_info(proxies)').map(r => r.name);
     if (!proxyColumns.includes('location')) {
       db.exec('ALTER TABLE proxies ADD COLUMN location TEXT');
-    }
-    // WMM-20260926-02 §5: additive encrypted-credential columns. Legacy
-    // username/password columns stay for read compatibility only; new writes
-    // never populate them. Idempotent: each column added only when absent.
-    // No bulk rewrite of legacy rows happens here.
-    if (!proxyColumns.includes('username_enc')) {
-      db.exec('ALTER TABLE proxies ADD COLUMN username_enc TEXT');
-    }
-    if (!proxyColumns.includes('password_enc')) {
-      db.exec('ALTER TABLE proxies ADD COLUMN password_enc TEXT');
-    }
-    if (!proxyColumns.includes('enc_version')) {
-      db.exec('ALTER TABLE proxies ADD COLUMN enc_version INTEGER');
     }
   }
 

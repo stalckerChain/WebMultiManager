@@ -363,7 +363,7 @@ describe('control-plane profile slice', () => {
     expect(res.body).toEqual({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
   });
 
-  it('proxy/extension reference reads are redacted and runtime-scoped', async () => {
+  it('proxy owner list carries the pair and extension refs stay redacted (rev3)', async () => {
     const seen = [];
     const app = buildApp({
       runtimeRequest: async (call) => {
@@ -377,9 +377,12 @@ describe('control-plane profile slice', () => {
     const alice = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
     const proxies = await request(app).get('/api/v1/proxies').set('Cookie', alice.cookie);
     expect(proxies.status).toBe(200);
-    expect(JSON.stringify(proxies.body)).not.toContain('pw');
+    // Owner-scoped list intentionally carries the pair (rev3 §3.1), but
+    // never rotation URLs, last IPs, locations or cipher fields.
+    expect(proxies.body[0]).toMatchObject({ id: 1, username: 'u', password: 'pw', has_auth: true });
     expect(JSON.stringify(proxies.body)).not.toContain('1.2.3.4');
-    expect(proxies.body[0]).toMatchObject({ id: 1, has_auth: true });
+    expect(JSON.stringify(proxies.body)).not.toContain('proxy_rotation_url');
+    expect(JSON.stringify(proxies.body)).not.toContain('username_enc');
     const exts = await request(app).get('/api/v1/extensions').set('Cookie', alice.cookie);
     expect(exts.status).toBe(200);
     expect(JSON.stringify(exts.body)).not.toContain('/secret/path');

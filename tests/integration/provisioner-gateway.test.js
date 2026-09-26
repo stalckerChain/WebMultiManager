@@ -188,10 +188,8 @@ describe('provisioner gateway contract (fake Docker)', () => {
   const USER_A = 'a'.repeat(32);
   const USER_B = 'b'.repeat(32);
 
-  // WMM-20260926-02: disposable proxy-encryption key for fake-Docker tests.
-  const DATA_KEY = 'bb'.repeat(32);
   function startProv() {
-    const prov = createProvisioner({ dockerSocket: fake.sock, provisionerSocket: provSock, authToken: AUTH, runtimeAuthKey: MASTER_KEY, dataEncryptionKey: DATA_KEY });
+    const prov = createProvisioner({ dockerSocket: fake.sock, provisionerSocket: provSock, authToken: AUTH, runtimeAuthKey: MASTER_KEY });
     return prov.start().then(() => prov);
   }
   function call(method, params) {
@@ -215,9 +213,6 @@ describe('provisioner gateway contract (fake Docker)', () => {
     expect(body.Labels['webmm.gateway-contract']).toBe('v1');
     const envToken = (body.Env.find((e) => e.startsWith('API_TOKEN=')) || '').slice('API_TOKEN='.length);
     expect(envToken).toBe(deriveRuntimeApiToken(USER_A, MASTER_KEY));
-    // WMM-20260926-02: runtime carries the proxy-encryption key by variable
-    // name; its value is server-owned and never comes from browser input.
-    expect(body.Env).toContain(`WEBMM_DATA_ENCRYPTION_KEY=${DATA_KEY}`);
     expect(body.NetworkingConfig.EndpointsConfig[names.networkName].Aliases).toEqual([aliasA]);
     // Singleton joined exactly this network, idempotent on second ensure.
     await call('ensureRuntime', { userId: USER_A });

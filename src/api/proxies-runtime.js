@@ -13,9 +13,11 @@
  *
  * Check/import/distribution/rotation/timezone stay unavailable: the legacy
  * router (src/api/proxies.js) is desktop material and is NOT mounted here.
- * Responses are safe records only (id/type/host/port/has_auth/is_active/
- * created_at/updated_at). Usernames, passwords, ciphertext, key versions,
- * rotation URLs, last IPs, paths and argv never leave this boundary.
+ * Responses are owner records (id/type/host/port/username/password/has_auth/
+ * is_active/created_at/updated_at) for the authenticated owner runtime only.
+ * Rotation URLs, last IPs, paths and argv never leave this boundary; the
+ * complete credentialed proxy URL is assembled only for the private
+ * CloakBrowser child argument, never for logs, errors or events.
  */
 
 const express = require('express');
@@ -167,8 +169,8 @@ function parseUpdate(body) {
   return out;
 }
 
-function safeOrNotFound(row, queries) {
-  const safe = queries.toSafeRecord(row);
+function ownerOrNotFound(row, queries) {
+  const safe = queries.toOwnerRecord(row);
   if (!safe) {
     const err = new Error('Runtime returned a malformed proxy record');
     err.status = 502;
@@ -185,7 +187,7 @@ router.get('/', (req, res) => {
   const db = getDatabase();
   const queries = createProxyQueries(db);
   const list = queries.getAll()
-    .map((row) => safeOrNotFound(row, queries));
+    .map((row) => ownerOrNotFound(row, queries));
   res.json(list);
 });
 
@@ -196,7 +198,7 @@ router.get('/:proxyId', (req, res) => {
   const queries = createProxyQueries(db);
   const row = queries.getById(Number(req.params.proxyId));
   if (!row) throw proxyNotFound();
-  res.json(safeOrNotFound(row, queries));
+  res.json(ownerOrNotFound(row, queries));
 });
 
 router.post('/', (req, res) => {
@@ -206,8 +208,8 @@ router.post('/', (req, res) => {
   const db = getDatabase();
   const queries = createProxyQueries(db);
   if (queries.findByHostPort(data.host, data.port)) throw duplicateError();
-  const created = queries.createSecure(data);
-  res.status(201).json(safeOrNotFound(created, queries));
+  const created = queries.create(data);
+  res.status(201).json(ownerOrNotFound(created, queries));
 });
 
 router.put('/:proxyId', (req, res) => {
@@ -224,8 +226,8 @@ router.put('/:proxyId', (req, res) => {
   const effectivePort = data.port !== undefined ? data.port : current.port;
   const clash = queries.findByHostPort(effectiveHost, effectivePort);
   if (clash && clash.id !== id) throw duplicateError();
-  const updated = queries.updateSecure(id, data);
-  res.json(safeOrNotFound(updated, queries));
+  const updated = queries.updateV1(id, data);
+  res.json(ownerOrNotFound(updated, queries));
 });
 
 router.delete('/:proxyId', asyncHandler(async (req, res) => {

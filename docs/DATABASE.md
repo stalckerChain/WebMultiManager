@@ -17,33 +17,25 @@ UPDATE, привязанный к hash, user/session и unexpired/unused/unrevok
 disable и Stop отзывают scoped unused tickets; active viewer sockets — только
 in-memory state control plane.
 
-## Proxy credentials at rest (WMM-20260926-02)
+## Proxy credentials (WMM-20260926-02 rev3)
 
-Additive/idempotent runtime migration добавляет к `proxies` колонки
-`username_enc TEXT`, `password_enc TEXT`, `enc_version INTEGER`. Legacy-колонки
-`username`/`password` сохранены только для read-совместимости.
+Новый продукт без production-данных: отдельного encryption-at-rest для proxy
+нет, миграций шифрования нет, `username_enc`/`password_enc`/`enc_version` и
+`WEBMM_DATA_ENCRYPTION_KEY` не существуют. Таблица `proxies` хранит пару как
+plaintext `username TEXT` / `password TEXT` в per-user runtime SQLite.
 
-- Новые и обновлённые credentials пишутся только шифрованными (AES-256-GCM
-  из Node built-ins, свежий 12-байтовый nonce на поле, envelope
-  `base64(nonce|tag|ciphertext)`, `enc_version=1`); plaintext legacy-колонки
-  при серверной записи всегда NULL. Bulk-перезапись legacy-строк не
-  выполняется.
-- Ключ — только `WEBMM_DATA_ENCRYPTION_KEY` в окружении runtime (строгий
-  base64/hex минимум на 32 случайных байта; первые 32 байта — ключ AES).
-  Отсутствующий/повреждённый/короткий ключ закрывает конфигурацию и любое
-  credential-использование (fail closed); ключ никогда не выводится из
-  `WEBMM_RUNTIME_AUTH_KEY`, не хранится в SQLite, не попадает в backup и логи.
-- Расшифровка — только внутри доверенного runtime непосредственно перед
-  использованием (внутренний proxy check). Публичный DTO несёт лишь
-  `has_auth`. Явное обновление credentials шифрует новую пару и атомарно
-  очищает legacy-колонки в одной транзакции; явный `null`/`null` очищает все
-  четыре колонки.
-- Legacy plaintext-строки без шифрованных данных fail closed: не
-  возвращаются и не используются для запуска до явного пересохранения через
-  authenticated update. Browser argv всегда credential-free
-  (`scheme://host:port` без `user:password@`).
-- Потеря ключа необратима: зашифрованные значения невосстановимы без
-  внешне хранимого ключа. Ротация ключа — вне этого среза.
+- v1 create/update пишут пару напрямую; семантика пары: оба непустых
+  (замена), оба `null` (явная очистка), оба опущены (сохранить). Односторонние
+  и пустые значения отвергаются до записи.
+- Owner DTO (`toOwnerRecord`) отдаёт пару только аутентифицированному
+  владельцу через его runtime; логи, audit, ошибки, события и evidence пару
+  и полный credentialed URL не содержат.
+- Start-time `checkProxy` и приватный argv CloakBrowser
+  (`--proxy-server=<type>://<user>:<pass>@<host>:<port>`, без auth —
+  `--proxy-server=<type>://<host>:<port>`) читают пару из той же runtime
+  SQLite. Сам argv не логируется и не экспонируется.
+- Отдельные check/rotation/import/distribution остаются вне скоупа; проверка
+  выполняется только как часть browser Start.
 
 ## Целевые требования
 

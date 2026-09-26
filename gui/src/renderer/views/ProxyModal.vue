@@ -5,7 +5,7 @@
       <div v-if="proxy" class="flex items-center gap-3 mb-4">
         <a-badge :status="form.is_active ? 'success' : 'error'"
           :text="form.is_active ? t('proxies.active') : t('proxies.inactive')" />
-        <a-tag v-if="hasAuth" color="blue">{{ t('proxies.hasAuth') }}</a-tag>
+        <a-tag v-if="form.hasAuth" color="blue">{{ t('proxies.hasAuth') }}</a-tag>
       </div>
       <a-form-item :label="t('proxies.form.type')">
         <a-select v-model:value="form.type">
@@ -24,13 +24,13 @@
       </div>
       <div class="grid grid-cols-2 gap-3">
         <a-form-item :label="t('proxies.form.username')">
-          <a-input v-model:value="form.username" :placeholder="proxy && hasAuth ? t('proxies.form.keepPlaceholder') : ''" />
+          <a-input v-model:value="form.username" :placeholder="proxy && form.hasAuth ? t('proxies.form.keepPlaceholder') : ''" />
         </a-form-item>
         <a-form-item :label="t('proxies.form.password')">
-          <a-input-password v-model:value="form.password" :placeholder="proxy && hasAuth ? t('proxies.form.keepPlaceholder') : ''" />
+          <a-input-password v-model:value="form.password" :placeholder="proxy && form.hasAuth ? t('proxies.form.keepPlaceholder') : ''" />
         </a-form-item>
       </div>
-      <a-form-item v-if="proxy && hasAuth">
+      <a-form-item v-if="proxy && form.hasAuth">
         <a-checkbox v-model:checked="clearCredentials">{{ t('proxies.form.clearCredentials') }}</a-checkbox>
       </a-form-item>
       <a-form-item>
@@ -45,6 +45,7 @@ import { ref, watch } from 'vue';
 import { message } from 'ant-design-vue';
 import { useTranslation } from 'i18next-vue';
 import { useProxiesStore } from '../stores/proxies.js';
+import { blankEditForm, buildCreatePayload, buildUpdatePayload } from '../utils/proxy-form.js';
 
 const props = defineProps({
   open: Boolean,
@@ -58,26 +59,13 @@ const proxiesStore = useProxiesStore();
 
 const loading = ref(false);
 const form = ref(null);
-const hasAuth = ref(false);
 const clearCredentials = ref(false);
 
 watch(() => props.open, (val) => {
-  if (val && props.proxy) {
-    // Edit: credentials stay blank; stored values are never rendered.
-    form.value = {
-      id: props.proxy.id,
-      type: props.proxy.type || 'socks5',
-      host: props.proxy.host || '',
-      port: props.proxy.port || 1080,
-      username: '',
-      password: '',
-      is_active: props.proxy.is_active !== false,
-    };
-    hasAuth.value = props.proxy.has_auth === true;
-    clearCredentials.value = false;
-  } else if (val) {
-    form.value = { id: null, type: 'socks5', host: '', port: 1080, username: '', password: '', is_active: true };
-    hasAuth.value = false;
+  // Prefilled only from the owner API response; stored credentials stay
+  // blank in the inputs (see blankEditForm) and are never rendered.
+  if (val) {
+    form.value = blankEditForm(props.proxy);
     clearCredentials.value = false;
   }
 });
@@ -88,48 +76,25 @@ function handleCancel() {
 
 async function handleOk() {
   if (!form.value) return;
-  const typedUser = form.value.username !== '';
-  const typedPass = form.value.password !== '';
-  if (typedUser !== typedPass) {
-    message.error(t('proxies.form.authPairRequired'));
-    return;
-  }
   loading.value = true;
   try {
     if (form.value.id) {
-      const payload = {
-        type: form.value.type,
-        host: form.value.host,
-        port: form.value.port,
-        is_active: form.value.is_active,
-      };
-      if (clearCredentials.value) {
-        payload.username = null;
-        payload.password = null;
-      } else if (typedUser && typedPass) {
-        payload.username = form.value.username;
-        payload.password = form.value.password;
-      }
-      // Otherwise credentials are omitted and the server keeps them.
-      const updated = await proxiesStore.update(form.value.id, payload);
+      const updated = await proxiesStore.update(
+        form.value.id,
+        buildUpdatePayload(form.value, { clearCredentials: clearCredentials.value }),
+      );
       emit('save', updated);
     } else {
-      const payload = {
-        type: form.value.type,
-        host: form.value.host,
-        port: form.value.port,
-        is_active: form.value.is_active,
-      };
-      if (typedUser && typedPass) {
-        payload.username = form.value.username;
-        payload.password = form.value.password;
-      }
-      const created = await proxiesStore.create(payload);
+      const created = await proxiesStore.create(buildCreatePayload(form.value));
       emit('save', created);
     }
     emit('update:open', false);
   } catch (err) {
-    message.error(err.message || t('proxies.saveError'));
+    if (err && err.code === 'AUTH_PAIR_REQUIRED') {
+      message.error(t('proxies.form.authPairRequired'));
+    } else {
+      message.error(err.message || t('proxies.saveError'));
+    }
   } finally {
     loading.value = false;
   }

@@ -44,7 +44,8 @@ function loginCookies(res) {
 
 function proxyDto(overrides = {}) {
   return {
-    id: 1, type: 'http', host: 'p.example', port: 8080, has_auth: false,
+    id: 1, type: 'http', host: 'p.example', port: 8080,
+    username: null, password: null, has_auth: false,
     is_active: true, created_at: '2026-09-26T00:00:00.000Z', updated_at: '2026-09-26T00:00:00.000Z',
     ...overrides,
   };
@@ -123,7 +124,7 @@ describe('control-plane proxy catalogue', () => {
         seen.push(call);
         if (call.op === 'listProxies') return { status: 200, body: [proxyDto()] };
         if (call.op === 'getProxy') return { status: 200, body: proxyDto({ id: call.proxyId }) };
-        if (call.op === 'createProxy') return { status: 201, body: proxyDto({ id: 2, has_auth: true }) };
+        if (call.op === 'createProxy') return { status: 201, body: proxyDto({ id: 2, username: 'u', password: 'p', has_auth: true }) };
         if (call.op === 'updateProxy') return { status: 200, body: proxyDto({ id: call.proxyId, port: 9090 }) };
         if (call.op === 'deleteProxy') return { status: 204, body: null };
         throw unavailable();
@@ -141,7 +142,11 @@ describe('control-plane proxy catalogue', () => {
       .send({ type: 'http', host: 'h.example', port: 8080, username: 'u', password: 'p' });
     expect(created.status).toBe(201);
     expect(created.body.has_auth).toBe(true);
-    expect('username' in created.body).toBe(false);
+    // Owner response carries the pair (rev3 §3.1); nothing cipher-related.
+    expect(created.body.username).toBe('u');
+    expect(created.body.password).toBe('p');
+    expect('username_enc' in created.body).toBe(false);
+    expect('proxy_rotation_url' in created.body).toBe(false);
     const updated = await request(app).put('/api/v1/proxies/1').set(H).send({ port: 9090 });
     expect(updated.status).toBe(200);
     expect(updated.body.port).toBe(9090);
@@ -191,6 +196,38 @@ describe('control-plane proxy catalogue', () => {
     expect(a.status).toBe(200);
     expect(b.status).toBe(200);
     expect(seen[0].host).not.toBe(seen[1].host);
+  });
+
+  it('same numeric id in two runtimes never yields foreign rows', async () => {
+    // Both runtimes AUTOINCREMENT from 1; the control plane routes strictly
+    // by session, so each user only ever sees their own row content — even
+    // for an identical numeric id. The stub distinguishes owners by the
+    // server-derived per-user runtime alias, exactly like the real gateway.
+    const seenHosts = [];
+    const app = buildApp({
+      runtimeRequest: async (call) => {
+        if (call.op === 'getProxy') {
+          seenHosts.push(call.host);
+          const first = seenHosts[0];
+          const mine = call.host === first;
+          const tag = mine ? 'alice' : 'bob';
+          return { status: 200, body: proxyDto({ id: 1, host: `${tag}-proxy.example`, username: `${tag}-u`, password: `${tag}-p`, has_auth: true }) };
+        }
+        throw unavailable();
+      },
+    });
+    const alice = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const bob = await createRunningUser(app, 'bob', 'bob-secure-pw-02');
+    const a = await request(app).get('/api/v1/proxies/1').set('Cookie', alice.cookie);
+    const b = await request(app).get('/api/v1/proxies/1').set('Cookie', bob.cookie);
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    expect(seenHosts[0]).not.toBe(seenHosts[1]);
+    expect(a.body.username).toBe('alice-u');
+    expect(a.body.password).toBe('alice-p');
+    expect(b.body.username).toBe('bob-u');
+    expect(b.body.password).toBe('bob-p');
+    expect(a.body.host).not.toBe(b.body.host);
   });
 
   it('non-running registry returns RUNTIME_NOT_READY without runtime contact', async () => {

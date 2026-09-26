@@ -1,14 +1,15 @@
 'use strict';
 
 /**
- * Public proxy serializers (WMM-20260926-02 §4).
+ * Owner proxy serializers (WMM-20260926-02 rev3 §3.1).
  *
- * The only read DTO is { id, type, host, port, has_auth, is_active,
- * created_at, updated_at }. Every upstream response passes through here;
- * usernames, passwords, ciphertext, key versions, rotation URLs, last IPs,
- * filesystem/process/runtime data and raw legacy rows never leave, including
- * malformed upstreams (which serialize to null so the router maps them to
- * RUNTIME_UNAVAILABLE instead of relaying).
+ * The owner read DTO is { id, type, host, port, username, password,
+ * has_auth, is_active, created_at, updated_at }. It is served only to the
+ * authenticated owner session routed to their own runtime. Usernames and
+ * passwords never enter logs, audit, errors, URLs, events or evidence;
+ * rotation URLs, last IPs, filesystem/process/runtime data and raw legacy
+ * rows never leave either. Malformed upstreams serialize to null so the
+ * router maps them to RUNTIME_UNAVAILABLE instead of relaying.
  */
 
 function intOrNull(value) {
@@ -26,15 +27,19 @@ function serializeProxyRecord(row) {
   if (!Number.isInteger(row.port)) return null;
   // has_auth arrives as a boolean from the v1 runtime; legacy-shaped rows
   // carry raw credential fields instead, from which presence is derived.
-  // Either way no secret value is ever copied to the DTO.
   const hasAuth = typeof row.has_auth === 'boolean'
     ? row.has_auth
-    : !!(row.username || row.password || row.username_enc || row.password_enc);
+    : !!(row.username || row.password);
   return {
     id: row.id,
     type: row.type,
     host: row.host,
     port: row.port,
+    // Owner-only credential values. The router serves this DTO exclusively
+    // to the authenticated owner session; serializers for logs, audit,
+    // errors and events must never reuse these fields.
+    username: typeof row.username === 'string' ? row.username : null,
+    password: typeof row.password === 'string' ? row.password : null,
     has_auth: hasAuth,
     is_active: row.is_active === 0 || row.is_active === false ? false : true,
     created_at: typeof row.created_at === 'string' ? row.created_at : null,

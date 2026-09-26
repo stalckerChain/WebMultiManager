@@ -4,7 +4,6 @@ import request from 'supertest';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import crypto from 'crypto';
 
 import proxiesRuntime from '../../src/api/proxies-runtime.js';
 
@@ -13,14 +12,11 @@ const dbMod = require('../../src/db/index.js');
 let tmpDir;
 let app;
 let origDataDir;
-let origKey;
 
 beforeEach(() => {
   origDataDir = process.env.MULTIMANAGER_DATA_DIR;
-  origKey = process.env.WEBMM_DATA_ENCRYPTION_KEY;
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'proxies-runtime-test-'));
   process.env.MULTIMANAGER_DATA_DIR = tmpDir;
-  process.env.WEBMM_DATA_ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
   dbMod.initDatabase();
 
   app = express();
@@ -36,23 +32,23 @@ afterEach(() => {
   dbMod.closeDatabase();
   if (origDataDir === undefined) delete process.env.MULTIMANAGER_DATA_DIR;
   else process.env.MULTIMANAGER_DATA_DIR = origDataDir;
-  if (origKey === undefined) delete process.env.WEBMM_DATA_ENCRYPTION_KEY;
-  else process.env.WEBMM_DATA_ENCRYPTION_KEY = origKey;
   if (tmpDir) {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   }
 });
 
 describe('runtime proxy CRUD', () => {
-  it('creates and reads a proxy without leaking credentials', async () => {
+  it('creates and reads a proxy with the owner pair (rev3)', async () => {
     const created = await request(app).post('/api/proxies').send({
-      type: 'http', host: 'proxy.example.com', port: 8080, username: 'u1', password: 'p1', is_active: true,
+      type: 'http', host: 'proxy.example.com', port: 8080, username: 'owner-u1', password: 'owner-p1', is_active: true,
     });
     expect(created.status).toBe(201);
     expect(created.body).toMatchObject({ type: 'http', host: 'proxy.example.com', port: 8080, has_auth: true, is_active: true });
-    expect(JSON.stringify(created.body)).not.toContain('u1');
-    expect('username' in created.body).toBe(false);
+    expect(created.body.username).toBe('owner-u1');
+    expect(created.body.password).toBe('owner-p1');
     expect('username_enc' in created.body).toBe(false);
+    expect('proxy_rotation_url' in created.body).toBe(false);
+    expect('last_ip' in created.body).toBe(false);
 
     const fetched = await request(app).get(`/api/proxies/${created.body.id}`);
     expect(fetched.status).toBe(200);
@@ -110,6 +106,8 @@ describe('runtime proxy CRUD', () => {
     expect(kept.status).toBe(200);
     expect(kept.body.port).toBe(9090);
     expect(kept.body.has_auth).toBe(true);
+    expect(kept.body.username).toBe('uu');
+    expect(kept.body.password).toBe('pp');
     const oneSided = await request(app).put(`/api/proxies/${id}`).send({ username: 'new' });
     expect(oneSided.status).toBe(400);
     const cleared = await request(app).put(`/api/proxies/${id}`).send({ username: null, password: null });

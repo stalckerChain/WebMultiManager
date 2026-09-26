@@ -307,12 +307,16 @@ runtime session-пользователя, литеральный map gateway). �
 - `DELETE /api/v1/proxies/:proxyId` → `204` (назначенный профилям —
   `409 PROXY_IN_USE` без неявной очистки назначений).
 
-Read DTO — только `{ id, type, host, port, has_auth, is_active, created_at,
-updated_at }`. `id` — AUTOINCREMENT runtime-SQLite: уникален только внутри
-своего runtime, чужой числовой ID в своём runtime просто отсутствует (404)
-и никогда не отдаёт чужие данные. `username`/`password`, шифротекст, версия ключа, rotation URL,
-`last_ip`, пути, PID/CDP/VNC/argv и Docker-метаданные не возвращаются никогда,
-включая ошибки и логи. `ProxyWrite` принимает ровно `type` (`http|https|
+Owner read DTO — `{ id, type, host, port, username, password, has_auth,
+is_active, created_at, updated_at }`: аутентифицированный владелец видит и
+редактирует свою пару в своём runtime. `id` — AUTOINCREMENT runtime-SQLite:
+уникален только внутри своего runtime, чужой числовой ID в своём runtime
+просто отсутствует (404) и никогда не отдаёт чужие данные. Шифротекст,
+версия ключа, rotation URL, `last_ip`, пути, PID/CDP/VNC/argv и
+Docker-метаданные не возвращаются никогда, включая ошибки и логи; сама пара
+не попадает в логи, audit, ошибки, URL, события и evidence. Единственные
+намеренные места с credentials — owner-ответ API и приватный argv
+CloakBrowser-процесса. `ProxyWrite` принимает ровно `type` (`http|https|
 socks5`), `host` (нормализованное DNS-имя или IP-литерал без схемы/пути/
 userinfo/пробелов), `port` (`1..65535`), опциональную пару
 `username`/`password` (только вместе) и `is_active`. Валидация не выполняет

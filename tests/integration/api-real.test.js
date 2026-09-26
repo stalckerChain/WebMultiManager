@@ -61,11 +61,6 @@ beforeAll(async () => {
   const { initDatabase } = require('../../src/db');
   const { app } = require('../../src/core/app');
 
-  // WMM-20260926-02: disposable proxy-encryption key for the v1 runtime
-  // CRUD below (never a real credential).
-  if (!process.env.WEBMM_DATA_ENCRYPTION_KEY) {
-    process.env.WEBMM_DATA_ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
-  }
   setToken(TEST_TOKEN);
   db = initDatabase();
 
@@ -452,7 +447,7 @@ describe('Profiles Batch', () => {
 describe('Proxies (runtime-private v1 CRUD, WMM-20260926-02)', () => {
   let createdProxyId;
 
-  it('POST /api/proxies creates proxy with encrypted credentials and safe DTO', async () => {
+  it('POST /api/proxies creates proxy with owner-readable pair (rev3 plaintext model)', async () => {
     const res = await request('POST', '/api/proxies', {
       type: 'socks5',
       host: 'proxy.example.com',
@@ -465,16 +460,14 @@ describe('Proxies (runtime-private v1 CRUD, WMM-20260926-02)', () => {
     expect(res.body.host).toBe('proxy.example.com');
     expect(res.body.port).toBe(1080);
     expect(res.body.has_auth).toBe(true);
-    expect(res.body.username).toBeUndefined();
-    expect(res.body.password).toBeUndefined();
+    expect(res.body.username).toBe('user');
+    expect(res.body.password).toBe('pass');
     expect(res.body.username_enc).toBeUndefined();
-    expect(JSON.stringify(res.body)).not.toContain('pass');
+    expect(res.body.proxy_rotation_url).toBeUndefined();
+    expect(res.body.last_ip).toBeUndefined();
     createdProxyId = res.body.id;
-    const row = db.prepare('SELECT username, password, username_enc, password_enc FROM proxies WHERE id = ?').get(createdProxyId);
-    expect(row.username).toBeNull();
-    expect(row.password).toBeNull();
-    expect(row.username_enc).toBeTruthy();
-    expect(row.password_enc).toBeTruthy();
+    const row = db.prepare('SELECT username, password FROM proxies WHERE id = ?').get(createdProxyId);
+    expect(row).toEqual({ username: 'user', password: 'pass' });
   });
 
   it('legacy check/import/distribution/timezone routes are not exposed', async () => {
@@ -484,14 +477,17 @@ describe('Proxies (runtime-private v1 CRUD, WMM-20260926-02)', () => {
     expect((await request('GET', `/api/proxies/${createdProxyId}/timezone`)).status).toBe(404);
   });
 
-  it('GET /api/proxies returns safe list', async () => {
+  it('GET /api/proxies returns owner list with pairs, no cipher fields', async () => {
     const res = await request('GET', '/api/proxies');
     expect(res.status).toBe(200);
     expect(res.body.length).toBeGreaterThanOrEqual(1);
-    expect(JSON.stringify(res.body)).not.toContain('pass');
+    const json = JSON.stringify(res.body);
+    expect(json).toContain('proxy.example.com');
+    expect(json).not.toContain('username_enc');
+    expect(json).not.toContain('proxy_rotation_url');
   });
 
-  it('PUT /api/proxies/:id updates proxy without leaking credentials', async () => {
+  it('PUT /api/proxies/:id updates proxy and returns the owner pair', async () => {
     const res = await request('PUT', `/api/proxies/${createdProxyId}`, {
       host: 'proxy.example.com',
       port: 1080,
@@ -501,8 +497,8 @@ describe('Proxies (runtime-private v1 CRUD, WMM-20260926-02)', () => {
     expect(res.status).toBe(200);
     expect(res.body.host).toBe('proxy.example.com');
     expect(res.body.has_auth).toBe(true);
-    expect(res.body.username).toBeUndefined();
-    expect(JSON.stringify(res.body)).not.toContain('new-pass');
+    expect(res.body.username).toBe('new-user');
+    expect(res.body.password).toBe('new-pass');
   });
 
   it('POST /api/proxies lowercases host and rejects padded host', async () => {

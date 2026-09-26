@@ -387,30 +387,15 @@ class BrowserLifecycleService {
           }
         }
 
-        // WMM-20260926-02: credentials are decrypted inside the trusted
-        // runtime immediately before use and never logged. Legacy plaintext
-        // rows fail closed here instead of launching with raw secrets.
-        let proxyAuth = { username: null, password: null };
-        try {
-          proxyAuth = typeof proxyQueries.getProxyAuth === 'function'
-            ? proxyQueries.getProxyAuth(proxy)
-            : { username: proxy.username || null, password: proxy.password || null };
-        } catch {
-          if (durable && lc) {
-            try { lc.settleTerminal(durableInstanceId, { state: 'failed', failureCode: 'BROWSER_START_FAILED', failureMessage: 'Browser failed to start' }); } catch { /* ignore */ }
-            durable = false;
-          }
-          this._resetProjectionToStopped(profileId, profileLogger, logQueries);
-          logQueries.add(profileId, 'error', 'Прокси недоступен', { error: 'credential unavailable' });
-          throw new BrowserStartFailedError('Прокси недоступен');
-        }
-
+        // WMM-20260926-02 rev3: the owner proxy pair from the same runtime
+        // SQLite is passed to the internal check only. Values never reach
+        // logs: the failure record below carries a static message.
         const checkResult = await checkProxy({
           type: proxy.type,
           host: proxy.host,
           port: proxy.port,
-          username: proxyAuth.username,
-          password: proxyAuth.password,
+          username: proxy.username,
+          password: proxy.password,
         });
 
         if (!checkResult.ok) {
@@ -824,14 +809,18 @@ class BrowserLifecycleService {
       '--fingerprint-storage-quota=10240',
     ];
 
-    // WMM-20260926-02: browser argv stays credential-free. Only
-    // scheme://host:port is passed; proxy credentials (decrypted solely for
-    // internal checkProxy use above) never reach process arguments, logs or
-    // the public DTO.
+    // WMM-20260926-02 rev3: exact proven Phase-0 inline CloakBrowser
+    // argument. With credentials the complete credentialed URL goes only to
+    // the private child process argument; it is never logged and never
+    // exposed through API/runtime events. Never substitute an untested
+    // wrapper or invented auth transport here.
     if (profile.proxy_id) {
       const proxy = proxyQueries.getById(profile.proxy_id);
       if (proxy) {
-        args.push(`--proxy-server=${proxy.type}://${proxy.host}:${proxy.port}`);
+        const proxyUrl = proxy.username
+          ? `${proxy.type}://${proxy.username}:${proxy.password}@${proxy.host}:${proxy.port}`
+          : `${proxy.type}://${proxy.host}:${proxy.port}`;
+        args.push(`--proxy-server=${proxyUrl}`);
       }
     }
 

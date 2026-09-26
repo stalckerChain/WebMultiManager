@@ -1,125 +1,63 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import crypto from 'crypto';
+import { describe, it, expect } from 'vitest';
 import Database from 'better-sqlite3';
 
-const KEY = crypto.randomBytes(32).toString('hex');
-let origKey;
-
-beforeEach(() => {
-  origKey = process.env.WEBMM_DATA_ENCRYPTION_KEY;
-  process.env.WEBMM_DATA_ENCRYPTION_KEY = KEY;
-});
-
-afterEach(() => {
-  if (origKey === undefined) delete process.env.WEBMM_DATA_ENCRYPTION_KEY;
-  else process.env.WEBMM_DATA_ENCRYPTION_KEY = origKey;
-});
-
 function openDb() {
-  const { createTables } = require('../../src/db/schema.js');
+  const { createTables, migrateTables } = require('../../src/db/schema.js');
   const { createProxyQueries } = require('../../src/db/queries.js');
   const db = new Database(':memory:');
   db.pragma('foreign_keys = ON');
   createTables(db);
+  migrateTables(db);
   return { db, proxies: createProxyQueries(db) };
 }
 
-describe('proxy store encryption', () => {
-  it('stores new credentials encrypted, never plaintext', () => {
+describe('proxy store plaintext owner model (rev3)', () => {
+  it('stores the owner pair in plaintext username/password columns', () => {
     const { db, proxies } = openDb();
     try {
-      const created = proxies.createSecure({ type: 'http', host: 'proxy.example.com', port: 8080, username: 'storeuser7', password: 'storepass7' });
-      expect(created.username).toBeNull();
-      expect(created.password).toBeNull();
-      expect(created.username_enc).toBeTruthy();
-      expect(created.password_enc).toBeTruthy();
-      expect(created.enc_version).toBe(1);
-      const raw = db.prepare('SELECT username, password, username_enc FROM proxies WHERE id = ?').get(created.id);
-      expect(raw.username).toBeNull();
-      expect(raw.password).toBeNull();
-      expect(String(raw.username_enc)).not.toContain('storeuser7');
-      const auth = proxies.getProxyAuth(created);
-      expect(auth).toEqual({ username: 'storeuser7', password: 'storepass7' });
+      const created = proxies.create({ type: 'http', host: 'proxy.example.com', port: 8080, username: 'owner-u', password: 'owner-p' });
+      expect(created.username).toBe('owner-u');
+      expect(created.password).toBe('owner-p');
+      const raw = db.prepare('SELECT username, password FROM proxies WHERE id = ?').get(created.id);
+      expect(raw).toEqual({ username: 'owner-u', password: 'owner-p' });
     } finally {
       db.close();
     }
   });
 
-  it('fails closed when the data key is missing', () => {
+  it('owner record carries the pair plus has_auth', () => {
     const { db, proxies } = openDb();
     try {
-      delete process.env.WEBMM_DATA_ENCRYPTION_KEY;
-      expect(() => proxies.createSecure({ type: 'http', host: 'h.example.com', port: 8080, username: 'u', password: 'p' }))
-        .toThrowError(expect.objectContaining({ code: 'INVALID_DATA_ENCRYPTION_KEY' }));
-      expect(db.prepare('SELECT COUNT(*) AS n FROM proxies').get().n).toBe(0);
+      const created = proxies.create({ type: 'socks5', host: 'h.example.com', port: 1080, username: 'u9', password: 'p9' });
+      const owner = proxies.toOwnerRecord(created);
+      expect(owner).toMatchObject({ id: created.id, username: 'u9', password: 'p9', has_auth: true, is_active: true });
+      expect('username_enc' in owner).toBe(false);
+      expect('proxy_rotation_url' in owner).toBe(false);
+      expect('last_ip' in owner).toBe(false);
     } finally {
       db.close();
     }
   });
 
-  it('rejects one-sided credentials', () => {
+  it('updateV1 replaces the pair, keeps on omit, clears on null/null, rejects one-sided', () => {
     const { db, proxies } = openDb();
     try {
-      expect(() => proxies.createSecure({ type: 'http', host: 'h.example.com', port: 8080, username: 'u' }))
+      const created = proxies.create({ type: 'http', host: 'h.example.com', port: 8080, username: 'u', password: 'p' });
+      const kept = proxies.updateV1(created.id, { port: 9090 });
+      expect(kept.port).toBe(9090);
+      expect(proxies.toOwnerRecord(kept)).toMatchObject({ username: 'u', password: 'p' });
+      const replaced = proxies.updateV1(created.id, { username: 'n-u', password: 'n-p' });
+      expect(proxies.toOwnerRecord(replaced)).toMatchObject({ username: 'n-u', password: 'n-p' });
+      expect(() => proxies.updateV1(created.id, { username: 'one-sided' }))
         .toThrowError(expect.objectContaining({ code: 'INVALID_PROXY_INPUT' }));
+      const cleared = proxies.updateV1(created.id, { username: null, password: null });
+      expect(proxies.toOwnerRecord(cleared)).toMatchObject({ username: null, password: null, has_auth: false });
     } finally {
       db.close();
     }
   });
 
-  it('encrypts on explicit credential update and clears legacy columns', () => {
-    const { db, proxies } = openDb();
-    try {
-      db.prepare("INSERT INTO proxies (type, host, port, username, password, is_active) VALUES ('http','legacy.example.com',8080,'old-u','old-p',1)").run();
-      const legacy = db.prepare('SELECT * FROM proxies WHERE host = ?').get('legacy.example.com');
-      expect(() => proxies.getProxyAuth(legacy)).toThrowError(
-        expect.objectContaining({ code: 'PROXY_LEGACY_AUTH_BLOCKED' }),
-      );
-      const updated = proxies.updateSecure(legacy.id, { username: 'new-u', password: 'new-p' });
-      expect(updated.username).toBeNull();
-      expect(updated.password).toBeNull();
-      expect(updated.username_enc).toBeTruthy();
-      expect(proxies.getProxyAuth(updated)).toEqual({ username: 'new-u', password: 'new-p' });
-    } finally {
-      db.close();
-    }
-  });
-
-  it('preserves credentials on unrelated update and clears on explicit null', () => {
-    const { db, proxies } = openDb();
-    try {
-      const created = proxies.createSecure({ type: 'http', host: 'h.example.com', port: 8080, username: 'u', password: 'p' });
-      const kept = proxies.updateSecure(created.id, { host: 'h2.example.com' });
-      expect(kept.host).toBe('h2.example.com');
-      expect(proxies.getProxyAuth(kept)).toEqual({ username: 'u', password: 'p' });
-      const cleared = proxies.updateSecure(created.id, { username: null, password: null });
-      expect(proxies.hasProxyAuth(cleared)).toBe(false);
-      expect(proxies.getProxyAuth(cleared)).toEqual({ username: null, password: null });
-    } finally {
-      db.close();
-    }
-  });
-
-  it('safe record omits secrets and ciphertext', () => {
-    const { db, proxies } = openDb();
-    try {
-      const created = proxies.createSecure({ type: 'socks5', host: 'h.example.com', port: 1080, username: 'secretuser9', password: 'secretpass9' });
-      const safe = proxies.toSafeRecord(created);
-      expect(safe).toMatchObject({ id: created.id, type: 'socks5', host: 'h.example.com', port: 1080, has_auth: true, is_active: true });
-      const json = JSON.stringify(safe);
-      expect(json).not.toContain('secretuser9');
-      expect(json).not.toContain('secretpass9');
-      expect(json).not.toContain(String(created.username_enc));
-      expect('username' in safe).toBe(false);
-      expect('username_enc' in safe).toBe(false);
-      expect('proxy_rotation_url' in safe).toBe(false);
-      expect('last_ip' in safe).toBe(false);
-    } finally {
-      db.close();
-    }
-  });
-
-  it('migration is idempotent and additive', () => {
+  it('fresh schema has no cipher columns and no key requirement', () => {
     const { createTables, migrateTables } = require('../../src/db/schema.js');
     const db = new Database(':memory:');
     try {
@@ -128,8 +66,20 @@ describe('proxy store encryption', () => {
       migrateTables(db);
       migrateTables(db);
       const cols = db.pragma('table_info(proxies)').map((r) => r.name);
-      for (const c of ['username_enc', 'password_enc', 'enc_version']) {
-        expect(cols).toContain(c);
+      expect(cols).not.toContain('username_enc');
+      expect(cols).not.toContain('password_enc');
+      expect(cols).not.toContain('enc_version');
+      expect(cols).toContain('username');
+      expect(cols).toContain('password');
+      // No cipher artefacts anywhere near the schema/query source.
+      const fs = require('fs');
+      const path = require('path');
+      const repo = path.resolve(__dirname, '..', '..');
+      for (const rel of ['src/db/schema.js', 'src/db/queries.js', 'src/api/proxies-runtime.js']) {
+        const src = fs.readFileSync(path.join(repo, rel), 'utf8');
+        for (const banned of ['username_enc', 'password_enc', 'enc_version', 'WEBMM_DATA_ENCRYPTION_KEY', 'proxy-crypto']) {
+          expect(src).not.toContain(banned);
+        }
       }
     } finally {
       db.close();

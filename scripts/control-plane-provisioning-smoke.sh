@@ -134,9 +134,6 @@ CP_PORT="$(node -e "const s=require('net').createServer();s.listen(0,'127.0.0.1'
 # --- 3. start provisioner + control plane ------------------------------------
 PROV_TOKEN="$(randhex 24)"
 RUNTIME_AUTH_KEY="$(randhex 32)"
-# WMM-20260926-02: disposable proxy-encryption key for provisioned runtimes
-# (never a real credential; never printed to the sanitized report).
-DATA_ENCRYPTION_KEY="$(randhex 32)"
 # Socket group model (deployment permission proof): the provisioner chowns
 # its socket to this GID with mode 0770. The host-process control plane
 # below reaches it as the socket owner; the containerized stage later proves
@@ -146,7 +143,6 @@ export WEBMM_SOCKET_GID="$SOCKET_GID"
 export WEBMM_PROVISIONER_SOCKET="$PROV_SOCK"
 export WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN"
 export WEBMM_RUNTIME_AUTH_KEY="$RUNTIME_AUTH_KEY"
-export WEBMM_DATA_ENCRYPTION_KEY="$DATA_ENCRYPTION_KEY"
 export WEBMM_DOCKER_SOCKET="${DOCKER_SOCK:-/var/run/docker.sock}"
 export WEBMM_RUNTIME_IMAGE="$IMAGE_REF"
 export WEBMM_AUTOMATION_ROOT="$REPO/automation"
@@ -172,7 +168,6 @@ export WEBMM_CP_DB_PATH="$CP_DB"
 export WEBMM_PROVISIONER_SOCKET="$PROV_SOCK"
 export WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN"
 export WEBMM_RUNTIME_AUTH_KEY="$RUNTIME_AUTH_KEY"
-export WEBMM_DATA_ENCRYPTION_KEY="$DATA_ENCRYPTION_KEY"
 # A fresh browser runtime image can take longer than the API default to create
 # on a loaded shared Docker daemon. Keep the smoke bounded but do not turn a
 # daemon-side create timeout into a false recreate failure.
@@ -833,27 +828,28 @@ else
   fail "public proxy create"
 fi
 export PX_PASS_A PX_PASS_B
+# Owner DTO (rev3 §3.1): exact keys including the owner pair; no cipher
+# fields, rotation URL, last IP, location or paths. Prints OK/LEAK only —
+# the disposable pair itself never reaches the report.
 PX_DTO_OK="$(node -e "
 const fs=require('fs');
 const a=JSON.parse(fs.readFileSync('$WORK/px-a.json','utf8'));
 const b=JSON.parse(fs.readFileSync('$WORK/px-b.json','utf8'));
 const keys=Object.keys(a).sort().join(',');
-const want='created_at,has_auth,host,id,is_active,port,type,updated_at';
+const want='created_at,has_auth,host,id,is_active,password,port,type,updated_at,username';
 let bad=0;
 if(keys!==want) bad=1;
 if(a.has_auth!==true||b.has_auth!==false) bad=1;
+if(a.username!=='smoke-user-a'||a.password!==(process.env.PX_PASS_A||'__unset__')) bad=1;
+if(b.username!==null||b.password!==null) bad=1;
 for(const o of [a,b]){
-  for(const k of ['username','password','username_enc','password_enc','enc_version','proxy_rotation_url','last_ip','last_checked_at','location','path']){ if(k in o) bad=1; }
+  for(const k of ['username_enc','password_enc','enc_version','proxy_rotation_url','last_ip','last_checked_at','location','path']){ if(k in o) bad=1; }
 }
-const raw=fs.readFileSync('$WORK/px-a.json','utf8');
-if(raw.includes('smoke-user-a')) bad=1;
-if(raw.includes(process.env.PX_PASS_A||'__definitely_absent_a__')) bad=1;
-if(raw.includes(process.env.PX_PASS_B||'__definitely_absent_b__')) bad=1;
 console.log(bad?'LEAK':'OK');" 2>/dev/null)"
 if [ "$PX_DTO_OK" = "OK" ]; then
-  pass "proxy DTO is safe (exact keys, has_auth, no secrets)"
+  pass "owner proxy DTO carries the pair, nothing else"
 else
-  fail "proxy DTO shape/redaction"
+  fail "owner proxy DTO shape"
 fi
 # Per-user isolation by row content: the same numeric ID resolves to each
 # user's own row (separate runtime SQLite), and unknown IDs stay 404.
@@ -921,28 +917,48 @@ if [ "$(gw_delete "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/proxies/$PX_A_ID")" = "40
 else
   fail "proxy in-use protection"
 fi
+# Browser Start on the proxy profile: the disposable fake host fails the
+# start-time check, so the browser must not start and the safe generic
+# failure must not echo credentials or the full credentialed URL.
+# Prints SAFE/LEAK only — the disposable pair never reaches the report.
+gw_post "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PX_PROF_ID/browser/start" '{}' > "$WORK/px-start.json"
+PX_START_OK="$(node -e "
+const fs=require('fs');
+const raw=fs.readFileSync('$WORK/px-start.json','utf8');
+let o=null; try{o=JSON.parse(raw)}catch(e){}
+let ok=o&&o.error&&o.error.code==='BROWSER_START_FAILED';
+if(raw.includes('smoke-user-a')) ok=false;
+if(raw.includes(process.env.PX_PASS_A||'__unset__')) ok=false;
+if(/:[^:/@]+@/.test(raw)) ok=false;
+console.log(ok?'SAFE':'LEAK');" 2>/dev/null)"
+if [ "$PX_START_OK" = "SAFE" ]; then
+  pass "proxy start-time check blocks safely without credential echo"
+else
+  fail "proxy start check sanitization"
+fi
 # Partial update preserves auth; explicit null pair clears it.
 if gw_put "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/proxies/$PX_A_ID" '{"port":8081}' | grep -q '"has_auth":true'; then
   pass "proxy partial update preserves stored auth"
 else
   fail "proxy partial update"
 fi
-# Encrypted at rest inside the real runtime container (checked while the
-# credentials are still stored): plaintext NULL, envelope present. Booleans
-# only — no values leave the container.
+# Owner pair at rest inside the real runtime container (checked while stored):
+# plaintext owner columns hold the pair and no cipher columns/migrations
+# remain in the fresh schema. MATCH/MISMATCH only — values never leave.
 PX_AT_REST_RAW="$(docker exec "$GW_A_CTR" node -e "
 const D=require('/app/node_modules/better-sqlite3')('/data/app.db',{readonly:true});
-const r=D.prepare('SELECT username,password,username_enc,password_enc,enc_version FROM proxies WHERE id=?').get(Number(process.argv[1]));
+const cols=D.pragma('table_info(proxies)').map(r=>r.name);
+if(cols.includes('username_enc')||cols.includes('password_enc')||cols.includes('enc_version')){console.log('CIPHER-REMAINS');process.exit(0)}
+const r=D.prepare('SELECT username,password FROM proxies WHERE id=?').get(Number(process.argv[1]));
 if(!r){console.log('missing');process.exit(0)}
-const ok=r.username===null&&r.password===null&&typeof r.username_enc==='string'&&typeof r.password_enc==='string'&&r.enc_version===1;
-console.log(ok?'ENCRYPTED':'PLAINTEXT');" "$PX_A_ID" 2>&1 | tr '\n' ';' | head -c 300)"
+console.log(r.username===process.argv[2]&&r.password===process.argv[3]?'MATCH':'MISMATCH');" "$PX_A_ID" "smoke-user-a" "$PX_PASS_A" 2>&1 | tr '\n' ';' | head -c 300)"
 PX_AT_REST="$(echo "$PX_AT_REST_RAW" | tr -d '[:space:];')"
-if [ "$PX_AT_REST" = "ENCRYPTED" ]; then
-  pass "proxy credentials are encrypted at rest in runtime SQLite"
+if [ "$PX_AT_REST" = "MATCH" ]; then
+  pass "owner pair stored in runtime SQLite with no cipher schema"
 else
   # Sanitized: only the probe outcome class, never row values.
   log "proxy-at-rest-debug outcome=${PX_AT_REST_RAW:-empty}"
-  fail "proxy encryption at rest"
+  fail "proxy owner storage at rest"
 fi
 if gw_put "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/proxies/$PX_A_ID" '{"username":null,"password":null}' | grep -q '"has_auth":false'; then
   pass "proxy explicit credential clear works"
@@ -950,11 +966,18 @@ else
   fail "proxy credential clear"
 fi
 # Unassign then delete: 204, and the profile keeps its other fields.
+# The leftover B proxy and the proxy profile are removed for cleanliness.
 if gw_put "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PX_PROF_ID" '{"proxy_id":null}' | grep -q '"proxy_id":null' \
-  && [ "$(gw_delete "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/proxies/$PX_A_ID")" = "204" ]; then
+  && [ "$(gw_delete "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/proxies/$PX_A_ID")" = "204" ] \
+  && [ "$(gw_delete "$GW_B_COOKIE" "$GW_B_CSRF" "/api/v1/proxies/$PX_B_ID")" = "204" ]; then
   pass "unreferenced proxy delete works after unassign"
 else
   fail "proxy delete after unassign"
+fi
+if [ "$(gw_delete "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PX_PROF_ID")" = "204" ]; then
+  pass "proxy smoke profile cleaned up"
+else
+  fail "proxy profile cleanup"
 fi
 
 # --- 6b. browser lifecycle (WMM-20260922-03 §7.2) -------------------------------
@@ -1550,13 +1573,13 @@ echo "persistence_evidence=sessions+registry survived control-plane restart; cou
 echo "readonly_automation=proven in A and B; catalogue untouched"
 echo "gateway_evidence=singleton-name/labels, 200 {status:ok} x2, no internals, injection-proof, stop-409/recreate-marker, restart-no-duplicates, v0-migrate + foreign-reject"
 echo "profile_evidence=concurrent create, per-user lists, redacted DTOs + presence flags, single/batch/update/regenerate/assign-email/stopped-delete, scoped proxy/extension refs, foreign-id 404, CSRF/input guards, stop-409 + persist-recreate, B peer healthy"
-echo "proxy_evidence=public CRUD x2 users, per-user isolation, safe DTO + has_auth, no secret/argv leak, duplicate 409, in-use 409, profile assignment + snapshot persist, malformed/query 400, CSRF guards"
+echo "proxy_evidence=public CRUD x2 users, per-user isolation, owner DTO with pair, no cipher schema, safe start-check failure, duplicate 409, in-use 409, profile assignment + snapshot persist, malformed/query 400, CSRF guards, scoped cleanup"
 echo "browser_evidence=public start A+B running, safe status DTO, foreign-id PROFILE_NOT_FOUND, concurrent start one-lease + PROFILE_BUSY, idempotent scoped stop, CSRF/input guards, forced-stop reconcile to failed + scoped retry, stop-409 + re-ensure"
 echo "teardown=scoped (smoke processes, temp dir, A/B + gateway labelled resources only)"
 echo "SMOKE RESULT: $([ "$FAIL" = "0" ] && echo "PASS ($PASS passes)" || echo "FAIL ($PASS passes, $FAIL failures)")"
 } | tee -a "$REPORT"
 # Report must not contain secrets or raw internals.
-if grep -qi "$ADMIN_PASSWORD\|$USER_A_PASSWORD\|$USER_B_PASSWORD\|$PROV_TOKEN\|$RUNTIME_AUTH_KEY\|$DATA_ENCRYPTION_KEY\|$GW_PASSWORD_A\|$GW_PASSWORD_B\|$PX_PASS_A\|$PX_PASS_B" "$REPORT"; then
+if grep -qi "$ADMIN_PASSWORD\|$USER_A_PASSWORD\|$USER_B_PASSWORD\|$PROV_TOKEN\|$RUNTIME_AUTH_KEY\|$GW_PASSWORD_A\|$GW_PASSWORD_B\|$PX_PASS_A\|$PX_PASS_B" "$REPORT"; then
   echo "FATAL: report contains secret material" >&2
   exit 1
 fi

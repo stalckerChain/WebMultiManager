@@ -57,9 +57,6 @@ services:
       HOME: /home/multimanager
       MULTIMANAGER_DATA_DIR: /data
       API_TOKEN: ${WEBMM_API_TOKEN:?WEBMM_API_TOKEN is required — generate a disposable operator token, never commit it}
-      # WMM-20260926-02: proxy credential encryption key (disposable for the
-      # harness; production value lives in /etc/webmm/provisioner.env).
-      WEBMM_DATA_ENCRYPTION_KEY: ${WEBMM_DATA_ENCRYPTION_KEY:?WEBMM_DATA_ENCRYPTION_KEY is required — generate a disposable base64/hex key with at least 32 random bytes, never commit it}
       WEBMM_USER_ID: ${WEBMM_USER_ID:-disposable-smoke-user}
     stop_grace_period: 60s
     cpus: "2.0"

@@ -54,17 +54,15 @@ production-конфигурацией.
   разрешает только явно заданный loopback HTTP origin для локальной разработки;
   значение по умолчанию `false`.
 - Authentication/authorization для API, WebSocket и noVNC/stream endpoint
-- `WEBMM_DATA_ENCRYPTION_KEY` в окружении provisioner/runtime: строгий base64
-  или hex минимум на 32 случайных байта (только имя в `.env.example` и docs,
-  значение — только в `/etc/webmm/provisioner.env` и ignored окружении).
-  Отсутствует/повреждён/короткий — provisioning и любое использование proxy
-  credentials закрываются (fail closed). Provisioner прокидывает ключ в каждый
-  user runtime как server-owned `Env`; control plane его не хранит и не
-  использует. Потеря ключа необратима для зашифрованных credentials: backup и
-  restore-инструкции обязаны требовать внешнее хранение ключа; ротация ключа —
-  отдельная задача. Browser argv остаётся credential-free
-  (`--proxy-server=scheme://host:port`, без `user:password@`); proxy auth для
-  внутренних проверок расшифровывается только внутри доверенного runtime.
+- Proxy credentials хранятся как plaintext `username`/`password` только в
+  per-user runtime SQLite; отдельного proxy-encryption ключа нет (rev3:
+  новый продукт без production-данных, отдельное шифрование не требуется).
+  Пара используется только внутри runtime (start-time `checkProxy`) и в
+  приватном argv CloakBrowser `--proxy-server=<type>://<user>:<pass>@<host>:
+  <port>` (точная проверенная Phase-0 форма; без auth —
+  `--proxy-server=<type>://<host>:<port>`). Credentials и полный credentialed
+  URL никогда не попадают в логи, audit, ошибки, URL, события и evidence;
+  сам argv не логируется и не экспонируется через API.
 - Non-root runtime для browser и automation processes
 - Per-user container resource limits (memory, CPU, disk, PID и browser
   concurrency); конкретные значения определяются отдельной policy/load task
