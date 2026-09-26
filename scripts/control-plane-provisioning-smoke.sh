@@ -927,13 +927,9 @@ if gw_put "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/proxies/$PX_A_ID" '{"port":8081}'
 else
   fail "proxy partial update"
 fi
-if gw_put "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/proxies/$PX_A_ID" '{"username":null,"password":null}' | grep -q '"has_auth":false'; then
-  pass "proxy explicit credential clear works"
-else
-  fail "proxy credential clear"
-fi
-# Encrypted at rest inside the real runtime container: plaintext NULL,
-# envelope present. Booleans only — no values leave the container.
+# Encrypted at rest inside the real runtime container (checked while the
+# credentials are still stored): plaintext NULL, envelope present. Booleans
+# only — no values leave the container.
 PX_AT_REST_RAW="$(docker exec "$GW_A_CTR" node -e "
 const D=require('/app/node_modules/better-sqlite3')('/data/app.db',{readonly:true});
 const r=D.prepare('SELECT username,password,username_enc,password_enc,enc_version FROM proxies WHERE id=?').get(Number(process.argv[1]));
@@ -947,6 +943,11 @@ else
   # Sanitized: only the probe outcome class, never row values.
   log "proxy-at-rest-debug outcome=${PX_AT_REST_RAW:-empty}"
   fail "proxy encryption at rest"
+fi
+if gw_put "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/proxies/$PX_A_ID" '{"username":null,"password":null}' | grep -q '"has_auth":false'; then
+  pass "proxy explicit credential clear works"
+else
+  fail "proxy credential clear"
 fi
 # Unassign then delete: 204, and the profile keeps its other fields.
 if gw_put "$GW_A_COOKIE" "$GW_A_CSRF" "/api/v1/profiles/$PX_PROF_ID" '{"proxy_id":null}' | grep -q '"proxy_id":null' \
