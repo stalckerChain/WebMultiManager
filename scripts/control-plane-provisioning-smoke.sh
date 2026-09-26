@@ -936,7 +936,7 @@ const r=D.prepare('SELECT username,password,username_enc,password_enc,enc_versio
 if(!r){console.log('missing');process.exit(0)}
 const ok=r.username===null&&r.password===null&&typeof r.username_enc==='string'&&typeof r.password_enc==='string'&&r.enc_version===1;
 console.log(ok?'ENCRYPTED':'PLAINTEXT');" "$PX_A_ID" 2>&1 | tr '\n' ';' | head -c 300)"
-PX_AT_REST="$(echo "$PX_AT_REST_RAW" | tr -d '[:space:]')"
+PX_AT_REST="$(echo "$PX_AT_REST_RAW" | tr -d '[:space:];')"
 if [ "$PX_AT_REST" = "ENCRYPTED" ]; then
   pass "proxy credentials are encrypted at rest in runtime SQLite"
 else
