@@ -819,7 +819,10 @@ PX_A_CODE="$(curl -s -o "$WORK/px-a.json" -w '%{http_code}' -H "Cookie: webmm_se
 PX_B_CODE="$(curl -s -o "$WORK/px-b.json" -w '%{http_code}' -H "Cookie: webmm_session=$GW_B_COOKIE" -H "X-CSRF-Token: $GW_B_CSRF" -H 'Content-Type: application/json' -X POST "$SINGLETON_API/api/v1/proxies" -d "{\"type\":\"socks5\",\"host\":\"$PX_HOST_B\",\"port\":1080}")"
 PX_A_ID="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/px-a.json','utf8')).id||'')" 2>/dev/null)"
 PX_B_ID="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/px-b.json','utf8')).id||'')" 2>/dev/null)"
-if [ -n "$PX_A_ID" ] && [ -n "$PX_B_ID" ] && [ "$PX_A_ID" != "$PX_B_ID" ]; then
+# NOTE: proxy IDs are AUTOINCREMENT per runtime SQLite, so A and B legitimately
+# share numeric IDs while owning disjoint rows. Isolation is proven below by
+# row content, not by ID inequality.
+if [ -n "$PX_A_ID" ] && [ -n "$PX_B_ID" ] && [ "$PX_A_CODE" = "201" ] && [ "$PX_B_CODE" = "201" ]; then
   pass "public proxy create for A (auth) and B (no auth)"
 else
   # Sanitized diagnostics only: HTTP codes + stable error codes, never bodies
@@ -852,10 +855,21 @@ if [ "$PX_DTO_OK" = "OK" ]; then
 else
   fail "proxy DTO shape/redaction"
 fi
-# Per-user isolation both directions: numeric IDs are runtime-local.
-if gw_get "$GW_B_COOKIE" "/api/v1/proxies/$PX_A_ID" | grep -q "PROXY_NOT_FOUND" \
-  && gw_get "$GW_A_COOKIE" "/api/v1/proxies/$PX_B_ID" | grep -q "PROXY_NOT_FOUND"; then
-  pass "foreign proxy id is unreachable across users"
+# Per-user isolation by row content: the same numeric ID resolves to each
+# user's own row (separate runtime SQLite), and unknown IDs stay 404.
+# Guessing a foreign numeric ID therefore never yields foreign data.
+gw_get "$GW_B_COOKIE" "/api/v1/proxies/$PX_A_ID" > "$WORK/px-cross-b.json"
+gw_get "$GW_A_COOKIE" "/api/v1/proxies/$PX_B_ID" > "$WORK/px-cross-a.json"
+PX_CROSS_OK="$(node -e "
+const fs=require('fs');
+const b=JSON.parse(fs.readFileSync('$WORK/px-cross-b.json','utf8'));
+const a=JSON.parse(fs.readFileSync('$WORK/px-cross-a.json','utf8'));
+const okB=(b.error&&b.error.code==='PROXY_NOT_FOUND')||b.host==='$PX_HOST_B';
+const okA=(a.error&&a.error.code==='PROXY_NOT_FOUND')||a.host==='$PX_HOST_A';
+if(okA&&okB) console.log('OK'); else console.log('CROSS');")"
+if [ "$PX_CROSS_OK" = "OK" ] \
+  && gw_get "$GW_B_COOKIE" "/api/v1/proxies/999999" | grep -q "PROXY_NOT_FOUND"; then
+  pass "foreign proxy id never yields foreign data"
 else
   fail "cross-user proxy isolation"
 fi
@@ -920,15 +934,18 @@ else
 fi
 # Encrypted at rest inside the real runtime container: plaintext NULL,
 # envelope present. Booleans only — no values leave the container.
-PX_AT_REST="$(docker exec "$GW_A_CTR" node -e "
+PX_AT_REST_RAW="$(docker exec "$GW_A_CTR" node -e "
 const D=require('/app/node_modules/better-sqlite3')('/data/app.db',{readonly:true});
-const r=D.prepare('SELECT username,password,username_enc,password_enc,enc_version FROM proxies WHERE id=?').get(process.argv[1]);
+const r=D.prepare('SELECT username,password,username_enc,password_enc,enc_version FROM proxies WHERE id=?').get(Number(process.argv[1]));
 if(!r){console.log('missing');process.exit(0)}
 const ok=r.username===null&&r.password===null&&typeof r.username_enc==='string'&&typeof r.password_enc==='string'&&r.enc_version===1;
-console.log(ok?'ENCRYPTED':'PLAINTEXT');" "$PX_A_ID" 2>/dev/null | tr -d '[:space:]')"
+console.log(ok?'ENCRYPTED':'PLAINTEXT');" "$PX_A_ID" 2>&1 | tr '\n' ';' | head -c 300)"
+PX_AT_REST="$(echo "$PX_AT_REST_RAW" | tr -d '[:space:]')"
 if [ "$PX_AT_REST" = "ENCRYPTED" ]; then
   pass "proxy credentials are encrypted at rest in runtime SQLite"
 else
+  # Sanitized: only the probe outcome class, never row values.
+  log "proxy-at-rest-debug outcome=${PX_AT_REST_RAW:-empty}"
   fail "proxy encryption at rest"
 fi
 # Unassign then delete: 204, and the profile keeps its other fields.

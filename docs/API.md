@@ -308,7 +308,9 @@ runtime session-пользователя, литеральный map gateway). �
   `409 PROXY_IN_USE` без неявной очистки назначений).
 
 Read DTO — только `{ id, type, host, port, has_auth, is_active, created_at,
-updated_at }`. `username`/`password`, шифротекст, версия ключа, rotation URL,
+updated_at }`. `id` — AUTOINCREMENT runtime-SQLite: уникален только внутри
+своего runtime, чужой числовой ID в своём runtime просто отсутствует (404)
+и никогда не отдаёт чужие данные. `username`/`password`, шифротекст, версия ключа, rotation URL,
 `last_ip`, пути, PID/CDP/VNC/argv и Docker-метаданные не возвращаются никогда,
 включая ошибки и логи. `ProxyWrite` принимает ровно `type` (`http|https|
 socks5`), `host` (нормализованное DNS-имя или IP-литерал без схемы/пути/
