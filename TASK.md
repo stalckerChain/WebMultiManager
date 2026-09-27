@@ -2,9 +2,28 @@
 
 | Field | Value |
 |---|---|
-| Status | AGREED — ready for implementation |
+| Status | ACCEPTED — implementation complete |
 | Scope | One global catalogue policy and read-only project discovery; no execution |
 | Prerequisites | WMM-20260928-02 accepted (`ba33363`) |
+| Accepted implementation | `8a24e9c`, review fixes `20130cf`, `9a843cd`, final durability fix `acfe9ac` |
+
+## Acceptance record
+
+The implementation is accepted after architecture review. Independently
+verified on the final commit:
+
+- targeted catalogue unit and control-plane integration tests: **15/15 PASS**;
+- scoped lint of changed production modules: PASS;
+- root `npm run build`: PASS, with `gui/dist/index.html` produced.
+
+Developer evidence from the approved Linux Docker host: scoped
+`scripts/catalogue-policy-docker-smoke.sh` **20/0 PASS**. It covers the
+admin allowlist update, owner-filtered public list, restart persistence,
+invalid-update rollback, stale revision conflict and runtime-shaped mount
+isolation. The host-only smoke was not rerun from this Windows review host.
+
+The full repository lint still reports two pre-existing `no-control-regex`
+errors in `src/services/extension-catalogue.js`; neither lies in this slice.
 
 ## 1. Контекст и цель
 
@@ -259,5 +278,5 @@ safe action.
 ## 11. Definition of Done
 
 All acceptance criteria are evidenced; documentation matches the implemented
-contract; `TASK.md` points to the accepted implementation/evidence; and no
+contract; this acceptance record points to the implementation/evidence; and no
 production capability beyond this catalogue-policy slice has been introduced.

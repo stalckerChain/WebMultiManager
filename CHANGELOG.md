@@ -26,8 +26,8 @@
 - Web UI: read-only `/projects` для всех и admin-only `/operator/projects`
   (checkbox-полная замена, `role` из `GET /api/v1/auth/me` только скрывает
   навигацию); legacy automation matrix/runs/history/scheduler не включались.
-- Deployment: `compose.yaml` bind-mountит тот же host source
-  `${WEBMM_AUTOMATION_ROOT:-./automation}` как `/automation:ro` в control
+- Deployment: `compose.yaml` bind-mountит обязательный абсолютный host source
+  `${WEBMM_AUTOMATION_ROOT}` как `/automation:ro` в control
   plane, который provisioner монтирует в каждый user runtime (единый
   источник; отдельного named volume нет), плюс control-plane-only
   `control-plane-policy:/var/lib/webmm/policy`
@@ -41,7 +41,7 @@
   `npm run build` собирает GUI в `gui/dist/index.html`; обязательный
   `WEBMM_AUTOMATION_ROOT` теперь absolute и передаётся как один и тот же
   Compose bind source/startup marker и provisioner env.
-- Tests: `tests/unit/catalogue-policy.test.js` **7/7**,
+- Tests: `tests/unit/catalogue-policy.test.js` **11/11**,
   `tests/integration/control-plane-catalogue.test.js` **4/4**, GUI
   production build PASS, scoped Linux Docker smoke
   `scripts/catalogue-policy-docker-smoke.sh` **20/0 PASS** на чистом
