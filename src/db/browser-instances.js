@@ -79,6 +79,7 @@ function createBrowserLifecycleQueries(db) {
     UPDATE profile_leases SET state = ?, heartbeat_at = ?, updated_at = ? WHERE profile_id = ?
   `);
   const deleteLeaseStmt = db.prepare('DELETE FROM profile_leases WHERE profile_id = ?');
+  const deleteTerminalInstanceStmt = db.prepare("DELETE FROM browser_instances WHERE browser_instance_id = ? AND state IN ('stopped', 'failed')");
   const listLeasesStmt = db.prepare('SELECT * FROM profile_leases ORDER BY acquired_at');
 
   function getInstance(browserInstanceId) {
@@ -207,6 +208,11 @@ function createBrowserLifecycleQueries(db) {
     return false;
   }
 
+  // Setup-only reservations never represented an actual browser attempt.
+  function discardTerminalInstance(browserInstanceId) {
+    return deleteTerminalInstanceStmt.run(browserInstanceId).changes > 0;
+  }
+
   function listNonTerminalInstances() {
     try {
       return listNonTerminalStmt.all();
@@ -252,6 +258,7 @@ function createBrowserLifecycleQueries(db) {
     markStopping,
     settleTerminal,
     releaseLeaseForInstance,
+    discardTerminalInstance,
     listNonTerminalInstances,
     listLeases,
     pruneTerminal,

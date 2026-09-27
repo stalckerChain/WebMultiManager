@@ -54,9 +54,27 @@ class AutomationV1Executor {
     if (typeof profileId !== 'string' || !UUID_RE.test(profileId)) throw safeError('INVALID_REQUEST');
     this._python(); const id = crypto.randomUUID(); const now = new Date().toISOString(); const taskId = crypto.randomUUID(); const instanceId = crypto.randomUUID(); const ownerId = `automation:${id}:${taskId}`;
     try { this.lifecycleQueries.acquire(profileId, { ownerType: 'automation', ownerId, browserInstanceId: instanceId }); } catch (err) { if (err.code === 'PROFILE_BUSY') throw err; throw safeError('EXECUTOR_UNAVAILABLE'); }
-    fs.mkdirSync(this._runDir(id), { recursive: true, mode: 0o700 }); fs.chmodSync(this._runDir(id), 0o700);
-    fs.writeFileSync(path.join(this._runDir(id), 'run.log'), '', { encoding: 'utf8', mode: 0o600 });
-    try { this.queries.create({ id, projectId: checked.projectId, profileId, manifestSnapshot: JSON.stringify(snapshot), now }, [{ id: taskId, runId: id, profileId, now }]); this.queries.setTaskExecution(taskId, instanceId, null); } catch (err) { try { this.lifecycleQueries.settleTerminal(instanceId, { state: 'failed', failureCode: 'EXECUTION_SETUP_FAILED' }); } catch { /* release the reservation */ } throw err; }
+    try {
+      fs.mkdirSync(this._runDir(id), { recursive: true, mode: 0o700 });
+      fs.chmodSync(this._runDir(id), 0o700);
+      fs.writeFileSync(path.join(this._runDir(id), 'run.log'), '', { encoding: 'utf8', mode: 0o600 });
+      this.queries.create(
+        { id, projectId: checked.projectId, profileId, manifestSnapshot: JSON.stringify(snapshot), now },
+        [{ id: taskId, runId: id, profileId, now }],
+      );
+      this.queries.setTaskExecution(taskId, instanceId, null);
+    } catch (err) {
+      // The lease exists before filesystem/DB setup to make a busy result
+      // synchronous. No setup failure may leave that reservation active.
+      try {
+        this.lifecycleQueries.settleTerminal(instanceId, {
+          state: 'failed',
+          failureCode: 'EXECUTION_SETUP_FAILED',
+        });
+        this.lifecycleQueries.discardTerminalInstance?.(instanceId);
+      } catch { /* release the reservation best-effort */ }
+      throw err;
+    }
     void this.execute(id, checked); return this.queries.getRun(id);
   }
   async execute(runId, checked = null) {

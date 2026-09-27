@@ -12,6 +12,7 @@ const { CurrentProcessBrowserRuntime } = require('../../src/runtime/current-proc
 const { createTables } = require('../../src/db/schema');
 const { createProfileQueries } = require('../../src/db/queries');
 const { createBrowserLifecycleQueries } = require('../../src/db/browser-instances');
+const { createAutomationV1Queries } = require('../../src/db/automation-v1');
 
 const PROFILE_ID = '11111111-1111-4111-8111-111111111111';
 const RUN_ID = '22222222-2222-4222-8222-222222222222';
@@ -115,6 +116,34 @@ describe('WMM v1 automation remediation', () => {
     const executor = new AutomationV1Executor({ db: {}, queries, lifecycleQueries: { acquire: vi.fn(() => { throw busy; }) }, automationRoot: fixture.root, dataDir: tmpDir(), python: '/bin/sh', browserLifecycle: {} });
     expect(() => executor.submit({ snapshot: fixture.snapshot, profileId: PROFILE_ID })).toThrow(expect.objectContaining({ code: 'PROFILE_BUSY' }));
     expect(queries.create).not.toHaveBeenCalled();
+  });
+
+  it('rolls back a reserved instance when creating run.log fails', () => {
+    const fixture = projectFixture();
+    const db = new Database(':memory:');
+    createTables(db);
+    db.prepare("INSERT INTO profiles (id, number, name, fingerprint_seed, platform, user_agent, screen_resolution, hardware_cores, hardware_memory, extensions, tags, notes, status) VALUES (?, 1, 'p', 'seed', 'windows', 'ua', '1280x800', 2, 4, '[]', '[]', '', 'stopped')").run(PROFILE_ID);
+    const lifecycleQueries = createBrowserLifecycleQueries(db);
+    const originalWriteFileSync = fs.writeFileSync;
+    vi.spyOn(fs, 'writeFileSync').mockImplementation((file, ...args) => {
+      if (path.basename(file) === 'run.log') throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+      return originalWriteFileSync(file, ...args);
+    });
+    const executor = new AutomationV1Executor({
+      db,
+      queries: createAutomationV1Queries(db),
+      lifecycleQueries,
+      automationRoot: fixture.root,
+      dataDir: tmpDir(),
+      python: '/bin/sh',
+      browserLifecycle: {},
+    });
+    expect(() => executor.submit({ snapshot: fixture.snapshot, profileId: PROFILE_ID })).toThrow('disk full');
+    expect(lifecycleQueries.getLease(PROFILE_ID)).toBeNull();
+    expect(db.prepare('SELECT count(*) AS count FROM browser_instances').get().count).toBe(0);
+    expect(db.prepare('SELECT count(*) AS count FROM automation_runs_v1').get().count).toBe(0);
+    expect(db.prepare('SELECT count(*) AS count FROM automation_run_tasks_v1').get().count).toBe(0);
+    db.close();
   });
 
   it('recovery kills only the recorded process group, removes context, owner-stops browser, and marks interrupted', async () => {
