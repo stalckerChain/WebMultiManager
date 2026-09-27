@@ -204,7 +204,12 @@ blocker принимается только с independently reproducible eviden
    через `getCdpPort` + `cookie/inject` (legacy `require` из
    `runtime-provider` сломан — `getProfileCookiesViaCdp` там отсутствует,
    зафиксированное расхождение); mounted в `src/core/app.js`, legacy
-   `/api/cookies` оставлен только in-runtime материалом.
+   `/api/cookies` оставлен только in-runtime материалом. Доработка слайса:
+   `src/cookie/inject.js` (`applyCookiesToCdp`, `getCookiesFromCdp`) переведён
+   с browser-level сессии на `Target.attachToTarget`-сессию page target —
+   browser-level `Network.*` недоступен на CloakBrowser chromium-146;
+   one-shot queue-семантика, fail-safe (ошибка — очередь цела) и count-only
+   лог сохранены.
 3. `src/control-plane/cookie-validation.js`, `cookie-serializers.js`,
    `RUNTIME_COOKIE_OPS` + `requestCookieRuntime` в `runtime-gateway.js`
    (per-op timeouts 5s/10s/15s, body cap 513 KiB, response cap 1 MiB,
@@ -219,7 +224,11 @@ blocker принимается только с independently reproducible eviden
    `tests/integration/control-plane-cookies.test.js` (5/5: parser limits,
    adapter auth, allowlist, CSRF, A/B isolation, invalid/not-ready без
    upstream, atomic replacement, stopped/running export, redaction, legacy
-   отсутствие в v1).
+   отсутствие в v1), `tests/unit/cookie-cdp.test.js` — attach-сессия page
+   target (existing/create about:blank, sessionId в Network-вызовах, export
+   без создания вкладок, redaction ошибок), cookie unit-файлы суммарно 58/58,
+   `tests/integration/profile-launch.test.js` переведён на тот же
+   target-контракт (4 passed / 5 skipped opt-in).
 7. Docs: `docs/API.md` (раздел cookie queue), `README.md` (срез), `CHANGELOG.md`
    (Unreleased), `ToDo.md` (п.15), этот раздел. `DATABASE.md`/`DEPLOY.md` без
    изменений: миграции нет, топология та же.
@@ -231,9 +240,10 @@ Evidence (режим указан):
 - `control-plane-*.test.js`: 10 файлов, 81/81 PASS.
 - `npm --prefix gui run build` (production): PASS.
 - full suite: команда `npm test`, host Linux 7.1.9-arch1-2, node v26.8.1 —
-  1209 passed / 7 skipped / 5 failed; все 5 — предсуществующий
+  1213 passed / 7 skipped / 5 failed; все 5 — предсуществующий
   `tests/unit/profile-path.test.js` (те же 5 на чистом дереве без изменений
-  слайса). В одном соседнем прогоне наблюдался transient
+  слайса; по ходу найден и закрыт в скоупе один собственный контрактный
+  провал `profile-launch` — browser-level стаб переведён на target-сессию). В одном соседнем прогоне наблюдался transient
   `browser-lifecycle-durable.test.js > status DTO exposes no internals`,
   на повторном полном прогоне не воспроизвёлся. Full suite НЕ называется
   зелёным.
@@ -260,21 +270,23 @@ Evidence (режим указан):
   отсутствие `cookies_*.txt` в live `/tmp`, scoped teardown) — 27/27 PASS
   в двух прогонах (2026-09-27, images `wmm-20260928-02` обеих сторон),
   cookie values в evidence отсутствуют.
-- Live-цепочка running browser → v1 export → CDP (2026-09-27, те же свежие
-  образы, транскрипт `.smoke-reports/cookie-v1-live-cdp-20260927.log` без
-  cookie values/секретов): v1-import 200 `{count:2}` → v1-start 200 running
-  с первой попытки → v1-export running **503 RUNTIME_UNAVAILABLE** (стабильный
-  envelope без утечек) → очередь сохранена (2) → v1-stop 200 → v1-clear 204 →
-  remove absent. Точная причина (доказана пробами внутри live runtime):
-  browser-level CDP-сессия CloakBrowser chromium-146 отвечает
-  `'Network.setCookies' wasn't found` и `'Network.getAllCookies' wasn't
-  found`; тот же `Network.getAllCookies` через `Target.attachToTarget`-сессию
-  отвечает OK (count=0). Поведение принадлежит нетронутому
-  `src/cookie/inject.js` (legacy one-shot apply, сохранён по §4) и тому же
-  browser-level пути в новом export. Исправление (attach-уровень CDP-сессии)
-  — изменение CDP protocol/behavior, исключённое scope §3; требует отдельного
-  решения и задачи. Задача НЕ закрывается как полностью завершённая, пока
-  live-CDP stage заблокирован этим внешним (по отношению к слайсу) барьером.
+- Live-цепочка running browser → v1 export → CDP (2026-09-27, runtime image
+  `webmm/user-runtime:wmm-20260928-02` digest
+  `sha256:23c139c5…` с фиксом target-сессии, control plane без изменений):
+  v1-import 200 `{count:2}` → v1-start 200 running с первой попытки →
+  v1-export running **200** с обеими applied cookies (имена/домены в evidence,
+  values отсутствуют) → очередь потреблена one-shot apply (0) → v1-stop 200 →
+  v1-clear 204 → remove absent. Полный scoped smoke после фикса: **33/33
+  PASS** (`.smoke-reports/cookie-v1-ck-smoke-20260927-185311-3250273.log`).
+- Ранее зафиксированный барьер снят доработкой слайса (не новой задачей):
+  browser-level CDP-сессия CloakBrowser chromium-146 не предоставляет
+  `Network.setCookies/getAllCookies`; `src/cookie/inject.js` переведён на
+  `Target.attachToTarget`-сессию page target (`about:blank` создаётся только
+  для apply на старте; export вкладок не открывает). Контракты сохранены:
+  owner isolation, Bearer/private adapter, CSRF, bounded input, отсутствие
+  cookie values/raw CDP errors в логах и ошибках, export не запускает и не
+  останавливает browser. Acceptance criterion «export запущенного профиля»
+  выполнен — DoD подтверждён.
 
 Git: коммит `cd3d09d`, пуш в `origin/main` выполнены по прямой команде;
 ниже — дооформление после live-проверки (новый коммит — по команде).

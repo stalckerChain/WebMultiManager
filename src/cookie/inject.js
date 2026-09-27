@@ -129,11 +129,52 @@ function cookieKey(cookie) {
   return `${cookie.domain}\u0000${cookie.path || '/'}\u0000${cookie.name}`;
 }
 
+function targetUnavailable() {
+  return new Error('CDP target unavailable');
+}
+
 /**
- * Применить сохранённые cookies профиля через CDP `Network.setCookies`.
+ * Открыть CDP-сессию cookie-операций на page target (WMM-20260928-02).
  *
- * Выполняется на browser-level WebSocket (без `Target.attachToTarget` и без
- * `sessionId`). Таблица `cookies` — очередь одноразового импорта:
+ * `Network.setCookies`/`Network.getAllCookies` недоступны на browser-level
+ * сессии актуального Chromium (`'...wasn't found'`), поэтому обе операции
+ * идут через `Target.attachToTarget` с `flatten: true`. Используется
+ * существующий page target; `about:blank` создаётся только для apply на
+ * старте (`createIfMissing: true`), когда вкладок ещё нет. Export
+ * (`createIfMissing: false`) никогда не мутирует живой браузер: без page
+ * target он завершается ошибкой вместо открытия вкладки. Ошибки generic,
+ * без cookie-данных и raw CDP internals.
+ *
+ * @param {object} ws - browser-level WebSocket
+ * @param {boolean} createIfMissing
+ * @returns {Promise<string>} sessionId
+ */
+async function attachCookieSession(ws, createIfMissing) {
+  const { targetInfos } = await cdpClient.call(ws, 'Target.getTargets');
+  let target = (targetInfos || []).find(
+    (t) => t && t.type === 'page' && !(t.url || '').startsWith('devtools://') && t.targetId
+  );
+  if (!target) {
+    if (!createIfMissing) throw targetUnavailable();
+    const created = await cdpClient.call(ws, 'Target.createTarget', { url: 'about:blank' });
+    if (!created || !created.targetId) throw targetUnavailable();
+    target = { targetId: created.targetId };
+  }
+  const attached = await cdpClient.call(ws, 'Target.attachToTarget', {
+    targetId: target.targetId,
+    flatten: true,
+  });
+  if (!attached || !attached.sessionId) throw targetUnavailable();
+  return attached.sessionId;
+}
+
+/**
+ * Применить сохранённые cookies профиля через CDP `Network.setCookies`
+ * в сессии page target (см. attachCookieSession).
+ *
+ * Выполняется на browser-level WebSocket, сами Network-вызовы — с
+ * `sessionId` приаттаченного target (без cookie-данных в ошибках).
+ * Таблица `cookies` — очередь одноразового импорта:
  *
  * 1. Снимается snapshot записей очереди для профиля.
  * 2. `Network.setCookies` одним запросом (при пустом списке запрос не
@@ -165,9 +206,10 @@ async function applyCookiesToCdp(profileId, port) {
     const wsUrl = await cdpClient.discoverWsUrl(port);
     ws = await cdpClient.connect(wsUrl);
 
-    await cdpClient.call(ws, 'Network.setCookies', { cookies: params });
+    const sessionId = await attachCookieSession(ws, true);
+    await cdpClient.call(ws, 'Network.setCookies', { cookies: params }, { sessionId });
 
-    const { cookies } = await cdpClient.call(ws, 'Network.getAllCookies');
+    const { cookies } = await cdpClient.call(ws, 'Network.getAllCookies', {}, { sessionId });
     const present = new Set((cookies || []).map(cookieKey));
 
     const confirmed = snapshot.filter(c => present.has(cookieKey(c)));
@@ -184,7 +226,9 @@ async function applyCookiesToCdp(profileId, port) {
 
 /**
  * Получить актуальные cookies запущенного профиля через CDP
- * `Network.getAllCookies` и нормализовать в API/DB-формат.
+ * `Network.getAllCookies` в сессии page target и нормализовать в
+ * API/DB-формат. Живой браузер не мутируется: без page target — ошибка
+ * вместо создания вкладки.
  *
  * WebSocket гарантированно закрывается в `finally`.
  *
@@ -196,7 +240,8 @@ async function getCookiesFromCdp(port) {
   try {
     const wsUrl = await cdpClient.discoverWsUrl(port);
     ws = await cdpClient.connect(wsUrl);
-    const { cookies } = await cdpClient.call(ws, 'Network.getAllCookies');
+    const sessionId = await attachCookieSession(ws, false);
+    const { cookies } = await cdpClient.call(ws, 'Network.getAllCookies', {}, { sessionId });
     return cdpCookiesToApi(cookies);
   } finally {
     if (ws) ws.close();

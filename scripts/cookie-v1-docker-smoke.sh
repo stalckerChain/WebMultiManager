@@ -228,6 +228,52 @@ C="$(curl -s -o "$WORK/ck-list3.json" -w '%{http_code}' "$CK" -H "Cookie: webmm_
 [ "$C" = "200" ] && [ "$(node -e "try{console.log(JSON.parse(require('fs').readFileSync('$WORK/ck-list3.json','utf8')).length)}catch(e){console.log(-1)}")" = "0" ] \
   && pass "list after clear is empty" || fail "list after clear ($C)"
 
+# --- 4b. live browser chain (WMM-20260928-02 acceptance) -------------------------
+# v1 import -> browser start (one-shot CDP apply in target session) ->
+# v1 export running (live CDP read) -> stop -> clear. Evidence logs cookie
+# names/domains/counts only, never values. Export never starts/stops the
+# browser itself; only the explicit start/stop calls change lifecycle.
+LIVE_BLOCKED=0
+LIVE_JSON="$(node -e "console.log(JSON.stringify({format:'json',content:JSON.stringify([{name:'live-session',value:'live-value-1',domain:'.example.com'},{name:'live-token',value:'live-value-2',domain:'.test.com',path:'/api',httpOnly:true,secure:true}])}))")"
+C="$(curl -s -o "$WORK/ck-live-import.json" -w '%{http_code}' -X POST "$CK/import" -H "Cookie: webmm_session=$A_COOKIE" -H "X-CSRF-Token: $A_CSRF" -H 'Content-Type: application/json' -d "$LIVE_JSON")"
+[ "$C" = "200" ] && pass "live: import -> 200 {count:2}" || fail "live: import ($C)"
+START_OK=""
+for a in 1 2 3; do
+  SC="$(curl --max-time 120 -s -o "$WORK/ck-live-start.json" -w '%{http_code}' -X POST "$API/api/v1/profiles/$PID_A/browser/start" -H "Cookie: webmm_session=$A_COOKIE" -H "X-CSRF-Token: $A_CSRF" -H 'Content-Type: application/json' -d '{}')"
+  echo "live-start attempt $a -> $SC $(head -c 200 "$WORK/ck-live-start.json")" >>"$REPORT"
+  if [ "$SC" = "200" ]; then START_OK=1; break; fi
+  sleep 5
+done
+if [ -n "$START_OK" ]; then
+  BST="?"
+  for i in $(seq 1 24); do
+    BST="$(curl -s "$API/api/v1/profiles/$PID_A/browser/status" -H "Cookie: webmm_session=$A_COOKIE" | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{try{console.log(JSON.parse(d).state)}catch(e){console.log('?')}})")"
+    [ "$BST" = "running" ] && break
+    sleep 5
+  done
+  [ "$BST" = "running" ] && pass "live: browser running" || fail "live: browser running ($BST)"
+else
+  echo "BLOCKED: live browser start failed after 3 attempts (environmental browser flake?)" | tee -a "$REPORT"
+  LIVE_BLOCKED=1
+fi
+if [ "$LIVE_BLOCKED" = "0" ]; then
+  EC="$(curl -s -o "$WORK/ck-live-export.json" -w '%{http_code}' "$CK/export/json" -H "Cookie: webmm_session=$A_COOKIE")"
+  EV="$(node -e "try{const l=JSON.parse(require('fs').readFileSync('$WORK/ck-live-export.json','utf8'));const n=l.map(c=>c.name+'@'+c.domain).join(',');console.log(l.length+'|'+n)}catch(e){console.log('ERR')}")"
+  echo "live-export names: $EV" >>"$REPORT"
+  if [ "$EC" = "200" ] && echo "$EV" | grep -q "live-session" && echo "$EV" | grep -q "live-token"; then
+    pass "live: export running 200 carries applied cookies"
+  else
+    fail "live: export running ($EC)"
+  fi
+  QC="$(curl -s -o "$WORK/ck-live-queue.json" -w '%{http_code}' "$CK" -H "Cookie: webmm_session=$A_COOKIE")"
+  QN="$(node -e "try{console.log(JSON.parse(require('fs').readFileSync('$WORK/ck-live-queue.json','utf8')).length)}catch(e){console.log(-1)}")"
+  [ "$QC" = "200" ] && [ "$QN" = "0" ] && pass "live: one-shot queue consumed by CDP apply" || fail "live: queue after apply ($QC/$QN)"
+  TC="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$API/api/v1/profiles/$PID_A/browser/stop" -H "Cookie: webmm_session=$A_COOKIE" -H "X-CSRF-Token: $A_CSRF" -H 'Content-Type: application/json' -d '{}')"
+  [ "$TC" = "200" ] && pass "live: browser stopped" || fail "live: browser stop ($TC)"
+  CC="$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$CK" -H "Cookie: webmm_session=$A_COOKIE" -H "X-CSRF-Token: $A_CSRF")"
+  [ "$CC" = "204" ] && pass "live: queue cleared after run" || fail "live: clear after run ($CC)"
+fi
+
 # --- 5. isolation + guards ------------------------------------------------------
 C="$(curl -s -o "$WORK/ck-foreign.json" -w '%{http_code}' "$CK" -H "Cookie: webmm_session=$B_COOKIE")"
 [ "$C" = "404" ] && pass "B reads A's profile -> 404 PROFILE_NOT_FOUND (no leak)" || fail "cross-user isolation ($C)"
@@ -258,6 +304,10 @@ docker exec "$SINGLETON_CTR" node scripts/webmm-operator.js remove-runtime --log
 docker exec "$SINGLETON_CTR" node scripts/webmm-operator.js remove-runtime --login "$USER_B_LOGIN" >>"$REPORT" 2>&1 \
   && pass "trusted remove B (scoped)" || fail "trusted remove B"
 
-echo "passes=$PASS failures=$FAIL" | tee -a "$REPORT"
+echo "passes=$PASS failures=$FAIL blocked=$LIVE_BLOCKED" | tee -a "$REPORT"
+if [ "$LIVE_BLOCKED" != "0" ]; then
+  echo "SMOKE RESULT: BLOCKED ($PASS passes, $FAIL failures, live-browser stage blocked)" | tee -a "$REPORT"
+  exit 3
+fi
 echo "SMOKE RESULT: $([ "$FAIL" = "0" ] && echo PASS || echo FAIL) ($PASS passes, $FAIL failures)" | tee -a "$REPORT"
 [ "$FAIL" = "0" ]

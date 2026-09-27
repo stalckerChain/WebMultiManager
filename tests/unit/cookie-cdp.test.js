@@ -37,12 +37,28 @@ let fakeWs;
 let fakeCdp;
 let cookieQueries;
 
+const TEST_SESSION_ID = 'test-session-1';
+const PAGE_TARGET_ID = 'page-target-1';
+
+function baseCall(ws, method, params, opts) {
+  if (method === 'Target.getTargets') {
+    return Promise.resolve({ targetInfos: [{ type: 'page', targetId: PAGE_TARGET_ID, url: 'about:blank' }] });
+  }
+  if (method === 'Target.attachToTarget') {
+    return Promise.resolve({ sessionId: TEST_SESSION_ID });
+  }
+  if (method === 'Target.createTarget') {
+    return Promise.resolve({ targetId: 'created-target-1' });
+  }
+  return Promise.resolve({});
+}
+
 beforeEach(() => {
   fakeWs = { close: vi.fn() };
   fakeCdp = {
     discoverWsUrl: vi.fn().mockResolvedValue('ws://127.0.0.1:9222/devtools/browser'),
     connect: vi.fn().mockResolvedValue(fakeWs),
-    call: vi.fn().mockResolvedValue({}),
+    call: vi.fn().mockImplementation(baseCall),
   };
   cookieQueries = {
     getByProfileId: vi.fn().mockReturnValue([]),
@@ -73,12 +89,13 @@ const DB_COOKIE = {
 };
 
 // Смоделировать успешные setCookies + getAllCookies, где Chromium может
-// нормализовать value, но сохраняет ключ (domain, path, name).
+// нормализовать value, но сохраняет ключ (domain, path, name). Target-сессия
+// обслуживается базовым стабом выше.
 function installCdpVerify(returnedCookies) {
-  fakeCdp.call.mockImplementation(async (ws, method) => {
+  fakeCdp.call.mockImplementation(async (ws, method, params, opts) => {
     if (method === 'Network.setCookies') return {};
     if (method === 'Network.getAllCookies') return { cookies: returnedCookies };
-    return {};
+    return baseCall(ws, method, params, opts);
   });
 }
 
@@ -225,6 +242,11 @@ describe('applyCookiesToCdp', () => {
     expect(count).toBe(1);
     expect(fakeCdp.discoverWsUrl).toHaveBeenCalledWith(9222);
     expect(fakeCdp.connect).toHaveBeenCalledWith('ws://127.0.0.1:9222/devtools/browser');
+    expect(fakeCdp.call).toHaveBeenCalledWith(fakeWs, 'Target.getTargets');
+    expect(fakeCdp.call).toHaveBeenCalledWith(fakeWs, 'Target.attachToTarget', {
+      targetId: PAGE_TARGET_ID,
+      flatten: true,
+    });
     expect(fakeCdp.call).toHaveBeenCalledWith(fakeWs, 'Network.setCookies', {
       cookies: [{
         name: 'session',
@@ -235,8 +257,8 @@ describe('applyCookiesToCdp', () => {
         secure: false,
         sameSite: 'Lax',
       }],
-    });
-    expect(fakeCdp.call).toHaveBeenCalledWith(fakeWs, 'Network.getAllCookies');
+    }, { sessionId: TEST_SESSION_ID });
+    expect(fakeCdp.call).toHaveBeenCalledWith(fakeWs, 'Network.getAllCookies', {}, { sessionId: TEST_SESSION_ID });
     expect(cookieQueries.deleteByIds).toHaveBeenCalledWith('p1', [1]);
     expect(fakeWs.close).toHaveBeenCalled();
   });
@@ -320,9 +342,9 @@ describe('applyCookiesToCdp', () => {
 
   it('не удаляет записи при ошибке проверочного Network.getAllCookies', async () => {
     cookieQueries.getByProfileId.mockReturnValue([DB_COOKIE]);
-    fakeCdp.call.mockImplementation(async (ws, method) => {
-      if (method === 'Network.setCookies') return {};
-      throw new Error('verify failed');
+    fakeCdp.call.mockImplementation(async (ws, method, params, opts) => {
+      if (method === 'Network.getAllCookies') throw new Error('verify failed');
+      return baseCall(ws, method, params, opts);
     });
 
     await expect(applyCookiesToCdp('p1', 9222)).rejects.toThrow('verify failed');
@@ -342,23 +364,33 @@ describe('applyCookiesToCdp', () => {
 
 describe('getCookiesFromCdp', () => {
   it('получает cookies через Network.getAllCookies и нормализует в API-формат', async () => {
-    fakeCdp.call.mockResolvedValue({
-      cookies: [{
-        name: 'auth',
-        value: 'tok',
-        domain: '.example.com',
-        path: '/',
-        expires: -1,
-        httpOnly: true,
-        secure: true,
-        sameSite: 'None',
-        priority: 'Medium',
-      }],
+    fakeCdp.call.mockImplementation(async (ws, method, params, opts) => {
+      if (method === 'Network.getAllCookies') {
+        return {
+          cookies: [{
+            name: 'auth',
+            value: 'tok',
+            domain: '.example.com',
+            path: '/',
+            expires: -1,
+            httpOnly: true,
+            secure: true,
+            sameSite: 'None',
+            priority: 'Medium',
+          }],
+        };
+      }
+      return baseCall(ws, method, params, opts);
     });
 
     const result = await getCookiesFromCdp(9222);
 
-    expect(fakeCdp.call).toHaveBeenCalledWith(fakeWs, 'Network.getAllCookies');
+    expect(fakeCdp.call).toHaveBeenCalledWith(fakeWs, 'Target.getTargets');
+    expect(fakeCdp.call).toHaveBeenCalledWith(fakeWs, 'Target.attachToTarget', {
+      targetId: PAGE_TARGET_ID,
+      flatten: true,
+    });
+    expect(fakeCdp.call).toHaveBeenCalledWith(fakeWs, 'Network.getAllCookies', {}, { sessionId: TEST_SESSION_ID });
     expect(result).toHaveLength(1);
     expect(result[0]).toMatchObject({
       name: 'auth',
@@ -376,6 +408,71 @@ describe('getCookiesFromCdp', () => {
     fakeCdp.call.mockRejectedValue(new Error('cdp down'));
 
     await expect(getCookiesFromCdp(9222)).rejects.toThrow('cdp down');
+    expect(fakeWs.close).toHaveBeenCalled();
+  });
+});
+
+describe('cookie target session (WMM-20260928-02)', () => {
+  it('apply создаёт about:blank target, когда page target отсутствует', async () => {
+    cookieQueries.getByProfileId.mockReturnValue([DB_COOKIE]);
+    fakeCdp.call.mockImplementation(async (ws, method, params, opts) => {
+      if (method === 'Target.getTargets') return { targetInfos: [] };
+      if (method === 'Network.setCookies') return {};
+      if (method === 'Network.getAllCookies') return { cookies: [toCdpCookie(DB_COOKIE)] };
+      return baseCall(ws, method, params, opts);
+    });
+
+    const count = await applyCookiesToCdp('p1', 9222);
+
+    expect(count).toBe(1);
+    expect(fakeCdp.call).toHaveBeenCalledWith(fakeWs, 'Target.createTarget', { url: 'about:blank' });
+    expect(fakeCdp.call).toHaveBeenCalledWith(fakeWs, 'Target.attachToTarget', {
+      targetId: 'created-target-1',
+      flatten: true,
+    });
+    expect(fakeWs.close).toHaveBeenCalled();
+  });
+
+  it('apply отклоняется без удаления очереди, если attach не вернул sessionId', async () => {
+    cookieQueries.getByProfileId.mockReturnValue([DB_COOKIE]);
+    fakeCdp.call.mockImplementation(async (ws, method, params, opts) => {
+      if (method === 'Target.attachToTarget') return {};
+      return baseCall(ws, method, params, opts);
+    });
+
+    await expect(applyCookiesToCdp('p1', 9222)).rejects.toThrow('CDP target unavailable');
+    expect(fakeCdp.call).not.toHaveBeenCalledWith(fakeWs, 'Network.setCookies', expect.anything(), expect.anything());
+    expect(cookieQueries.deleteByIds).not.toHaveBeenCalled();
+    expect(fakeWs.close).toHaveBeenCalled();
+  });
+
+  it('export не создаёт вкладку при отсутствии page target и закрывает соединение', async () => {
+    fakeCdp.call.mockImplementation(async (ws, method, params, opts) => {
+      if (method === 'Target.getTargets') return { targetInfos: [] };
+      return baseCall(ws, method, params, opts);
+    });
+
+    await expect(getCookiesFromCdp(9222)).rejects.toThrow('CDP target unavailable');
+    expect(fakeCdp.call).not.toHaveBeenCalledWith(fakeWs, 'Target.createTarget', expect.anything());
+    expect(fakeWs.close).toHaveBeenCalled();
+  });
+
+  it('ошибка CDP не содержит cookie values', async () => {
+    cookieQueries.getByProfileId.mockReturnValue([DB_COOKIE]);
+    fakeCdp.call.mockImplementation(async (ws, method, params, opts) => {
+      if (method === 'Network.setCookies') throw new Error('injection transport failed');
+      return baseCall(ws, method, params, opts);
+    });
+
+    let message = '';
+    try {
+      await applyCookiesToCdp('p1', 9222);
+    } catch (err) {
+      message = String(err && err.message);
+    }
+    expect(message).toBe('injection transport failed');
+    expect(message).not.toContain('secret-value');
+    expect(cookieQueries.deleteByIds).not.toHaveBeenCalled();
     expect(fakeWs.close).toHaveBeenCalled();
   });
 });

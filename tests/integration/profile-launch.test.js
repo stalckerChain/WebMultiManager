@@ -76,7 +76,13 @@ describe('Profile Launch Flow', () => {
     const fakeCdp = {
       discoverWsUrl: vi.fn().mockResolvedValue('ws://127.0.0.1:9222/devtools/browser'),
       connect: vi.fn().mockResolvedValue(fakeWs),
-      call: vi.fn(async (ws, method) => {
+      call: vi.fn(async (ws, method, params, opts) => {
+        if (method === 'Target.getTargets') {
+          return { targetInfos: [{ type: 'page', targetId: 'launch-page-1', url: 'about:blank' }] };
+        }
+        if (method === 'Target.attachToTarget') {
+          return { sessionId: 'launch-session-1' };
+        }
         if (method === 'Network.setCookies') return {};
         if (method === 'Network.getAllCookies') {
           // Chromium подтверждает по ключу (domain, path, name); value может
@@ -105,9 +111,15 @@ describe('Profile Launch Flow', () => {
       expect(fakeCdp.call).toHaveBeenCalledWith(
         fakeWs,
         'Network.setCookies',
-        expect.objectContaining({ cookies: expect.any(Array) })
+        expect.objectContaining({ cookies: expect.any(Array) }),
+        { sessionId: 'launch-session-1' }
       );
-      expect(fakeCdp.call).toHaveBeenCalledWith(fakeWs, 'Network.getAllCookies');
+      expect(fakeCdp.call).toHaveBeenCalledWith(
+        fakeWs,
+        'Network.getAllCookies',
+        {},
+        { sessionId: 'launch-session-1' }
+      );
       // Chromium-хранилище cookies не трогается файловой записью.
       expect(fs.existsSync(cookieFile)).toBe(false);
       // Подтверждённые записи удалены из очереди.

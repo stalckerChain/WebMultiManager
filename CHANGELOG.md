@@ -31,8 +31,9 @@
   `tests/integration/control-plane-cookies.test.js` **5/5** (allowlist, CSRF,
   A/B isolation, atomic replacement, stopped/running export, redaction);
   legacy `cookie*.test.js` + `control-plane-profiles.test.js` **55/55**,
-  `control-plane-*.test.js` **81/81**, GUI production build PASS, full suite
-  (`npm test`, Linux 7.1.9-arch1-2, node v26.8.1): **1209 passed / 7 skipped /
+  `control-plane-*.test.js` **81/81**, `profile-launch` переведён на
+  target-контракт, GUI production build PASS, full suite
+  (`npm test`, Linux 7.1.9-arch1-2, node v26.8.1): **1213 passed / 7 skipped /
   5 failed** — все 5 в предсуществующем `tests/unit/profile-path.test.js`
   (те же 5 на чистом дереве; слайс регрессий не добавляет). Full suite не
   называется зелёным. Windows baseline по внешнему отчёту: дополнительно 3
@@ -50,15 +51,16 @@
   mounts → свежий runtime → 5 ops, isolation, guards, отсутствие
   `cookies_*.txt` в live `/tmp`): **27/27 PASS** в двух прогонах, cookie values в evidence
   отсутствуют.
-- Live-цепочка running browser → v1 export → CDP заблокирована внешним (по
-  отношению к слайсу) барьером, точная причина зафиксирована: browser-level
-  CDP-сессия CloakBrowser chromium-146 отвечает `'Network.setCookies' wasn't
-  found` / `'Network.getAllCookies' wasn't found` (нетронутый legacy
-  `src/cookie/inject.js`); тот же запрос через `Target.attachToTarget`-сессию
-  работает. Вживую: import 200, start 200 running, export running — стабильный
-  503 без утечек, очередь сохранена, stop/clear/remove — норма. Смена уровня
-  CDP-сессии исключена scope (CDP protocol) и требует отдельной задачи;
-  evidence — `.smoke-reports/cookie-v1-live-cdp-20260927.log`.
+- Live-цепочка running browser → v1 export → CDP подтверждена на свежих
+  образах (runtime digest `sha256:23c139c5…`): browser-level CDP CloakBrowser
+  chromium-146 не предоставляет `Network.setCookies/getAllCookies`, поэтому
+  `src/cookie/inject.js` (`applyCookiesToCdp`, `getCookiesFromCdp`) переведён
+  на `Target.attachToTarget`-сессию page target (`about:blank` — только для
+  apply на старте; export вкладок не открывает; one-shot семантика и
+  count-only лог сохранены). Вживую: import 200, start 200 running, export
+  running 200 с обеими cookies, очередь потреблена, stop/clear/remove —
+  норма; scoped smoke **33/33 PASS**, evidence без values
+  (`.smoke-reports/cookie-v1-ck-smoke-20260927-185311-3250273.log`).
 
 ### Added (WMM-20260928-01: extension catalogue hardening)
 

@@ -50,13 +50,11 @@
     `DELETE .../cookies` через control plane только в runtime
     session-пользователя; in-memory bounded парс без tmp-file, транзакционная
     замена one-shot CDP queue, export running — CDP / stopped — queue,
-    `CookieImportModal` на v1. Зафиксированный барьер live-стадии (вне scope,
-    отдельной задачей): browser-level CDP CloakBrowser chromium-146 не отдаёт
-    `Network.setCookies/getAllCookies` (`'...wasn't found'`; через
-    `Target.attachToTarget` работает) — вживую export running даёт стабильный
-    503, очередь сохраняется. Future: смена уровня CDP-сессии, synchronizer,
-    account setup, individual editing, bulk actions, URL/file-path upload,
-    automation.
+    `CookieImportModal` на v1. CDP-вызовы идут через `Target.attachToTarget`-
+    сессию page target (browser-level `Network.*` недоступен на CloakBrowser
+    chromium-146); live-цепочка import → start → export 200 → stop → clear
+    доказана scoped smoke **33/33**. Future: synchronizer, account setup,
+    individual editing, bulk actions, URL/file-path upload, automation.
 
 ## Browser runtime
 

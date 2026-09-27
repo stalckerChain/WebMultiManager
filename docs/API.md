@@ -366,14 +366,12 @@ query запрещён; чужой/отсутствующий profile → `404 P
 - `DELETE /api/v1/profiles/:profileId/cookies` → `204` (идемпотентен).
 
 Форматы экспорта — отдельные литеральные пути, не query. Export запущенного
-профиля читает CDP, остановленного — pending queue; GET не меняет lifecycle.
-Ограничение live-стадии (факт 2026-09-27, вне scope слайса): browser-level
+профиля читает CDP через `Target.attachToTarget`-сессию page target
+(`src/cookie/inject.js`), остановленного — pending queue; GET не меняет
+lifecycle и не запускает/останавливает browser (export вкладок не открывает:
+без page target — `503`, а не создание вкладки). Причина: browser-level
 CDP-сессия CloakBrowser chromium-146 не предоставляет `Network.setCookies` /
-`Network.getAllCookies` (`'...wasn't found'` — поведение нетронутого
-`src/cookie/inject.js`), поэтому на этом браузере export running отвечает
-стабильным `503 RUNTIME_UNAVAILABLE`, а очередь сохраняется для следующей
-попытки; тот же запрос через `Target.attachToTarget`-сессию работает. Смена
-уровня CDP-сессии — отдельная задача (CDP protocol исключён scope).
+`Network.getAllCookies`. Live-цепочка доказана scoped smoke 33/33.
 Парсинг строго in-memory (JSON-массив или `{ cookies: [...] }`, Netscape
 TSV; лимиты count/fields/bytes): malformed/unknown/over-limit/invalid даёт
 `400 INVALID_COOKIE_INPUT`, очередь при этом неизменна; валидный импорт
