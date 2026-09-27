@@ -288,7 +288,8 @@ user runtime на внутренний `userId` через host-side `webmm-prov
   deployment — `src/core/app.js` (код внутри каждого user runtime) их
   не монтирует и базу не создаёт.
 - Trusted automation catalogue policy (WMM-20260929-01): единственный
-  операторский source — host-каталог `${WEBMM_AUTOMATION_ROOT:-./automation}`.
+  операторский source — обязательный абсолютный host-каталог
+  `WEBMM_AUTOMATION_ROOT`.
   Provisioner bind-mountит ровно его как `/automation:ro` в каждый user
   runtime (`resolveBinds`), а `compose.yaml` bind-mountит тот же host path
   как `/automation:ro` в control plane (`WEBMM_CATALOGUE_ROOT=/automation`;
@@ -299,7 +300,12 @@ user runtime на внутренний `userId` через host-side `webmm-prov
   control-plane-only writable `control-plane-policy:/var/lib/webmm/policy`
   (`WEBMM_CP_POLICY_PATH=/var/lib/webmm/policy/enabled-projects.txt`;
   в provisioner/user runtime этот mount НЕ передаётся). Оператор наполняет
-  source вне UI (например, `git pull` approved projects);
+  source вне UI (например, `git pull` approved projects); одно и то же
+  абсолютное значение должно быть записано в Compose environment и
+  `/etc/webmm/provisioner.env`, относительное/отсутствующее значение
+  отклоняется provisioner; Compose передаёт тот же interpolation marker в
+  control plane, который также fail-closed проверяет absolute form до
+  обслуживания catalogue API;
   `enabled-projects.txt` правится только admin через
   `PUT /api/v1/operator/projects/enabled` (atomic rename, backup —
   копия файла рядом с control-plane volume при остановленном writer).

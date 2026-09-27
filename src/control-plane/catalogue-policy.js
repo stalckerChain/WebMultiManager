@@ -383,6 +383,14 @@ function fsyncDirBestEffort(dir) {
   } catch { /* best-effort */ }
 }
 
+function fsyncBestEffort(fd) {
+  // fsync is crash-durability only. Windows and some filesystems reject it
+  // (EPERM) even for regular files; the write + atomic rename above is the
+  // actual atomicity guarantee, so a sync failure must never turn an
+  // otherwise successful policy write into a 503 (P1 fix).
+  try { fs.fsyncSync(fd); } catch { /* best-effort */ }
+}
+
 function atomicWritePolicyFile(policyPath, canonicalText) {
   const dir = path.dirname(policyPath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -391,7 +399,7 @@ function atomicWritePolicyFile(policyPath, canonicalText) {
     fs.writeFileSync(tmp, canonicalText, { encoding: 'utf8', mode: 0o600 });
     try { fs.chmodSync(tmp, 0o600); } catch { /* ignore */ }
     const fd = fs.openSync(tmp, 'r');
-    try { fs.fsyncSync(fd); } finally { try { fs.closeSync(fd); } catch { /* ignore */ } }
+    try { fsyncBestEffort(fd); } finally { try { fs.closeSync(fd); } catch { /* ignore */ } }
     fs.renameSync(tmp, policyPath);
     fsyncDirBestEffort(dir);
   } catch (err) {

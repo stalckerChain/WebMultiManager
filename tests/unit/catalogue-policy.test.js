@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -170,5 +170,21 @@ describe('catalogue-policy unit (WMM-20260929-01)', () => {
     const after = require('fs').readdirSync(dir);
     expect(after.filter((f) => f.endsWith('.tmp'))).toEqual([]);
     expect(new Set(after)).toEqual(before);
+  });
+
+  it('keeps atomic replacement successful when filesystem fsync is unsupported', () => {
+    makeProject('demo-1');
+    const sync = vi.spyOn(fs, 'fsyncSync').mockImplementation(() => {
+      const err = new Error('operation not permitted');
+      err.code = 'EPERM';
+      throw err;
+    });
+    try {
+      const result = catalogue.writePolicySync({ catalogueRoot, policyPath, body: { projectIds: ['demo-1'] } });
+      expect(result.enabledIds).toEqual(['demo-1']);
+      expect(fs.readFileSync(policyPath, 'utf8')).toBe('demo-1\n');
+    } finally {
+      sync.mockRestore();
+    }
   });
 });

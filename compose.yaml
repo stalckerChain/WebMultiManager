@@ -63,7 +63,7 @@ services:
       # never a separate volume. Keep WEBMM_AUTOMATION_ROOT identical for
       # the host provisioner process and this compose file.
       - type: bind
-        source: ${WEBMM_AUTOMATION_ROOT:-./automation}
+        source: ${WEBMM_AUTOMATION_ROOT:?WEBMM_AUTOMATION_ROOT is required — set the same absolute host catalogue path in compose and /etc/webmm/provisioner.env}
         target: /automation
         read_only: true
       - control-plane-policy:/var/lib/webmm/policy
@@ -78,6 +78,9 @@ services:
       # mount below; it is never mounted into provisioner/user runtimes.
       WEBMM_CATALOGUE_ROOT: /automation
       WEBMM_CP_POLICY_PATH: /var/lib/webmm/policy/enabled-projects.txt
+      # This marker is the same interpolation used by the /automation bind
+      # source. The control plane validates it is absolute at startup.
+      WEBMM_HOST_AUTOMATION_ROOT: ${WEBMM_AUTOMATION_ROOT:?WEBMM_AUTOMATION_ROOT is required}
       # Logger/scratch root (the image is read-only; /tmp is tmpfs).
       # The control-plane DB above stays on its named volume.
       MULTIMANAGER_DATA_DIR: /tmp/mm-data
@@ -120,7 +123,7 @@ volumes:
       webmm.component: "control-plane"
       webmm.managed-by: "operator"
   # Operator-populated trusted catalogue source (WMM-20260929-01) is the
-  # host directory ${WEBMM_AUTOMATION_ROOT:-./automation} bind-mounted
+  # host directory ${WEBMM_AUTOMATION_ROOT} bind-mounted
   # above — intentionally NOT a named volume, so control plane and every
   # user runtime read the identical source.
   # Control-plane-only writable policy root for enabled-projects.txt.

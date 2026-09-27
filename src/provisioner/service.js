@@ -51,7 +51,24 @@ function getLogger() {
 }
 
 const RUNTIME_IMAGE = process.env.WEBMM_RUNTIME_IMAGE || 'webmm/user-runtime:wmm-20260919-03';
-const AUTOMATION_ROOT = process.env.WEBMM_AUTOMATION_ROOT || path.resolve(process.cwd(), 'automation');
+// Single shared catalogue source (WMM-20260929-01): the host operator
+// directory bind-mounted as /automation:ro into every user runtime AND into
+// the control plane (compose.yaml bind). It MUST be one explicit absolute
+// host path, identically configured for the host provisioner process
+// (/etc/webmm/provisioner.env) and compose. A CWD-dependent relative path
+// would silently diverge when the two processes start from different
+// working directories, so explicit relative values — and an unset value —
+// fail closed here instead of resolving against an accidental CWD.
+function resolveAutomationRoot(env = process.env) {
+  const explicit = env.WEBMM_AUTOMATION_ROOT;
+  if (explicit === undefined || explicit === '') {
+    throw new Error('WEBMM_AUTOMATION_ROOT is required (absolute host path of the shared catalogue source), fails closed');
+  }
+  if (!path.isAbsolute(String(explicit))) {
+    throw new Error(`WEBMM_AUTOMATION_ROOT must be an absolute path, received: "${explicit}"`);
+  }
+  return path.resolve(String(explicit));
+}
 const CONFIG_ROOT = process.env.WEBMM_CONFIG_ROOT || null; // optional operator root; null → omit /config
 const UID = '10001';
 const BACKEND_PORT = 3000;
@@ -240,8 +257,9 @@ function buildContainerConfig({ names, labels, seccompJson, configBind, automati
 
 function resolveBinds(names) {
   // /automation: shared trusted catalogue, read-only. Must exist on host.
-  if (!fs.existsSync(AUTOMATION_ROOT)) {
-    throw new Error(`Automation catalogue root missing: ${AUTOMATION_ROOT}`);
+  const automationRoot = resolveAutomationRoot();
+  if (!fs.existsSync(automationRoot)) {
+    throw new Error(`Automation catalogue root missing: ${automationRoot}`);
   }
   let configBind = null;
   if (CONFIG_ROOT) {
@@ -253,7 +271,7 @@ function resolveBinds(names) {
       configBind = candidate;
     }
   }
-  return { automationBind: path.resolve(AUTOMATION_ROOT), configBind };
+  return { automationBind: automationRoot, configBind };
 }
 
 function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerSocket, authToken, seccomp, runtimeAuthKey }) {
@@ -956,4 +974,4 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
   return { start, handleRequest, ensureRuntime, getRuntimeStatus, stopRuntime, removeRuntime, reconcileRuntimes, buildContainerConfig, verifyControlPlaneSingleton, ensureSingletonConnected, disconnectSingletonFromNetwork };
 }
 
-module.exports = { createProvisioner, buildContainerConfig, webmmLabelsMatch, expectedVolumeLabels, expectedNetworkLabels, resolveSocketGroup, applySocketOwnership, RUNTIME_IMAGE, PROTOCOL_VERSION, CONTROL_PLANE_CONTAINER_NAME, CONTROL_PLANE_EXPECTED_LABELS };
+module.exports = { createProvisioner, buildContainerConfig, webmmLabelsMatch, expectedVolumeLabels, expectedNetworkLabels, resolveSocketGroup, applySocketOwnership, resolveAutomationRoot, RUNTIME_IMAGE, PROTOCOL_VERSION, CONTROL_PLANE_CONTAINER_NAME, CONTROL_PLANE_EXPECTED_LABELS };

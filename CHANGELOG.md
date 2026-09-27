@@ -34,9 +34,11 @@
   (`WEBMM_CATALOGUE_ROOT`, `WEBMM_CP_POLICY_PATH`); policy mount в runtime
   не передаётся. Review-фикс `8a24e9c`: относительные
   `WEBMM_CATALOGUE_ROOT`/`WEBMM_CP_POLICY_PATH` отвергаются до `resolve()`,
-  directory fsync после rename — best-effort (Windows EPERM больше не
-  превращает успешный PUT в 503, stale tmp sibling подчищается), корневой
-  `npm run build` собирает GUI в `gui/dist/index.html`.
+  file и directory fsync — best-effort (Windows EPERM больше не превращает
+  успешный PUT в 503, stale tmp sibling подчищается), корневой
+  `npm run build` собирает GUI в `gui/dist/index.html`; обязательный
+  `WEBMM_AUTOMATION_ROOT` теперь absolute и передаётся как один и тот же
+  Compose bind source/startup marker и provisioner env.
 - Tests: `tests/unit/catalogue-policy.test.js` **7/7**,
   `tests/integration/control-plane-catalogue.test.js` **4/4**, GUI
   production build PASS, scoped Linux Docker smoke

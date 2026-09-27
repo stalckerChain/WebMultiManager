@@ -12,7 +12,8 @@
  *   WEBMM_PROVISIONER_TOKEN   deployment secret (required)
  *   WEBMM_DOCKER_SOCKET       default /var/run/docker.sock
  *   WEBMM_RUNTIME_IMAGE       pinned user-runtime image reference
- *   WEBMM_AUTOMATION_ROOT     approved catalogue root (default ./automation)
+ *   WEBMM_AUTOMATION_ROOT     required absolute host path of the approved
+ *                              catalogue source (same path as compose)
  *   WEBMM_CONFIG_ROOT         optional operator config root
  *   WEBMM_SECCOMP_PROFILE     default ./seccomp/webmm-user-runtime-v2.json
  *   WEBMM_RUNTIME_AUTH_KEY    per-deployment master key (min 32 bytes, required)
@@ -28,6 +29,7 @@ async function main() {
   const authToken = process.env.WEBMM_PROVISIONER_TOKEN;
   const dockerSocket = process.env.WEBMM_DOCKER_SOCKET || '/var/run/docker.sock';
   const runtimeAuthKey = process.env.WEBMM_RUNTIME_AUTH_KEY;
+  const automationRoot = process.env.WEBMM_AUTOMATION_ROOT;
   if (!authToken || authToken.length < 16) {
     process.stderr.write('webmm-provisioner: WEBMM_PROVISIONER_TOKEN is required (min 16 chars), fails closed\n');
     process.exit(1);
@@ -36,6 +38,10 @@ async function main() {
     assertValidRuntimeAuthKey(runtimeAuthKey);
   } catch {
     process.stderr.write('webmm-provisioner: WEBMM_RUNTIME_AUTH_KEY is required (min 32 bytes entropy), fails closed\n');
+    process.exit(1);
+  }
+  if (!automationRoot || !path.isAbsolute(automationRoot)) {
+    process.stderr.write('webmm-provisioner: WEBMM_AUTOMATION_ROOT is required as an absolute host path, fails closed\n');
     process.exit(1);
   }
   if (!fs.existsSync(dockerSocket)) {

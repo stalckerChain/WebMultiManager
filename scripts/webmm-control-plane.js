@@ -40,6 +40,16 @@ async function main() {
   const logger = getLogger();
   const port = Number(process.env.WEBMM_CP_PORT || process.env.PORT || 3101);
   const host = process.env.WEBMM_CP_HOST || '127.0.0.1';
+  // Production compose passes the exact host value used for its /automation
+  // bind source. A relative value could resolve differently than the host
+  // provisioner's mount, so refuse to serve it.
+  if (process.env.WEBMM_HOST_AUTOMATION_ROOT !== undefined) {
+    const path = require('path');
+    if (!path.isAbsolute(process.env.WEBMM_HOST_AUTOMATION_ROOT)) {
+      logger.error({ component: 'control-plane' }, 'WEBMM_AUTOMATION_ROOT must be an absolute host path (fails closed)');
+      process.exit(1);
+    }
+  }
   let runtimeAuthKey;
   try {
     runtimeAuthKey = requireRuntimeAuthKey(process.env);
