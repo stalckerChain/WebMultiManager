@@ -194,3 +194,32 @@ update semantics or sharing), stop and ask instead of inventing it.
 Done only after every acceptance criterion is evidenced, all allowed checks
 pass and the implementation/documentation are committed and pushed when the
 user asks. A report of intended next steps is not completion.
+
+## 10. Фактические результаты проверки (WMM-20260928-01, 2026-09-27)
+
+Реализация выполнена по плану §6 без изменения v1 API/DTO/error codes,
+tenant/Docker/auth архитектуры и product scope.
+
+- Focused: `tests/unit/extensions.test.js` + `browser-start-await` +
+  `browser-lifecycle` — **46/46 PASS**; `control-plane-profiles` — **17/17
+  PASS** (включая новый gateway bounds + A/B isolation тест).
+- `npm --prefix gui run build` — PASS (production build, без изменений GUI).
+- Full   `npm test` — **1188 passed, 7 skipped, 5 failed**; все 5 — предсуществующие
+  Windows-path failures `tests/unit/profile-path.test.js`, доказанные
+  stash-проверкой на чистом baseline (`2593018` без изменений): регрессий
+  slice нет.
+- Fresh-image smoke (`WEBMM_RUNTIME_IMAGE=webmm/user-runtime:wmm-20260928-01`,
+  собран из финального сорса; control-plane `--no-cache` rebuild):
+  два прогона `scripts/control-plane-provisioning-smoke.sh` — оба
+  **104 PASS / 5 FAIL** с идентичными 5 FAIL только в
+  forced-stop/recreate/reconcile stage (`Docker request timeout: POST
+  /containers/create`, `Container removal did not settle`, `Docker container
+  remove failed with status 409`, каскадный `RUNTIME_NOT_READY`). Все
+  extension-проверки smoke зелёные. Diff slice не затрагивает
+  provisioner/Docker границу — внешний блокер перегруженного Docker host
+  (31 контейнер), не регрессия. Не Declared BLOCKED полностью: собственнные
+  checks задачи зелёные; финальный gate ожидает отдельный разбор
+  recreate/reconcile вне этого slice (§3 out of scope).
+- DoD по acceptance criteria 1–5, 7 (частично): код, тесты и документация
+  готовы; критерий 6 (final scoped Docker smoke pass) не выполнен по внешней
+  причине выше. Коммит не создавался (нет прямого указания).

@@ -6,6 +6,37 @@
 
 ## Unreleased
 
+### Added (WMM-20260928-01: extension catalogue hardening)
+
+- ZIP с explicit directory entries и single enclosing directory принимаются
+  без ослабления traversal/symlink/hardlink/size/count защиты; wire-отклонения
+  (traversal, absolute/drive/NUL/control paths, symlink mode, malformed
+  manifest, entry/file/total limits) не публикуют пакет и не оставляют staging
+  residue.
+- Non-destructive adoption валидных pre-existing package directories в SQLite
+  с сохранением safe legacy ID, manifest metadata, `.enabled` и profile
+  assignments; unknown/invalid каталоги не публикуются и не удаляются,
+  `profiles.extensions` JSON не переписывается.
+- Канонический `content_sha256` пакета (аддитивная nullable колонка,
+  идемпотентная миграция с integrity/foreign-key checks, backfill после
+  containment/lstat проверок); mismatch/missing manifest/escape переводят
+  запись в `invalid` + disabled и исключают её из launch/CDP, включая проверку
+  в `resolve()` на launch gate. Toggle `.enabled` digest не инвалидирует.
+- Public v1 API/DTO/error codes без изменений; tenant/Docker/auth архитектура
+  без изменений; outbound network не добавлялся.
+- Tests: `tests/unit/extensions.test.js` **25/25** (wire security, adoption,
+  integrity, backfill, DTO redaction, migration), control-plane gateway bounds
+  и A/B isolation в `control-plane-profiles.test.js` **17/17**.
+- Final fresh-image Linux Docker smoke (runtime image
+  `webmm/user-runtime:wmm-20260928-01`, control-plane `--no-cache` rebuild):
+  **104 PASS / 5 FAIL** в двух прогонах. Все extension-проверки зелёные; 5
+  FAIL — только forced-stop/recreate/reconcile stage (`Docker request timeout:
+  POST /containers/create`, `Container removal did not settle`, `Docker
+  container remove failed with status 409`, каскадный `RUNTIME_NOT_READY`).
+  Граница provisioner/Docker этим изменением не затронута (diff: только
+  extension catalogue, аддитивная DB-колонка, тесты, docs) — внешний блокер
+  перегруженного Docker host, не регрессия slice. См. `TASK.md`.
+
 ### Added (WMM-20260927-01: v1 user extension catalogue)
 
 - Owner-scoped v1 extension catalogue: bounded raw ZIP upload, manifest

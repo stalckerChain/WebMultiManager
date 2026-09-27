@@ -58,9 +58,25 @@ plaintext `username TEXT` / `password TEXT` в per-user runtime SQLite.
 - `profile_leases` — механизм владения профилем (ownerType: manual/automation)
 - `proxies` — конфигурации прокси
 - `extensions` — per-runtime каталог расширений: opaque ID, безопасные manifest
-  metadata, SHA-256/размер принятого ZIP, `enabled`, `state` и timestamps.
+  metadata, SHA-256/размер принятого ZIP, канонический `content_sha256`
+  содержимого распакованного пакета, `enabled`, `state` и timestamps.
   `profiles.extensions` остаётся JSON assignment list для rollback-compatible
   additive migration; удаление проверяет ссылки прикладным запросом.
+  `content_sha256` (WMM-20260928-01, nullable): детерминированный SHA-256
+  отсортированных относительных POSIX-путей и содержимого файлов пакета с
+  NUL/size framing границ path/content; symlink не проходятся (fail closed),
+  маркер `.enabled` в digest не входит. Источник ZIP SHA-256 (`archive_sha256`)
+  и digest содержимого — разные значения. Adoption: при `init`/reconcile
+  валидные pre-existing package directories (только прямые дети extension
+  root, без `.staging`) идемпотентно получают ровно одну запись с сохранением
+  safe legacy ID, manifest metadata и `.enabled`; unknown/invalid каталоги не
+  публикуются и не удаляются. Backfill `content_sha256` у pre-hardening строк —
+  только после тех же containment/lstat проверок; mismatch, missing manifest
+  или escape переводят запись в `state=invalid, enabled=0` без права на launch.
+  Rollback: каталоги, `.enabled` и `profiles.extensions` JSON сохраняются;
+  игнорируется/восстанавливается только новая metadata через процедуру backup
+  БД. Миграция аддитивна и идемпотентна, с `integrity_check` и
+  `foreign_key_check`.
 - `cookies` — если хранятся отдельно от runtime state
 - `projects` — automation projects
 - `runs` — запуски автоматизации

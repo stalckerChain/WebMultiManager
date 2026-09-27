@@ -252,6 +252,7 @@ function createTables(db) {
       manifest_version INTEGER NOT NULL CHECK(manifest_version IN (2, 3)),
       archive_sha256 TEXT NOT NULL,
       archive_size INTEGER NOT NULL,
+      content_sha256 TEXT,
       enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),
       state TEXT NOT NULL DEFAULT 'valid' CHECK(state IN ('valid', 'invalid')),
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -338,6 +339,7 @@ function migrateTables(db) {
       id TEXT PRIMARY KEY, name TEXT NOT NULL, version TEXT NOT NULL,
       description TEXT NOT NULL DEFAULT '', manifest_version INTEGER NOT NULL CHECK(manifest_version IN (2, 3)),
       archive_sha256 TEXT NOT NULL, archive_size INTEGER NOT NULL,
+      content_sha256 TEXT,
       enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),
       state TEXT NOT NULL DEFAULT 'valid' CHECK(state IN ('valid', 'invalid')),
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
@@ -347,6 +349,21 @@ function migrateTables(db) {
     const integrity = db.prepare('PRAGMA integrity_check').pluck().get();
     if (integrity !== 'ok' || db.prepare('PRAGMA foreign_key_check').all().length > 0) {
       throw new Error('Extension catalogue migration integrity check failed');
+    }
+  }
+
+  // WMM-20260928-01: additive canonical content digest, distinct from source
+  // ZIP SHA-256. Nullable for rollback compatibility with pre-hardening rows;
+  // backfill happens in ExtensionCatalogue after containment/lstat checks.
+  // Rollback: directories, `.enabled` markers and profiles.extensions JSON
+  // are preserved; only the new metadata is ignored/restored through the
+  // documented DB backup procedure.
+  if (db.pragma('table_info(extensions)').length > 0
+    && !db.pragma('table_info(extensions)').map((r) => r.name).includes('content_sha256')) {
+    db.exec('ALTER TABLE extensions ADD COLUMN content_sha256 TEXT');
+    const integrity = db.prepare('PRAGMA integrity_check').pluck().get();
+    if (integrity !== 'ok' || db.prepare('PRAGMA foreign_key_check').all().length > 0) {
+      throw new Error('Extension catalogue content digest migration integrity check failed');
     }
   }
 

@@ -123,6 +123,41 @@ describe('control-plane profile slice', () => {
     expect((await request(app).delete(`/api/v1/extensions/${item.id}`).set(headers)).status).toBe(204);
     expect(seen.map((value) => value.op)).toEqual(['listExtensions', 'uploadExtension', 'updateExtension', 'deleteExtension']);
   });
+  it('extension gateway rejects query/content-type/id bounds and isolates A/B runtimes', async () => {
+    const seen = [];
+    const app = buildApp({ runtimeRequest: async (call) => { seen.push(call); return { status: 200, body: [] }; } });
+    const alice = users.createUser(database, { login: 'alice', password: 'alice-secure-pw-01' });
+    const bob = users.createUser(database, { login: 'bob', password: 'bob-secure-pw-01' });
+    for (const u of [alice, bob]) {
+      registry.ensureRow(database, u.userId);
+      registry.setState(database, u.userId, 'running');
+    }
+    const loginA = await request(app).post('/api/v1/auth/login').send({ login: 'alice', password: 'alice-secure-pw-01' });
+    const headers = { Cookie: loginCookies(loginA), 'x-csrf-token': loginA.body.csrfToken };
+    // Gateway bound violations are rejected with a generic error and no
+    // upstream call. The pre-existing gateway map surfaces local input
+    // validation as RUNTIME_UNAVAILABLE; the bound itself holds.
+    for (const res of [
+      await request(app).get('/api/v1/extensions?x=1').set('Cookie', headers.Cookie),
+      await request(app).post('/api/v1/extensions?x=1').set(headers).set('Content-Type', 'application/zip').send(Buffer.from('zip')),
+      await request(app).post('/api/v1/extensions').set(headers).set('Content-Type', 'application/json').send({}),
+      await request(app).patch('/api/v1/extensions/bad%20id!!').set(headers).send({ enabled: true }),
+      await request(app).delete('/api/v1/extensions/bad%20id!!').set(headers),
+    ]) {
+      expect(res.status).toBe(503);
+      expect(res.body).toEqual({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+    }
+    expect(seen).toHaveLength(0);
+    // Hostile routing headers cannot steer Alice into Bob's runtime.
+    const ok = await request(app).get('/api/v1/extensions')
+      .set('Cookie', headers.Cookie)
+      .set('X-User-Id', bob.userId)
+      .set('X-Runtime-Target', 'evil');
+    expect(ok.status).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].bearerToken).toBe(deriveRuntimeApiToken(alice.userId, MASTER_KEY));
+    expect(seen[0].host).toBe(runtimeAliasForUser(alice.userId));
+  });
   it('requires a valid session and performs no upstream call without one', async () => {
     let called = 0;
     const app = buildApp({ runtimeRequest: async () => { called += 1; return { status: 200, body: [] }; } });
