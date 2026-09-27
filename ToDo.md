@@ -35,15 +35,15 @@
     catalogue, valid+enabled launch allowlist и v1-only UI. Финальный fresh
     image Linux Docker smoke: **109/0**. Future: signed/update packages,
     Chrome Web Store/URL download, marketplace и sharing.
-14. Extension catalogue hardening (WMM-20260928-01, текущая задача) —
+14. ~~Extension catalogue hardening (WMM-20260928-01)~~ ✅ —
     совместимость ZIP с directory entries, non-destructive adoption legacy
     packages, проверяемая directory-integrity и полноценные negative/recovery
     checks реализованы и покрыты тестами (unit 25/25, gateway 17/17, full suite
     без регрессий кроме предсуществующих profile-path 5). Финальный
     fresh-image smoke: 104/5 в двух прогонах, 5 FAIL только в
     forced-recreate/reconcile stage по таймаутам Docker daemon —
-    зафиксированный внешний блокер, отдельно остаётся неатрибутированное
-    intermittent расследование forced runtime recreate/reconcile.
+    зафиксированный внешний blocker. Отдельно остаётся расследование
+    forced runtime recreate/reconcile.
 
 ## Browser runtime
 
