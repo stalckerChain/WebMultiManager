@@ -31,6 +31,12 @@
  *   POST   /api/v1/profiles/:profileId/browser/start
  *   POST   /api/v1/profiles/:profileId/browser/stop
  *   GET    /api/v1/profiles/:profileId/browser/status
+ *   Profile cookie queue (WMM-20260928-02, session-owner runtime only):
+ *   GET    /api/v1/profiles/:profileId/cookies
+ *   POST   /api/v1/profiles/:profileId/cookies/import
+ *   GET    /api/v1/profiles/:profileId/cookies/export/json
+ *   GET    /api/v1/profiles/:profileId/cookies/export/netscape
+ *   DELETE /api/v1/profiles/:profileId/cookies
  * Plus a narrow operator endpoint (admin session, same deployment boundary):
  *   POST /api/v1/operator/users { action: 'create'|'disable', ... }
  *
@@ -54,16 +60,20 @@ const {
   fetchRuntimeHealth,
   requestRuntime,
   requestBrowserRuntime,
+  requestCookieRuntime,
   RUNTIME_PROFILE_MAX_BODY_BYTES,
   RUNTIME_PROFILE_BATCH_MAX_BODY_BYTES,
   RUNTIME_BROWSER_MAX_BODY_BYTES,
   RUNTIME_BROWSER_START_TIMEOUT_MS,
   RUNTIME_BROWSER_STOP_TIMEOUT_MS,
+  RUNTIME_COOKIE_MAX_BODY_BYTES,
 } = require('./runtime-gateway');
 const profileSerializers = require('./profile-serializers');
 const profileValidation = require('./profile-validation');
 const proxyValidation = require('./proxy-validation');
 const proxySerializers = require('./proxy-serializers');
+const cookieValidation = require('./cookie-validation');
+const cookieSerializers = require('./cookie-serializers');
 const browserSerializers = require('./browser-serializers');
 const streamTickets = require('./stream-tickets');
 
@@ -108,6 +118,8 @@ function createControlPlaneRouter(options = {}) {
   const profileRequest = options.runtimeRequest || requestRuntime;
   // Injectable typed runtime transport for the browser lifecycle slice.
   const browserRequest = options.browserRequest || requestBrowserRuntime;
+  // Injectable typed runtime transport for the cookie slice.
+  const cookieRequest = options.cookieRequest || requestCookieRuntime;
   const streamRegistry = options.streamRegistry || null;
 
   // --- Auth ---------------------------------------------------------------
@@ -982,6 +994,167 @@ function createControlPlaneRouter(options = {}) {
       });
     } catch (err) {
       return sendBrowserError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'stream_ticket' });
+    }
+  });
+
+  // --- Profile cookie queue (WMM-20260928-02 §5) ---------------------------
+  // Five literal operations onto the session owner's runtime narrow cookie
+  // adapter. profileId is a canonical UUID validated before any runtime
+  // contact; caller selects nothing else. Import/export formats are separate
+  // literal paths, never query parameters. Mutations require CSRF. Import
+  // stays a one-shot pending queue for the existing CDP apply at browser
+  // start: no second store, no browser start/stop/reconcile. Export of a
+  // running browser reads CDP, of a stopped browser the pending queue; GETs
+  // never change lifecycle. Owner responses intentionally carry cookie data;
+  // values, domains, source and raw parser/CDP errors never enter logs,
+  // audit, errors, console or evidence — only the import count is logged.
+  function sendCookieError(res, err, { userId, correlation, action }) {
+    if (err && err.code === 'INVALID_COOKIE_INPUT') {
+      audit(action, { userId, correlation, result: 'invalid_input' });
+      return res.status(400).json({ error: { code: 'INVALID_COOKIE_INPUT', message: 'Invalid cookie input' } });
+    }
+    if (err && err.code === 'RUNTIME_UPSTREAM') {
+      const st = err.upstreamStatus;
+      const upstreamCode = err.upstreamBody && typeof err.upstreamBody === 'object'
+        ? err.upstreamBody.code || (err.upstreamBody.error && err.upstreamBody.error.code)
+        : null;
+      if (st === 404 || upstreamCode === 'PROFILE_NOT_FOUND') {
+        audit(action, { userId, correlation, result: 'not_found' });
+        return res.status(404).json({ error: { code: 'PROFILE_NOT_FOUND', message: 'Profile not found' } });
+      }
+      if (st === 400 || upstreamCode === 'INVALID_COOKIE_INPUT') {
+        audit(action, { userId, correlation, result: 'invalid_input' });
+        return res.status(400).json({ error: { code: 'INVALID_COOKIE_INPUT', message: 'Invalid cookie input' } });
+      }
+      audit(action, { userId, correlation, result: 'unavailable' });
+      return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+    }
+    audit(action, { userId, correlation, result: 'unavailable' });
+    return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+  }
+
+  function rejectCookieQuery(req) {
+    if (req.query && Object.keys(req.query).length > 0) throw cookieValidation.invalidCookieInput('Query parameters are not accepted');
+  }
+
+  router.get('/profiles/:profileId/cookies', requireSession, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    const profileId = String(req.params.profileId || '');
+    if (!profileValidation.isValidProfileId(profileId)) {
+      return sendCookieError(res, cookieValidation.invalidCookieInput(), { userId: ctx.userId, correlation: ctx.correlation, action: 'cookie_list' });
+    }
+    try {
+      rejectCookieQuery(req);
+    } catch (err) {
+      return sendCookieError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'cookie_list' });
+    }
+    try {
+      const upstream = await cookieRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'listCookies', profileId });
+      const list = cookieSerializers.serializeCookieList(upstream.body);
+      if (!list) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('cookie_list', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.json(list);
+    } catch (err) {
+      return sendCookieError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'cookie_list' });
+    }
+  });
+
+  router.post('/profiles/:profileId/cookies/import', requireSession, requireCsrf, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    const profileId = String(req.params.profileId || '');
+    if (!profileValidation.isValidProfileId(profileId)) {
+      return sendCookieError(res, cookieValidation.invalidCookieInput(), { userId: ctx.userId, correlation: ctx.correlation, action: 'cookie_import' });
+    }
+    let data;
+    try {
+      rejectCookieQuery(req);
+      if (cookieValidation.bodyByteSize(req.body) > RUNTIME_COOKIE_MAX_BODY_BYTES) {
+        throw cookieValidation.invalidCookieInput('Body too large');
+      }
+      data = cookieValidation.parseImportOrThrow(req.body);
+    } catch (err) {
+      return sendCookieError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'cookie_import' });
+    }
+    try {
+      const upstream = await cookieRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'importCookies', profileId, body: data });
+      const result = cookieSerializers.serializeImportResult(upstream.body);
+      if (!result) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('cookie_import', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      getLogger().info({ component: 'control-plane', profileId, cookieCount: result.count }, 'Cookie queue imported');
+      return res.json(result);
+    } catch (err) {
+      return sendCookieError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'cookie_import' });
+    }
+  });
+
+  router.get('/profiles/:profileId/cookies/export/json', requireSession, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    const profileId = String(req.params.profileId || '');
+    if (!profileValidation.isValidProfileId(profileId)) {
+      return sendCookieError(res, cookieValidation.invalidCookieInput(), { userId: ctx.userId, correlation: ctx.correlation, action: 'cookie_export' });
+    }
+    try {
+      rejectCookieQuery(req);
+    } catch (err) {
+      return sendCookieError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'cookie_export' });
+    }
+    try {
+      const upstream = await cookieRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'exportCookiesJson', profileId });
+      const list = cookieSerializers.serializeCookieList(upstream.body);
+      if (!list) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('cookie_export', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.json(list);
+    } catch (err) {
+      return sendCookieError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'cookie_export' });
+    }
+  });
+
+  router.get('/profiles/:profileId/cookies/export/netscape', requireSession, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    const profileId = String(req.params.profileId || '');
+    if (!profileValidation.isValidProfileId(profileId)) {
+      return sendCookieError(res, cookieValidation.invalidCookieInput(), { userId: ctx.userId, correlation: ctx.correlation, action: 'cookie_export' });
+    }
+    try {
+      rejectCookieQuery(req);
+    } catch (err) {
+      return sendCookieError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'cookie_export' });
+    }
+    try {
+      const upstream = await cookieRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'exportCookiesNetscape', profileId });
+      if (typeof upstream.body !== 'string') {
+        throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      }
+      audit('cookie_export', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      return res.send(upstream.body);
+    } catch (err) {
+      return sendCookieError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'cookie_export' });
+    }
+  });
+
+  router.delete('/profiles/:profileId/cookies', requireSession, requireCsrf, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    const profileId = String(req.params.profileId || '');
+    if (!profileValidation.isValidProfileId(profileId)) {
+      return sendCookieError(res, cookieValidation.invalidCookieInput(), { userId: ctx.userId, correlation: ctx.correlation, action: 'cookie_clear' });
+    }
+    try {
+      rejectCookieQuery(req);
+    } catch (err) {
+      return sendCookieError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'cookie_clear' });
+    }
+    try {
+      await cookieRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'clearCookies', profileId });
+      audit('cookie_clear', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.status(204).send();
+    } catch (err) {
+      return sendCookieError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'cookie_clear' });
     }
   });
 

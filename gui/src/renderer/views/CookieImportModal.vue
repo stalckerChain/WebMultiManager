@@ -1,6 +1,7 @@
 <template>
   <a-modal v-model:open="visible" title="Import Cookies" width="500px" @cancel="handleClose" @ok="handleImport"
     :confirm-loading="importing">
+    <a-alert v-if="importError" type="error" class="mb-3" :message="importError" show-icon />
     <div v-if="!parsedCookies" class="cookie-drop-zone" :class="{ 'drag-over': isDragging }"
       @dragover.prevent="isDragging = true" @dragleave="isDragging = false"
       @drop.prevent="handleDrop" @click="openFileDialog">
@@ -53,6 +54,11 @@ import { ref, computed } from 'vue';
 import { CloudUploadOutlined } from '@ant-design/icons-vue';
 import client from '../api/client.js';
 
+// Owner-scoped v1 cookie queue (WMM-20260928-02): session + CSRF via the
+// shared client. No local file path, token or legacy /api/cookies fallback
+// is ever sent. Local preview only; file content never reaches the console.
+const MAX_IMPORT_CHARS = 500 * 1024;
+
 const props = defineProps({
   profileId: String,
 });
@@ -63,6 +69,7 @@ const visible = defineModel('open', { type: Boolean });
 const fileInput = ref(null);
 const isDragging = ref(false);
 const importing = ref(false);
+const importError = ref('');
 const parsedCookies = ref(null);
 
 const columns = [
@@ -92,7 +99,13 @@ function handleDrop(e) {
 }
 
 async function parseFile(file) {
+  importError.value = '';
   const text = await file.text();
+  if (text.length > MAX_IMPORT_CHARS) {
+    parsedCookies.value = [];
+    importError.value = 'File exceeds the 500 KiB import limit';
+    return;
+  }
   const ext = file.name.split('.').pop().toLowerCase();
 
   try {
@@ -108,9 +121,9 @@ async function parseFile(file) {
         parsedCookies.value = parseNetscapeCookies(text);
       }
     }
-  } catch (err) {
-    console.error('Failed to parse cookies:', err);
+  } catch {
     parsedCookies.value = [];
+    importError.value = 'Could not parse the cookie file';
   }
 }
 
@@ -149,14 +162,17 @@ async function handleImport() {
   if (!parsedCookies.value || !props.profileId) return;
 
   importing.value = true;
+  importError.value = '';
   try {
     const content = JSON.stringify(parsedCookies.value);
-    await client.post(`/api/cookies/${props.profileId}/import`, {
+    await client.post(`/api/v1/profiles/${props.profileId}/cookies/import`, {
       format: 'json',
       content,
     });
     emit('imported');
     handleClose();
+  } catch {
+    importError.value = 'Cookie import failed';
   } finally {
     importing.value = false;
   }
@@ -165,6 +181,7 @@ async function handleImport() {
 function handleClose() {
   parsedCookies.value = null;
   isDragging.value = false;
+  importError.value = '';
   visible.value = false;
 }
 </script>

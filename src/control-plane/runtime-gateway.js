@@ -102,6 +102,51 @@ function isAllowedBrowserMethod(method, path) {
   return up === 'POST';
 }
 
+// Cookie slice (WMM-20260928-02 §5): five literal operations onto the narrow
+// runtime-internal cookie adapter (/api/cookies-runtime). Same private
+// per-user channel, fixed headers, no query/redirect/upgrade/WebSocket.
+// Import bodies are bounded JSON objects ({ format, content } up to 500 KiB
+// of content plus envelope); all other ops carry no body. The netscape
+// export op resolves text/plain instead of JSON.
+const RUNTIME_COOKIE_TIMEOUT_MS = 5000;
+const RUNTIME_COOKIE_IMPORT_TIMEOUT_MS = 10000;
+const RUNTIME_COOKIE_EXPORT_TIMEOUT_MS = 15000;
+const RUNTIME_COOKIE_MAX_BODY_BYTES = 513 * 1024;
+const RUNTIME_COOKIE_MAX_RESPONSE_BYTES = 1024 * 1024;
+
+const RUNTIME_COOKIE_OPS = Object.freeze({
+  listCookies: Object.freeze({ method: 'GET', path: '/api/cookies-runtime/:profileId' }),
+  importCookies: Object.freeze({ method: 'POST', path: '/api/cookies-runtime/:profileId/import' }),
+  exportCookiesJson: Object.freeze({ method: 'GET', path: '/api/cookies-runtime/:profileId/export/json' }),
+  exportCookiesNetscape: Object.freeze({ method: 'GET', path: '/api/cookies-runtime/:profileId/export/netscape', text: true }),
+  clearCookies: Object.freeze({ method: 'DELETE', path: '/api/cookies-runtime/:profileId' }),
+});
+
+function cookieTimeoutForOp(op) {
+  if (op === 'importCookies') return RUNTIME_COOKIE_IMPORT_TIMEOUT_MS;
+  if (op === 'exportCookiesJson' || op === 'exportCookiesNetscape') return RUNTIME_COOKIE_EXPORT_TIMEOUT_MS;
+  return RUNTIME_COOKIE_TIMEOUT_MS;
+}
+
+function isAllowedCookiePath(path) {
+  const m = String(path || '').match(/^\/api\/cookies-runtime\/([^/]+)(\/(import|export\/json|export\/netscape))?$/);
+  if (!m) return false;
+  if (!PROFILE_ID_RE.test(m[1])) return false;
+  if (m[2] && m[3] !== 'import' && m[3] !== 'export/json' && m[3] !== 'export/netscape') return false;
+  return true;
+}
+
+function isAllowedCookieMethod(method, path) {
+  const m = String(path || '').match(/^\/api\/cookies-runtime\/[^/]+(\/.*)?$/);
+  if (!m) return false;
+  const suffix = m[1] || '';
+  const up = String(method || '').toUpperCase();
+  if (suffix === '') return up === 'GET' || up === 'DELETE';
+  if (suffix === '/import') return up === 'POST';
+  if (suffix === '/export/json' || suffix === '/export/netscape') return up === 'GET';
+  return false;
+}
+
 function gatewayUnavailable(reason) {
   const err = new Error(reason || 'Runtime service is unavailable');
   err.code = 'RUNTIME_UNAVAILABLE';
@@ -539,6 +584,169 @@ function requestBrowserRuntime({
   });
 }
 
+/**
+ * Typed runtime request for the cookie slice. The router selects `op` from
+ * RUNTIME_COOKIE_OPS and substitutes a validated UUID profileId; nothing
+ * else influences method/path/host. Fixed headers only
+ * (Authorization/Accept/Content-Type/Connection); browser cookies, CSRF,
+ * Host, X-Forwarded-* and arbitrary headers are never forwarded.
+ *
+ * Only `importCookies` accepts a body ({ format, content }, bounded to
+ * RUNTIME_COOKIE_MAX_BODY_BYTES); every other op rejects a body. The
+ * netscape export op resolves text/plain (bounded to responseLimit);
+ * all other ops resolve parsed JSON. Rejects with RUNTIME_UNAVAILABLE on
+ * DNS/connect/timeout/malformed/oversized, or with RUNTIME_UPSTREAM (status
+ * + parsed body attached, never relayed verbatim) on non-2xx.
+ */
+function requestCookieRuntime({
+  bearerToken,
+  host,
+  op,
+  profileId,
+  body,
+  timeoutMs,
+  responseLimit = RUNTIME_COOKIE_MAX_RESPONSE_BYTES,
+  requestFn,
+} = {}) {
+  if (!bearerToken || typeof bearerToken !== 'string') {
+    return Promise.reject(gatewayUnavailable('missing credential'));
+  }
+  try {
+    assertValidRuntimeAlias(host);
+  } catch {
+    return Promise.reject(gatewayUnavailable('invalid target'));
+  }
+  const def = RUNTIME_COOKIE_OPS[op];
+  if (!def) return Promise.reject(gatewayUnavailable('unknown operation'));
+  if (typeof profileId !== 'string' || !PROFILE_ID_RE.test(profileId)) {
+    return Promise.reject(gatewayUnavailable('invalid profile id'));
+  }
+  const path = def.path.replace(':profileId', encodeURIComponent(profileId.toLowerCase()));
+  if (!isAllowedCookiePath(path) || !isAllowedCookieMethod(def.method, path)) {
+    return Promise.reject(gatewayUnavailable('forbidden target'));
+  }
+  const effectiveTimeout = timeoutMs !== undefined ? timeoutMs : cookieTimeoutForOp(op);
+  let payload = null;
+  if (op === 'importCookies') {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return Promise.reject(gatewayUnavailable('invalid body'));
+    }
+    try {
+      payload = JSON.stringify(body);
+    } catch {
+      return Promise.reject(gatewayUnavailable('unserializable body'));
+    }
+    if (Buffer.byteLength(payload, 'utf8') > RUNTIME_COOKIE_MAX_BODY_BYTES) {
+      return Promise.reject(gatewayUnavailable('body too large'));
+    }
+  } else if (body !== undefined && body !== null) {
+    return Promise.reject(gatewayUnavailable('unexpected body'));
+  }
+  if (typeof requestFn === 'function') {
+    return requestFn({ bearerToken, host, op, method: def.method, path, body }).then(
+      (res) => (def.text ? normalizeUpstreamTextResult(res, responseLimit) : normalizeUpstreamResult(res, responseLimit)),
+      () => { throw gatewayUnavailable('upstream failed'); },
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const headers = {
+      Authorization: `Bearer ${bearerToken}`,
+      Accept: def.text ? 'text/plain' : 'application/json',
+      Connection: 'close',
+    };
+    if (payload !== null) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(payload, 'utf8');
+    }
+    const req = http.request(
+      {
+        host,
+        port: RUNTIME_GATEWAY_PORT,
+        path,
+        method: def.method,
+        headers,
+        timeout: effectiveTimeout,
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        let oversized = false;
+        res.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > responseLimit) {
+            oversized = true;
+            try { req.destroy(); } catch { /* ignore */ }
+            try { res.destroy(); } catch { /* ignore */ }
+          } else {
+            chunks.push(chunk);
+          }
+        });
+        res.on('end', () => {
+          if (oversized) {
+            reject(gatewayUnavailable('oversized upstream'));
+            return;
+          }
+          const text = Buffer.concat(chunks).toString('utf8');
+          if (def.text) {
+            if (res.statusCode < 200 || res.statusCode >= 300) {
+              let parsed = null;
+              try {
+                parsed = text.length === 0 ? null : JSON.parse(text);
+              } catch {
+                reject(gatewayUnavailable('malformed upstream'));
+                return;
+              }
+              reject(gatewayUpstreamError(res.statusCode, parsed));
+              return;
+            }
+            if (res.statusCode === 204 && def.method === 'DELETE') {
+              resolve({ status: 204, body: null });
+              return;
+            }
+            resolve({ status: res.statusCode, body: text });
+            return;
+          }
+          if (res.statusCode === 204 && def.method === 'DELETE') {
+            if (text.length === 0) {
+              resolve({ status: 204, body: null });
+              return;
+            }
+          }
+          let json = null;
+          let parsed = true;
+          try {
+            json = text.length === 0 ? null : JSON.parse(text);
+          } catch {
+            parsed = false;
+          }
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            if (!parsed) {
+              reject(gatewayUnavailable('malformed upstream'));
+              return;
+            }
+            reject(gatewayUpstreamError(res.statusCode, json));
+            return;
+          }
+          if (!parsed) {
+            reject(gatewayUnavailable('malformed upstream'));
+            return;
+          }
+          resolve({ status: res.statusCode, body: json });
+        });
+      },
+    );
+    req.on('timeout', () => {
+      try { req.destroy(); } catch { /* ignore */ }
+      reject(gatewayUnavailable('upstream timeout'));
+    });
+    req.on('error', () => reject(gatewayUnavailable('upstream connection failed')));
+    req.setTimeout(effectiveTimeout);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
 function normalizeUpstreamResult(res, responseLimit) {
   // Test seam: requestFn stubs return either a raw body or { status, body }.
   let status = 200;
@@ -570,6 +778,30 @@ function normalizeUpstreamResult(res, responseLimit) {
   return { status, body };
 }
 
+function normalizeUpstreamTextResult(res, responseLimit) {
+  // Test seam for the netscape export op: stubs return either a raw string
+  // or { status, body: string|null }.
+  let status = 200;
+  let body = res;
+  if (res && typeof res === 'object' && !Array.isArray(res)
+    && 'status' in res && 'body' in res
+    && Number.isInteger(res.status)) {
+    status = res.status;
+    body = res.body;
+  }
+  if (status < 200 || status >= 300) {
+    if (body !== null && body !== undefined && typeof body !== 'object') {
+      throw gatewayUnavailable('malformed upstream');
+    }
+    throw gatewayUpstreamError(status, body);
+  }
+  if (body !== null && body !== undefined) {
+    if (typeof body !== 'string') throw gatewayUnavailable('malformed upstream');
+    if (Buffer.byteLength(body, 'utf8') > responseLimit) throw gatewayUnavailable('oversized upstream');
+  }
+  return { status, body };
+}
+
 module.exports = {
   RUNTIME_GATEWAY_PORT,
   RUNTIME_GATEWAY_PATH,
@@ -591,4 +823,14 @@ module.exports = {
   RUNTIME_BROWSER_MAX_BODY_BYTES,
   RUNTIME_BROWSER_OPS,
   requestBrowserRuntime,
+  RUNTIME_COOKIE_TIMEOUT_MS,
+  RUNTIME_COOKIE_IMPORT_TIMEOUT_MS,
+  RUNTIME_COOKIE_EXPORT_TIMEOUT_MS,
+  RUNTIME_COOKIE_MAX_BODY_BYTES,
+  RUNTIME_COOKIE_MAX_RESPONSE_BYTES,
+  RUNTIME_COOKIE_OPS,
+  isAllowedCookiePath,
+  isAllowedCookieMethod,
+  cookieTimeoutForOp,
+  requestCookieRuntime,
 };

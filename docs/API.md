@@ -343,6 +343,60 @@ ID). Смена proxy у запущенного профиля не остана
 Явно НЕ exposed: check, external IP/timezone/location, rotation URL/call,
 import/export, distribution, sharing, quota/billing, bulk-операции.
 
+### Profile cookie queue (WMM-20260928-02, accepted)
+
+Cookies перенесены с legacy `/api/cookies/:profileId` (общий `os.tmpdir()`,
+raw parser/CDP `details`) на ту же модель: web UI → authenticated control
+plane → только runtime session-пользователя. Импорт остаётся одноразовой
+очередью существующего CDP apply при browser start (`src/cookie/inject.js`
+без изменений): второго store нет, browser не запускается, lifecycle
+(`BrowserLifecycleService`, lease, noVNC, provisioning) не затрагивается.
+
+Публичные операции (`userId` только из сессии; мутации — дополнительно CSRF;
+`profileId` — canonical UUID, иначе `400 INVALID_COOKIE_INPUT`; registry не
+`running` → `409 RUNTIME_NOT_READY` без upstream-вызова и без автостарта;
+query запрещён; чужой/отсутствующий profile → `404 PROFILE_NOT_FOUND`):
+
+- `GET /api/v1/profiles/:profileId/cookies` → pending queue `[{...}]`;
+- `POST /api/v1/profiles/:profileId/cookies/import`
+  `{ format: "json"|"netscape", content: string }` (строго два ключа, content
+  до 500 KiB на каждой boundary) → `200 { count }`;
+- `GET /api/v1/profiles/:profileId/cookies/export/json` → JSON array;
+- `GET /api/v1/profiles/:profileId/cookies/export/netscape` → `text/plain`;
+- `DELETE /api/v1/profiles/:profileId/cookies` → `204` (идемпотентен).
+
+Форматы экспорта — отдельные литеральные пути, не query. Export запущенного
+профиля читает CDP, остановленного — pending queue; GET не меняет lifecycle.
+Парсинг строго in-memory (JSON-массив или `{ cookies: [...] }`, Netscape
+TSV; лимиты count/fields/bytes): malformed/unknown/over-limit/invalid даёт
+`400 INVALID_COOKIE_INPUT`, очередь при этом неизменна; валидный импорт
+транзакционно заменяет её (`replaceQueue`). Untrusted content никогда не
+пишется в tmp/data/log/audit.
+
+Owner read DTO — `{ name, value, domain, path, expires, http_only, secure,
+same_site }`: аутентифицированный владелец видит данные своих cookies.
+Значения, source, raw parser/CDP ошибки, runtime Bearer, upstream URL/IP/
+container metadata не попадают в логи, audit, ошибки, UI-консоль и evidence;
+в lifecycle-лог пишется только count.
+
+Upstream — пять литеральных операций runtime-адаптера
+`/api/cookies-runtime/:profileId`, `/import`, `/export/json`,
+`/export/netscape`, `DELETE` (Bearer, тот же приватный per-user канал;
+`RUNTIME_COOKIE_OPS`; тела до 513 KiB, ответы до 1 MiB, фиксированные
+заголовки, per-op timeouts 5s/10s(import)/15s(export), без query/redirect/
+upgrade/WebSocket/wildcard). Наследованный `/api/cookies/*` wholesale не
+публикуется и остаётся только in-runtime/desktop материалом. `CookieImportModal`
+использует только v1 session/CSRF client без fallback на legacy и без
+`console.error` ответов.
+
+Стабильные ошибки: `INVALID_COOKIE_INPUT` (400), `PROFILE_NOT_FOUND` (404),
+`RUNTIME_NOT_READY` (409), `RUNTIME_UNAVAILABLE` (503: timeout/disconnect/
+malformed/oversized/CDP failure без raw cause).
+
+Явно НЕ exposed: synchronizer, account setup, individual cookie editing,
+bulk actions, URL/file-path upload, external storage, outbound HTTP/DNS,
+sharing, automation.
+
 ## Legacy API
 
 Старый desktop API сохранён в

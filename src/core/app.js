@@ -12,6 +12,7 @@ const profilesRouter = require('../api/profiles');
 // distribute/rotation, which have no server contract in this slice.
 const proxiesRouter = require('../api/proxies-runtime');
 const cookiesRouter = require('../api/cookies');
+const cookiesRuntimeRouter = require('../api/cookies-runtime');
 const browserRouter = require('../api/browser');
 const browserLifecycleRouter = require('../api/browser-lifecycle');
 const extensionsRouter = require('../api/extensions');
@@ -59,6 +60,10 @@ app.get('/health', (req, res) => {
 app.use('/api/profiles', profilesRouter);
 app.use('/api/proxies', proxiesRouter);
 app.use('/api/cookies', cookiesRouter);
+// Narrow cookie adapter (WMM-20260928-02): the only Bearer-authenticated
+// cookie surface used by the control plane gateway. The legacy /api/cookies
+// router stays for in-runtime callers only and is never published via v1.
+app.use('/api/cookies-runtime', cookiesRuntimeRouter);
 app.use('/api/browser', browserRouter);
 // Narrow durable lifecycle adapter (WMM-20260922-03): the only
 // Bearer-authenticated browser surface used by the control plane gateway.

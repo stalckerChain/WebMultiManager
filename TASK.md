@@ -188,3 +188,63 @@ blocker принимается только с independently reproducible eviden
 
 Статусный отчёт или частичные tests не закрывают задачу. Закрытие — только после
 всех evidence и commit/push по прямой команде пользователя.
+
+## 9. Результат реализации (факт, 2026-09-27)
+
+План §6 выполнен полностью; scope §3 не расширялся.
+
+Что сделано:
+
+1. `src/cookie/parse-cookies.js` — strict normalized in-memory JSON/Netscape
+   parse (500 KiB / 5000 записей / field caps, `INVALID_COOKIE_INPUT` без echo
+   контента); tmp-file из нового path убран (legacy `src/cookie/index.js` и
+   `src/api/cookies.js` не тронуты).
+2. `src/api/cookies-runtime.js` — private adapter, пять литеральных операций
+   (`/api/cookies-runtime/*`), Bearer через global authMiddleware; CDP-read
+   через `getCdpPort` + `cookie/inject` (legacy `require` из
+   `runtime-provider` сломан — `getProfileCookiesViaCdp` там отсутствует,
+   зафиксированное расхождение); mounted в `src/core/app.js`, legacy
+   `/api/cookies` оставлен только in-runtime материалом.
+3. `src/control-plane/cookie-validation.js`, `cookie-serializers.js`,
+   `RUNTIME_COOKIE_OPS` + `requestCookieRuntime` в `runtime-gateway.js`
+   (per-op timeouts 5s/10s/15s, body cap 513 KiB, response cap 1 MiB,
+   netscape — text/plain), пять public routes в `routes.js` (сессия + CSRF на
+   мутациях, UUID/query guards до upstream, count-only лог).
+4. Несмежная desktop cleanup не выполнялась; generic proxy не публиковался.
+5. `CookieImportModal` + отсутствие callers подтверждено: модалка переведена на
+   v1 session/CSRF client, 500 KiB preview guard, safe ошибки без
+   `console.error`; legacy fallback удалён (его и не было вне модалки).
+6. Tests: `tests/unit/cookie-import-parse.test.js` (8/8),
+   `tests/unit/cookies-runtime-adapter.test.js` (8/8),
+   `tests/integration/control-plane-cookies.test.js` (5/5: parser limits,
+   adapter auth, allowlist, CSRF, A/B isolation, invalid/not-ready без
+   upstream, atomic replacement, stopped/running export, redaction, legacy
+   отсутствие в v1).
+7. Docs: `docs/API.md` (раздел cookie queue), `README.md` (срез), `CHANGELOG.md`
+   (Unreleased), `ToDo.md` (п.15), этот раздел. `DATABASE.md`/`DEPLOY.md` без
+   изменений: миграции нет, топология та же.
+
+Evidence (режим указан):
+
+- focused (production code, vitest): 21/21 PASS.
+- legacy + profiles: 55/55 PASS.
+- `control-plane-*.test.js`: 10 файлов, 81/81 PASS.
+- `npm --prefix gui run build` (production): PASS.
+- full suite (production code, vitest): 1209 passed / 7 skipped; 5 failures
+  только в предсуществующем `tests/unit/profile-path.test.js` — те же 5 на
+  чистом дереве без изменений.
+- fresh-image Docker (production images `webmm/user-runtime:wmm-20260928-02`,
+  `webmm/control-plane:wmm-20260928-02`, собранные из этого дерева):
+  базовый `control-plane-provisioning-smoke.sh` — 104 PASS / 5 FAIL, сигнатура
+  идентична прогону до изменения (первый browser start A, `container remove
+  409` на recreate, каскадный `RUNTIME_NOT_READY`; cookie-зона не затронута —
+  вне scope);
+  новый scoped `scripts/cookie-v1-docker-smoke.sh` (singleton из свежего
+  образа без bind mounts → свежий runtime → 5 ops, isolation, guards,
+  отсутствие `cookies_*.txt` в live `/tmp`, scoped teardown) — 27/27 PASS,
+  cookie values в evidence отсутствуют.
+- Непроверено: запуск browser + CDP export на живом CloakBrowser через v1
+  (runtime integration покрыт stub-CDP; live CDP chain доказан базовым smoke
+  для browser slice, cookie live-CDP — только stopped-queue путём).
+
+Git: изменения не закоммичены (коммит только по прямой команде).

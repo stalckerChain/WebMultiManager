@@ -454,6 +454,32 @@ function createCookieQueries(db) {
       insertMany(cookies);
     },
 
+    // WMM-20260928-02: atomic pending-queue replacement for the v1 import
+    // path. The caller validates/normalizes every record before calling, so
+    // a valid import swaps the whole queue in one transaction while an
+    // invalid import never reaches this method and leaves the old queue
+    // untouched.
+    replaceQueue(profileId, cookies) {
+      const swap = db.transaction((items) => {
+        deleteByProfileId.run(profileId);
+        for (const cookie of items) {
+          insert.run(
+            profileId,
+            cookie.name,
+            cookie.value,
+            cookie.domain,
+            cookie.path || '/',
+            cookie.expires || -1,
+            cookie.httpOnly ? 1 : 0,
+            cookie.secure ? 1 : 0,
+            cookie.sameSite || 'Lax'
+          );
+        }
+      });
+      swap(cookies || []);
+      return { count: (cookies || []).length };
+    },
+
     getByProfileId(profileId) {
       return getByProfileId.all(profileId);
     },

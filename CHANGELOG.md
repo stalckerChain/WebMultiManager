@@ -6,6 +6,45 @@
 
 ## Unreleased
 
+### Added (WMM-20260928-02: безопасная v1 миграция profile cookies)
+
+- Пять owner-scoped операций `GET /api/v1/profiles/:profileId/cookies`,
+  `POST .../cookies/import`, `GET .../cookies/export/json`,
+  `GET .../cookies/export/netscape`, `DELETE .../cookies` через control plane
+  только в runtime session-пользователя (сессия обязательна, мутации + CSRF,
+  canonical UUID, без query/generic proxy; чужой profile — `404
+  PROFILE_NOT_FOUND`; неготовый runtime — `409 RUNTIME_NOT_READY` без upstream
+  и без автостарта).
+- Runtime-приватный адаптер `src/api/cookies-runtime.js` (`/api/cookies-
+  runtime/*`, Bearer через global authMiddleware): строгий in-memory
+  JSON/Netscape парс (`src/cookie/parse-cookies.js`, 500 KiB/5000 записей/
+  field caps, без записи в tmp/data/log/audit), транзакционная замена очереди
+  (`replaceQueue`), export running — CDP, stopped — pending queue, без
+  start/stop/reconcile; стабильные `INVALID_COOKIE_INPUT`/`PROFILE_NOT_FOUND`/
+  `RUNTIME_UNAVAILABLE` без raw details. Одноразовая CDP queue-семантика
+  (`src/cookie/inject.js`) и lifecycle (lease/noVNC/provisioning) не менялись;
+  legacy `src/api/cookies.js` остался in-runtime материалом и не публикуется.
+- `CookieImportModal` переведён на v1 session/CSRF client без legacy fallback,
+  local preview с 500 KiB guard, safe ошибки без `console.error` ответов.
+- Tests: `tests/unit/cookie-import-parse.test.js` **8/8**, новый
+  `tests/unit/cookies-runtime-adapter.test.js` **8/8**,
+  `tests/integration/control-plane-cookies.test.js` **5/5** (allowlist, CSRF,
+  A/B isolation, atomic replacement, stopped/running export, redaction);
+  legacy `cookie*.test.js` + `control-plane-profiles.test.js` **55/55**,
+  `control-plane-*.test.js` **81/81**, GUI production build PASS, full suite:
+  **1209 passed / 7 skipped**, 5 failures только в предсуществующем
+  `tests/unit/profile-path.test.js` (те же 5 на чистом дереве).
+- Fresh-image Linux Docker smoke: базовый
+  `scripts/control-plane-provisioning-smoke.sh` на
+  `webmm/user-runtime:wmm-20260928-02` + `webmm/control-plane:wmm-20260928-02`:
+  **104 PASS / 5 FAIL** — та же сигнатура, что до изменения (первый browser
+  start A, `container remove 409` на recreate, каскадный `RUNTIME_NOT_READY`);
+  cookie-зона им не затронута. Новый scoped
+  `scripts/cookie-v1-docker-smoke.sh` (цепочка control-plane image без bind
+  mounts → свежий runtime → 5 ops, isolation, guards, отсутствие
+  `cookies_*.txt` в live `/tmp`): **27/27 PASS**, cookie values в evidence
+  отсутствуют.
+
 ### Added (WMM-20260928-01: extension catalogue hardening)
 
 - ZIP с explicit directory entries и single enclosing directory принимаются

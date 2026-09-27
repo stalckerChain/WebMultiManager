@@ -44,6 +44,14 @@
     forced-recreate/reconcile stage по таймаутам Docker daemon —
     зафиксированный внешний blocker. Отдельно остаётся расследование
     forced runtime recreate/reconcile.
+15. ~~Безопасная v1 миграция profile cookies (WMM-20260928-02)~~ ✅ — пять
+    owner-scoped операций `GET /api/v1/profiles/:profileId/cookies`,
+    `POST .../cookies/import`, `GET .../cookies/export/{json|netscape}`,
+    `DELETE .../cookies` через control plane только в runtime
+    session-пользователя; in-memory bounded парс без tmp-file, транзакционная
+    замена one-shot CDP queue, export running — CDP / stopped — queue,
+    `CookieImportModal` на v1. Future: synchronizer, account setup, individual
+    editing, bulk actions, URL/file-path upload, automation.
 
 ## Browser runtime
 
