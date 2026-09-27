@@ -179,7 +179,8 @@ const AUTOMATION_V1_TABLES_SQL = `
       profile_id TEXT NOT NULL,
       status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','cancelled','timed_out')),
       exit_code INTEGER,
-      child_pid INTEGER,
+      browser_instance_id TEXT,
+      child_pgid INTEGER,
       error_code TEXT,
       started_at TEXT,
       completed_at TEXT,
@@ -371,10 +372,19 @@ function migrateTables(db) {
   } else {
     const runColumns = db.pragma('table_info(automation_runs_v1)').map((row) => row.name);
     const taskColumns = db.pragma('table_info(automation_run_tasks_v1)').map((row) => row.name);
-    if (!runColumns.includes('profile_id') || !taskColumns.includes('child_pid')) {
+    if (!runColumns.includes('profile_id')) {
       // These rows are private execution state; old interrupted runs are not resumable.
       db.exec('DROP TABLE automation_run_tasks_v1; DROP TABLE automation_runs_v1;');
       db.exec(AUTOMATION_V1_TABLES_SQL);
+    } else {
+      // WMM-20260927-02: recovery is scoped to the recorded process group and
+      // durable browser instance. Old PID data is deliberately never consulted.
+      if (!taskColumns.includes('browser_instance_id')) {
+        db.exec('ALTER TABLE automation_run_tasks_v1 ADD COLUMN browser_instance_id TEXT');
+      }
+      if (!taskColumns.includes('child_pgid')) {
+        db.exec('ALTER TABLE automation_run_tasks_v1 ADD COLUMN child_pgid INTEGER');
+      }
     }
   }
 

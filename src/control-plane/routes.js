@@ -1174,8 +1174,9 @@ function createControlPlaneRouter(options = {}) {
   function safeRunDto(body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
     const keys = ['runId', 'projectId', 'profileId', 'status', 'createdAt', 'startedAt', 'completedAt', 'failure'];
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
     if (Object.keys(body).some((key) => !keys.includes(key))
-      || typeof body.runId !== 'string' || !/^[0-9a-f-]{36}$/i.test(body.runId)
+      || typeof body.runId !== 'string' || !uuid.test(body.runId)
       || typeof body.projectId !== 'string' || !cataloguePolicy.isValidProjectId(body.projectId)
       || typeof body.profileId !== 'string' || !profileValidation.isValidProfileId(body.profileId)
       || !['queued', 'running', 'completed', 'failed', 'cancelled', 'timed_out'].includes(body.status)) return null;
@@ -1202,7 +1203,14 @@ function createControlPlaneRouter(options = {}) {
     if (!record.valid || !record.manifest) throw Object.assign(new Error('invalid'), { code: 'PROJECT_UNAVAILABLE' });
     const manifestPath = path.join(cfg.catalogueRoot, 'projects', projectId, 'project.json');
     const raw = fs.readFileSync(manifestPath);
-    return { projectId, manifestSha256: crypto.createHash('sha256').update(raw).digest('hex'), manifest: record.manifest };
+    const entrypointPath = path.join(cfg.catalogueRoot, 'projects', projectId, record.manifest.entrypoint);
+    const entrypoint = fs.readFileSync(entrypointPath);
+    return {
+      projectId,
+      manifestSha256: crypto.createHash('sha256').update(raw).digest('hex'),
+      entrypointSha256: crypto.createHash('sha256').update(entrypoint).digest('hex'),
+      manifest: record.manifest,
+    };
   }
 
   function sendRunError(res, err) {
@@ -1252,7 +1260,7 @@ function createControlPlaneRouter(options = {}) {
     try {
       rejectRunQuery(req);
       const runId = String(req.params.runId || '');
-      if (!/^[0-9a-f-]{36}$/i.test(runId)) throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(runId)) throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
       if (op === 'cancelRun' && (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length)) throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
       const upstream = await automationRequest({ ...ctx.target, op, runId, ...(op === 'cancelRun' ? { body: {} } : {}) });
       if (text) { res.setHeader('Content-Type', 'text/plain; charset=utf-8'); return res.send(typeof upstream.body === 'string' ? upstream.body : ''); }

@@ -6,7 +6,7 @@ const path = require('path');
 const { badRequest, notFound, conflict, serviceUnavailable, asyncHandler } = require('./errors');
 const { AutomationV1Executor } = require('../services/automation-v1-executor');
 
-const RUN_ID_RE = /^[0-9a-f-]{36}$/i;
+const RUN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MAX_LOG_RESPONSE_BYTES = 64 * 1024;
 
 function dto(run) {
@@ -51,7 +51,8 @@ function createAutomationRuntimeRouter(deps = {}) {
     if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some((key) => !['snapshot', 'profileId'].includes(key))) throw badRequest('Invalid automation request');
     try { const active = getExecutor(); const run = active.submit(body); return res.status(202).json(dto(run)); } catch (err) {
       if (['INVALID_REQUEST', 'INVALID_MANIFEST'].includes(err.code)) throw badRequest('Invalid automation request');
-      if (['MANIFEST_MISMATCH', 'MANIFEST_UNAVAILABLE'].includes(err.code)) throw conflict('Automation manifest is unavailable or changed');
+      if (err.code === 'PROFILE_BUSY') throw conflict('Profile is busy');
+      if (['MANIFEST_MISMATCH', 'ENTRYPOINT_MISMATCH', 'MANIFEST_UNAVAILABLE'].includes(err.code)) throw conflict('Automation manifest is unavailable or changed');
       throw serviceUnavailable('Automation executor is unavailable');
     }
   }));

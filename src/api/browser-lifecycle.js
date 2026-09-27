@@ -184,8 +184,14 @@ router.post('/:profileId/stop', asyncHandler(async (req, res) => {
       throw notFound('Профиль');
     }
     if (err && (err.code === 'PROFILE_BUSY' || err.name === 'ProfileBusyError')) {
-      // Idempotent stop: already stopped returns the safe terminal DTO.
+      // A manual operation must never settle an automation-owned lease. Only
+      // an already-stopped profile retains idempotent stop semantics.
       const statusResult = await service.getStatus({ profileId }).catch(() => null);
+      if (statusResult && ['starting', 'running', 'stopping'].includes(statusResult.state)) {
+        const busy = conflict('Profile browser is busy');
+        busy.code = 'PROFILE_BUSY';
+        throw busy;
+      }
       const dto = toSafeDto(statusResult) || {
         profile_id: profileId,
         browser_instance_id: null,

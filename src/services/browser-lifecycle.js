@@ -278,7 +278,11 @@ class BrowserLifecycleService {
     // the SQLite lease PK backs both.
     try {
       const lcFast = this._resolveLifecycleQueries();
-      if (lcFast && lcFast.getLease(context.profileId)) {
+      const lease = lcFast && lcFast.getLease(context.profileId);
+      if (lease && !(context.preReserved === true
+        && lease.owner_type === context.ownerType
+        && lease.owner_id === context.ownerId
+        && lease.browser_instance_id === context.browserInstanceId)) {
         const { ProfileBusyError: PBE } = require('../runtime/browser-runtime');
         throw new PBE(context.profileId);
       }
@@ -330,8 +334,9 @@ class BrowserLifecycleService {
     const ownerId = typeof context.ownerId === 'string' && context.ownerId.length > 0
       ? context.ownerId.slice(0, 200)
       : `manual:${crypto.randomUUID()}`;
-    const durableInstanceId = crypto.randomUUID();
-    let durable = false;
+    const durableInstanceId = context.browserInstanceId || crypto.randomUUID();
+    const preReserved = context.preReserved === true;
+    let durable = preReserved;
     const failDurable = (err) => {
       if (durable && lc) {
         try {
@@ -341,7 +346,13 @@ class BrowserLifecycleService {
       }
       durable = false;
     };
-    if (lc) {
+    if (lc && preReserved) {
+      const lease = lc.getLease(profileId);
+      if (!lease || lease.owner_type !== ownerType || lease.owner_id !== ownerId
+        || lease.browser_instance_id !== durableInstanceId) {
+        throw new ProfileBusyError(profileId);
+      }
+    } else if (lc) {
       const existingLease = lc.getLease(profileId);
       if (existingLease) {
         throw new ProfileBusyError(profileId);
@@ -592,7 +603,7 @@ class BrowserLifecycleService {
     const lc = this._resolveLifecycleQueries();
     const lease = lc ? lc.getLease(profileId) : null;
     // An automation run can only stop the browser instance it owns. Manual
-    // callers omit this optional guard and retain their existing behavior.
+    // callers must not stop an automation lease.
     const expectedOwner = context.expectedOwner || ((context.expectedOwnerType || context.expectedOwnerId)
       ? { ownerType: context.expectedOwnerType, ownerId: context.expectedOwnerId }
       : null);
@@ -602,6 +613,8 @@ class BrowserLifecycleService {
         || (expectedOwner.ownerId !== undefined && owned.owner_id !== expectedOwner.ownerId)) {
         throw new ProfileBusyError(profileId);
       }
+    } else if (lease && lease.owner_type === 'automation') {
+      throw new ProfileBusyError(profileId);
     }
     let activeRecord = null;
     try {
