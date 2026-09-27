@@ -1,147 +1,196 @@
-# TASK — WMM-20260927-01: безопасный v1-каталог расширений пользователя
+# TASK — WMM-20260928-01: hardening и завершение integrity-контракта extension catalogue
 
 | Field | Value |
 |---|---|
-| Status | READY_FOR_REVIEW |
-| Scope | Один vertical slice: owner-scoped extension catalogue, ZIP upload и v1 UI |
-| Base | `main`; последний accepted slice — WMM-20260926-03 (`d0a1910`) |
+| Status | AGREED_FOR_IMPLEMENTATION |
+| Base | `main`, после accepted WMM-20260927-01 (`5889e8a`) |
+| Scope | Закрыть оставшиеся compatibility, integrity и verification требования v1 extension catalogue без расширения продукта |
 
 ## 1. Контекст и цель
 
-Profiles уже хранят `extensions`; control plane умеет отдать их безопасный list текущего runtime, а browser lifecycle загружает enabled directories. Пользователь не управляет каталогом: Extensions UI отключён, а legacy router принимает произвольные host paths и URL downloads.
+WMM-20260927-01 принят как функциональный v1 extension slice: owner-scoped
+list/upload/toggle/delete, v1-only UI, bounded ZIP ingestion, runtime SQLite
+catalogue и final fresh-image Linux Docker smoke **109 PASS / 0 FAIL**.
+Реализованный код не завершает три обязательные hardening-гарантии исходной
+задачи: совместимость с ZIP directory entries, non-destructive adoption
+legacy extension directories и проверяемая integrity extracted package.
 
-Нужно дать пользователю изолированный v1-каталог: загрузить ZIP package, увидеть безопасные manifest metadata, включить/выключить и удалить package, только если он не назначен profile. Existing Profile modal продолжает назначать ID из v1 list. Browser Start использует только valid+enabled packages. Не раскрывать path, archive content, Docker/CDP/VNC details и не создавать generic file/URL proxy.
+Цель этой задачи: сделать эти гарантии явными и проверяемыми, восстановить
+целевое negative/recovery coverage и повторно подтвердить slice без изменения
+tenant/Docker/auth architecture или добавления новых product capabilities.
 
-## 2. Scope и out of scope
+## 2. Persistent Goal
 
-В scope: authenticated+CSRF v1 list/upload/toggle/delete; bounded ZIP validation и atomic publish в per-user `/data/extensions`; SQLite metadata/checksum/recovery; literal control-plane→runtime forwarding; v1 Extensions UI; lifecycle allowlist; tests/docs.
+### Goal для активации в developer Codex task
 
-Out of scope: Chrome Web Store, URL/CRX download, redirects and any outbound request; `path`, `zipPath`, arbitrary destination, directory/multipart upload; assign-all/bulk/unassign-on-delete; package update/signature/marketplace/sharing; browser hot reload; cookies, automation, scheduler, deployment/auth/topology/version changes.
+```text
+/goal Заверши WMM-20260928-01: v1 extension catalogue принимает безопасные
+ZIP с directory entries, non-destructively adopts legacy packages, обнаруживает
+directory-integrity mismatch и имеет проверенное negative/recovery coverage.
+Подтверди это focused tests, full npm test, GUI production build и fresh-image
+scoped Linux Docker smoke PASS. Сохрани owner isolation, bounded gateway,
+no-outbound policy, отсутствие path/archive leaks и не меняй product scope.
+После каждого частичного результата или test failure выполняй следующий
+однозначный шаг сам; не завершай turn status report. Остановись только после
+проверенного DoD либо при доказанном внешнем blocker (нужен доступ/secret,
+недоступен Docker host, либо требуется решение о расширении scope).
+```
 
-## 3. Текущее состояние с подтверждёнными ссылками
+Этот Goal MUST быть активирован до первой правки. Промежуточный отчёт, список
+непройденных тестов или найденная причина не являются завершением работы.
 
-- [src/control-plane/routes.js](src/control-plane/routes.js) реализует лишь safe `GET /api/v1/extensions` для runtime из session.
-- [src/control-plane/runtime-gateway.js](src/control-plane/runtime-gateway.js) допускает лишь finite internal `GET /api/extensions`, без generic proxy.
-- [src/api/extensions.js](src/api/extensions.js) — legacy router: выдаёт `path`, принимает `path`/`zipPath`, имеет `from-store` и `assign-all`; не переносить его mutations в v1.
-- [src/core/extensions-path.js](src/core/extensions-path.js) помещает packages в `<MULTIMANAGER_DATA_DIR>/extensions`, то есть persistent `/data` user runtime.
-- [src/db/schema.js](src/db/schema.js) не имеет extension table; profiles хранят JSON IDs.
-- [src/services/browser-lifecycle.js](src/services/browser-lifecycle.js) читает filesystem/.enabled напрямую для launch/CDP; это заменить catalogue resolution.
-- [gui/src/renderer/router.js](gui/src/renderer/router.js) монтирует `/extensions` как `NotAvailable`; [Extensions.vue](gui/src/renderer/views/Extensions.vue) вызывает legacy API.
+## 3. Scope и явный out of scope
 
-Расхождение с `TS.md`: MVP требует проверенный extension package, isolation и безопасные paths; фактический legacy mutation surface не отвечает этим требованиям.
+### Входит
 
-## 4. Согласованное решение
+- корректная обработка допустимых ZIP directory entries и single enclosing
+  directory без ослабления traversal/symlink/hardlink protection;
+- idempotent adoption уже существующих valid legacy directories в SQLite с
+  сохранением `.enabled` и existing profile assignments;
+- canonical directory-content digest, migration/backfill и reconcile,
+  переводящий mismatch в `invalid` + disabled;
+- focused unit/integration tests всех security/recovery cases этого slice;
+- документация фактических checksum/adoption/rollback contracts и final
+  fresh-image smoke evidence.
 
-### Storage и DB
+### Не входит
 
-Каждый runtime хранит packages только в `/data/extensions`. Новый package получает server-generated UUID; клиент не задаёт ID или directory name. Final directory — `/data/extensions/<id>`. Staging возможен лишь в `/data/extensions/.staging/<random>` на том же filesystem; publish выполняется atomic rename после полной validation.
+- URL/Chrome Web Store/CRX download, signatures, package updates, marketplace,
+  sharing, bulk assignment и любой outbound network access;
+- изменение public v1 routes/DTO/error codes без необходимости для этого
+  hardening; cookies, automation, scheduler, provisioning topology и Docker
+  resource policy;
+- расследование intermittent forced runtime recreate/reconcile: оно остаётся
+  отдельным неатрибутированным follow-up, если не блокирует checks этой задачи.
 
-Добавить additive runtime SQLite `extensions` table:
+## 4. Подтверждённое текущее состояние
 
-| Field | Contract |
-|---|---|
-| `id` | opaque PK and final directory name |
-| `name`, `version`, `description`, `manifest_version` | bounded sanitized manifest metadata |
-| `archive_sha256`, `archive_size` | accepted ZIP integrity identity |
-| `enabled` | boolean desired state |
-| `state` | `valid` or `invalid`; invalid never launches |
-| timestamps | UTC created/updated |
+- [src/services/extension-catalogue.js](src/services/extension-catalogue.js)
+  хранит `archive_sha256`, но `reconcile()` проверяет лишь existence/manifest,
+  не сравнивая package content с persisted integrity record.
+- Та же реализация вызывает `safeEntry()` до обработки directory entry; имя с
+  terminal `/` отбрасывается, хотя valid ZIP может содержать explicit dirs.
+- `init()` создаёт roots и вызывает reconcile, но не импортирует valid existing
+  package directories, поэтому legacy package/profile assignment не получает
+  DB record.
+- [tests/unit/extensions.test.js](tests/unit/extensions.test.js) содержит три
+  базовых теста и не покрывает заявленные malformed archive/recovery cases.
+- WMM-20260927-01 уже зафиксирован в `CHANGELOG.md`, `ToDo.md`, API/DB/deploy
+  docs; новая задача дополняет его, не отменяет smoke evidence **109/0**.
 
-New package starts `valid`, `enabled=false`. Idempotent bootstrap imports only existing safe directories with valid manifest and preserves `.enabled`; invalid legacy directories are neither exposed nor deleted. Reconciliation at boot and before launch verifies root containment, no symlink escape, existence and integrity. Mismatch makes record `invalid` and disabled. `.enabled` remains a rollback marker, but DB is new source of truth.
+## 5. Согласованное решение и contracts
 
-### ZIP acceptance
+### ZIP
 
-Public upload accepts exact `Content-Type: application/zip`, body ≤20 MiB. The control plane handles raw data only for that fixed route before JSON parsing and sends it through a separate typed binary gateway operation: fixed method/path, server-derived runtime alias+Bearer, 30s timeout, 20MiB request and 256KiB JSON response limits. User input cannot select host, port, path, headers, redirect or upgrade.
+`safeEntry` различает file и directory entries: разрешён normal relative
+directory entry с terminal slash, если все non-empty segments безопасны.
+Absolute paths, empty middle segments, `.`, `..`, NUL/control/drive paths,
+symlink/hardlink, archive size/count limits и extracted-root containment
+остаются reject conditions. Package может иметь files в archive root либо
+ровно один enclosing directory, с explicit или implicit directory entries.
 
-Runtime must validate: ≤500 entries, ≤100MiB uncompressed total, ≤50MiB file; reject encrypted/unsupported entries, absolute/traversal/NUL/control/drive paths, symlink/hardlink and any `realpath`/`lstat` escape. Extract entry-by-entry only to staging; accept one root (archive root or single enclosing dir) containing valid `manifest.json` with bounded `name`, `version`, `manifest_version ∈ {2,3}`. Compute SHA-256, save metadata, atomically publish and remove staging on every failure. Never log/return archive members, paths or raw validation errors.
+### Adoption и DB
 
-### API contract
+Добавить additive metadata column(s), достаточные для canonical content digest
+distinct from source ZIP SHA-256. Canonical digest должен сортировать
+относительные POSIX paths и учитывать boundaries path/content, не следовать
+symlink и не включать `.enabled` как package content. На migration/startup:
 
-Session required for all operations; mutations also require current CSRF+Origin checks. Runtime not running returns `409 RUNTIME_NOT_READY` before upstream; no autoensure. Query, redirect, Upgrade and WebSocket are rejected. `extensionId` is UUID or adopted safe legacy ID `[A-Za-z0-9_-]{1,128}`.
+1. безопасно обходить only direct children extension root, исключая `.staging`;
+2. для valid legacy directory с manifest создать ровно один record, сохранив
+   safe legacy ID, manifest metadata и `.enabled` state;
+3. backfill content digest existing catalogued records только после same
+   containment/lstat checks;
+4. не удалять unknown/invalid directories и не переписывать
+   `profiles.extensions`; invalid/unsafe entry не публиковать;
+5. reconciliation сравнивает canonical digest с saved value. Mismatch,
+   missing manifest или escape → `state=invalid`, `enabled=0`, no launch.
 
-| Route | Request | Success |
-|---|---|---|
-| `GET /api/v1/extensions` | no body/query | `200 ExtensionDto[]` |
-| `POST /api/v1/extensions` | ZIP body ≤20MiB | `201 ExtensionDto` |
-| `PATCH /api/v1/extensions/:extensionId` | exact JSON `{ "enabled": boolean }`, ≤4KiB | `200 ExtensionDto` |
-| `DELETE /api/v1/extensions/:extensionId` | no body/query | `204` |
+Schema migration remains additive. Before/after follow current SQLite backup,
+`foreign_key_check` and `integrity_check` conventions. Rollback preserves
+directories, `.enabled` and profile JSON; only new metadata is ignored/restored
+through documented DB backup procedure.
 
-`ExtensionDto` has only `{ id, name, version, description, manifestVersion, enabled, state, createdAt, updatedAt }`; invalid state may contain only stable safe code. It never contains hash, size, path, manifest body/files, internal URL, PID, CDP/VNC, Docker metadata or stack.
+### Lifecycle, API и security
 
-Stable errors: `INVALID_EXTENSION_INPUT` (400), `EXTENSION_NOT_FOUND` (404), `EXTENSION_IN_USE` (409), `EXTENSION_INVALID` (409), `RUNTIME_NOT_READY` (409), `RUNTIME_UNAVAILABLE` (503). Control plane maps raw upstream errors to this envelope only.
+Existing v1 API remains unchanged. Only `valid && enabled`, content-verified
+catalogue entries may reach browser launch/CDP. Invalid/disabled/missing
+entries remain skipped without filesystem fallback and without path in logs.
+No client path/URL, outbound HTTP/DNS, Docker capability, generic gateway or
+new public package data is introduced.
 
-### Lifecycle и UI
+## 6. Implementation plan and files
 
-Lifecycle resolves each profile ID through one catalogue service/query. Only `valid && enabled` packages with real path proven under extension root reach private `--load-extension` and post-start CDP loading. Missing/disabled/invalid IDs have no filesystem fallback and are skipped with ID/count-only diagnostics; paths are never logged. Active browser retains launch snapshot; toggle/delete never restarts/stops it. Delete returns `EXTENSION_IN_USE` when any profile references the ID.
-
-Mount v1-only Extensions UI behind existing session guard. It offers archive selection/upload, safe list, toggle, delete confirmation and restart-required notice. It calls only `/api/v1/extensions`; remove Store, local-path and assign-all UI.
-
-## 5. Migration, rollback, security и recovery
-
-- Migration is additive: create table/indexes only; never rewrite `profiles.extensions`. Execute integrity and FK checks by current schema conventions.
-- Adoption is idempotent and non-destructive. Document deterministic checksum representation for adopted directories.
-- Rollback remains possible because final directories and `.enabled` remain. On failure preserve profile JSON/final folders, clean only proven staging data, restore SQLite from pre-migration backup when needed, and document procedure in `docs/DATABASE.md`.
-- No outbound HTTP/DNS, client path/URL or Docker capability/socket. `/data/extensions` stays per-user; `/automation` remains read-only/unrelated.
-- Archive defense must not rely on `path.normalize` alone. Paths, contents and raw errors never enter DTOs, audit, logs or evidence.
-- Boot reconciliation runs before catalogue serving. It deletes interrupted staging only after root proof; final directory/DB mismatch becomes invalid+disabled and never edits profile assignments/deletes package. `/data` preserves state across runtime recreation.
-
-## 6. План реализации
-
-1. Search all callers/imports/tests of `src/api/extensions.js`, `getExtensionsDir`, lifecycle loading, GUI view and `RUNTIME_PROFILE_OPS`; isolate/remove every mounted legacy mutation caller.
-2. Add focused catalogue service/query module and additive schema: safe DTO, staging/publish, adoption, integrity/reconciliation, profile-reference guard and resolved-path access.
-3. Reduce [src/api/extensions.js](src/api/extensions.js) to a narrow runtime-internal adapter backed by the service; expose only literal list/upload/toggle/delete operations.
-4. Extend [runtime-gateway.js](src/control-plane/runtime-gateway.js), [routes.js](src/control-plane/routes.js) and [profile-serializers.js](src/control-plane/profile-serializers.js) with finite binary/JSON operations, bounds and safe error mapping.
-5. Update [browser-lifecycle.js](src/services/browser-lifecycle.js) and affected tests to use catalogue resolution for launch/CDP and remove path-bearing logs/fallbacks.
-6. Update [router.js](gui/src/renderer/router.js), [Extensions.vue](gui/src/renderer/views/Extensions.vue) and a focused store/helper if needed; v1-only UI.
-7. Add focused unit/integration tests and scoped ZIP fixture checks to [control-plane-provisioning-smoke.sh](scripts/control-plane-provisioning-smoke.sh). No Docker-wide cleanup or real secrets.
-8. Update realised contracts in `docs/API.md`, `docs/DATABASE.md`, `docs/DEPLOY.md`, `README.md` if applicable, `ToDo.md` (deferred features) and `CHANGELOG.md`; change `TS.md` only if an architectural decision changes.
+1. Add focused safe ZIP entry/path and canonical digest helpers in
+   `src/services/extension-catalogue.js` or a tightly scoped companion module.
+2. Extend `src/db/schema.js` with additive metadata migration/backfill. Keep
+   migration idempotent and existing profile assignment JSON intact.
+3. Implement adoption and reconciliation only under `/data/extensions`; make
+   all filesystem state transitions fail closed and staging cleanup scoped.
+4. Preserve current `src/api/extensions.js`, control-plane routes/gateway and
+   serializers unless a private implementation adjustment is required; do not
+   broaden their allowlist.
+5. Expand `tests/unit/extensions.test.js`; add or extend control-plane
+   integration coverage for auth/CSRF/bounds/redaction/owner isolation. Restore
+   behavioral coverage rather than source-text tests.
+6. Update `docs/API.md` only if external behavior changes; update
+   `docs/DATABASE.md`, `docs/DEPLOY.md`, `README.md` if applicable,
+   `CHANGELOG.md`, `ToDo.md` and `TASK.md` with actual result/evidence.
 
 ## 7. Verification
 
-Use the `docs/DEV.md` fast-loop/final-gate order after checking command availability:
+Run in the sequence from `docs/DEV.md`:
 
 ```bash
 npm test -- tests/unit/extensions.test.js tests/unit/browser-start-await.test.js tests/unit/browser-lifecycle.test.js
-npm test -- tests/integration/control-plane-profiles.test.js tests/integration/control-plane-extensions.test.js
+npm test -- tests/integration/control-plane-profiles.test.js
 npm --prefix gui run build
 npm test
 WEBMM_RUNTIME_IMAGE=<fresh-runtime-image> scripts/control-plane-provisioning-smoke.sh
 ```
 
-Final smoke runs only on target Linux Docker host with fresh final-source image, uses only scoped resources and records exact PASS/FAIL count. Elsewhere report `BLOCKED` with exact command; never weaken sandbox, Docker boundary, origin/TLS checks or final gate.
+Required behavioural cases:
 
-Required tests: auth/CSRF/Origin/input/query rejection before runtime contact; cross-user denial; valid ZIP; size/bomb/traversal/absolute-drive/NUL/symlink/hardlink/invalid-manifest/multi-root/partial-failure cleanup; secret/path/raw-error non-leak; replay/concurrency; recreate/interrupted/integrity recovery; delete reference conflict; lifecycle valid+enabled filter/no path logs; v1-only UI; Docker proof that endpoints stay private, `/automation` remains read-only and runtime A package is absent from B.
+- explicit directory entry and single-root ZIP success;
+- traversal, absolute/drive/NUL/control paths, symlink/hardlink, malformed
+  manifest, entry/file/total limits and partial extraction leave no published
+  package or staging residue;
+- adoption preserves valid legacy package, `.enabled` and profile reference;
+  invalid legacy directory is neither exposed nor removed;
+- content mutation after publish/recreate becomes invalid+disabled and cannot
+  reach lifecycle; unchanged package remains valid;
+- no path, archive content, checksum or raw error leaks through DTO/log/audit;
+- v1 auth/CSRF/origin/query/bounds and A/B runtime isolation remain green.
+
+Final Docker smoke uses fresh image built from final source and records exact
+PASS/FAIL. If the host is unavailable, report `BLOCKED` without weakening
+security. Do not classify intermittent recreate/reconcile as pre-existing
+without a separate accepted-SHA comparison task.
 
 ## 8. Acceptance criteria
 
-1. A logged-in user uploads a valid bounded ZIP and sees safe DTO only in own v1 catalogue.
-2. No v1 route accepts URL, arbitrary path, `zipPath`, destination name, query route or generic upstream target.
-3. Archive attacks/failures publish no final/partial package.
-4. Metadata/files survive runtime recreation; interrupted/integrity-failed package fails closed disabled/invalid.
-5. Toggle persists for future starts and UI reports restart requirement.
-6. Launch/CDP never uses unregistered, invalid or disabled package and logs no path.
-7. Referenced delete deterministically returns `409 EXTENSION_IN_USE` without profile change.
-8. Tenant routing, bounded gateway, auth/CSRF/Origin and safe serialization remain intact with no internal detail leak.
-9. Protected UI uses v1 only; Store/path/assign-all UX is absent.
-10. Focused tests, GUI build, suite and target Linux Docker smoke pass, or a precise non-bypassed blocker is recorded.
-11. Documentation matches final implementation.
+1. Valid ZIPs with explicit directory entries install successfully without
+   weakening archive safety checks.
+2. Valid existing legacy directories become idempotently catalogued and retain
+   enabled/assignment semantics; unsafe directories remain untouched/unlisted.
+3. Persisted canonical package digest is checked on reconciliation; tampering
+   fails closed as invalid/disabled and is excluded from launch/CDP.
+4. Security, recovery, adoption and tenant-boundary tests are behavioural and
+   cover the listed cases.
+5. No v1 API/tenant/network security regression is introduced.
+6. Focused tests, GUI build, full suite and final scoped Docker smoke pass, or
+   an exact external blocker is documented.
+7. Documentation, changelog and `TASK.md` reflect actual implementation; DoD
+   is updated only after evidence is available.
 
-## 9. Risks и Definition of Done
+## 9. Risks and Definition of Done
 
-Extensions execute browser code: this task limits ingestion and tenant routing, not a new untrusted-code sandbox. Archive handling is security-critical; reuse a dependency only after proving entry/extraction behavior, otherwise justify any new dependency. `profiles.extensions` lacks FK, so preserve application validation and conservative delete checks. Checksum semantics for adopted folders must be deterministic; no silent update policy. The 20MiB/100MiB bounds are security limits, not capacity claims.
+Canonical hashing must be deterministic across Linux runtime restarts and must
+not introduce a symlink traversal path. Legacy adoption is compatibility work,
+not an import/migration of another user runtime; never adopt outside the
+current user root. If a change needs a new product decision (package signing,
+update semantics or sharing), stop and ask instead of inventing it.
 
-Done only when all acceptance criteria and verification are met, no mounted legacy extension mutation surface remains, documentation reflects actual behavior, and final Linux Docker smoke evidence is recorded. Completion authorizes no cookies, automation/runs, scheduler, store download or marketplace work.
-
-## 10. Фактический результат
-
-- Реализованы owner-scoped list/upload/toggle/delete, runtime SQLite catalogue,
-  ZIP staging/publish, valid+enabled lifecycle resolution и v1-only UI.
-- Focused runtime/lifecycle/control-plane tests и GUI production build прошли.
-  Full `npm test`: 109 files passed; 7 legacy Windows-path assertions на Linux
-  классифицированы отдельно и не относятся к extension slice.
-- Fresh runtime image `webmm/user-runtime:wmm-20260927-01` прошёл
-  `WEBMM_RUNTIME_IMAGE=webmm/user-runtime:wmm-20260927-01 scripts/control-plane-provisioning-smoke.sh`:
-  **109 PASS / 0 FAIL**.
-- До финального PASS два scoped запуска имели intermittent failures в
-  forced runtime recreate/reconcile. Причина не атрибутирована этому slice и
-  сохранена как follow-up, без утверждения о pre-existing причине.
+Done only after every acceptance criterion is evidenced, all allowed checks
+pass and the implementation/documentation are committed and pushed when the
+user asks. A report of intended next steps is not completion.
