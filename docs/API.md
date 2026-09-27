@@ -367,6 +367,13 @@ query запрещён; чужой/отсутствующий profile → `404 P
 
 Форматы экспорта — отдельные литеральные пути, не query. Export запущенного
 профиля читает CDP, остановленного — pending queue; GET не меняет lifecycle.
+Ограничение live-стадии (факт 2026-09-27, вне scope слайса): browser-level
+CDP-сессия CloakBrowser chromium-146 не предоставляет `Network.setCookies` /
+`Network.getAllCookies` (`'...wasn't found'` — поведение нетронутого
+`src/cookie/inject.js`), поэтому на этом браузере export running отвечает
+стабильным `503 RUNTIME_UNAVAILABLE`, а очередь сохраняется для следующей
+попытки; тот же запрос через `Target.attachToTarget`-сессию работает. Смена
+уровня CDP-сессии — отдельная задача (CDP protocol исключён scope).
 Парсинг строго in-memory (JSON-массив или `{ cookies: [...] }`, Netscape
 TSV; лимиты count/fields/bytes): malformed/unknown/over-limit/invalid даёт
 `400 INVALID_COOKIE_INPUT`, очередь при этом неизменна; валидный импорт

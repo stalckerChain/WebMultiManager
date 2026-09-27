@@ -230,9 +230,25 @@ Evidence (режим указан):
 - legacy + profiles: 55/55 PASS.
 - `control-plane-*.test.js`: 10 файлов, 81/81 PASS.
 - `npm --prefix gui run build` (production): PASS.
-- full suite (production code, vitest): 1209 passed / 7 skipped; 5 failures
-  только в предсуществующем `tests/unit/profile-path.test.js` — те же 5 на
-  чистом дереве без изменений.
+- full suite: команда `npm test`, host Linux 7.1.9-arch1-2, node v26.8.1 —
+  1209 passed / 7 skipped / 5 failed; все 5 — предсуществующий
+  `tests/unit/profile-path.test.js` (те же 5 на чистом дереве без изменений
+  слайса). В одном соседнем прогоне наблюдался transient
+  `browser-lifecycle-durable.test.js > status DTO exposes no internals`,
+  на повторном полном прогоне не воспроизвёлся. Full suite НЕ называется
+  зелёным.
+- Windows baseline (по внешнему отчёту; на Linux-хосте Windows-прогон
+  невозможен, механизм подтверждён чтением кода, а не локальным прогоном):
+  полный `npm test` на Windows дополнительно роняет 3
+  `tests/unit/provisioner-socket.test.js` — тест вызывает
+  `process.getegid()`/`process.getuid()` напрямую
+  (`provisioner-socket.test.js:19,35,38,47,64`), которых нет на win32
+  (`process.getegid is not a function`, `process.getuid is not a function`),
+  плюс timeout проверки socket ownership (unix-socket path). На Linux эти 3
+  теста проходят (3/3). Связи с cookie-слайсом нет: слайс не трогает
+  provisioner ownership, `src/provisioner/service.js` уже содержит
+  `typeof`-гарды; падает сам тест, а не продуктовый код. Регрессий слайса на
+  Windows не зафиксировано, но и не доказано локально.
 - fresh-image Docker (production images `webmm/user-runtime:wmm-20260928-02`,
   `webmm/control-plane:wmm-20260928-02`, собранные из этого дерева):
   базовый `control-plane-provisioning-smoke.sh` — 104 PASS / 5 FAIL, сигнатура
@@ -241,10 +257,24 @@ Evidence (режим указан):
   вне scope);
   новый scoped `scripts/cookie-v1-docker-smoke.sh` (singleton из свежего
   образа без bind mounts → свежий runtime → 5 ops, isolation, guards,
-  отсутствие `cookies_*.txt` в live `/tmp`, scoped teardown) — 27/27 PASS,
+  отсутствие `cookies_*.txt` в live `/tmp`, scoped teardown) — 27/27 PASS
+  в двух прогонах (2026-09-27, images `wmm-20260928-02` обеих сторон),
   cookie values в evidence отсутствуют.
-- Непроверено: запуск browser + CDP export на живом CloakBrowser через v1
-  (runtime integration покрыт stub-CDP; live CDP chain доказан базовым smoke
-  для browser slice, cookie live-CDP — только stopped-queue путём).
+- Live-цепочка running browser → v1 export → CDP (2026-09-27, те же свежие
+  образы, транскрипт `.smoke-reports/cookie-v1-live-cdp-20260927.log` без
+  cookie values/секретов): v1-import 200 `{count:2}` → v1-start 200 running
+  с первой попытки → v1-export running **503 RUNTIME_UNAVAILABLE** (стабильный
+  envelope без утечек) → очередь сохранена (2) → v1-stop 200 → v1-clear 204 →
+  remove absent. Точная причина (доказана пробами внутри live runtime):
+  browser-level CDP-сессия CloakBrowser chromium-146 отвечает
+  `'Network.setCookies' wasn't found` и `'Network.getAllCookies' wasn't
+  found`; тот же `Network.getAllCookies` через `Target.attachToTarget`-сессию
+  отвечает OK (count=0). Поведение принадлежит нетронутому
+  `src/cookie/inject.js` (legacy one-shot apply, сохранён по §4) и тому же
+  browser-level пути в новом export. Исправление (attach-уровень CDP-сессии)
+  — изменение CDP protocol/behavior, исключённое scope §3; требует отдельного
+  решения и задачи. Задача НЕ закрывается как полностью завершённая, пока
+  live-CDP stage заблокирован этим внешним (по отношению к слайсу) барьером.
 
-Git: изменения не закоммичены (коммит только по прямой команде).
+Git: коммит `cd3d09d`, пуш в `origin/main` выполнены по прямой команде;
+ниже — дооформление после live-проверки (новый коммит — по команде).

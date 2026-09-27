@@ -31,9 +31,15 @@
   `tests/integration/control-plane-cookies.test.js` **5/5** (allowlist, CSRF,
   A/B isolation, atomic replacement, stopped/running export, redaction);
   legacy `cookie*.test.js` + `control-plane-profiles.test.js` **55/55**,
-  `control-plane-*.test.js` **81/81**, GUI production build PASS, full suite:
-  **1209 passed / 7 skipped**, 5 failures только в предсуществующем
-  `tests/unit/profile-path.test.js` (те же 5 на чистом дереве).
+  `control-plane-*.test.js` **81/81**, GUI production build PASS, full suite
+  (`npm test`, Linux 7.1.9-arch1-2, node v26.8.1): **1209 passed / 7 skipped /
+  5 failed** — все 5 в предсуществующем `tests/unit/profile-path.test.js`
+  (те же 5 на чистом дереве; слайс регрессий не добавляет). Full suite не
+  называется зелёным. Windows baseline по внешнему отчёту: дополнительно 3
+  failures в `tests/unit/provisioner-socket.test.js` (тест дёргает
+  `process.getegid/getuid`, отсутствующие на win32, плюс unix-socket
+  timeout); на Linux эти 3 проходят; продуктовый код (`typeof`-гарды в
+  `src/provisioner/service.js`) слайсом не тронут.
 - Fresh-image Linux Docker smoke: базовый
   `scripts/control-plane-provisioning-smoke.sh` на
   `webmm/user-runtime:wmm-20260928-02` + `webmm/control-plane:wmm-20260928-02`:
@@ -42,8 +48,17 @@
   cookie-зона им не затронута. Новый scoped
   `scripts/cookie-v1-docker-smoke.sh` (цепочка control-plane image без bind
   mounts → свежий runtime → 5 ops, isolation, guards, отсутствие
-  `cookies_*.txt` в live `/tmp`): **27/27 PASS**, cookie values в evidence
+  `cookies_*.txt` в live `/tmp`): **27/27 PASS** в двух прогонах, cookie values в evidence
   отсутствуют.
+- Live-цепочка running browser → v1 export → CDP заблокирована внешним (по
+  отношению к слайсу) барьером, точная причина зафиксирована: browser-level
+  CDP-сессия CloakBrowser chromium-146 отвечает `'Network.setCookies' wasn't
+  found` / `'Network.getAllCookies' wasn't found` (нетронутый legacy
+  `src/cookie/inject.js`); тот же запрос через `Target.attachToTarget`-сессию
+  работает. Вживую: import 200, start 200 running, export running — стабильный
+  503 без утечек, очередь сохранена, stop/clear/remove — норма. Смена уровня
+  CDP-сессии исключена scope (CDP protocol) и требует отдельной задачи;
+  evidence — `.smoke-reports/cookie-v1-live-cdp-20260927.log`.
 
 ### Added (WMM-20260928-01: extension catalogue hardening)
 
