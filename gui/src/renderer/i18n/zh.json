@@ -8,7 +8,9 @@
     "extensions": "扩展",
     "settings": "设置",
     "automation": "自动化",
-    "scheduler": "计划任务"
+    "scheduler": "计划任务",
+    "projects": "项目",
+    "operatorProjects": "目录策略"
   },
   "auth": {
     "loginTitle": "登录",
@@ -394,5 +396,12 @@
       "6": "六"
     },
     "templateHasNoTasks": "模板没有有效任务"
+  },
+  "projects": {
+    "title": "自动化项目",
+    "operatorTitle": "目录策略",
+    "empty": "暂无可用项目。请联系运营商启用目录项目。",
+    "timeout": "超时 {seconds}秒",
+    "policyMalformed": "策略文件损坏或不可读；已启用列表为空（fail-closed）。保存将替换它。"
   }
 }

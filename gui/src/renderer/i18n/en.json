@@ -8,7 +8,9 @@
     "extensions": "Extensions",
     "settings": "Settings",
     "automation": "Automation",
-    "scheduler": "Scheduler"
+    "scheduler": "Scheduler",
+    "projects": "Projects",
+    "operatorProjects": "Catalogue policy"
   },
   "auth": {
     "loginTitle": "Sign in",
@@ -395,5 +397,12 @@
       "6": "Sat"
     },
     "templateHasNoTasks": "Template has no valid tasks"
+  },
+  "projects": {
+    "title": "Automation Projects",
+    "operatorTitle": "Catalogue Policy",
+    "empty": "No projects available. Ask the operator to enable catalogue projects.",
+    "timeout": "timeout {seconds}s",
+    "policyMalformed": "Policy file is malformed or unreadable; the enabled list is fail-closed empty. Saving replaces it."
   }
 }

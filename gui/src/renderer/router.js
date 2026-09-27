@@ -6,6 +6,8 @@ import NotAvailable from './views/NotAvailable.vue';
 import BrowserStream from './views/BrowserStream.vue';
 import Proxies from './views/Proxies.vue';
 import Extensions from './views/Extensions.vue';
+import Projects from './views/Projects.vue';
+import OperatorProjects from './views/OperatorProjects.vue';
 import { useAppStore } from './stores/app.js';
 
 // Deferred screens: extension catalogue management and automation are
@@ -19,6 +21,11 @@ const routes = [
   { path: '/profiles/:profileId/browser', name: 'browser-stream', component: BrowserStream, props: true },
   { path: '/proxies', name: 'proxies', component: Proxies },
   { path: '/extensions', name: 'extensions', component: Extensions },
+  // Trusted automation catalogue (WMM-20260929-01): read-only public list
+  // plus an admin-only allowlist manager. Legacy automation execution
+  // screens below stay unavailable.
+  { path: '/projects', name: 'projects', component: Projects },
+  { path: '/operator/projects', name: 'operator-projects', component: OperatorProjects, meta: { admin: true } },
   { path: '/settings', name: 'settings', component: Settings },
   { path: '/automation/matrix', name: 'automation-matrix', component: NotAvailable, meta: { unavailable: true } },
   { path: '/automation/runs', name: 'automation-runs', component: NotAvailable, meta: { unavailable: true } },
@@ -50,6 +57,10 @@ router.beforeEach(async (to) => {
   }
   if (!appStore.user) {
     return { path: '/login', query: { redirect: to.fullPath } };
+  }
+  // Admin-only views rely on API authorization; navigation only hides them.
+  if (to.meta.admin && appStore.user.role !== 'admin') {
+    return '/projects';
   }
   return true;
 });

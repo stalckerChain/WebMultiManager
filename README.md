@@ -90,12 +90,21 @@ Shared trusted automation catalogue (read-only, versioned)
    proxy evidence — в [docs/PROXY_CATALOGUE_RESULT.md](docs/PROXY_CATALOGUE_RESULT.md),
    детали provisioning — в [docs/CONTROL_PLANE_PROVISIONING_RESULT.md](docs/CONTROL_PLANE_PROVISIONING_RESULT.md),
   развёртывание — в [docs/DEPLOY.md](docs/DEPLOY.md));
-   срез `WMM-20260928-02` (accepted): profile cookies мигрированы с legacy
-   `/api/cookies/*` на пять owner-scoped операций
-   `GET|POST|DELETE /api/v1/profiles/:id/cookies*` (+ `export/json|netscape`)
-   только в runtime session-пользователя (bounded in-memory import без tmp-file,
-   транзакционная замена one-shot CDP queue, export running — CDP / stopped —
-   queue, `CookieImportModal` на v1; см. [docs/API.md](docs/API.md))
+    срез `WMM-20260928-02` (accepted): profile cookies мигрированы с legacy
+    `/api/cookies/*` на пять owner-scoped операций
+    `GET|POST|DELETE /api/v1/profiles/:id/cookies*` (+ `export/json|netscape`)
+    только в runtime session-пользователя (bounded in-memory import без tmp-file,
+    транзакционная замена one-shot CDP queue, export running — CDP / stopped —
+    queue, `CookieImportModal` на v1; см. [docs/API.md](docs/API.md))
+    срез `WMM-20260929-01` (implemented): операторский trusted automation
+    catalogue — versioned manifests
+    `/automation/projects/<projectId>/project.json` (read-only source),
+    глобальный текстовый allowlist `enabled-projects.txt` в отдельном
+    control-plane-owned root (атомарная замена, fail-closed чтение,
+    optimistic `If-Match`), `GET /api/v1/projects` (только enabled+valid,
+    без entrypoint/путей) и admin-only `GET|PUT /api/v1/operator/projects*`
+    (+ read-only `/projects` и admin `/operator/projects` в web UI);
+    исполнение (Run/lease/CDP) — следующий срез; см. [docs/API.md](docs/API.md)
 - **User runtime container** — изолированная среда WebMM одного пользователя;
   Docker обязателен, runtime не получает Docker socket
 - **BrowserRuntime** — обязательная граница между domain logic и размещением браузера

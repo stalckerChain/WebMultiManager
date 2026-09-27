@@ -55,6 +55,13 @@
     chromium-146); live-цепочка import → start → export 200 → stop → clear
     доказана scoped smoke **33/33**. Future: synchronizer, account setup,
     individual editing, bulk actions, URL/file-path upload, automation.
+16. ~~Operator-managed trusted automation catalogue (WMM-20260929-01)~~ ✅ —
+    versioned manifests `/automation/projects/<projectId>/project.json`,
+    глобальный `enabled-projects.txt` в control-plane-owned root (atomic
+    replace, fail-closed read, `If-Match`/409), `GET /api/v1/projects`
+    (enabled+valid) и admin-only `GET|PUT /api/v1/operator/projects*`,
+    read-only `/projects` + admin `/operator/projects` в UI; исполнение
+    (Run/lease/CDP) — следующий срез. Scoped Linux Docker smoke **20/0**.
 
 ## Browser runtime
 

@@ -6,6 +6,38 @@
 
 ## Unreleased
 
+### Added (WMM-20260929-01: operator-managed trusted automation catalogue)
+
+- Control-plane модуль `src/control-plane/catalogue-policy.js`: versioned
+  manifests `/automation/projects/<projectId>/project.json` (slug,
+  bounded JSON 32 KiB, относительный entrypoint внутри project dir,
+  symlink/traversal rejection, без загрузки модулей и исполнения),
+  глобальный `enabled-projects.txt` в отдельном control-plane-owned root
+  (комментарии/дубликаты нормализуются, temp+fsync+atomic rename, ошибка
+  до rename сохраняет старый allowlist, чтение fail-closed, optimistic
+  `If-Match`/409).
+- Три литеральные операции без runtime/provisioner-вызовов:
+  `GET /api/v1/projects` (admin|user, только enabled+valid, без
+  entrypoint/путей), `GET /api/v1/operator/projects` (admin: все records +
+  `enabled/revision/malformed`, bounded safe `code`) и
+  `PUT /api/v1/operator/projects/enabled` (admin+CSRF, строго
+  `{ projectIds }`, стабильные `INVALID_* / UNKNOWN_PROJECT /
+  POLICY_CONFLICT / FORBIDDEN / CATALOGUE_UNAVAILABLE`).
+- Web UI: read-only `/projects` для всех и admin-only `/operator/projects`
+  (checkbox-полная замена, `role` из `GET /api/v1/auth/me` только скрывает
+  навигацию); legacy automation matrix/runs/history/scheduler не включались.
+- Deployment: `compose.yaml` монтирует `automation-catalogue:/automation:ro`
+  и control-plane-only `control-plane-policy:/var/lib/webmm/policy`
+  (`WEBMM_CATALOGUE_ROOT`, `WEBMM_CP_POLICY_PATH`); user-runtime
+  `automation:ro` без изменений; policy mount в runtime не передаётся.
+- Tests: `tests/unit/catalogue-policy.test.js` **7/7**,
+  `tests/integration/control-plane-catalogue.test.js` **4/4**, GUI
+  production build PASS, scoped Linux Docker smoke
+  `scripts/catalogue-policy-docker-smoke.sh` **20/0 PASS** на чистом
+  `webmm/control-plane:wmm-20260929-01` (admin update, user filtered list,
+  restart persistence, invalid rollback, stale 409, :ro source + отсутствие
+  policy в runtime-shape; evidence только с IDs/counts).
+
 ### Added (WMM-20260928-02: безопасная v1 миграция profile cookies)
 
 - Пять owner-scoped операций `GET /api/v1/profiles/:profileId/cookies`,

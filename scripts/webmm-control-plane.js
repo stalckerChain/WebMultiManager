@@ -15,6 +15,9 @@
  *   WEBMM_RUNTIME_AUTH_KEY    per-deployment master key for runtime gateway (required)
  *   WEBMM_CP_PUBLIC_ORIGIN    exact public HTTPS origin (required in production)
  *   WEBMM_CP_DEV_MODE         true only for explicit loopback HTTP development
+ *   WEBMM_CATALOGUE_ROOT      absolute operator catalogue source root (default ./automation)
+ *   WEBMM_CP_POLICY_PATH      absolute enabled-projects.txt path
+ *                             (default <control-plane DB dir>/policy/enabled-projects.txt)
  */
 
 const express = require('express');
@@ -45,6 +48,24 @@ async function main() {
     process.exit(1);
   }
   const database = initControlPlaneDb();
+  // Catalogue policy roots (WMM-20260929-01 §4.2): resolve + validate before
+  // listening; invalid absolute paths fail closed. Missing catalogue scans
+  // as empty; missing policy reads as empty enabled list.
+  try {
+    const cataloguePolicy = require('../src/control-plane/catalogue-policy');
+    const catalogueRoot = cataloguePolicy.getCatalogueRoot(process.env);
+    const policyPath = cataloguePolicy.getPolicyPath(process.env);
+    const fs = require('fs');
+    const path = require('path');
+    fs.mkdirSync(path.dirname(policyPath), { recursive: true, mode: 0o700 });
+    const records = cataloguePolicy.scanCatalogue(catalogueRoot);
+    const validCount = [...records.values()].filter((r) => r.valid).length;
+    const policy = cataloguePolicy.readPolicy(policyPath, new Set([...records.values()].filter((r) => r.valid).map((r) => r.projectId)));
+    logger.info({ component: 'control-plane', catalogueProjects: records.size, validProjects: validCount, enabledProjects: policy.enabledIds.length, policyMalformed: policy.malformed }, 'Catalogue policy ready');
+  } catch (err) {
+    logger.error({ component: 'control-plane', code: err.code || 'CATALOGUE_CONFIG' }, 'Invalid catalogue/policy configuration (fails closed)');
+    process.exit(1);
+  }
   // Persistent unused tickets survive a control-plane restart by design;
   // bounded cleanup removes only rows beyond their 24 h retention window.
   try { cleanupStreamTickets(database); } catch { /* startup stays available */ }

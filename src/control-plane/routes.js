@@ -37,6 +37,10 @@
  *   GET    /api/v1/profiles/:profileId/cookies/export/json
  *   GET    /api/v1/profiles/:profileId/cookies/export/netscape
  *   DELETE /api/v1/profiles/:profileId/cookies
+ * Plus catalogue policy slice (WMM-20260929-01, control-plane local only):
+ *   GET  /api/v1/projects (admin or user, session)
+ *   GET  /api/v1/operator/projects (admin session)
+ *   PUT  /api/v1/operator/projects/enabled { projectIds } (admin session + CSRF, If-Match optional)
  * Plus a narrow operator endpoint (admin session, same deployment boundary):
  *   POST /api/v1/operator/users { action: 'create'|'disable', ... }
  *
@@ -76,6 +80,7 @@ const cookieValidation = require('./cookie-validation');
 const cookieSerializers = require('./cookie-serializers');
 const browserSerializers = require('./browser-serializers');
 const streamTickets = require('./stream-tickets');
+const cataloguePolicy = require('./catalogue-policy');
 
 function getLogger() {
   try { return require('../logger').logger; } catch { return console; }
@@ -1158,9 +1163,148 @@ function createControlPlaneRouter(options = {}) {
     }
   });
 
-  // --- Narrow operator endpoint (admin only, same deployment boundary) ------
-  router.post('/operator/users', requireSession, requireCsrf, (req, res) => {
+  // --- Trusted automation catalogue policy (WMM-20260929-01 §4.3) --------
+  // Three literal control-plane operations. No runtime/provisioner contact,
+  // no filesystem path/URL/command/executable in any request field.
+  function catalogueConfig() {
+    if (options.catalogue) {
+      return {
+        catalogueRoot: options.catalogue.catalogueRoot,
+        policyPath: options.catalogue.policyPath,
+      };
+    }
+    return {
+      catalogueRoot: cataloguePolicy.getCatalogueRoot(process.env),
+      policyPath: cataloguePolicy.getPolicyPath(process.env),
+    };
+  }
+
+  function sendCatalogueError(res, err, { userId, correlation, action }) {
+    if (err && (err.code === 'INVALID_CATALOGUE_INPUT' || err.code === 'INVALID_PROJECT_ID'
+      || err.code === 'DUPLICATE_PROJECT_ID' || err.code === 'INVALID_PROJECT')) {
+      audit(action, { userId, correlation, result: 'invalid_input' });
+      return res.status(400).json({ error: { code: err.code, message: 'Invalid catalogue input' } });
+    }
+    if (err && err.code === 'UNKNOWN_PROJECT') {
+      audit(action, { userId, correlation, result: 'not_found' });
+      return res.status(404).json({ error: { code: 'UNKNOWN_PROJECT', message: 'Unknown project' } });
+    }
+    if (err && err.code === 'POLICY_CONFLICT') {
+      audit(action, { userId, correlation, result: 'conflict' });
+      return res.status(409).json({ error: { code: 'POLICY_CONFLICT', message: 'Policy changed concurrently' } });
+    }
+    audit(action, { userId, correlation, result: 'unavailable' });
+    return res.status(503).json({ error: { code: 'CATALOGUE_UNAVAILABLE', message: 'Catalogue service is unavailable' } });
+  }
+
+  function rejectCatalogueQuery(req) {
+    if (req.query && Object.keys(req.query).length > 0) throw cataloguePolicy.invalidCatalogueInput('Query parameters are not accepted');
+  }
+
+  router.get('/projects', requireSession, async (req, res) => {
+    const userId = req.cpUser.user_id;
+    const correlation = correlationId();
+    try {
+      rejectCatalogueQuery(req);
+    } catch (err) {
+      return sendCatalogueError(res, err, { userId, correlation, action: 'catalogue_list' });
+    }
+    let cfg;
+    try {
+      cfg = catalogueConfig();
+    } catch (err) {
+      return sendCatalogueError(res, err, { userId, correlation, action: 'catalogue_list' });
+    }
+    try {
+      const records = cataloguePolicy.scanCatalogue(cfg.catalogueRoot);
+      const validSet = new Set([...records.values()].filter((r) => r.valid).map((r) => r.projectId));
+      const policy = cataloguePolicy.readPolicy(cfg.policyPath, validSet);
+      const out = [];
+      for (const id of policy.enabledIds) {
+        const rec = records.get(id);
+        if (rec && rec.valid && rec.manifest) {
+          const dto = cataloguePolicy.serializePublic(rec.manifest);
+          if (dto) out.push(dto);
+        }
+      }
+      audit('catalogue_list', { userId, correlation, result: 'ok' });
+      return res.json(out);
+    } catch {
+      return sendCatalogueError(res, { code: 'CATALOGUE_UNAVAILABLE' }, { userId, correlation, action: 'catalogue_list' });
+    }
+  });
+
+  router.get('/operator/projects', requireSession, async (req, res) => {
     if (req.cpUser.role !== 'admin') {
+      return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Administrator access required' } });
+    }
+    const userId = req.cpUser.user_id;
+    const correlation = correlationId();
+    try {
+      rejectCatalogueQuery(req);
+    } catch (err) {
+      return sendCatalogueError(res, err, { userId, correlation, action: 'catalogue_operator_list' });
+    }
+    let cfg;
+    try {
+      cfg = catalogueConfig();
+    } catch (err) {
+      return sendCatalogueError(res, err, { userId, correlation, action: 'catalogue_operator_list' });
+    }
+    try {
+      const records = cataloguePolicy.scanCatalogue(cfg.catalogueRoot);
+      const validSet = new Set([...records.values()].filter((r) => r.valid).map((r) => r.projectId));
+      const policy = cataloguePolicy.readPolicy(cfg.policyPath, validSet);
+      const enabledSet = new Set(policy.enabledIds);
+      const projects = [...records.values()]
+        .sort((a, b) => (a.projectId < b.projectId ? -1 : 1))
+        .map((r) => cataloguePolicy.serializeOperatorRecord(r, enabledSet.has(r.projectId)));
+      audit('catalogue_operator_list', { userId, correlation, result: 'ok' });
+      return res.json({ projects, enabled: policy.enabledIds, revision: policy.revision, malformed: policy.malformed });
+    } catch {
+      return sendCatalogueError(res, { code: 'CATALOGUE_UNAVAILABLE' }, { userId, correlation, action: 'catalogue_operator_list' });
+    }
+  });
+
+  router.put('/operator/projects/enabled', requireSession, requireCsrf, async (req, res) => {
+    if (req.cpUser.role !== 'admin') {
+      return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Administrator access required' } });
+    }
+    const userId = req.cpUser.user_id;
+    const correlation = correlationId();
+    try {
+      rejectCatalogueQuery(req);
+      if (cataloguePolicy.bodyByteSize(req.body) > cataloguePolicy.MAX_PUT_BODY_BYTES) {
+        throw cataloguePolicy.invalidCatalogueInput('Body too large');
+      }
+    } catch (err) {
+      return sendCatalogueError(res, err, { userId, correlation, action: 'catalogue_policy_update' });
+    }
+    let cfg;
+    try {
+      cfg = catalogueConfig();
+    } catch (err) {
+      return sendCatalogueError(res, err, { userId, correlation, action: 'catalogue_policy_update' });
+    }
+    const rawMatch = req.get('if-match');
+    const expectedRevision = typeof rawMatch === 'string' && rawMatch.trim() !== '' ? rawMatch.trim().replace(/^"|"$/g, '') : undefined;
+    try {
+      const result = await cataloguePolicy.writePolicyQueued({
+        catalogueRoot: cfg.catalogueRoot,
+        policyPath: cfg.policyPath,
+        body: req.body,
+        expectedRevision,
+      });
+      audit('catalogue_policy_update', { userId, correlation, result: 'ok' });
+      getLogger().info({ component: 'control-plane', enabledCount: result.enabledIds.length }, 'Catalogue policy updated');
+      return res.json({ enabled: result.enabledIds, revision: result.revision });
+    } catch (err) {
+      return sendCatalogueError(res, err, { userId, correlation, action: 'catalogue_policy_update' });
+    }
+  });
+
+  // --- Narrow operator endpoint (admin only, same deployment boundary) ------
+  router.post('/operator/users', requireSession, requireCsrf, (req, res) => {    if (req.cpUser.role !== 'admin') {
       return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Administrator access required' } });
     }
     const { action, login, password, role } = req.body || {};

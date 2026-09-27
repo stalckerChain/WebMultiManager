@@ -56,11 +56,19 @@ services:
     user: "10001:10001"
     volumes:
       - control-plane-data:/var/lib/webmm
+      - automation-catalogue:/automation:ro
+      - control-plane-policy:/var/lib/webmm/policy
       - type: bind
         source: /run/webmm/provisioner.sock
         target: /run/webmm/provisioner.sock
     environment:
       WEBMM_CP_DB_PATH: /var/lib/webmm/control-plane.db
+      # Trusted automation catalogue (WMM-20260929-01 §4.2): operator-owned
+      # source root, read-only here and identical in every user runtime.
+      # Policy truth lives separately in the control-plane-only writable
+      # mount below; it is never mounted into provisioner/user runtimes.
+      WEBMM_CATALOGUE_ROOT: /automation
+      WEBMM_CP_POLICY_PATH: /var/lib/webmm/policy/enabled-projects.txt
       # Logger/scratch root (the image is read-only; /tmp is tmpfs).
       # The control-plane DB above stays on its named volume.
       MULTIMANAGER_DATA_DIR: /tmp/mm-data
@@ -101,4 +109,17 @@ volumes:
   control-plane-data:
     labels:
       webmm.component: "control-plane"
+      webmm.managed-by: "operator"
+  # Operator-populated trusted catalogue source (WMM-20260929-01). Filled by
+  # the operator at deploy time (e.g. a git checkout of approved projects);
+  # mounted :ro here and identically :ro in every user runtime.
+  automation-catalogue:
+    labels:
+      webmm.component: "automation-catalogue"
+      webmm.managed-by: "operator"
+  # Control-plane-only writable policy root for enabled-projects.txt.
+  # Never mounted into provisioner or user runtime containers.
+  control-plane-policy:
+    labels:
+      webmm.component: "control-plane-policy"
       webmm.managed-by: "operator"

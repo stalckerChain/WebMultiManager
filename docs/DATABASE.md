@@ -90,6 +90,17 @@ plaintext `username TEXT` / `password TEXT` в per-user runtime SQLite.
 - Необратимые миграции только с описанием потери совместимости
 - Destructive scheduler migration из legacy не является server migration
 
+## Catalogue policy (WMM-20260929-01)
+
+Миграции схемы нет: global allowlist хранится файлом
+`enabled-projects.txt` в control-plane-owned policy root, а не в SQLite
+(user runtime БД не затрагивается). Audit policy-изменений идёт через
+существующий структурированный лог control plane
+(`catalogue_policy_update` с `userId/correlationId`, без секретов и путей).
+Backup/restore policy — копирование файла вместе с control-plane volume
+при остановленном writer; после restore выполняются те же проверки
+чтения (fail-closed пустой список при отсутствии/повреждении).
+
 ## Legacy schema
 
 Старая desktop schema сохранена в

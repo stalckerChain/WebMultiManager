@@ -402,6 +402,51 @@ malformed/oversized/CDP failure без raw cause).
 bulk actions, URL/file-path upload, external storage, outbound HTTP/DNS,
 sharing, automation.
 
+### Trusted automation catalogue policy (WMM-20260929-01, implemented)
+
+Операторский read-only каталог (`/automation`, `WEBMM_CATALOGUE_ROOT`)
+содержит проекты вида `/automation/projects/<projectId>/project.json`
+(`projectId` — slug `[a-z0-9][a-z0-9-]{0,62}`; manifest
+`webmm-automation-project` v1: `displayName`, `version`, относительный
+`entrypoint` внутри project dir, `timeoutSeconds` 1..86400, optional
+`config.schema/defaults`; лимит файла 32 KiB; symlink/traversal за корень
+каталога отвергаются; модули не загружаются, executables не запускаются).
+Единственный source of truth включения — `enabled-projects.txt` в отдельном
+control-plane-owned root (`WEBMM_CP_POLICY_PATH`, по умолчанию
+`<control-plane DB dir>/policy/enabled-projects.txt`): непустая
+некомментируемая строка — один `projectId`; blank/`#`-комментарии
+игнорируются, дубликаты нормализуются при чтении. Запись — temp sibling
+(0600) + fsync + atomic rename; ошибка до rename оставляет старый allowlist.
+Отсутствующая/повреждённая policy читается как fail-closed пустой enabled
+list. Миграции схемы БД нет: policy — файл, audit — существующий
+структурированный лог.
+
+Три литеральные control-plane операции (без runtime/provisioner-вызовов,
+без путей/URL/команд в запросах):
+
+- `GET /api/v1/projects` (сессия `admin|user`, без CSRF) → только enabled +
+  valid публичные DTO `[{ projectId, displayName, version, timeoutSeconds,
+  catalogueFormat, catalogueFormatVersion, configSchema, configDefaults }]`
+  (без entrypoint, путей, исходников, секретов);
+- `GET /api/v1/operator/projects` (сессия `admin`, без CSRF) →
+  `{ projects: [{ projectId, valid, code, enabled, project|null }], enabled,
+  revision, malformed }` (`code` — bounded safe статус, без raw ошибок и
+  путей);
+- `PUT /api/v1/operator/projects/enabled` (сессия `admin` + CSRF,
+  optional `If-Match: <revision>`) заменяет весь список телом строго
+  `{ projectIds: string[] }` → `{ enabled, revision }`.
+
+Стабильные ошибки: `INVALID_CATALOGUE_INPUT` (400: query, чужие ключи,
+oversize до 32 KiB, неверная форма), `INVALID_PROJECT_ID` (400),
+`DUPLICATE_PROJECT_ID` (400), `INVALID_PROJECT` (400: известный ID без
+valid manifest), `UNKNOWN_PROJECT` (404), `POLICY_CONFLICT` (409: stale
+`If-Match`), `FORBIDDEN` (403: не admin), `CSRF_FAILED` (403),
+`CATALOGUE_UNAVAILABLE` (503). UI: read-only `/projects` для всех и
+admin-only `/operator/projects` (видимость по `role` из
+`GET /api/v1/auth/me`, enforcement — только API). Legacy
+`/api/projects`, `/api/runs`, `/api/matrix`, `/api/schedules` в публичный
+v1 не монтируются. Исполнение проектов (Run/lease/CDP) — следующий срез.
+
 ## Legacy API
 
 Старый desktop API сохранён в

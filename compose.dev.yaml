@@ -7,6 +7,12 @@ services:
       - type: bind
         source: ${WEBMM_CP_DEV_SOCKET_DIR:?WEBMM_CP_DEV_SOCKET_DIR is set only by scripts/webmm-dev.sh}/provisioner.sock
         target: /run/webmm/provisioner.sock
+      # Dev catalogue source: live repo checkout read-only (production uses
+      # the operator-populated automation-catalogue volume instead).
+      - type: bind
+        source: ./automation
+        target: /automation
+        read_only: true
       - type: bind
         source: ./src
         target: /app/src
@@ -20,3 +26,5 @@ services:
       NODE_ENV: development
       WEBMM_CP_DEV_MODE: "true"
       WEBMM_CP_PUBLIC_ORIGIN: http://127.0.0.1:5173
+      WEBMM_CATALOGUE_ROOT: /automation
+      WEBMM_CP_POLICY_PATH: /var/lib/webmm/policy/enabled-projects.txt

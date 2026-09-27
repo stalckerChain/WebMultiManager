@@ -287,6 +287,20 @@ user runtime на внутренний `userId` через host-side `webmm-prov
   Граница: control-plane v1 API и его SQLite существуют ТОЛЬКО в этом
   deployment — `src/core/app.js` (код внутри каждого user runtime) их
   не монтирует и базу не создаёт.
+- Trusted automation catalogue policy (WMM-20260929-01): `compose.yaml`
+  монтирует в control plane операторский source
+  `automation-catalogue:/automation:ro` (`WEBMM_CATALOGUE_ROOT=/automation`,
+  тот же :ro source во всех user runtime без изменений) и отдельный
+  control-plane-only writable `control-plane-policy:/var/lib/webmm/policy`
+  (`WEBMM_CP_POLICY_PATH=/var/lib/webmm/policy/enabled-projects.txt`;
+  в provisioner/user runtime этот mount НЕ передаётся). Оператор наполняет
+  catalogue volume вне UI (например, `git pull` approved projects);
+  `enabled-projects.txt` правится только admin через
+  `PUT /api/v1/operator/projects/enabled` (atomic rename, backup —
+  копия файла рядом с control-plane volume при остановленном writer).
+  Dev override (`compose.dev.yaml`) подменяет source на repo bind
+  `./automation:/automation:ro` и хранит policy в том же
+  `control-plane-data` volume.
 - Ownership cleanup: provisioner сверяет точное совпадение всех `webmm.*`
   labels перед reuse/mount/delete каждого volume/network (чужой или
   неразмеченный same-named ресурс → `RUNTIME_CONFLICT`, трогать запрещено);

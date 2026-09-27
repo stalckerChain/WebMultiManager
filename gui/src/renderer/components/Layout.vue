@@ -6,6 +6,10 @@
         <a-menu mode="horizontal" :selected-keys="selectedKeys" theme="dark" class="border-none bg-transparent"
           @click="handleMenuClick">
           <a-menu-item key="profiles">{{ t('nav.profiles') }}</a-menu-item>
+          <a-menu-item key="proxies">{{ t('nav.proxies') }}</a-menu-item>
+          <a-menu-item key="extensions">{{ t('nav.extensions') }}</a-menu-item>
+          <a-menu-item key="projects">{{ t('nav.projects') }}</a-menu-item>
+          <a-menu-item v-if="appStore.user && appStore.user.role === 'admin'" key="operator/projects">{{ t('nav.operatorProjects') }}</a-menu-item>
         </a-menu>
       </div>
       <div class="flex items-center gap-3 no-drag">
