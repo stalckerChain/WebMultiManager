@@ -187,4 +187,23 @@ describe('catalogue-policy unit (WMM-20260929-01)', () => {
       sync.mockRestore();
     }
   });
+
+  it('aborts before rename and preserves the prior allowlist on fatal fsync failure', () => {
+    makeProject('demo-1');
+    makeProject('demo-2');
+    catalogue.writePolicySync({ catalogueRoot, policyPath, body: { projectIds: ['demo-1'] } });
+    const sync = vi.spyOn(fs, 'fsyncSync').mockImplementation(() => {
+      const err = new Error('I/O error');
+      err.code = 'EIO';
+      throw err;
+    });
+    try {
+      expect(() => catalogue.writePolicySync({ catalogueRoot, policyPath, body: { projectIds: ['demo-2'] } }))
+        .toThrowError(expect.objectContaining({ code: 'EIO' }));
+      expect(fs.readFileSync(policyPath, 'utf8')).toBe('demo-1\n');
+      expect(fs.readdirSync(path.dirname(policyPath)).filter((f) => f.endsWith('.tmp'))).toEqual([]);
+    } finally {
+      sync.mockRestore();
+    }
+  });
 });

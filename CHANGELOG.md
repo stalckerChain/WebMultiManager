@@ -34,8 +34,10 @@
   (`WEBMM_CATALOGUE_ROOT`, `WEBMM_CP_POLICY_PATH`); policy mount в runtime
   не передаётся. Review-фикс `8a24e9c`: относительные
   `WEBMM_CATALOGUE_ROOT`/`WEBMM_CP_POLICY_PATH` отвергаются до `resolve()`,
-  file и directory fsync — best-effort (Windows EPERM больше не превращает
-  успешный PUT в 503, stale tmp sibling подчищается), корневой
+  file и directory fsync игнорируют только documented unsupported ошибки
+  (`EPERM`, `EINVAL`, `ENOTSUP`, `EOPNOTSUPP`): Windows EPERM больше не
+  превращает успешный PUT в 503, но Linux `EIO`/`ENOSPC` до rename прерывают
+  write и сохраняют старый allowlist; stale tmp sibling подчищается, корневой
   `npm run build` собирает GUI в `gui/dist/index.html`; обязательный
   `WEBMM_AUTOMATION_ROOT` теперь absolute и передаётся как один и тот же
   Compose bind source/startup marker и provisioner env.

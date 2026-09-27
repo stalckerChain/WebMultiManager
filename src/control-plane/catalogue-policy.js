@@ -372,23 +372,32 @@ function parsePolicyBodyOrThrow(body) {
 // read-validate-write cycle.
 let writeChain = Promise.resolve();
 
+const FSYNC_UNSUPPORTED_CODES = new Set(['EPERM', 'EINVAL', 'ENOTSUP', 'EOPNOTSUPP']);
+
+function isUnsupportedFsyncError(err) {
+  return !!(err && FSYNC_UNSUPPORTED_CODES.has(err.code));
+}
+
 function fsyncDirBestEffort(dir) {
-  // Directory fsync after rename is POSIX crash-durability only. Windows
-  // and some filesystems reject it (EPERM); the file fsync + atomic rename
-  // above is the actual atomicity guarantee, so a directory-sync failure
-  // must never turn a successful policy write into a 503 (P1 fix).
+  // Windows and filesystems without directory fsync support reject it with
+  // these documented unsupported-operation errors. Other errors (EIO,
+  // ENOSPC, ...) remain fatal: they must never be reported as a durable
+  // policy update.
   try {
     const dfd = fs.openSync(dir, 'r');
     try { fs.fsyncSync(dfd); } finally { try { fs.closeSync(dfd); } catch { /* ignore */ } }
-  } catch { /* best-effort */ }
+  } catch (err) {
+    if (!isUnsupportedFsyncError(err)) throw err;
+  }
 }
 
 function fsyncBestEffort(fd) {
-  // fsync is crash-durability only. Windows and some filesystems reject it
-  // (EPERM) even for regular files; the write + atomic rename above is the
-  // actual atomicity guarantee, so a sync failure must never turn an
-  // otherwise successful policy write into a 503 (P1 fix).
-  try { fs.fsyncSync(fd); } catch { /* best-effort */ }
+  // File fsync runs before rename. Unsupported-operation errors are
+  // platform/filesystem limitations; all other failures abort the write
+  // before the previous allowlist can be replaced.
+  try { fs.fsyncSync(fd); } catch (err) {
+    if (!isUnsupportedFsyncError(err)) throw err;
+  }
 }
 
 function atomicWritePolicyFile(policyPath, canonicalText) {
