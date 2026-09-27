@@ -12,6 +12,7 @@ export const useCatalogueStore = defineStore('catalogue', () => {
   const revision = ref('');
   const malformed = ref(false);
   const loading = ref(false);
+  const runs = ref({});
 
   async function fetchPublic() {
     loading.value = true;
@@ -53,6 +54,29 @@ export const useCatalogueStore = defineStore('catalogue', () => {
     return data;
   }
 
+  async function startRun(projectId, profileId) {
+    const { data } = await client.post('/api/v1/runs', { projectId, profileId });
+    runs.value = { ...runs.value, [data.runId]: data };
+    return data;
+  }
+
+  async function refreshRun(runId) {
+    const { data } = await client.get(`/api/v1/runs/${runId}`);
+    runs.value = { ...runs.value, [runId]: data };
+    return data;
+  }
+
+  async function cancelRun(runId) {
+    const { data } = await client.post(`/api/v1/runs/${runId}/cancel`, {});
+    runs.value = { ...runs.value, [runId]: data };
+    return data;
+  }
+
+  async function getRunLog(runId) {
+    const { data } = await client.get(`/api/v1/runs/${runId}/log`, { responseType: 'text' });
+    return String(data || '');
+  }
+
   return {
     projects,
     operatorRecords,
@@ -60,8 +84,13 @@ export const useCatalogueStore = defineStore('catalogue', () => {
     revision,
     malformed,
     loading,
+    runs,
     fetchPublic,
     fetchOperator,
     saveEnabled,
+    startRun,
+    refreshRun,
+    cancelRun,
+    getRunLog,
   };
 });

@@ -18,6 +18,7 @@ const {
   createScheduledRunQueries,
 } = require('./queries');
 const { createBrowserLifecycleQueries } = require('./browser-instances');
+const { createAutomationV1Queries } = require('./automation-v1');
 
 let db = null;
 
@@ -86,4 +87,5 @@ module.exports = {
   createScheduleQueries,
   createScheduledRunQueries,
   createBrowserLifecycleQueries,
+  createAutomationV1Queries,
 };

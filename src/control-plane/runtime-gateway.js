@@ -122,6 +122,17 @@ const RUNTIME_COOKIE_OPS = Object.freeze({
   clearCookies: Object.freeze({ method: 'DELETE', path: '/api/cookies-runtime/:profileId' }),
 });
 
+// Trusted automation v1 is another finite private adapter, not a generic
+// runtime proxy. Run IDs are opaque UUIDs selected by the runtime on create.
+const RUNTIME_AUTOMATION_OPS = Object.freeze({
+  createRun: Object.freeze({ method: 'POST', path: '/api/automation-runtime/runs' }),
+  getRun: Object.freeze({ method: 'GET', path: '/api/automation-runtime/runs/:runId' }),
+  cancelRun: Object.freeze({ method: 'POST', path: '/api/automation-runtime/runs/:runId/cancel' }),
+  getRunLog: Object.freeze({ method: 'GET', path: '/api/automation-runtime/runs/:runId/log', text: true }),
+});
+
+const RUN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function cookieTimeoutForOp(op) {
   if (op === 'importCookies') return RUNTIME_COOKIE_IMPORT_TIMEOUT_MS;
   if (op === 'exportCookiesJson' || op === 'exportCookiesNetscape') return RUNTIME_COOKIE_EXPORT_TIMEOUT_MS;
@@ -170,6 +181,8 @@ function isCanonicalGatewayProxyId(value) {
 }
 
 function isAllowedRuntimePath(path) {
+  if (/^\/api\/automation-runtime\/runs\/[0-9a-f-]{36}(?:\/cancel|\/log)?$/i.test(path)
+    || path === '/api/automation-runtime/runs') return true;
   if (path === '/api/profiles' || path === '/api/profiles/batch'
     || path === '/api/proxies' || path === '/api/extensions') {
     return true;
@@ -193,6 +206,10 @@ function isAllowedRuntimeMethod(method, path) {
   if (path === '/api/profiles/batch') return m === 'POST';
   if (path === '/api/proxies') return m === 'GET' || m === 'POST';
   if (path === '/api/extensions') return m === 'GET' || m === 'POST';
+  if (path === '/api/automation-runtime/runs') return m === 'POST';
+  if (/^\/api\/automation-runtime\/runs\/[0-9a-f-]{36}$/i.test(path)) return m === 'GET';
+  if (/^\/api\/automation-runtime\/runs\/[0-9a-f-]{36}\/cancel$/i.test(path)) return m === 'POST';
+  if (/^\/api\/automation-runtime\/runs\/[0-9a-f-]{36}\/log$/i.test(path)) return m === 'GET';
   if (/^\/api\/extensions\/[^/]+$/.test(String(path || ''))) return m === 'PATCH' || m === 'DELETE';
   if (/^\/api\/proxies\/[^/]+$/.test(String(path || ''))) {
     return m === 'GET' || m === 'PUT' || m === 'DELETE';
@@ -306,6 +323,7 @@ function requestRuntime({
   profileId,
   proxyId,
   extensionId,
+  runId,
   body,
   timeoutMs = RUNTIME_PROFILE_TIMEOUT_MS,
   responseLimit = RUNTIME_PROFILE_MAX_RESPONSE_BYTES,
@@ -319,7 +337,7 @@ function requestRuntime({
   } catch {
     return Promise.reject(gatewayUnavailable('invalid target'));
   }
-  const def = RUNTIME_PROFILE_OPS[op];
+  const def = RUNTIME_PROFILE_OPS[op] || RUNTIME_AUTOMATION_OPS[op];
   if (!def) return Promise.reject(gatewayUnavailable('unknown operation'));
   let path = def.path;
   if (path.includes(':profileId')) {
@@ -344,6 +362,10 @@ function requestRuntime({
     if (typeof extensionId !== 'string' || !/^(?:[0-9a-f-]{36}|[A-Za-z0-9_-]{1,128})$/i.test(extensionId)) return Promise.reject(gatewayUnavailable('invalid extension id'));
     path = path.replace(':extensionId', encodeURIComponent(extensionId));
   } else if (extensionId !== undefined) return Promise.reject(gatewayUnavailable('unexpected extension id'));
+  if (path.includes(':runId')) {
+    if (typeof runId !== 'string' || !RUN_ID_RE.test(runId)) return Promise.reject(gatewayUnavailable('invalid run id'));
+    path = path.replace(':runId', encodeURIComponent(runId.toLowerCase()));
+  } else if (runId !== undefined) return Promise.reject(gatewayUnavailable('unexpected run id'));
   if (!isAllowedRuntimePath(path) || !isAllowedRuntimeMethod(def.method, path)) {
     return Promise.reject(gatewayUnavailable('forbidden target'));
   }
@@ -366,7 +388,7 @@ function requestRuntime({
   }
   if (typeof requestFn === 'function') {
     return requestFn({ bearerToken, host, op, method: def.method, path, body }).then(
-      (res) => normalizeUpstreamResult(res, responseLimit),
+      (res) => (def.text ? normalizeUpstreamTextResult(res, responseLimit) : normalizeUpstreamResult(res, responseLimit)),
       () => { throw gatewayUnavailable('upstream failed'); },
     );
   }
@@ -410,6 +432,10 @@ function requestRuntime({
             return;
           }
           const text = Buffer.concat(chunks).toString('utf8');
+          if (def.text && res.statusCode >= 200 && res.statusCode < 300) {
+            resolve({ status: res.statusCode, body: text });
+            return;
+          }
           if (res.statusCode === 204 && def.method === 'DELETE') {
             if (text.length === 0) {
               resolve({ status: 204, body: null });
@@ -448,6 +474,10 @@ function requestRuntime({
     if (payload !== null) req.write(payload);
     req.end();
   });
+}
+
+function requestAutomationRuntime(options = {}) {
+  return requestRuntime({ ...options, timeoutMs: options.timeoutMs || 45000, responseLimit: options.responseLimit || 256 * 1024 });
 }
 
 /**
@@ -817,6 +847,7 @@ module.exports = {
   isAllowedRuntimeMethod,
   isCanonicalGatewayProxyId,
   requestRuntime,
+  requestAutomationRuntime,
   RUNTIME_BROWSER_TIMEOUT_MS,
   RUNTIME_BROWSER_START_TIMEOUT_MS,
   RUNTIME_BROWSER_STOP_TIMEOUT_MS,
@@ -833,4 +864,5 @@ module.exports = {
   isAllowedCookieMethod,
   cookieTimeoutForOp,
   requestCookieRuntime,
+  RUNTIME_AUTOMATION_OPS,
 };

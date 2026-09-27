@@ -159,6 +159,38 @@ const BROWSER_LIFECYCLE_TABLES_SQL = `
     CREATE INDEX IF NOT EXISTS idx_profile_leases_instance_id ON profile_leases(browser_instance_id);
 `;
 
+const AUTOMATION_V1_TABLES_SQL = `
+    CREATE TABLE IF NOT EXISTS automation_runs_v1 (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      manifest_snapshot TEXT NOT NULL,
+      profile_id TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','cancelled','timed_out')),
+      cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)),
+      error_code TEXT,
+      created_at TEXT NOT NULL,
+      started_at TEXT,
+      completed_at TEXT,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS automation_run_tasks_v1 (
+      id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL,
+      profile_id TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','cancelled','timed_out')),
+      exit_code INTEGER,
+      child_pid INTEGER,
+      error_code TEXT,
+      started_at TEXT,
+      completed_at TEXT,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (run_id) REFERENCES automation_runs_v1(id) ON DELETE CASCADE,
+      UNIQUE(run_id, profile_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_automation_runs_v1_status ON automation_runs_v1(status);
+    CREATE INDEX IF NOT EXISTS idx_automation_run_tasks_v1_run ON automation_run_tasks_v1(run_id);
+`;
+
 function createTables(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS profiles (
@@ -293,6 +325,7 @@ function createTables(db) {
 
     ${AUTOMATION_TABLES_SQL}
     ${BROWSER_LIFECYCLE_TABLES_SQL}
+    ${AUTOMATION_V1_TABLES_SQL}
   `);
 }
 
@@ -330,6 +363,19 @@ function migrateTables(db) {
   if (db.pragma('table_info(browser_instances)').length === 0
     || db.pragma('table_info(profile_leases)').length === 0) {
     db.exec(BROWSER_LIFECYCLE_TABLES_SQL);
+  }
+
+  if (db.pragma('table_info(automation_runs_v1)').length === 0
+    || db.pragma('table_info(automation_run_tasks_v1)').length === 0) {
+    db.exec(AUTOMATION_V1_TABLES_SQL);
+  } else {
+    const runColumns = db.pragma('table_info(automation_runs_v1)').map((row) => row.name);
+    const taskColumns = db.pragma('table_info(automation_run_tasks_v1)').map((row) => row.name);
+    if (!runColumns.includes('profile_id') || !taskColumns.includes('child_pid')) {
+      // These rows are private execution state; old interrupted runs are not resumable.
+      db.exec('DROP TABLE automation_run_tasks_v1; DROP TABLE automation_runs_v1;');
+      db.exec(AUTOMATION_V1_TABLES_SQL);
+    }
   }
 
   // WMM-20260927-01: additive per-runtime extension catalogue. Existing
@@ -650,4 +696,4 @@ function ensureGlobalParallelLimitDefault(db) {
   } catch (_e) { /* ignore */ }
 }
 
-module.exports = { createTables, migrateTables, ensureSchedulerSchema, createSchedulerBackupSync, checkBackupIntegrity, BROWSER_LIFECYCLE_TABLES_SQL };
+module.exports = { createTables, migrateTables, ensureSchedulerSchema, createSchedulerBackupSync, checkBackupIntegrity, BROWSER_LIFECYCLE_TABLES_SQL, AUTOMATION_V1_TABLES_SQL };

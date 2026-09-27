@@ -359,7 +359,7 @@ class BrowserLifecycleService {
         // Registry unavailable — fall through to DB guard.
       }
       try {
-        lc.acquire(profileId, { ownerType: 'manual', ownerId, browserInstanceId: durableInstanceId, runtimeType: 'LocalXvfbRuntime' });
+        lc.acquire(profileId, { ownerType, ownerId, browserInstanceId: durableInstanceId, runtimeType: 'LocalXvfbRuntime' });
         durable = true;
       } catch (err) {
         if (err && (err.code === 'PROFILE_BUSY' || err.name === 'ProfileBusyError')) throw err;
@@ -591,6 +591,18 @@ class BrowserLifecycleService {
 
     const lc = this._resolveLifecycleQueries();
     const lease = lc ? lc.getLease(profileId) : null;
+    // An automation run can only stop the browser instance it owns. Manual
+    // callers omit this optional guard and retain their existing behavior.
+    const expectedOwner = context.expectedOwner || ((context.expectedOwnerType || context.expectedOwnerId)
+      ? { ownerType: context.expectedOwnerType, ownerId: context.expectedOwnerId }
+      : null);
+    if (expectedOwner) {
+      const owned = lease || (lc ? lc.getActiveForProfile(profileId) : null);
+      if (!owned || (expectedOwner.ownerType !== undefined && owned.owner_type !== expectedOwner.ownerType)
+        || (expectedOwner.ownerId !== undefined && owned.owner_id !== expectedOwner.ownerId)) {
+        throw new ProfileBusyError(profileId);
+      }
+    }
     let activeRecord = null;
     try {
       const registry = this.runtime.getRegistry();

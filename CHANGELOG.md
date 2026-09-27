@@ -6,6 +6,14 @@
 
 ## Unreleased
 
+### Added (WMM-20260930-01: trusted automation single-task execution)
+
+- v1 control-plane/runtime Run routes, additive runtime SQLite records,
+  manifest SHA-256 snapshot validation, owner-aware automation lease and
+  bounded text log retrieval.
+- Fixed Python process contract using `WEBMM_AUTOMATION_PYTHON`, a `0600`
+  context file, task-specific writable output and scoped timeout/cancel cleanup.
+
 ### Added (WMM-20260929-01: operator-managed trusted automation catalogue)
 
 - Control-plane модуль `src/control-plane/catalogue-policy.js`: versioned

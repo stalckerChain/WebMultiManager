@@ -311,7 +311,13 @@ user runtime на внутренний `userId` через host-side `webmm-prov
   копия файла рядом с control-plane volume при остановленном writer).
   Dev override (`compose.dev.yaml`) подменяет source на repo bind
   `./automation:/automation:ro` и хранит policy в том же
-  `control-plane-data` volume.
+   `control-plane-data` volume.
+- Single-task executor: runtime image задаёт
+  `WEBMM_AUTOMATION_PYTHON=/usr/bin/python3`. В production это должен быть
+  абсолютный путь к regular executable в image с operator-provided project
+  dependencies; runtime не использует Settings, home/host paths или fallback.
+  Проект получает только `--webmm-context-file <0600 path>` в task-specific
+  writable output directory. `/automation` остаётся read-only.
 - Ownership cleanup: provisioner сверяет точное совпадение всех `webmm.*`
   labels перед reuse/mount/delete каждого volume/network (чужой или
   неразмеченный same-named ресурс → `RUNTIME_CONFLICT`, трогать запрещено);

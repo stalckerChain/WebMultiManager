@@ -81,6 +81,10 @@ plaintext `username TEXT` / `password TEXT` в per-user runtime SQLite.
 - `projects` — automation projects
 - `runs` — запуски автоматизации
 - `run_tasks` — задачи внутри run
+- `automation_runs_v1` и `automation_run_tasks_v1` — аддитивный isolated
+  single-task contract. Они не переиспользуют legacy `runs`/`run_tasks` и
+  содержат только IDs, status/timestamps, bounded failure code и scoped child
+  identity. CDP URL, argv, secrets, raw stderr и runtime paths не хранятся.
 - `schedules` — расписания для scheduler
 - `system_config` — несекретные системные настройки
 

@@ -50,7 +50,8 @@ FROM ${NODE_BASE} AS final
 ARG CLOAKBROWSER_LAUNCHER_VERSION
 
 ENV HOME=/home/multimanager \
-    MULTIMANAGER_DATA_DIR=/data \
+     MULTIMANAGER_DATA_DIR=/data \
+     WEBMM_AUTOMATION_PYTHON=/usr/bin/python3 \
     PORT=3000 \
     NODE_ENV=production
 

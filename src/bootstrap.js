@@ -86,6 +86,15 @@ async function runBootstrap(deps = {}) {
   });
   resetStaleProjection(db);
 
+  // Automation executions cannot survive a process restart. Settle their
+  // durable rows before this runtime is reported ready; no child is resumed.
+  try {
+    const { AutomationV1Executor } = require('./services/automation-v1-executor');
+    new AutomationV1Executor({ db }).reconcile();
+  } catch (err) {
+    logger.warn({ err: err.message }, 'Automation runtime reconciliation failed');
+  }
+
   if (!deps.skipExecutorReset) {
     try {
       const { resetStaleTasks } = deps.executorModule || require('./executor');

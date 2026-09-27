@@ -54,6 +54,9 @@
  */
 
 const express = require('express');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const { verifyPassword } = require('./password');
 const { normalizeLogin } = require('./users');
 const { createSession, revokeSession, sessionCookieHeader, clearSessionCookieHeader } = require('./sessions');
@@ -65,6 +68,7 @@ const {
   requestRuntime,
   requestBrowserRuntime,
   requestCookieRuntime,
+  requestAutomationRuntime,
   RUNTIME_PROFILE_MAX_BODY_BYTES,
   RUNTIME_PROFILE_BATCH_MAX_BODY_BYTES,
   RUNTIME_BROWSER_MAX_BODY_BYTES,
@@ -125,6 +129,7 @@ function createControlPlaneRouter(options = {}) {
   const browserRequest = options.browserRequest || requestBrowserRuntime;
   // Injectable typed runtime transport for the cookie slice.
   const cookieRequest = options.cookieRequest || requestCookieRuntime;
+  const automationRequest = options.automationRequest || requestAutomationRuntime;
   const streamRegistry = options.streamRegistry || null;
 
   // --- Auth ---------------------------------------------------------------
@@ -1162,6 +1167,105 @@ function createControlPlaneRouter(options = {}) {
       return sendCookieError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'cookie_clear' });
     }
   });
+
+  // --- Trusted automation v1 (WMM-20260930-01) ----------------------------
+  // The client selects only an enabled catalogue ID and one profile UUID.
+  // Snapshot material and the fixed private runtime target are server-derived.
+  function safeRunDto(body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+    const keys = ['runId', 'projectId', 'profileId', 'status', 'createdAt', 'startedAt', 'completedAt', 'failure'];
+    if (Object.keys(body).some((key) => !keys.includes(key))
+      || typeof body.runId !== 'string' || !/^[0-9a-f-]{36}$/i.test(body.runId)
+      || typeof body.projectId !== 'string' || !cataloguePolicy.isValidProjectId(body.projectId)
+      || typeof body.profileId !== 'string' || !profileValidation.isValidProfileId(body.profileId)
+      || !['queued', 'running', 'completed', 'failed', 'cancelled', 'timed_out'].includes(body.status)) return null;
+    return {
+      runId: body.runId, projectId: body.projectId, profileId: body.profileId,
+      status: body.status, createdAt: body.createdAt || null, startedAt: body.startedAt || null,
+      completedAt: body.completedAt || null,
+      ...(body.failure ? { failure: { code: String(body.failure), message: 'Automation task failed' } } : {}),
+    };
+  }
+
+  function rejectRunQuery(req) {
+    if (req.query && Object.keys(req.query).length) throw Object.assign(new Error('query'), { code: 'INVALID_RUN_INPUT' });
+  }
+
+  function runSnapshot(projectId) {
+    const cfg = catalogueConfig();
+    const records = cataloguePolicy.scanCatalogue(cfg.catalogueRoot);
+    const record = records.get(projectId);
+    const validIds = new Set([...records.values()].filter((item) => item.valid).map((item) => item.projectId));
+    const enabled = new Set(cataloguePolicy.readPolicy(cfg.policyPath, validIds).enabledIds);
+    if (!record) throw Object.assign(new Error('unknown'), { code: 'PROJECT_NOT_FOUND' });
+    if (!enabled.has(projectId)) throw Object.assign(new Error('disabled'), { code: 'PROJECT_NOT_ENABLED' });
+    if (!record.valid || !record.manifest) throw Object.assign(new Error('invalid'), { code: 'PROJECT_UNAVAILABLE' });
+    const manifestPath = path.join(cfg.catalogueRoot, 'projects', projectId, 'project.json');
+    const raw = fs.readFileSync(manifestPath);
+    return { projectId, manifestSha256: crypto.createHash('sha256').update(raw).digest('hex'), manifest: record.manifest };
+  }
+
+  function sendRunError(res, err) {
+    const code = err && err.code;
+    const map = {
+      INVALID_RUN_INPUT: [400, 'Invalid run input'], PROJECT_NOT_FOUND: [404, 'Project not found'],
+      PROJECT_NOT_ENABLED: [409, 'Project is not enabled'], PROFILE_NOT_FOUND: [404, 'Profile not found'],
+      PROFILE_BUSY: [409, 'Profile is busy'], RUN_NOT_FOUND: [404, 'Run not found'],
+      RUN_CONFLICT: [409, 'Run conflict'], RUNTIME_NOT_READY: [409, 'Runtime is not running'],
+    };
+    const result = map[code] || [503, 'Runtime service is unavailable'];
+    return res.status(result[0]).json({ error: { code: code && map[code] ? code : 'RUNTIME_UNAVAILABLE', message: result[1] } });
+  }
+
+  function runContext(req, res) {
+    const ctx = profileContext(req, res);
+    return ctx;
+  }
+
+  router.post('/runs', requireSession, requireCsrf, async (req, res) => {
+    const ctx = runContext(req, res); if (!ctx) return;
+    try {
+      rejectRunQuery(req);
+      if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)
+        || Object.keys(req.body).length !== 2 || typeof req.body.projectId !== 'string'
+        || !profileValidation.isValidProfileId(req.body.profileId)) throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
+      const snapshot = runSnapshot(req.body.projectId);
+      // A preflight read gives a stable 404 and prevents a run record for an
+      // absent profile; the runtime still enforces the lease atomically.
+      await profileRequest({ ...ctx.target, op: 'getProfile', profileId: req.body.profileId });
+      const upstream = await automationRequest({ ...ctx.target, op: 'createRun', body: { snapshot, profileId: req.body.profileId } });
+      const dto = safeRunDto(upstream.body); if (!dto) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('automation_run_create', { userId: ctx.userId, correlation: ctx.correlation, result: 'accepted' });
+      return res.status(201).json(dto);
+    } catch (err) {
+      if (err && err.code === 'RUNTIME_UPSTREAM') {
+        const upstream = err.upstreamBody && (err.upstreamBody.error || err.upstreamBody);
+        if (err.upstreamStatus === 404) err.code = 'PROFILE_NOT_FOUND';
+        else if (err.upstreamStatus === 409) err.code = upstream && upstream.code === 'PROFILE_BUSY' ? 'PROFILE_BUSY' : 'RUN_CONFLICT';
+      }
+      return sendRunError(res, err);
+    }
+  });
+
+  async function proxyRun(req, res, op, text = false) {
+    const ctx = runContext(req, res); if (!ctx) return;
+    try {
+      rejectRunQuery(req);
+      const runId = String(req.params.runId || '');
+      if (!/^[0-9a-f-]{36}$/i.test(runId)) throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
+      if (op === 'cancelRun' && (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length)) throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
+      const upstream = await automationRequest({ ...ctx.target, op, runId, ...(op === 'cancelRun' ? { body: {} } : {}) });
+      if (text) { res.setHeader('Content-Type', 'text/plain; charset=utf-8'); return res.send(typeof upstream.body === 'string' ? upstream.body : ''); }
+      const dto = safeRunDto(upstream.body); if (!dto) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      return res.json(dto);
+    } catch (err) {
+      if (err && err.code === 'RUNTIME_UPSTREAM' && err.upstreamStatus === 404) err.code = 'RUN_NOT_FOUND';
+      return sendRunError(res, err);
+    }
+  }
+  router.get('/runs/:runId', requireSession, (req, res) => proxyRun(req, res, 'getRun'));
+  router.post('/runs/:runId/cancel', requireSession, requireCsrf, (req, res) => proxyRun(req, res, 'cancelRun'));
+  router.get('/runs/:runId/log', requireSession, (req, res) => proxyRun(req, res, 'getRunLog', true));
 
   // --- Trusted automation catalogue policy (WMM-20260929-01 §4.3) --------
   // Three literal control-plane operations. No runtime/provisioner contact,

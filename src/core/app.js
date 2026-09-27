@@ -26,6 +26,7 @@ const { createMatrixRouter } = require('../api/matrix');
 const { createRunsRouter } = require('../api/runs');
 const { createInternalRunsRouter } = require('../api/internal-runs');
 const { createSchedulesRouter } = require('../api/schedules');
+const { createAutomationRuntimeRouter } = require('../api/automation-runtime');
 const { setupWebSocket } = require('./websocket');
 
 const app = express();
@@ -80,6 +81,7 @@ app.use('/api/matrix', createMatrixRouter());
 app.use('/api/runs', createRunsRouter());
 app.use('/api/internal/runs', createInternalRunsRouter());
 app.use('/api/schedules', createSchedulesRouter());
+app.use('/api/automation-runtime', createAutomationRuntimeRouter());
 
 app.use((err, req, res, next) => {
   if (err instanceof ApiError) {

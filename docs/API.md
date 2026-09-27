@@ -445,7 +445,23 @@ valid manifest), `UNKNOWN_PROJECT` (404), `POLICY_CONFLICT` (409: stale
 admin-only `/operator/projects` (видимость по `role` из
 `GET /api/v1/auth/me`, enforcement — только API). Legacy
 `/api/projects`, `/api/runs`, `/api/matrix`, `/api/schedules` в публичный
-v1 не монтируются. Исполнение проектов (Run/lease/CDP) — следующий срез.
+ v1 не монтируются.
+
+### Trusted single-task runs (WMM-20260930-01)
+
+`POST /api/v1/runs` (session + CSRF) принимает только
+`{ "projectId": "...", "profileId": "uuid" }`. Control plane повторно
+проверяет enabled manifest и передаёт runtime только server-generated snapshot.
+`GET /api/v1/runs/:runId`, `POST /api/v1/runs/:runId/cancel` (CSRF) и
+`GET /api/v1/runs/:runId/log` доступны только владельцу runtime. Log возвращает
+bounded `text/plain` tail, не является file API. Safe DTO:
+`{ runId, projectId, profileId, status, createdAt, startedAt, completedAt,
+failure? }`; он не содержит source path, argv, CDP, token, cookie или secret.
+
+Допустимые terminal statuses: `completed`, `failed`, `cancelled`, `timed_out`.
+Стабильные ошибки: `INVALID_RUN_INPUT`, `PROJECT_NOT_FOUND`,
+`PROJECT_NOT_ENABLED`, `PROFILE_NOT_FOUND`, `PROFILE_BUSY`, `RUN_NOT_FOUND`,
+`RUN_CONFLICT`, `RUNTIME_NOT_READY`, `RUNTIME_UNAVAILABLE`, `CSRF_FAILED`.
 
 ## Legacy API
 

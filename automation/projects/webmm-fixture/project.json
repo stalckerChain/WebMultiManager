@@ -1,0 +1,9 @@
+{
+  "manifestFormat": "webmm-automation-project",
+  "manifestVersion": 1,
+  "projectId": "webmm-fixture",
+  "displayName": "WebMM fixture",
+  "version": "1.0.0",
+  "entrypoint": "main.py",
+  "timeoutSeconds": 30
+}
