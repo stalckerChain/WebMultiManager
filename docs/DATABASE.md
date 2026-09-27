@@ -57,7 +57,10 @@ plaintext `username TEXT` / `password TEXT` в per-user runtime SQLite.
 - `browser_instances` — активные browser sessions с `browserInstanceId`, `profileId`, `state`
 - `profile_leases` — механизм владения профилем (ownerType: manual/automation)
 - `proxies` — конфигурации прокси
-- `extensions` — установленные расширения
+- `extensions` — per-runtime каталог расширений: opaque ID, безопасные manifest
+  metadata, SHA-256/размер принятого ZIP, `enabled`, `state` и timestamps.
+  `profiles.extensions` остаётся JSON assignment list для rollback-compatible
+  additive migration; удаление проверяет ссылки прикладным запросом.
 - `cookies` — если хранятся отдельно от runtime state
 - `projects` — automation projects
 - `runs` — запуски автоматизации

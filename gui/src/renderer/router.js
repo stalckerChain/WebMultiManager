@@ -5,6 +5,7 @@ import Login from './views/Login.vue';
 import NotAvailable from './views/NotAvailable.vue';
 import BrowserStream from './views/BrowserStream.vue';
 import Proxies from './views/Proxies.vue';
+import Extensions from './views/Extensions.vue';
 import { useAppStore } from './stores/app.js';
 
 // Deferred screens: extension catalogue management and automation are
@@ -17,7 +18,7 @@ const routes = [
   { path: '/profiles', name: 'profiles', component: Profiles },
   { path: '/profiles/:profileId/browser', name: 'browser-stream', component: BrowserStream, props: true },
   { path: '/proxies', name: 'proxies', component: Proxies },
-  { path: '/extensions', name: 'extensions', component: NotAvailable, meta: { unavailable: true } },
+  { path: '/extensions', name: 'extensions', component: Extensions },
   { path: '/settings', name: 'settings', component: Settings },
   { path: '/automation/matrix', name: 'automation-matrix', component: NotAvailable, meta: { unavailable: true } },
   { path: '/automation/runs', name: 'automation-runs', component: NotAvailable, meta: { unavailable: true } },

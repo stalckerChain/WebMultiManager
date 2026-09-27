@@ -651,6 +651,14 @@ function createControlPlaneRouter(options = {}) {
     return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
   }
 
+  function sendExtensionError(res, err, ctx) {
+    const upstream = err && err.upstreamBody && (err.upstreamBody.error || err.upstreamBody);
+    const code = upstream && upstream.code;
+    const status = code === 'EXTENSION_NOT_FOUND' ? 404 : code === 'EXTENSION_IN_USE' || code === 'EXTENSION_INVALID' ? 409 : code === 'INVALID_EXTENSION_INPUT' ? 400 : 503;
+    audit(ctx.action, { userId: ctx.userId, correlation: ctx.correlation, result: status === 503 ? 'unavailable' : code });
+    return res.status(status).json({ error: { code: status === 503 ? 'RUNTIME_UNAVAILABLE' : code, message: status === 503 ? 'Runtime service is unavailable' : 'Extension operation failed' } });
+  }
+
   function checkProxyBodyLimit(body) {
     return profileValidation.bodyByteSize(body) <= RUNTIME_PROFILE_MAX_BODY_BYTES;
   }
@@ -749,14 +757,27 @@ function createControlPlaneRouter(options = {}) {
     const ctx = profileContext(req, res);
     if (!ctx) return;
     try {
+      if (Object.keys(req.query || {}).length) throw Object.assign(new Error(), { code: 'INVALID_EXTENSION_INPUT' });
       const upstream = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'listExtensions' });
       const list = profileSerializers.serializeExtensionList(upstream.body);
       if (!list) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
       audit('extension_refs', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
       return res.json(list);
     } catch (err) {
-      return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'extension_refs' });
+      return sendExtensionError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'extension_list' });
     }
+  });
+  router.post('/extensions', requireSession, requireCsrf, express.raw({ type: 'application/zip', limit: '20mb' }), async (req, res) => {
+    const ctx = profileContext(req, res); if (!ctx) return;
+    try { if (Object.keys(req.query || {}).length || req.get('content-type') !== 'application/zip' || !Buffer.isBuffer(req.body)) throw Object.assign(new Error(), { code: 'INVALID_EXTENSION_INPUT' }); const up = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'uploadExtension', body: req.body, timeoutMs: 30000 }); const item = profileSerializers.serializeExtension(up.body); if (!item) throw Object.assign(new Error(), { code: 'RUNTIME_UNAVAILABLE' }); return res.status(201).json(item); } catch (err) { return sendExtensionError(res, err, { ...ctx, action: 'extension_upload' }); }
+  });
+  router.patch('/extensions/:extensionId', requireSession, requireCsrf, async (req, res) => {
+    const ctx = profileContext(req, res); if (!ctx) return;
+    try { if (Object.keys(req.query || {}).length || !/^(?:[0-9a-f-]{36}|[A-Za-z0-9_-]{1,128})$/i.test(req.params.extensionId) || !req.body || Object.keys(req.body).length !== 1 || typeof req.body.enabled !== 'boolean' || profileValidation.bodyByteSize(req.body) > 4096) throw Object.assign(new Error(), { code: 'INVALID_EXTENSION_INPUT' }); const up = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'updateExtension', extensionId: req.params.extensionId, body: req.body }); const item = profileSerializers.serializeExtension(up.body); if (!item) throw Object.assign(new Error(), { code: 'RUNTIME_UNAVAILABLE' }); return res.json(item); } catch (err) { return sendExtensionError(res, err, { ...ctx, action: 'extension_update' }); }
+  });
+  router.delete('/extensions/:extensionId', requireSession, requireCsrf, async (req, res) => {
+    const ctx = profileContext(req, res); if (!ctx) return;
+    try { if (Object.keys(req.query || {}).length || !/^(?:[0-9a-f-]{36}|[A-Za-z0-9_-]{1,128})$/i.test(req.params.extensionId)) throw Object.assign(new Error(), { code: 'INVALID_EXTENSION_INPUT' }); await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'deleteExtension', extensionId: req.params.extensionId }); return res.status(204).send(); } catch (err) { return sendExtensionError(res, err, { ...ctx, action: 'extension_delete' }); }
   });
 
   // --- Manual browser lifecycle slice (WMM-20260922-03 §5) ------------------

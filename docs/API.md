@@ -161,9 +161,13 @@ RUNTIME_NOT_READY` без upstream-вызова и без автостарта):
 - `POST /api/v1/profiles/:profileId/assign-email { email }` → `200`;
 - `DELETE /api/v1/profiles/:profileId` → `204` (удаление запущенного —
   `409 PROFILE_CONFLICT`, как в domain);
-- `GET /api/v1/proxies`, `GET /api/v1/extensions` — только read-only
-  reference-данные текущего runtime для profile modal (без credentials и
-  путей).
+- `GET /api/v1/proxies` — reference-данные текущего runtime (без credentials).
+- `GET /api/v1/extensions` — owner-scoped каталог расширений;
+  `POST /api/v1/extensions` принимает только raw `application/zip` до 20 MiB;
+  `PATCH /api/v1/extensions/:id` принимает только `{ "enabled": boolean }`;
+  `DELETE /api/v1/extensions/:id` возвращает `409 EXTENSION_IN_USE` для
+  назначенного профилю пакета. Все mutation требуют CSRF. DTO не содержит
+  archive, checksum, путь или runtime endpoint.
 
 Upstream фиксирован на операцию: метод и runtime-путь выбираются из
 литерального map (`RUNTIME_PROFILE_OPS`), `profileId` подставляется только

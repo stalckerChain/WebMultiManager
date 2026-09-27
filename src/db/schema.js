@@ -244,12 +244,27 @@ function createTables(db) {
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
 
+    CREATE TABLE IF NOT EXISTS extensions (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      version TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      manifest_version INTEGER NOT NULL CHECK(manifest_version IN (2, 3)),
+      archive_sha256 TEXT NOT NULL,
+      archive_size INTEGER NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),
+      state TEXT NOT NULL DEFAULT 'valid' CHECK(state IN ('valid', 'invalid')),
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
     CREATE INDEX IF NOT EXISTS idx_profiles_status ON profiles(status);
     CREATE INDEX IF NOT EXISTS idx_profiles_proxy_id ON profiles(proxy_id);
     CREATE INDEX IF NOT EXISTS idx_proxies_host_port ON proxies(host, port);
     CREATE INDEX IF NOT EXISTS idx_cookies_profile_id ON cookies(profile_id);
     CREATE INDEX IF NOT EXISTS idx_profile_logs_profile_id ON profile_logs(profile_id);
     CREATE INDEX IF NOT EXISTS idx_profile_logs_created_at ON profile_logs(created_at);
+    CREATE INDEX IF NOT EXISTS idx_extensions_state_enabled ON extensions(state, enabled);
 
     CREATE TRIGGER IF NOT EXISTS update_profiles_timestamp
     AFTER UPDATE ON profiles
@@ -267,6 +282,12 @@ function createTables(db) {
     AFTER UPDATE ON system_config
     BEGIN
       UPDATE system_config SET updated_at = CURRENT_TIMESTAMP WHERE key = NEW.key;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS update_extensions_timestamp
+    AFTER UPDATE ON extensions
+    BEGIN
+      UPDATE extensions SET updated_at = CURRENT_TIMESTAMP WHERE id = NEW.id;
     END;
 
     ${AUTOMATION_TABLES_SQL}
@@ -308,6 +329,25 @@ function migrateTables(db) {
   if (db.pragma('table_info(browser_instances)').length === 0
     || db.pragma('table_info(profile_leases)').length === 0) {
     db.exec(BROWSER_LIFECYCLE_TABLES_SQL);
+  }
+
+  // WMM-20260927-01: additive per-runtime extension catalogue. Existing
+  // profiles.extensions JSON remains untouched for rollback compatibility.
+  if (db.pragma('table_info(extensions)').length === 0) {
+    db.exec(`CREATE TABLE extensions (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, version TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '', manifest_version INTEGER NOT NULL CHECK(manifest_version IN (2, 3)),
+      archive_sha256 TEXT NOT NULL, archive_size INTEGER NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),
+      state TEXT NOT NULL DEFAULT 'valid' CHECK(state IN ('valid', 'invalid')),
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    ); CREATE INDEX IF NOT EXISTS idx_extensions_state_enabled ON extensions(state, enabled);
+    CREATE TRIGGER IF NOT EXISTS update_extensions_timestamp AFTER UPDATE ON extensions
+    BEGIN UPDATE extensions SET updated_at = CURRENT_TIMESTAMP WHERE id = NEW.id; END;`);
+    const integrity = db.prepare('PRAGMA integrity_check').pluck().get();
+    if (integrity !== 'ok' || db.prepare('PRAGMA foreign_key_check').all().length > 0) {
+      throw new Error('Extension catalogue migration integrity check failed');
+    }
   }
 
   // Миграция proxies: добавляем колонку location если её нет

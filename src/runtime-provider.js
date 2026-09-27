@@ -16,7 +16,7 @@ function _resolveLifecycleService(opts = {}) {
   return createProductionBrowserComposition({
     runtime: opts.runtime || getBrowserRuntime(),
     cdpClient: opts.cdpClient || null,
-    extensionsApi: opts.extensionsApi || null,
+    extensionCatalogue: opts.extensionCatalogue || null,
     cookieInject: opts.cookieInject || null,
     profileTabs: opts.profileTabs || null,
     db: opts.db || null,

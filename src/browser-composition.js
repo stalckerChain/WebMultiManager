@@ -23,7 +23,7 @@ const { BrowserLifecycleService } = require('./services/browser-lifecycle');
  * @param {Function} [deps.broadcaster] - injected broadcastStatus (tests)
  * @param {Object} [deps.serviceLogger] - injected logger (tests)
  * @param {Object} [deps.cdpClient]
- * @param {Object} [deps.extensionsApi]
+ * @param {Object} [deps.extensionCatalogue]
  * @param {Object} [deps.cookieInject]
  * @param {Object} [deps.profileTabs]
  * @returns {{runtime: Object, service: BrowserLifecycleService, handleTerminalEvent: Function}}
@@ -34,7 +34,10 @@ function createProductionBrowserComposition(deps = {}) {
   const service = new BrowserLifecycleService({
     runtime,
     cdpClient: deps.cdpClient || null,
-    extensionsApi: deps.extensionsApi || null,
+    // Bootstrap provides the production catalogue after DB initialization.
+    // Tests that construct only a runtime double keep lifecycle independent
+    // from the database.
+    extensionCatalogue: deps.extensionCatalogue || null,
     cookieInject: deps.cookieInject || null,
     profileTabs: deps.profileTabs || null,
     db: deps.db || null,

@@ -56,6 +56,9 @@ const RUNTIME_PROFILE_OPS = Object.freeze({
   updateProxy: Object.freeze({ method: 'PUT', path: '/api/proxies/:proxyId' }),
   deleteProxy: Object.freeze({ method: 'DELETE', path: '/api/proxies/:proxyId' }),
   listExtensions: Object.freeze({ method: 'GET', path: '/api/extensions' }),
+  uploadExtension: Object.freeze({ method: 'POST', path: '/api/extensions', binary: true }),
+  updateExtension: Object.freeze({ method: 'PATCH', path: '/api/extensions/:extensionId' }),
+  deleteExtension: Object.freeze({ method: 'DELETE', path: '/api/extensions/:extensionId' }),
 });
 
 const PROFILE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -131,6 +134,7 @@ function isAllowedRuntimePath(path) {
   // allowlisted here; the router rejects them before any runtime contact.
   const px = String(path || '').match(/^\/api\/proxies\/([^/]+)$/);
   if (px) return isCanonicalGatewayProxyId(px[1]);
+  if (/^\/api\/extensions\/(?:[0-9a-f-]{36}|[A-Za-z0-9_-]{1,128})$/i.test(path)) return true;
   const m = path.match(/^\/api\/profiles\/([^/]+)(\/(regenerate|assign-email))?$/);
   if (!m) return false;
   if (!PROFILE_ID_RE.test(m[1])) return false;
@@ -143,7 +147,8 @@ function isAllowedRuntimeMethod(method, path) {
   if (path === '/api/profiles') return m === 'GET' || m === 'POST';
   if (path === '/api/profiles/batch') return m === 'POST';
   if (path === '/api/proxies') return m === 'GET' || m === 'POST';
-  if (path === '/api/extensions') return m === 'GET';
+  if (path === '/api/extensions') return m === 'GET' || m === 'POST';
+  if (/^\/api\/extensions\/[^/]+$/.test(String(path || ''))) return m === 'PATCH' || m === 'DELETE';
   if (/^\/api\/proxies\/[^/]+$/.test(String(path || ''))) {
     return m === 'GET' || m === 'PUT' || m === 'DELETE';
   }
@@ -255,6 +260,7 @@ function requestRuntime({
   op,
   profileId,
   proxyId,
+  extensionId,
   body,
   timeoutMs = RUNTIME_PROFILE_TIMEOUT_MS,
   responseLimit = RUNTIME_PROFILE_MAX_RESPONSE_BYTES,
@@ -289,11 +295,18 @@ function requestRuntime({
   } else if (proxyId !== undefined) {
     return Promise.reject(gatewayUnavailable('unexpected proxy id'));
   }
+  if (path.includes(':extensionId')) {
+    if (typeof extensionId !== 'string' || !/^(?:[0-9a-f-]{36}|[A-Za-z0-9_-]{1,128})$/i.test(extensionId)) return Promise.reject(gatewayUnavailable('invalid extension id'));
+    path = path.replace(':extensionId', encodeURIComponent(extensionId));
+  } else if (extensionId !== undefined) return Promise.reject(gatewayUnavailable('unexpected extension id'));
   if (!isAllowedRuntimePath(path) || !isAllowedRuntimeMethod(def.method, path)) {
     return Promise.reject(gatewayUnavailable('forbidden target'));
   }
   let payload = null;
-  if (body !== undefined && body !== null) {
+  if (def.binary) {
+    if (!Buffer.isBuffer(body) || body.length === 0 || body.length > 20 * 1024 * 1024) return Promise.reject(gatewayUnavailable('invalid binary body'));
+    payload = body;
+  } else if (body !== undefined && body !== null) {
     try {
       payload = JSON.stringify(body);
     } catch {
@@ -319,8 +332,8 @@ function requestRuntime({
       Connection: 'close',
     };
     if (payload !== null) {
-      headers['Content-Type'] = 'application/json';
-      headers['Content-Length'] = Buffer.byteLength(payload, 'utf8');
+      headers['Content-Type'] = def.binary ? 'application/zip' : 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(payload);
     }
     const req = http.request(
       {

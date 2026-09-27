@@ -40,10 +40,10 @@ function baseProfile(overrides = {}) {
 }
 
 describe('Browser start — anti-detect args (real _buildArgs)', () => {
-  it('includes required cloaking flags with exact values', () => {
+  it('includes required cloaking flags with exact values', async () => {
     const { service } = createServiceWithQueries();
     const fakeProxyQueries = { getById: () => null };
-    const args = service._buildArgs(baseProfile(), fakeProxyQueries, 'Asia/Bishkek', null, { add: vi.fn() });
+    const args = await service._buildArgs(baseProfile(), fakeProxyQueries, 'Asia/Bishkek', null, { add: vi.fn() });
     for (const flag of [
       '--fingerprint=seed-1',
       '--resolution=1920x1080',
@@ -65,39 +65,39 @@ describe('Browser start — anti-detect args (real _buildArgs)', () => {
     expect(args.some((a) => a.startsWith('--fingerprint-seed='))).toBe(false);
   });
 
-  it('emits no runtime-owned infrastructure flags (LocalXvfbRuntime owns them)', () => {
+  it('emits no runtime-owned infrastructure flags (LocalXvfbRuntime owns them)', async () => {
     const { service } = createServiceWithQueries();
-    const args = service._buildArgs(baseProfile(), { getById: () => null }, 'Asia/Bishkek', null, { add: vi.fn() });
+    const args = await service._buildArgs(baseProfile(), { getById: () => null }, 'Asia/Bishkek', null, { add: vi.fn() });
     for (const prefix of ['--remote-debugging-port', '--remote-debugging-address', '--display=', '--headless']) {
       expect(args.some((a) => a.startsWith(prefix))).toBe(false);
     }
   });
 
-  it('falls back to Asia/Bishkek timezone (service start default)', () => {
+  it('falls back to Asia/Bishkek timezone (service start default)', async () => {
     const { service } = createServiceWithQueries();
-    const args = service._buildArgs(
+    const args = await service._buildArgs(
       baseProfile({ timezone: null }), { getById: () => null }, 'Asia/Bishkek', null, { add: vi.fn() },
     );
     expect(args).toContain('--fingerprint-timezone=Asia/Bishkek');
   });
 
-  it('adds proxy-server flag only when proxy exists', () => {
+  it('adds proxy-server flag only when proxy exists', async () => {
     const { service } = createServiceWithQueries();
-    const withProxy = service._buildArgs(
+    const withProxy = await service._buildArgs(
       baseProfile({ proxy_id: 'px' }),
       { getById: () => ({ type: 'http', host: 'h', port: 8080, username: null, password: null }) },
       'Asia/Bishkek', null, { add: vi.fn() },
     );
     expect(withProxy.some((a) => a.startsWith('--proxy-server='))).toBe(true);
-    const withoutProxy = service._buildArgs(
+    const withoutProxy = await service._buildArgs(
       baseProfile(), { getById: () => null }, 'Asia/Bishkek', null, { add: vi.fn() },
     );
     expect(withoutProxy.some((a) => a.startsWith('--proxy-server='))).toBe(false);
   });
 
-  it('builds the exact proven inline proxy forms (WMM-20260926-02 rev3 §3.2)', () => {
+  it('builds the exact proven inline proxy forms (WMM-20260926-02 rev3 §3.2)', async () => {
     const { service } = createServiceWithQueries();
-    const withAuth = service._buildArgs(
+    const withAuth = await service._buildArgs(
       baseProfile({ proxy_id: 'px' }),
       {
         getById: () => ({
@@ -108,7 +108,7 @@ describe('Browser start — anti-detect args (real _buildArgs)', () => {
       'Asia/Bishkek', null, { add: vi.fn() },
     );
     expect(withAuth).toContain('--proxy-server=http://proxy-user:proxy-pass@h.example:8080');
-    const withoutAuth = service._buildArgs(
+    const withoutAuth = await service._buildArgs(
       baseProfile({ proxy_id: 'px' }),
       { getById: () => ({ type: 'socks5', host: 'h.example', port: 1080, username: null, password: null }) },
       'Asia/Bishkek', null, { add: vi.fn() },

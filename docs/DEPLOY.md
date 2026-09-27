@@ -438,7 +438,9 @@ final proof: `docs/CLOAKBROWSER_LAUNCH_PARITY_RESULT.md`.
 - Browser clean/type, bulk browser actions, CDP-команды, automation leases/runs/scheduler
 - ~~Stream gateway/noVNC routing~~ ✅ — accepted in WMM-20260925-02 +
   WMM-20260926-01: exact Origin enforced fail-closed, foreign Upgrade closed,
-  final Linux Docker smoke 94/0
+   final Linux Docker smoke 94/0
+- ~~User extension catalogue~~ ✅ — WMM-20260927-01: packages remain inside
+  each per-user `/data/extensions`; final fresh-image Linux Docker smoke 109/0.
 - GUI-экраны и self-service администрация пользователей
 - Shared read-only automation catalogue delivery/versioning
 - Health checks

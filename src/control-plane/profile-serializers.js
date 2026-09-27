@@ -155,13 +155,20 @@ function serializeProxyList(body) {
  */
 function serializeExtension(row) {
   if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
-  if (typeof row.id !== 'string' && typeof row.id !== 'number') return null;
+  if (typeof row.id !== 'string') return null;
+  // Older runtime images returned no state; treat their reference-only list
+  // as valid during rolling deployment, while v1 mutation responses require
+  // the runtime catalogue's explicit state.
+  if (row.state !== undefined && (typeof row.state !== 'string' || !['valid', 'invalid'].includes(row.state))) return null;
   return {
     id: row.id,
     name: typeof row.name === 'string' ? row.name : String(row.id),
     version: typeof row.version === 'string' ? row.version : null,
     description: typeof row.description === 'string' ? row.description : '',
     enabled: row.enabled === true,
+    state: row.state || 'valid',
+    createdAt: typeof row.createdAt === 'string' ? row.createdAt : null,
+    updatedAt: typeof row.updatedAt === 'string' ? row.updatedAt : null,
   };
 }
 

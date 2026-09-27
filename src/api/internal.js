@@ -1,9 +1,9 @@
 const express = require('express');
+const path = require('path');
 const { getDatabase } = require('../db');
 const { createProfileQueries, createProxyQueries } = require('../db/queries');
 const { logger } = require('../logger');
-const path = require('path');
-const { getExtensionsDir, resolveRuntimeId } = require('./extensions');
+const { resolveRuntimeId } = require('../services/extension-catalogue');
 const { getBrowserDataDir } = require('../core/profile-path');
 const { asyncHandler, notFound, badRequest, serverError, ApiError } = require('./errors');
 const { getDataDir } = require('../core/data-dir');
@@ -116,7 +116,10 @@ router.get('/profiles/:id/zerion-extension', asyncHandler(async (req, res) => {
     throw badRequest('Не найдено расширение Zerion в профиле');
   }
 
-  const extPath = path.join(getExtensionsDir(), extIds[0]);
+  const catalogue = new (require('../services/extension-catalogue').ExtensionCatalogue)({ db });
+  const resolved = await catalogue.resolve([extIds[0]]);
+  const extPath = resolved[0] && resolved[0].path;
+  if (!extPath) throw badRequest('Не найдено включённое расширение Zerion в профиле');
 
   let runtimeId;
   try {

@@ -111,6 +111,18 @@ async function createRunningUser(app, login, password) {
 }
 
 describe('control-plane profile slice', () => {
+  it('forwards only fixed v1 extension operations with CSRF and safe DTOs', async () => {
+    const item = { id: '11111111-1111-4111-8111-111111111111', name: 'Safe', version: '1', description: '', manifestVersion: 3, enabled: false, state: 'valid', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', path: '/secret' };
+    const seen = [];
+    const app = buildApp({ runtimeRequest: async (request) => { seen.push(request); return { status: request.op === 'deleteExtension' ? 204 : request.op === 'listExtensions' ? 200 : request.op === 'uploadExtension' ? 201 : 200, body: request.op === 'deleteExtension' ? null : request.op === 'listExtensions' ? [item] : item }; } });
+    const alice = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const headers = { Cookie: alice.cookie, 'x-csrf-token': alice.csrf };
+    expect((await request(app).get('/api/v1/extensions').set('Cookie', alice.cookie)).body[0]).not.toHaveProperty('path');
+    expect((await request(app).post('/api/v1/extensions').set(headers).set('Content-Type', 'application/zip').send(Buffer.from('zip'))).status).toBe(201);
+    expect((await request(app).patch(`/api/v1/extensions/${item.id}`).set(headers).send({ enabled: true })).status).toBe(200);
+    expect((await request(app).delete(`/api/v1/extensions/${item.id}`).set(headers)).status).toBe(204);
+    expect(seen.map((value) => value.op)).toEqual(['listExtensions', 'uploadExtension', 'updateExtension', 'deleteExtension']);
+  });
   it('requires a valid session and performs no upstream call without one', async () => {
     let called = 0;
     const app = buildApp({ runtimeRequest: async () => { called += 1; return { status: 200, body: [] }; } });
@@ -428,9 +440,9 @@ describe('control-plane profile slice', () => {
   it('gateway operation map stays finite and literal', async () => {
     const gw = require('../../src/control-plane/runtime-gateway.js');
     expect(Object.keys(gw.RUNTIME_PROFILE_OPS).sort()).toEqual([
-      'assignEmail', 'batchCreate', 'createProfile', 'createProxy', 'deleteProfile', 'deleteProxy',
+      'assignEmail', 'batchCreate', 'createProfile', 'createProxy', 'deleteExtension', 'deleteProfile', 'deleteProxy',
       'getProfile', 'getProxy', 'listExtensions', 'listProxies', 'listProfiles',
-      'regenerate', 'updateProfile', 'updateProxy',
+      'regenerate', 'updateExtension', 'updateProfile', 'updateProxy', 'uploadExtension',
     ].sort());
     expect(gw.RUNTIME_PROFILE_MAX_BODY_BYTES).toBe(64 * 1024);
     expect(gw.RUNTIME_PROFILE_BATCH_MAX_BODY_BYTES).toBe(1024 * 1024);

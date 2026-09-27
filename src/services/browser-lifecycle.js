@@ -100,7 +100,7 @@ class BrowserLifecycleService {
     }
     this.runtime = deps.runtime;
     this.cdpClient = deps.cdpClient || null;
-    this.extensionsApi = deps.extensionsApi || null;
+    this.extensionCatalogue = deps.extensionCatalogue || null;
     this.cookieInject = deps.cookieInject || null;
     this.profileTabs = deps.profileTabs || null;
     this._injectedDb = deps.db || null;
@@ -448,7 +448,7 @@ class BrowserLifecycleService {
     }
 
     // Build args
-    const args = this._buildArgs(profile, proxyQueries, timezone, profileQueries, logQueries);
+    const args = await this._buildArgs(profile, proxyQueries, timezone, profileQueries, logQueries);
 
     const browserPath = await this._getBrowserPath();
 
@@ -786,7 +786,7 @@ class BrowserLifecycleService {
 
   // --- Private methods ---
 
-  _buildArgs(profile, proxyQueries, timezone, profileQueries, logQueries) {
+  async _buildArgs(profile, proxyQueries, timezone, profileQueries, logQueries) {
     // Application-owned launch args only. Infrastructure flags
     // (--remote-debugging-port/address, --display, headful mode) are owned
     // exclusively by the BrowserRuntime (LocalXvfbRuntime sanitizes and sets
@@ -826,26 +826,9 @@ class BrowserLifecycleService {
 
     // Extensions
     const extIds = this._tryParseJson(profile.extensions);
-    const enabledExtPaths = [];
-
-    if (profile.profile_path) {
-      const externalExts = getExtensionsFromProfileDir(getBrowserDataDir(profile));
-      enabledExtPaths.push(...externalExts);
-    }
-
-    if (extIds.length > 0 && this.extensionsApi) {
-      const extDir = this.extensionsApi.getExtensionsDir();
-      for (const id of extIds) {
-        const extPath = path.join(extDir, id);
-        try {
-          fs.accessSync(extPath);
-          fs.accessSync(path.join(extPath, '.enabled'));
-          enabledExtPaths.push(extPath);
-        } catch {
-          // extension not available
-        }
-      }
-    }
+    const enabledExtPaths = this.extensionCatalogue
+      ? (await this.extensionCatalogue.resolve(extIds)).map((entry) => entry.path)
+      : [];
 
     if (enabledExtPaths.length > 0) {
       args.push(`--load-extension=${enabledExtPaths.join(',')}`);
@@ -901,7 +884,7 @@ class BrowserLifecycleService {
   }
 
   async _loadExtensionsViaCDP(profileId, runId, profile, cdpPort, profileLogger, logQueries) {
-    if (!this.extensionsApi || !this.cdpClient) return;
+    if (!this.extensionCatalogue || !this.cdpClient) return;
 
     const extIds = this._tryParseJson(profile.extensions);
     if (extIds.length === 0) return;
@@ -920,32 +903,31 @@ class BrowserLifecycleService {
       await sc('Page.navigate', { url: 'chrome://extensions' });
       await new Promise(r => setTimeout(r, 1500));
 
-      for (const extId of extIds) {
-        const extPath = path.join(this.extensionsApi.getExtensionsDir(), extId);
+      for (const extension of await this.extensionCatalogue.resolve(extIds)) {
+        const extPath = extension.path;
         try {
           const result = await sc('Runtime.evaluate', {
             expression: `(async()=>{try{await chrome.developerPrivate.updateProfileConfiguration({inDeveloperMode:true});await chrome.developerPrivate.loadUnpacked({path:${JSON.stringify(extPath)}});return{ok:true}}catch(e){return{ok:false,error:e.message}}})()`,
             awaitPromise: true,
           });
           if (result?.result?.value?.ok) {
-            logQueries.add(profileId, 'info', `Extension loaded via CDP: ${path.basename(extPath)}`);
-            profileLogger.info({ profileId, extPath }, 'Extension loaded via CDP');
+            logQueries.add(profileId, 'info', 'Extension loaded via CDP');
+            profileLogger.info({ profileId, extensionId: extension.id }, 'Extension loaded via CDP');
           } else {
-            const errorDetail = result?.result?.value?.error || 'unknown';
-            logQueries.add(profileId, 'warn', `CDP load failed: ${errorDetail}`);
+            logQueries.add(profileId, 'warn', 'CDP extension load failed');
           }
         } catch (err) {
-          logQueries.add(profileId, 'warn', `CDP load error: ${err.message}`);
+          logQueries.add(profileId, 'warn', 'CDP extension load error');
         }
       }
       ws.close();
     } catch (err) {
-      profileLogger.warn({ profileId, error: err.message }, 'CDP extension loading unavailable');
+      profileLogger.warn({ profileId }, 'CDP extension loading unavailable');
     }
   }
 
   async _runManualAutologin(profileId, profile, cdpPort, profileLogger, logQueries) {
-    if (!this.profileTabs || !this.cdpClient || !this.extensionsApi) return;
+    if (!this.profileTabs || !this.cdpClient) return;
 
     try {
       await this.profileTabs.resetToSingleBlankTab(profileId);

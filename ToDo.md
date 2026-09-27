@@ -30,6 +30,11 @@
     host Vite same-origin proxy и обязательный clean production build/smoke
     перед приёмкой. [DEV.md](docs/DEV.md) и `AGENTS_DEVELOPER.md` задают
     постоянный fast-loop/final-gate порядок.
+13. ~~Безопасный v1-каталог пользовательских extensions (WMM-20260927-01)~~ ✅
+    — owner-scoped raw ZIP upload, bounded validation, runtime SQLite
+    catalogue, valid+enabled launch allowlist и v1-only UI. Финальный fresh
+    image Linux Docker smoke: **109/0**. Future: signed/update packages,
+    Chrome Web Store/URL download, marketplace и sharing.
 
 ## Browser runtime
 

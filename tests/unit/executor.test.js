@@ -249,22 +249,22 @@ describe('RunExecutor.cancel — остановка браузеров проф�
 
 const EXECUTOR_JS = new URL('../../src/executor/index.js', import.meta.url);
 
-describe('Executor — ZERION_ID resolves runtime ID', () => {
+describe('Executor — extension boundary', () => {
   const content = readFileSync(EXECUTOR_JS, 'utf-8');
 
-  it('uses resolveRuntimeId instead of directly using extensions[0]', () => {
-    expect(content).toMatch(/resolveRuntimeId\s*\(/);
+  it('does not resolve extension paths or IDs from profile assignments', () => {
+    expect(content).not.toMatch(/resolveRuntimeId\s*\(/);
   });
 
   it('does NOT pass extensions[0] directly as ZERION_ID', () => {
     expect(content).not.toMatch(/zerionId\s*=\s*extensions\[0\]/);
   });
 
-  it('passes resolved runtime ID to env ZERION_ID', () => {
+  it('does not pass a profile extension ID to ZERION_ID', () => {
     expect(content).toContain('ZERION_ID');
   });
 
-  it('imports resolveRuntimeId from extensions', () => {
-    expect(content).toMatch(/require\s*\(\s*['"]\.\.\/api\/extensions['"]\s*\)/);
+  it('does not import the extension router', () => {
+    expect(content).not.toMatch(/\.\.\/api\/extensions/);
   });
 });

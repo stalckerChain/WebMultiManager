@@ -1,6 +1,5 @@
 const path = require('path');
 const fs = require('fs');
-const { getExtensionsDir, resolveRuntimeId } = require('../api/extensions');
 const { getBrowserDataDir } = require('../core/profile-path');
 const { appendRunStage, resolveRunLogPath, cleanupRunLogs } = require('../logger');
 
@@ -389,12 +388,8 @@ class RunExecutor {
       if (profile && profile.extensions) {
         const extensions = JSON.parse(profile.extensions);
         if (Array.isArray(extensions) && extensions.length > 0) {
-          const folderName = extensions[0];
-          const extDir = getExtensionsDir();
-          const extPath = path.join(extDir, folderName);
-          const profileDir = getBrowserDataDir(profile);
-          const runtimeId = await resolveRuntimeId(extPath, profileDir);
-          if (runtimeId) zerionId = runtimeId;
+          // Runtime extension IDs are no longer resolved from arbitrary
+          // profile paths. Automation receives only the browser/CDP contract.
         }
       }
       appendRunStage(filePath, 'runtime_id_resolution', {

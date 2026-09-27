@@ -6,6 +6,20 @@
 
 ## Unreleased
 
+### Added (WMM-20260927-01: v1 user extension catalogue)
+
+- Owner-scoped v1 extension catalogue: bounded raw ZIP upload, manifest
+  metadata DTO, enable/disable and reference-protected delete through the
+  session-derived runtime gateway. Paths, archive content and checksums are
+  never public API fields.
+- Runtime SQLite extension metadata, atomic staging/publish and launch-time
+  valid+enabled catalogue resolution. Legacy Store, URL, local-path and
+  assign-all surfaces are unmounted.
+- Final fresh-image Linux Docker smoke: **109 PASS / 0 FAIL**.
+- Two earlier intermittent forced runtime recreate failures are recorded as an
+  un-attributed follow-up; the accepted final smoke is the evidence for this
+  slice and does not classify their cause.
+
 ### Added (WMM-20260926-03, ACCEPTED: fast Docker development workflow)
 
 - `compose.dev.yaml` overrides only the existing control-plane service with

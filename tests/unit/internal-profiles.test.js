@@ -83,6 +83,7 @@ describe('Internal Profiles - GET /profiles/:id/zerion-extension', () => {
     const extPath = path.join(extensionsDir(), folderName);
     fs.mkdirSync(extPath, { recursive: true });
     fs.writeFileSync(path.join(extPath, 'manifest.json'), JSON.stringify(manifest));
+    dbMod.getDatabase().prepare("INSERT OR REPLACE INTO extensions (id,name,version,description,manifest_version,archive_sha256,archive_size,enabled,state) VALUES (?,?,?,?,?,?,?,?,?)").run(folderName, 'Zerion', '1', '', 3, 'test', 1, 1, 'valid');
     return extPath;
   }
 

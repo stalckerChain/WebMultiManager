@@ -135,7 +135,7 @@ function productionServiceDeps() {
   const deps = {};
   try {
     deps.cdpClient = require('../cdp/client');
-    deps.extensionsApi = require('./extensions');
+    deps.extensionCatalogue = new (require('../services/extension-catalogue').ExtensionCatalogue)();
     deps.cookieInject = require('../cookie/inject');
     deps.profileTabs = require('../cdp/profile-tabs');
   } catch { /* post-start steps degrade to warn-only skips */ }

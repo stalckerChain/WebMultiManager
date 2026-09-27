@@ -57,6 +57,7 @@ async function runBootstrap(deps = {}) {
   initDatabase();
 
   const db = getDatabase();
+  try { await new (require('./services/extension-catalogue').ExtensionCatalogue)({ db }).init(); } catch (err) { logger.warn({ err: err.message }, 'Extension catalogue reconciliation failed'); }
   const systemConfigQueries = createSystemConfigQueries(db);
 
   const { token } = resolveToken({
@@ -116,7 +117,10 @@ async function runBootstrap(deps = {}) {
   // Eager production composition: wire terminal handler BEFORE first start.
   let composition = null;
   try {
-    composition = compositionFactory(deps.compositionDeps || {});
+    composition = compositionFactory({
+      extensionCatalogue: new (require('./services/extension-catalogue').ExtensionCatalogue)({ db }),
+      ...(deps.compositionDeps || {}),
+    });
   } catch (err) {
     logger.error({ err: err.message }, 'Browser composition failed — terminal events unwired');
     composition = null;

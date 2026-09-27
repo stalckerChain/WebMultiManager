@@ -23,6 +23,9 @@ MultiManager Server — Linux-only система для удалённого у
 - автоматизацией через внешний доверенный процесс (CDP);
 - прокси, расширениями, cookies, projects, runs и scheduler.
 
+Расширения в реализованном v1-каталоге загружаются только ZIP-архивом через
+защищённую session API; URL/store download и выбор server path не поддерживаются.
+
 ## Подтверждённый концепт
 
 Результаты Phase 0 (см. [docs/history/phase0/README.md](docs/history/phase0/README.md)):

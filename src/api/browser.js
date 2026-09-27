@@ -264,11 +264,13 @@ router.post('/:id/zerion-login', asyncHandler(async (req, res) => {
   if (!cdpPort) throw badGateway('CDP порт не найден');
   const walletPassword = profile.wallet_password;
   if (!walletPassword) throw badRequest('Не задан wallet_password в профиле');
-  const extDir = getExtensionsApi().getExtensionsDir();
+  const catalogue = new (require('../services/extension-catalogue').ExtensionCatalogue)({ db });
   const extIds = tryParseJson(profile.extensions);
   const folderName = extIds.length > 0 ? extIds[0] : null;
   if (!folderName) throw badRequest('Не найдено расширение Zerion в профиле');
-  const extPath = path.join(extDir, folderName);
+  const resolved = await catalogue.resolve([folderName]);
+  const extPath = resolved[0] && resolved[0].path;
+  if (!extPath) throw badRequest('Не найдено включённое расширение Zerion в профиле');
   const profileDir = getBrowserDataDir(profile);
   const zerionExtId = await getExtensionsApi().resolveRuntimeId(extPath, profileDir);
   if (!zerionExtId) throw badRequest('Не удалось определить runtime ID расширения Zerion');

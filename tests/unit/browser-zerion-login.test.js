@@ -91,6 +91,6 @@ describe('POST /api/browser/:id/zerion-login — negative branches (HTTP)', () =
     const res = await request(makeApp()).post('/api/browser/z1/zerion-login').send({});
     console.log('T3:', res.status, res.body);
     expect(res.status).toBe(400);
-    expect(res.body.message).toContain('runtime ID');
+    expect(res.body.message).toContain('расширение Zerion');
   });
 });

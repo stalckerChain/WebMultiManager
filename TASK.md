@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | AGREED_FOR_IMPLEMENTATION |
+| Status | READY_FOR_REVIEW |
 | Scope | Один vertical slice: owner-scoped extension catalogue, ZIP upload и v1 UI |
 | Base | `main`; последний accepted slice — WMM-20260926-03 (`d0a1910`) |
 
@@ -131,3 +131,17 @@ Required tests: auth/CSRF/Origin/input/query rejection before runtime contact; c
 Extensions execute browser code: this task limits ingestion and tenant routing, not a new untrusted-code sandbox. Archive handling is security-critical; reuse a dependency only after proving entry/extraction behavior, otherwise justify any new dependency. `profiles.extensions` lacks FK, so preserve application validation and conservative delete checks. Checksum semantics for adopted folders must be deterministic; no silent update policy. The 20MiB/100MiB bounds are security limits, not capacity claims.
 
 Done only when all acceptance criteria and verification are met, no mounted legacy extension mutation surface remains, documentation reflects actual behavior, and final Linux Docker smoke evidence is recorded. Completion authorizes no cookies, automation/runs, scheduler, store download or marketplace work.
+
+## 10. Фактический результат
+
+- Реализованы owner-scoped list/upload/toggle/delete, runtime SQLite catalogue,
+  ZIP staging/publish, valid+enabled lifecycle resolution и v1-only UI.
+- Focused runtime/lifecycle/control-plane tests и GUI production build прошли.
+  Full `npm test`: 109 files passed; 7 legacy Windows-path assertions на Linux
+  классифицированы отдельно и не относятся к extension slice.
+- Fresh runtime image `webmm/user-runtime:wmm-20260927-01` прошёл
+  `WEBMM_RUNTIME_IMAGE=webmm/user-runtime:wmm-20260927-01 scripts/control-plane-provisioning-smoke.sh`:
+  **109 PASS / 0 FAIL**.
+- До финального PASS два scoped запуска имели intermittent failures в
+  forced runtime recreate/reconcile. Причина не атрибутирована этому slice и
+  сохранена как follow-up, без утверждения о pre-existing причине.
