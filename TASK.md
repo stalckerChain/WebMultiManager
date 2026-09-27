@@ -1,282 +1,187 @@
-# TASK — WMM-20260929-01: operator-managed trusted automation catalogue
+# TASK — WMM-20260930-01: trusted automation single-task execution
 
 | Field | Value |
 |---|---|
-| Status | ACCEPTED — implementation complete |
-| Scope | One global catalogue policy and read-only project discovery; no execution |
-| Prerequisites | WMM-20260928-02 accepted (`ba33363`) |
-| Accepted implementation | `8a24e9c`, review fixes `20130cf`, `9a843cd`, final durability fix `acfe9ac` |
+| Status | APPROVED FOR IMPLEMENTATION |
+| Scope | One enabled trusted project on one profile, with safe process, lease, cancellation and result retrieval |
+| Prerequisite | WMM-20260929-01 accepted (`c94e4da`) |
+| Persistent Goal | Activate §12 in the developer task before implementation |
 
-## Acceptance record
+## 1. Context and goal
 
-The implementation is accepted after architecture review. Independently
-verified on the final commit:
+WMM-20260929-01 provides the operator-managed, read-only catalogue and a global enabled-project policy. Users can discover approved project metadata, but cannot run any project. This task delivers the smallest complete execution vertical slice: an authenticated user starts exactly one approved project against exactly one of their profiles and can obtain the resulting status and bounded log view.
 
-- targeted catalogue unit and control-plane integration tests: **15/15 PASS**;
-- scoped lint of changed production modules: PASS;
-- root `npm run build`: PASS, with `gui/dist/index.html` produced.
-
-Developer evidence from the approved Linux Docker host: scoped
-`scripts/catalogue-policy-docker-smoke.sh` **20/0 PASS**. It covers the
-admin allowlist update, owner-filtered public list, restart persistence,
-invalid-update rollback, stale revision conflict and runtime-shaped mount
-isolation. The host-only smoke was not rerun from this Windows review host.
-
-The full repository lint still reports two pre-existing `no-control-regex`
-errors in `src/services/extension-catalogue.js`; neither lies in this slice.
-
-## 1. Контекст и цель
-
-В user runtime уже монтируется общий operator-owned каталог `/automation:ro`,
-но в репозитории он содержит только `VERSION` и `README.md`; public v1 API
-не предоставляет automation projects. Унаследованные `src/api/projects.js` и
-`src/api/runs.js` читают произвольный `stAuto0_path`, меняют runtime SQLite и
-могут запускать Python с API token. Они не соответствуют server trust boundary
-и не являются кандидатом на публикацию.
-
-Оператор должен иметь возможность сделать `git pull` каталога проектов,
-просмотреть все корректные project manifests в своей панели и глобально
-разрешить подмножество проектов. Обычный пользователь должен через web UI и
-`/api/v1` видеть только разрешённые метаданные, не получая путь, исходный код,
-entrypoint или возможность выбрать/исполнить неразрешённый проект.
+The implementation MUST NOT publish or adapt inherited desktop automation surfaces as v1. `src/api/projects.js`, `src/api/runs.js`, `src/api/internal-runs.js`, `src/executor/*`, `src/scheduler/*`, Settings automation configuration and their GUI views derive executable locations and Python settings from legacy runtime state, use the old API token/process protocol, and do not satisfy the current control-plane/runtime trust boundary. They remain legacy-only.
 
 ## 2. Scope
 
-Входит:
+In scope:
 
-- versioned, декларативный manifest каждого operator-supplied проекта;
-- полный admin-only просмотр валидных и невалидных manifest records;
-- глобальный текстовый allowlist `enabled-projects.txt`, изменяемый только
-  admin через control-plane API/UI;
-- user-facing read-only `GET /api/v1/projects`, возвращающий только enabled +
-  valid records;
-- минимальные admin и user UI views для управления policy и просмотра
-  доступных проектов;
-- atomic write, persistence и audit policy changes;
-- unit, API integration, GUI build и Docker smoke для данного контракта;
-- точное обновление `README.md`, `docs/API.md`, `docs/DATABASE.md`,
-  `docs/DEPLOY.md`, `ToDo.md` и `CHANGELOG.md` по факту реализации.
+- a new v1 Run and exactly one RunTask in the requesting user's runtime SQLite;
+- creation, snapshotting, dispatch, read/status and idempotent cancellation through the authenticated control plane and a fixed runtime-internal adapter;
+- execution only of a currently valid and enabled catalogue manifest;
+- an `automation` profile lease, browser lifecycle, fixed Python project protocol, bounded timeout, process-group cleanup, log/output isolation and restart reconciliation;
+- minimal UI: select one eligible profile from an enabled project, start it, observe its status and open its bounded text log;
+- focused unit/integration/UI tests and Linux Docker proof with a harmless fixture project.
 
-Не входит:
+Out of scope:
 
-- `Run`, `RunTask`, executor, Python process, CDP context, leases,
-  cancellation/timeout, logs, scheduler или matrix;
-- загрузка кода пользователем, редактирование source, `git pull` из UI,
-  repository credentials и external downloads;
-- per-user allowlist, marketplace, sharing, signing/update packages;
-- публикация legacy `/api/projects`, `/api/runs`, `/api/matrix`,
-  `/api/schedules`, Settings automation или их legacy stores/views;
-- изменение Docker socket, provisioner privilege, topology, resource policy,
-  browser lifecycle, runtime SQLite или version проекта.
+- matrix/batch selection; more than one profile/project per Run; queues, configurable concurrency, retry, history pagination, WebSocket events, schedules, templates and scheduled dispatch;
+- project-specific user configuration, secrets, account/wallet setup, uploads, code editing, git operations, downloads, callbacks from the child process or arbitrary child commands;
+- using an existing manual browser session; a task owns its browser instance and closes it on a terminal outcome;
+- changing control-plane topology, user-runtime Docker privileges, global resource admission policy, shared catalogue policy, browser stream behavior, proxy/extensions/cookies contracts, or legacy API behavior.
 
-## 3. Подтверждённое текущее состояние
+## 3. Confirmed current state
 
-- `automation/README.md` и `automation/VERSION` задают общий read-only
-  versioned catalogue, но executable projects отсутствуют.
-- `src/provisioner/service.js` монтирует automation root в каждый user runtime
-  как `/automation:ro`; `scripts/container-entrypoint.sh` только проверяет
-  наличие mount. Runtime не может безопасно записывать policy.
-- Control plane имеет isolated SQLite (`src/control-plane/db.js`), web sessions
-  и существующие роли ровно `admin|user` (`src/control-plane/users.js`).
-  `POST /api/v1/operator/users` уже проверяет admin session + CSRF в
-  `src/control-plane/routes.js`.
-- Публичный control-plane allowlist сейчас ограничен health, profiles,
-  proxies, extensions, manual browser lifecycle, stream и cookies.
-  `src/control-plane/runtime-gateway.js` не должен становиться generic proxy.
-- GUI маршруты automation намеренно unavailable
-  (`gui/src/renderer/router.js`), а legacy Projects/Runs routes смонтированы
-  только внутри user runtime (`src/core/app.js`).
-- `TS.md` §§5.3, 14, 17–18, 20–21 требуют read-only trusted catalogue,
-  server-resolved paths, owner authorization и отсутствие произвольного
-  executable/path от client.
+- The accepted catalogue exposes metadata through `GET /api/v1/projects`. It validates manifests in `src/control-plane/catalogue-policy.js`; a runtime has the same `/automation:ro` source mount but never the writable policy root. The v1 catalogue intentionally has no execution endpoint.
+- `scripts/webmm-control-plane.js` mounts `createControlPlaneRouter()` at `/api/v1`. `src/control-plane/runtime-gateway.js` already enforces literal fixed-target operations and derives runtime host/Bearer only from the session owner.
+- `src/core/app.js` runs in each user runtime and mounts the narrow private browser adapter at `/api/browser-lifecycle`, alongside legacy `/api/runs` and desktop routes. The latter are not mounted by the control plane.
+- `BrowserLifecycleService` and `profile_leases`/`browser_instances` in runtime SQLite already enforce one active profile lease and recovery. The service accepts an owner type, but its durable acquisition currently records `ownerType: 'manual'` unconditionally; this must be corrected, not bypassed with another lock.
+- TS.md §§5.3, 6.8, 9, 14, 15, 17–18 and 22 require server-resolved trusted source, an automation lease, an isolated process context, timeout/cancel cleanup and no secrets/CDP endpoint in argv, URLs or logs.
 
-## 4. Согласованное решение
+## 4. Agreed design
 
-### 4.1. Layout source catalogue
+### 4.1 Run model and project snapshot
 
-Оператор обновляет исходный каталог вне browser UI (например, своим `git
-pull`). Внутри shared automation root каждый проект обязан иметь:
+One `POST /api/v1/runs` creates one immutable user-runtime Run plus exactly one RunTask. Its strict request body is:
 
-```text
-/automation/projects/<projectId>/project.json
+```json
+{ "projectId": "example-project", "profileId": "canonical-uuid" }
 ```
 
-`projectId` — ASCII slug `[a-z0-9][a-z0-9-]{0,62}`. `project.json` — UTF-8
-JSON, bounded по размеру, с manifest format/version, `projectId`, display name,
-project version, относительным entrypoint, bounded timeout и optional declared
-configuration schema/defaults. Реализация валидирует JSON и все поля, не
-загружает module, не запускает executable и не следует symlink за catalog root.
+Before contacting the runtime, the control plane reloads the catalogue and policy and requires `projectId` to be valid and enabled. It constructs a safe execution snapshot from the validated manifest: `projectId`, manifest version, catalogue format/version, `timeoutSeconds`, and a server-resolved entrypoint identity. The client never submits or overrides an entrypoint, path, command, environment, timeout, catalogue revision or CDP target.
 
-Entry point проверяется как нормализованный относительный путь внутри
-соответствующего project directory. Он не возвращается обычному пользователю
-и не является командой этой задачи.
+The runtime repeats manifest/path validation against its own `/automation:ro` mount before spawn and requires it to match the supplied snapshot. A changed/missing/invalid manifest or mismatch fails the Run with `PROJECT_SOURCE_CHANGED`/`PROJECT_UNAVAILABLE`; it must not run whatever file appeared after creation. Define and document a bounded snapshot identity (at minimum SHA-256 of manifest bytes plus project ID/version), and compare it at dispatch. No source code or paths are returned.
 
-### 4.2. Global textual policy
+Runtime SQLite receives additive v1 tables/queries, separate from legacy `projects`, `runs` and `run_tasks`: use names such as `automation_runs_v1` and `automation_run_tasks_v1`. No destructive migration or reinterpretation of legacy rows is allowed. A Run has a random opaque UUID, profile/project snapshot, terminal timestamps and stable state. A task has its UUID, internal lease/browser identity, timestamps, bounded stable failure code and log path. Never persist CDP URLs, tokens, raw argv, secrets or raw stderr as DB fields.
 
-Единственный source of truth включения — `enabled-projects.txt` в отдельном
-control-plane-owned persistent policy root, **не** в `/automation` и никогда
-в user runtime. Непустая некомментируемая строка — один `projectId`; blank
-lines и строки после optional `#` comment игнорируются. Дубликаты
-нормализуются. Невалидные IDs или IDs без valid manifest сохраняться не могут.
+```text
+Run:     queued -> running -> completed | failed | cancelled | timed_out
+RunTask: queued -> waiting_lease -> starting_browser -> running
+                    -> completed | failed | cancelled | timed_out
+```
 
-Control plane читает catalogue source read-only и policy file из explicitly
-configured absolute path under the policy root. Admin update:
+Dispatch is immediate. A profile with a manual lease yields `409 PROFILE_BUSY` at creation and creates no Run. There is no waiting queue: `waiting_lease` is only a durable race transition and must settle to a terminal result, never wait indefinitely.
 
-1. получает desired full ordered list IDs;
-2. заново сканирует и валидирует manifests;
-3. проверяет list, uniqueness и существование каждого valid project;
-4. пишет temporary sibling file с restrictive permissions;
-5. fsync + atomic rename заменяют `enabled-projects.txt`;
-6. возвращает sanitized policy DTO и пишет audit event.
+### 4.2 Public and private API contracts
 
-Ошибка до rename оставляет старый allowlist доступным. В read path malformed
-или отсутствующий policy означает fail-closed empty enabled list и safe health/
-diagnostic для admin; source files и internal paths в ответ не попадают.
+All public routes require a control-plane session; mutations also require current CSRF. They reject query parameters and unknown body keys. `userId`, runtime host, Bearer credential and private route derive only server-side.
 
-Deployment добавляет отдельный persistent control-plane policy mount и exact
-validated configuration variables для catalogue root и policy path. Этот mount
-не передаётся provisioner или user runtimes; `/automation` остаётся одинаковым
-read-only source mount во всех runtime.
+| Public route | Request / response | Semantics |
+|---|---|---|
+| `POST /api/v1/runs` | strict body above → `201` safe Run DTO | validates enabled project, profile UUID and a running owner runtime, then creates/starts one task |
+| `GET /api/v1/runs/:runId` | no body → safe Run DTO | reads only the requesting user's runtime record |
+| `POST /api/v1/runs/:runId/cancel` | `{}` → safe Run DTO | idempotent; terminal Run is unchanged |
+| `GET /api/v1/runs/:runId/log` | no body → `text/plain; charset=utf-8` | bounded safe tail of this task log |
 
-### 4.3. API and authorization
+Safe DTO: `{ runId, projectId, profileId, status, createdAt, startedAt|null, completedAt|null, failure? }`. `failure` contains only a documented stable code and fixed safe message. It never includes an upstream response, source path, argv, env, stack, raw stderr, CDP address, Docker detail, token, cookie or secret.
 
-Новые literal control-plane operations (all require authenticated session):
+Add exactly four matching literal operations in `RUNTIME_AUTOMATION_OPS` in `src/control-plane/runtime-gateway.js`, targeting one new private adapter such as `/api/automation-runtime/...`. Each has its own bounded JSON request/response size and timeout. The gateway accepts no arbitrary path, method, headers, redirects, upgrade or runtime target, and relays only validated safe DTOs/errors. Create responds after durable acceptance/dispatch, never child completion.
 
-| Endpoint | Access | CSRF | Contract |
-|---|---|---|---|
-| `GET /api/v1/projects` | `admin` or `user` | no | enabled + valid public project DTOs only |
-| `GET /api/v1/operator/projects` | `admin` | no | all manifest records plus `enabled`, bounded safe validation status/code |
-| `PUT /api/v1/operator/projects/enabled` | `admin` | yes | replaces complete global allowlist with `{ projectIds: string[] }` |
+Stable errors: `INVALID_RUN_INPUT` (400), `PROJECT_NOT_FOUND` (404), `PROJECT_NOT_ENABLED` (409), `PROFILE_NOT_FOUND` (404), `PROFILE_BUSY` (409), `RUN_NOT_FOUND` (404), `RUNTIME_NOT_READY` (409), `RUNTIME_UNAVAILABLE` (503), `RUN_CONFLICT` (409), `CSRF_FAILED` (403), `RUN_LOG_UNAVAILABLE` (503 only for unrecoverable log read). Disabled versus unknown projects must be non-enumerating for normal users.
 
-Public DTO contains only `projectId`, `displayName`, `version`, allowed
-configuration descriptor/defaults where safe, `timeoutSeconds` and catalogue
-format version. Operator DTO MAY include bounded validation `code`, but never
-source path, raw parse error, entrypoint, source content, environment,
-credentials or Docker/runtime detail.
+### 4.3 Fixed Python protocol and isolation
 
-The `PUT` request rejects query parameters, unexpected keys, oversized body,
-invalid/duplicate IDs and unknown/invalid projects with stable error codes.
-It does not call a runtime, does not provision a container and is not a
-runtime-gateway operation. Admin-only authorization is server-side; hiding a
-button is not a security control.
+The runtime image supplies one operator-configured absolute Python interpreter (`WEBMM_AUTOMATION_PYTHON`), validated at startup as an executable regular file. No UI/runtime Settings override or fallback to host/home/legacy `stAuto0_path` or `python_path` is allowed. Docker build/deployment docs state how interpreter and dependencies are supplied.
 
-### 4.4. UI
+For an accepted task the executor:
 
-Add a read-only Projects route for authenticated users. It lists only
-`GET /api/v1/projects` data and has clear empty/unavailable states. Add an
-admin-only catalogue-management route/view that lists operator records and
-edits enabled checkboxes as one complete replacement. The role from
-`GET /api/v1/auth/me` controls navigation visibility, but direct navigation
-still relies on API authorization. Do not re-enable legacy automation matrix,
-Runs, History or Scheduler routes.
+1. atomically records the lease with owner `automation:<runId>:<runTaskId>`;
+2. starts an isolated browser via `BrowserLifecycleService` with `ownerType: 'automation'`;
+3. creates a private `0600` context file under a runtime temporary root containing only `runId`, `runTaskId`, `profileId`, internal CDP endpoint and resolved output directory;
+4. launches the fixed interpreter with validated entrypoint and exactly `--webmm-context-file <path>`; child `cwd` is per-task writable output/work, never `/automation`;
+5. captures stdout/stderr in `/logs/runs/<runId>/<runTaskId>/` with a documented maximum size;
+6. on exit/cancel/timeout/start failure/shutdown, terminates only the child process group (bounded graceful then forced cleanup), removes the context file, stops its browser, releases the lease and commits exactly one terminal state.
 
-## 5. API/DB/security contracts
+The child receives a minimized allowlisted environment: no control-plane session, runtime Bearer, API token, Docker credential, proxy password, cookie values or host filesystem paths. CDP exists only in the `0600` file, not argv/env/log/events. Source is read-only; profile data and other user mounts are inaccessible; no Docker/socket/capability/seccomp weakening is permitted. Exit `0` completes; nonzero fails. Manifest `timeoutSeconds` is the task timeout. No child callback/status API is created.
 
-- Policy is global to one installation, not user-scoped and not stored in a
-  user runtime database.
-- No schema migration is required unless an audit persistence mechanism is
-  necessary; prefer existing structured audit facility. If a table is added,
-  make it additive, documented, WAL/foreign-key compatible, with migration
-  checks and restore procedure.
-- Catalogue and policy paths are deployment configuration, absolute,
-  canonicalized and fail closed outside their configured roots. Requests never
-  contain a filesystem path, URL, command or project executable.
-- Never expose code, full filesystem paths, manifest raw content, entrypoint,
-  repository metadata, internal mounts, token or secret in responses/logs.
-- No user runtime, browser or automation process gains write access to source
-  or policy; no Docker socket/capability changes.
-- Concurrent admin updates must have an explicit optimistic revision/ETag or
-  serialized write policy; a stale full-list write must return conflict rather
-  than silently remove a concurrent change.
+### 4.4 Ownership, recovery and logs
 
-## 6. Implementation plan
+`BrowserLifecycleService` must pass validated `ownerType` to durable lease acquisition rather than hard-code `manual`. Its stop path needs owner-aware authorization: public manual lifecycle cannot stop an automation lease; executor cleanup can stop only matching run/task-owned instance. Owner IDs never enter public browser DTOs.
 
-1. Add a focused control-plane catalogue-policy service (new module under
-   `src/control-plane/`) that resolves config, safely scans manifests,
-   validates manifest/entrypoint boundaries, parses policy and atomically
-   writes it. Keep filesystem details out of Express handlers.
-2. Wire control-plane startup/deployment (`scripts/webmm-control-plane.js`,
-   `compose.yaml`, `compose.dev.yaml`, relevant Dockerfile/config templates)
-   to mount and validate the operator-only policy root; document creation and
-   backup behaviour. Keep user-runtime `automation:ro` contract unchanged.
-3. Add the three literal control-plane routes in
-   `src/control-plane/routes.js`, serializers and stable errors. Do not add a
-   generic runtime request operation or mount legacy project router in v1.
-4. Add focused control-plane integration and unit tests for manifest validity,
-   symlink/traversal rejection, empty/malformed policy fail-closed behaviour,
-   atomic replacement/rollback, role/CSRF checks, concurrent stale writes,
-   public DTO redaction and absence of runtime/provisioner calls.
-5. Add new API client/store and small user/admin catalogue views/routes under
-   `gui/src/renderer/`. Show admin management only for `role === 'admin'`;
-   leave all legacy automation execution screens unavailable.
-6. Extend the scoped Linux Docker smoke to mount a disposable operator
-   catalogue/policy root; prove admin update, user filtered list, restart
-   persistence, invalid update rollback and that user runtime cannot change
-   source/policy. Keep evidence sanitized.
-7. Update the named documentation to describe only the implemented contract;
-   move this item from `ToDo.md` to `CHANGELOG.md` after accepted evidence.
+Before accepting private automation traffic on boot, reconcile nonterminal v1 tasks. Prove child ownership via recorded scoped identity; otherwise kill only that group, remove context, clean up its browser/lease and mark `failed` with `INTERRUPTED_BY_RESTART`. This is idempotent; never PID-only matching, `pkill`, wildcard kill/broad delete, or manual-instance cleanup. Persistent profile data and completed logs survive restart.
 
-## 7. Verification
+Log retrieval is owner-scoped at both boundaries, follows no symlink, reads only the resolved task log below run-log root, returns a capped tail as `text/plain; charset=utf-8`, and never becomes generic file API. Context/private endpoints must never appear in logs. UI renders logs as text, not HTML.
 
-Developer must record exact commands that exist at implementation time. At a
-minimum run:
+### 4.5 UI
+
+Extend the accepted v1 Projects experience. For each enabled project, user selects one own profile and starts a run. Disable action while runtime unavailable/request in flight. Show only safe status/timestamps/bounded log; cancel only while nonterminal. Do not re-enable legacy Matrix/Runs/Scheduler views, APIs or stores.
+
+## 5. Functional and security requirements
+
+1. User launches only one valid enabled project in their running runtime on one existing own profile.
+2. Successful request creates one v1 Run/Task; failure before durable creation creates none; later error yields one terminal record.
+3. Task owns an `automation` lease and new browser; it never attaches to a manual browser, and manual operations cannot steal/stop it.
+4. Source change/invalidity, browser or child failure, cancel, timeout and restart always settle stable terminal status and scoped cleanup.
+5. User can read/cancel only their Run; another user cannot infer its Run/log/status/source.
+6. Repeated cancel racing natural exit/timeout produces one terminal commit; late events never overwrite it.
+7. Use strict schemas, body limits, literal maps and DB transactions for atomic state/lease changes. Treat catalogue files and output as untrusted for parsing/rendering.
+8. Audit only safe `runId`, `runTaskId`, `projectId`, `profileId`, user/action/outcome; never context/log body/path/credentials/CDP/argv.
+
+## 6. Implementation plan and affected areas
+
+1. Add focused v1 manifest snapshot validation shared only by control plane/runtime-safe code; scanning never imports/executes a project.
+2. Add additive v1 Run/Task schema and persistence in `src/db/schema.js` and a dedicated runtime module, including migration/reconciliation queries. Leave legacy tables untouched.
+3. Add runtime executor, process-group controller, bounded log/context helpers and narrow authenticated router; mount only this router from `src/core/app.js`.
+4. Correct `src/services/browser-lifecycle.js` and persistence only for true automation ownership and owner-aware cleanup; extend lifecycle tests.
+5. Add `RUNTIME_AUTOMATION_OPS` transport/serializers to `src/control-plane/runtime-gateway.js`; wire four public routes and error mapping in `src/control-plane/routes.js`.
+6. Add fixed runtime-image/deployment configuration for `WEBMM_AUTOMATION_PYTHON` and a harmless fixture catalogue project using `--webmm-context-file`, without external calls/secrets.
+7. Extend v1 Projects client/store/view only; no legacy automation fallback.
+8. Add tests/smoke and update `README.md`, `docs/API.md`, `docs/DATABASE.md`, `docs/DEPLOY.md`, `CHANGELOG.md`, `ToDo.md` strictly by implementation fact.
+
+## 7. Migration and rollback
+
+- Migration is additive per user runtime SQLite, safe on existing DBs and leaves all legacy records unchanged.
+- Rollback stops dispatch, cleans active v1 tasks with this bounded contract, then disables v1 route/image feature. It never deletes profiles, browser data, legacy tables or accepted logs.
+- If no validated fixed Python interpreter exists, automation readiness fails safely; do not guess a host/legacy path.
+
+## 8. Verification
+
+Developer must record exact existing commands. At minimum:
 
 ```powershell
-npx vitest run tests/unit/<catalogue-policy-tests> tests/integration/<control-plane-catalogue-tests>
+npx vitest run tests/unit/<automation-v1-tests> tests/unit/<lifecycle-owner-tests> tests/integration/<control-plane-automation-v1-tests>
+npm run lint
 npm run build
 ```
 
-On the approved Linux Docker host, run the new scoped catalogue smoke and the
-required clean-image regression smoke. Evidence must include PASS/FAIL totals,
-image/source identity and only sanitized metadata; it must not include source
-paths, tokens, cookies, manifest bodies or Docker internal endpoints.
+On approved Linux Docker host, fresh image scoped smoke must prove:
 
-## 8. Acceptance criteria
+1. enabled harmless fixture runs on one stopped owner profile and reaches `completed`, with log, browser closure and released automation lease;
+2. disabled/unknown/tampered manifest never spawns; manual busy profile creates no run/process;
+3. cancel and timeout terminate only task child/browser with no context/lease/process leak; repeat cancel is deterministic;
+4. context/CDP/token never appears in argv, DTOs, audit/app logs or returned log;
+5. runtime recreation marks active task `INTERRUPTED_BY_RESTART`, releases only its resources, preserves profile data/logs;
+6. second user cannot read/cancel/log first user's Run; user runtime has neither policy mount nor Docker capability.
 
-1. A pull-provided valid manifest is visible to admin; disabled projects are
-   invisible through the public endpoint and user UI.
-2. Admin can atomically replace the global enabled list; the change survives
-   control-plane restart and is reflected in subsequent user requests.
-3. A normal user cannot list all projects, modify the policy or infer disabled
-   project details; direct API calls return the documented authorization error.
-4. Bad JSON, oversized file, wrong manifest version/ID, traversal, symlink
-   escape, duplicate/invalid ID and missing policy fail safely without code
-   execution or a partial policy write.
-5. A failed update preserves the previously active allowlist; a stale write
-   cannot overwrite a newer revision silently.
-6. No request can choose filesystem location, host, port, URL, executable or
-   runtime target, and the implementation does not contact a user runtime.
-7. `/automation` remains source-only and read-only in every user runtime;
-   the policy writable root remains absent from them.
-8. Targeted tests, production GUI build and scoped Linux Docker smoke pass;
-   required docs describe the result and legacy automation API remains
-   unmounted from public v1.
+Evidence contains image/source identity and PASS/FAIL totals only, never secrets, CDP, raw manifest/context, host paths or Docker internals.
 
-## 9. Risks and constraints
+## 9. Acceptance criteria
 
-- Operator `git pull` is explicitly outside the web UI. The feature observes
-  only a completed checkout; it does not solve update authenticity or signing.
-- A globally shared allowlist intentionally grants every user the same project
-  choices. Per-user entitlement requires a later separate decision.
-- Manifest data is operator-trusted but must still be parsed as untrusted input
-  to keep corrupted checkouts from breaking control plane or leaking paths.
-- This task does not prove a project can execute. The next automation slice
-  must consume only a currently enabled, validated manifest and revalidate it
-  when creating a Run.
+1. `POST /api/v1/runs` accepts only one enabled valid project/owner profile, creates one safe v1 Run/Task and returns promptly.
+2. Fixture project completes through private CDP context; source is read-only, output/log is user-scoped, and legacy executor/settings/API do not participate.
+3. Manual/automation starts conflict through the same durable lease; persisted owner type is accurate and there is no second lock.
+4. Cancel, timeout, child/browser failure and restart leave no active task child/context/browser/lease; unrelated work stays intact.
+5. Disabled/malformed/changed/unavailable source cannot execute; client selects no path/command/timeout/env/endpoint/runtime/user.
+6. APIs reject invalid body/query/upstream data safely, preserve cross-user isolation, return only safe documented DTO/errors.
+7. Log is owner-scoped, bounded/text-only and cannot read arbitrary files or expose secrets/endpoints.
+8. Targeted tests, lint, GUI build and scoped fresh-image Linux Docker smoke pass; documentation matches contract and exclusions.
 
-## 10. Persistent Goal
+## 10. Risks and constraints
 
-Implement the operator-managed trusted automation catalogue completely: admin
-can atomically maintain the global textual allowlist and users can see only
-valid enabled projects through safe v1/UI surfaces. Do not end after a partial
-report when a clear implementation or verification step remains. Completion
-requires targeted tests, GUI build and sanitized Linux Docker evidence. Stop
-only for an unavailable external dependency/secret, a required scope decision,
-an unavailable environment, or a proven blocker with evidence and the next
-safe action.
+- This defines a new project protocol; existing operator scripts must adapt. Legacy stAuto0 flags/token callbacks are forbidden.
+- A shared catalogue can change while task waits. Snapshot check fails rather than runs changed code; atomic release pinning is a future task.
+- Child has private CDP for its selected browser and remains trusted operator code, not untrusted-code sandbox.
+- This proves secure one-task execution, not capacity/fair scheduling; concurrency, matrix, scheduler and multi-host admission are later work.
 
-## 11. Definition of Done
+## 11. Documentation requirements
 
-All acceptance criteria are evidenced; documentation matches the implemented
-contract; this acceptance record points to the implementation/evidence; and no
-production capability beyond this catalogue-policy slice has been introduced.
+Document the exact manifest snapshot identity, Python delivery/configuration, public/private routes/DTO/errors, v1 runtime schema, task state/cleanup/recovery, run-log bounds and operator fixture/deployment workflow. Move this candidate in `ToDo.md` only after accepted evidence; do not claim scheduler/batch/retry implemented.
+
+## 12. Persistent Goal
+
+Implement WMM-20260930-01 completely: one authenticated owner safely runs, observes and cancels exactly one currently enabled trusted catalogue project on one own profile through the v1 control-plane/runtime boundary. Preserve read-only catalogue, user isolation, owner-aware durable lease, source snapshot and scoped cleanup. Continue after partial implementation, test failure or investigation with the next clear implementation/verification step; do not end with a status report while one exists. Completion requires every acceptance evidence, targeted tests, lint, GUI build and sanitized fresh-image Linux Docker smoke. Stop only for unavailable required external dependency/secret, a decision expanding scope, unavailable environment, or proven blocker with evidence and next safe action.
+
+## 13. Definition of Done
+
+All acceptance criteria are evidenced on final commit; public/private API, runtime schema, image/deployment and docs agree; legacy automation remains outside v1; and no security boundary or unrelated capability broadened.
