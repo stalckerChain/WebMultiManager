@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
+    "build": "npm --prefix gui run build",
     "test": "vitest run",
     "test:api": "vitest run tests/integration/api-real.test.js",
     "test:all": "vitest run --reporter=verbose",

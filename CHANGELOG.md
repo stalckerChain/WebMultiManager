@@ -26,10 +26,17 @@
 - Web UI: read-only `/projects` для всех и admin-only `/operator/projects`
   (checkbox-полная замена, `role` из `GET /api/v1/auth/me` только скрывает
   навигацию); legacy automation matrix/runs/history/scheduler не включались.
-- Deployment: `compose.yaml` монтирует `automation-catalogue:/automation:ro`
-  и control-plane-only `control-plane-policy:/var/lib/webmm/policy`
-  (`WEBMM_CATALOGUE_ROOT`, `WEBMM_CP_POLICY_PATH`); user-runtime
-  `automation:ro` без изменений; policy mount в runtime не передаётся.
+- Deployment: `compose.yaml` bind-mountит тот же host source
+  `${WEBMM_AUTOMATION_ROOT:-./automation}` как `/automation:ro` в control
+  plane, который provisioner монтирует в каждый user runtime (единый
+  источник; отдельного named volume нет), плюс control-plane-only
+  `control-plane-policy:/var/lib/webmm/policy`
+  (`WEBMM_CATALOGUE_ROOT`, `WEBMM_CP_POLICY_PATH`); policy mount в runtime
+  не передаётся. Review-фикс `8a24e9c`: относительные
+  `WEBMM_CATALOGUE_ROOT`/`WEBMM_CP_POLICY_PATH` отвергаются до `resolve()`,
+  directory fsync после rename — best-effort (Windows EPERM больше не
+  превращает успешный PUT в 503, stale tmp sibling подчищается), корневой
+  `npm run build` собирает GUI в `gui/dist/index.html`.
 - Tests: `tests/unit/catalogue-policy.test.js` **7/7**,
   `tests/integration/control-plane-catalogue.test.js` **4/4**, GUI
   production build PASS, scoped Linux Docker smoke

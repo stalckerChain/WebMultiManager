@@ -56,7 +56,16 @@ services:
     user: "10001:10001"
     volumes:
       - control-plane-data:/var/lib/webmm
-      - automation-catalogue:/automation:ro
+      # Single operator source shared with every user runtime (P1 fix):
+      # the provisioner bind-mounts this exact host path as /automation:ro
+      # into each runtime (src/provisioner/service.js resolveBinds), so the
+      # control plane must read the same host directory read-only here —
+      # never a separate volume. Keep WEBMM_AUTOMATION_ROOT identical for
+      # the host provisioner process and this compose file.
+      - type: bind
+        source: ${WEBMM_AUTOMATION_ROOT:-./automation}
+        target: /automation
+        read_only: true
       - control-plane-policy:/var/lib/webmm/policy
       - type: bind
         source: /run/webmm/provisioner.sock
@@ -110,13 +119,10 @@ volumes:
     labels:
       webmm.component: "control-plane"
       webmm.managed-by: "operator"
-  # Operator-populated trusted catalogue source (WMM-20260929-01). Filled by
-  # the operator at deploy time (e.g. a git checkout of approved projects);
-  # mounted :ro here and identically :ro in every user runtime.
-  automation-catalogue:
-    labels:
-      webmm.component: "automation-catalogue"
-      webmm.managed-by: "operator"
+  # Operator-populated trusted catalogue source (WMM-20260929-01) is the
+  # host directory ${WEBMM_AUTOMATION_ROOT:-./automation} bind-mounted
+  # above — intentionally NOT a named volume, so control plane and every
+  # user runtime read the identical source.
   # Control-plane-only writable policy root for enabled-projects.txt.
   # Never mounted into provisioner or user runtime containers.
   control-plane-policy:

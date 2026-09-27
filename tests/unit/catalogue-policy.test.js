@@ -140,7 +140,6 @@ describe('catalogue-policy unit (WMM-20260929-01)', () => {
     const ok = catalogue.writePolicySync({ catalogueRoot, policyPath, projectIds: ['demo-2'], expectedRevision: first.revision });
     expect(ok.enabledIds).toEqual(['demo-2']);
   });
-
   it('rejects duplicate/invalid PUT bodies', () => {
     expect(() => catalogue.parsePolicyBodyOrThrow({ projectIds: ['a', 'a'] }))
       .toThrowError(expect.objectContaining({ code: 'DUPLICATE_PROJECT_ID' }));
@@ -148,5 +147,28 @@ describe('catalogue-policy unit (WMM-20260929-01)', () => {
       .toThrowError(expect.objectContaining({ code: 'INVALID_PROJECT_ID' }));
     expect(() => catalogue.parsePolicyBodyOrThrow({ projectIds: [], extra: 1 }))
       .toThrowError(expect.objectContaining({ code: 'INVALID_CATALOGUE_INPUT' }));
+  });
+
+  it('rejects relative configured paths before resolve (deployment contract)', () => {
+    expect(() => catalogue.getCatalogueRoot({ WEBMM_CATALOGUE_ROOT: 'relative/path' }))
+      .toThrowError(expect.objectContaining({ code: 'INVALID_CATALOGUE_INPUT' }));
+    expect(() => catalogue.getCatalogueRoot({ WEBMM_AUTOMATION_ROOT: 'relative/path' }))
+      .toThrowError(expect.objectContaining({ code: 'INVALID_CATALOGUE_INPUT' }));
+    expect(() => catalogue.getPolicyPath({ WEBMM_CP_POLICY_PATH: 'relative/enabled-projects.txt' }))
+      .toThrowError(expect.objectContaining({ code: 'INVALID_CATALOGUE_INPUT' }));
+    expect(catalogue.getCatalogueRoot({ WEBMM_CATALOGUE_ROOT: catalogueRoot })).toBe(catalogueRoot);
+    expect(catalogue.getPolicyPath({ WEBMM_CP_POLICY_PATH: policyPath })).toBe(policyPath);
+  });
+
+  it('leaves no stale temp sibling after a failed write', () => {
+    makeProject('demo-1');
+    catalogue.writePolicySync({ catalogueRoot, policyPath, body: { projectIds: ['demo-1'] } });
+    const dir = require('path').dirname(policyPath);
+    const before = new Set(require('fs').readdirSync(dir));
+    expect(() => catalogue.writePolicySync({ catalogueRoot, policyPath, body: { projectIds: ['ghost-1'] } }))
+      .toThrow();
+    const after = require('fs').readdirSync(dir);
+    expect(after.filter((f) => f.endsWith('.tmp'))).toEqual([]);
+    expect(new Set(after)).toEqual(before);
   });
 });

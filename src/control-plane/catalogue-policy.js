@@ -49,21 +49,26 @@ function bodyByteSize(value) {
 }
 
 function getCatalogueRoot(env = process.env) {
-  const raw = env.WEBMM_CATALOGUE_ROOT || env.WEBMM_AUTOMATION_ROOT || path.resolve(process.cwd(), 'automation');
-  const resolved = path.resolve(String(raw));
-  if (!path.isAbsolute(resolved)) {
-    throw invalidCatalogueInput('Catalogue root must be an absolute path');
+  // Deployment contract: explicit roots must already be absolute. resolve()
+  // first would silently accept relative paths, so the check runs on the
+  // raw configured value (P1 fix).
+  const explicit = env.WEBMM_CATALOGUE_ROOT || env.WEBMM_AUTOMATION_ROOT;
+  if (explicit !== undefined && explicit !== '') {
+    if (!path.isAbsolute(String(explicit))) {
+      throw invalidCatalogueInput('Catalogue root must be an absolute path');
+    }
+    return path.resolve(String(explicit));
   }
-  return resolved;
+  return path.resolve(process.cwd(), 'automation');
 }
 
 function getPolicyPath(env = process.env) {
   const explicit = env.WEBMM_CP_POLICY_PATH;
   if (explicit !== undefined && explicit !== '') {
-    const resolved = path.resolve(String(explicit));
-    if (!path.isAbsolute(resolved)) {
+    if (!path.isAbsolute(String(explicit))) {
       throw invalidCatalogueInput('Policy path must be an absolute path');
     }
+    const resolved = path.resolve(String(explicit));
     if (path.basename(resolved) !== POLICY_BASENAME) {
       throw invalidCatalogueInput('Policy path must be enabled-projects.txt');
     }
@@ -367,17 +372,32 @@ function parsePolicyBodyOrThrow(body) {
 // read-validate-write cycle.
 let writeChain = Promise.resolve();
 
+function fsyncDirBestEffort(dir) {
+  // Directory fsync after rename is POSIX crash-durability only. Windows
+  // and some filesystems reject it (EPERM); the file fsync + atomic rename
+  // above is the actual atomicity guarantee, so a directory-sync failure
+  // must never turn a successful policy write into a 503 (P1 fix).
+  try {
+    const dfd = fs.openSync(dir, 'r');
+    try { fs.fsyncSync(dfd); } finally { try { fs.closeSync(dfd); } catch { /* ignore */ } }
+  } catch { /* best-effort */ }
+}
+
 function atomicWritePolicyFile(policyPath, canonicalText) {
   const dir = path.dirname(policyPath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmp = path.join(dir, `.${POLICY_BASENAME}.${process.pid}.${Date.now()}.tmp`);
-  fs.writeFileSync(tmp, canonicalText, { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch { /* ignore */ }
-  const fd = fs.openSync(tmp, 'r');
-  try { fs.fsyncSync(fd); } finally { try { fs.closeSync(fd); } catch { /* ignore */ } }
-  fs.renameSync(tmp, policyPath);
-  const dfd = fs.openSync(dir, 'r');
-  try { fs.fsyncSync(dfd); } finally { try { fs.closeSync(dfd); } catch { /* ignore */ } }
+  try {
+    fs.writeFileSync(tmp, canonicalText, { encoding: 'utf8', mode: 0o600 });
+    try { fs.chmodSync(tmp, 0o600); } catch { /* ignore */ }
+    const fd = fs.openSync(tmp, 'r');
+    try { fs.fsyncSync(fd); } finally { try { fs.closeSync(fd); } catch { /* ignore */ } }
+    fs.renameSync(tmp, policyPath);
+    fsyncDirBestEffort(dir);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* stale sibling must not survive a failed write */ }
+    throw err;
+  }
 }
 
 function canonicalPolicyText(ids) {
