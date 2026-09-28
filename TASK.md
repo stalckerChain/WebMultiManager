@@ -1,187 +1,230 @@
-# TASK — WMM-20260930-01: trusted automation single-task execution
+# TASK — WMM-20260930-02: stable CloakBrowser cold-start in fresh Linux runtime
 
 | Field | Value |
 |---|---|
 | Status | APPROVED FOR IMPLEMENTATION |
-| Scope | One enabled trusted project on one profile, with safe process, lease, cancellation and result retrieval |
-| Prerequisite | WMM-20260929-01 accepted (`c94e4da`) |
-| Persistent Goal | Activate §12 in the developer task before implementation |
+| Scope | Runtime/container conditions for the first CloakBrowser launch of a new profile on Linux |
+| Baseline | 77c0a4467fc60c9bf479e1e396ab3112d93471ad on origin/main |
+| Predecessor | WMM-20260930-01 is functionally accepted |
+| Persistent Goal | Developer activates §11 before implementation |
 
 ## 1. Context and goal
 
-WMM-20260929-01 provides the operator-managed, read-only catalogue and a global enabled-project policy. Users can discover approved project metadata, but cannot run any project. This task delivers the smallest complete execution vertical slice: an authenticated user starts exactly one approved project against exactly one of their profiles and can obtain the resulting status and bounded log view.
+WMM-20260930-01 has complete Linux fresh-image evidence: the same final commit
+passed the two-user automation smoke 22/22. One earlier fresh-image run reached
+21/22 because the first browser launch for a newly created profile did not
+become ready. The existing lifecycle correctly settled a safe failure, cleaned
+up and released the lease; a rerun of the same SHA subsequently passed 22/22.
 
-The implementation MUST NOT publish or adapt inherited desktop automation surfaces as v1. `src/api/projects.js`, `src/api/runs.js`, `src/api/internal-runs.js`, `src/executor/*`, `src/scheduler/*`, Settings automation configuration and their GUI views derive executable locations and Python settings from legacy runtime state, use the old API token/process protocol, and do not satisfy the current control-plane/runtime trust boundary. They remain legacy-only.
+Investigate and remove the confirmed cold-start cause in the Linux runtime or
+container launch environment. The target is a reliable first CloakBrowser
+process launch for a new profile on a fresh user-runtime image, not a redesign
+of browser automation.
 
 ## 2. Scope
 
 In scope:
 
-- a new v1 Run and exactly one RunTask in the requesting user's runtime SQLite;
-- creation, snapshotting, dispatch, read/status and idempotent cancellation through the authenticated control plane and a fixed runtime-internal adapter;
-- execution only of a currently valid and enabled catalogue manifest;
-- an `automation` profile lease, browser lifecycle, fixed Python project protocol, bounded timeout, process-group cleanup, log/output isolation and restart reconciliation;
-- minimal UI: select one eligible profile from an enabled project, start it, observe its status and open its bounded text log;
-- focused unit/integration/UI tests and Linux Docker proof with a harmless fixture project.
+- reproduce or characterize the first launch of a valid new profile in a fresh
+  Linux Docker runtime;
+- trace the production start path through profile preparation, persistent
+  data/log ownership, runtime environment, Xvfb, CloakBrowser spawn and
+  process/lifecycle cleanup;
+- identify and fix only an evidenced runtime, container setup, launch command,
+  filesystem ownership, display allocation or process-lifecycle defect;
+- retain correct terminal settlement, profile lease release and exact cleanup
+  on an unsuccessful launch;
+- add focused regression tests for the proven cause;
+- add a Linux fresh-image first-launch verification and produce evidence from
+  three independent fresh runs;
+- rerun the existing full automation-v1 smoke after the fix.
 
 Out of scope:
 
-- matrix/batch selection; more than one profile/project per Run; queues, configurable concurrency, retry, history pagination, WebSocket events, schedules, templates and scheduled dispatch;
-- project-specific user configuration, secrets, account/wallet setup, uploads, code editing, git operations, downloads, callbacks from the child process or arbitrary child commands;
-- using an existing manual browser session; a task owns its browser instance and closes it on a terminal outcome;
-- changing control-plane topology, user-runtime Docker privileges, global resource admission policy, shared catalogue policy, browser stream behavior, proxy/extensions/cookies contracts, or legacy API behavior.
+- CDP timeout, retry, readiness semantics, endpoint format or protocol changes;
+- Python automation scripts, their CDP behavior, executor, Run/RunTask,
+  cancellation, timeout, scheduler or catalogue changes;
+- public browser/API error contract, DB schema or migration;
+- Docker network/provisioning topology, host Docker cleanup/prune, Docker daemon
+  settings, resource capacity work, Windows/desktop support or vendor upgrades.
+
+If evidence shows that the browser process and runtime environment are healthy
+and the only remaining condition is CDP-level waiting/behavior, record the
+sanitized evidence and stop for a separate script-system decision. Do not
+change the core CDP policy in this task.
 
 ## 3. Confirmed current state
 
-- The accepted catalogue exposes metadata through `GET /api/v1/projects`. It validates manifests in `src/control-plane/catalogue-policy.js`; a runtime has the same `/automation:ro` source mount but never the writable policy root. The v1 catalogue intentionally has no execution endpoint.
-- `scripts/webmm-control-plane.js` mounts `createControlPlaneRouter()` at `/api/v1`. `src/control-plane/runtime-gateway.js` already enforces literal fixed-target operations and derives runtime host/Bearer only from the session owner.
-- `src/core/app.js` runs in each user runtime and mounts the narrow private browser adapter at `/api/browser-lifecycle`, alongside legacy `/api/runs` and desktop routes. The latter are not mounted by the control plane.
-- `BrowserLifecycleService` and `profile_leases`/`browser_instances` in runtime SQLite already enforce one active profile lease and recovery. The service accepts an owner type, but its durable acquisition currently records `ownerType: 'manual'` unconditionally; this must be corrected, not bypassed with another lock.
-- TS.md §§5.3, 6.8, 9, 14, 15, 17–18 and 22 require server-resolved trusted source, an automation lease, an isolated process context, timeout/cancel cleanup and no secrets/CDP endpoint in argv, URLs or logs.
+- TS.md requires Docker-first Linux deployment, a separate non-root runtime per
+  user, persistent user data/logs, internal browser endpoints and independent
+  browser lifecycle.
+- The user runtime runs as UID/GID 10001; its data and log volumes are prepared
+  by the provisioner-owned bounded initializer. Runtime does not receive Docker
+  socket or host browser ports.
+- src/services/browser-lifecycle.js owns profile lifecycle, durable state and
+  profile lease transitions. Runtime adapters own the actual local
+  Xvfb/CloakBrowser process start and cleanup.
+- scripts/automation-v1-docker-smoke.sh builds fresh images without source bind
+  mounts, provisions two isolated users, creates profiles and has exact
+  invocation-scoped cleanup plus a sanitized final PASS/FAIL total.
+- The prior failed smoke did not prove the cause. No timeout or retry tuning is
+  authorized by this task.
 
-## 4. Agreed design
+## 4. Required approach
 
-### 4.1 Run model and project snapshot
+### 4.1 Diagnose launch, do not tune CDP
 
-One `POST /api/v1/runs` creates one immutable user-runtime Run plus exactly one RunTask. Its strict request body is:
+On the approved Linux Docker host, inspect the actual fresh-profile start path.
+Establish which of these product-owned phases fails or prove they all succeed:
 
-```json
-{ "projectId": "example-project", "profileId": "canonical-uuid" }
-```
+1. profile directory and required runtime state preparation;
+2. UID/GID 10001 access to own data, logs and temporary locations;
+3. display/resource allocation and Xvfb startup;
+4. CloakBrowser command construction and child-process spawn;
+5. immediate child exit, signal, filesystem/permission or launch dependency
+   failure;
+6. attempt-owned terminal cleanup and lease release.
 
-Before contacting the runtime, the control plane reloads the catalogue and policy and requires `projectId` to be valid and enabled. It constructs a safe execution snapshot from the validated manifest: `projectId`, manifest version, catalogue format/version, `timeoutSeconds`, and a server-resolved entrypoint identity. The client never submits or overrides an entrypoint, path, command, environment, timeout, catalogue revision or CDP target.
+Diagnostics must use server-controlled phase names and safe error classes only.
+Do not publish CDP URL/port, PID, full command line, Docker ID, host path,
+cookie, token, request body or raw browser/daemon output.
 
-The runtime repeats manifest/path validation against its own `/automation:ro` mount before spawn and requires it to match the supplied snapshot. A changed/missing/invalid manifest or mismatch fails the Run with `PROJECT_SOURCE_CHANGED`/`PROJECT_UNAVAILABLE`; it must not run whatever file appeared after creation. Define and document a bounded snapshot identity (at minimum SHA-256 of manifest bytes plus project ID/version), and compare it at dispatch. No source code or paths are returned.
+### 4.2 Fix only the confirmed product-owned cause
 
-Runtime SQLite receives additive v1 tables/queries, separate from legacy `projects`, `runs` and `run_tasks`: use names such as `automation_runs_v1` and `automation_run_tasks_v1`. No destructive migration or reinterpretation of legacy rows is allowed. A Run has a random opaque UUID, profile/project snapshot, terminal timestamps and stable state. A task has its UUID, internal lease/browser identity, timestamps, bounded stable failure code and log path. Never persist CDP URLs, tokens, raw argv, secrets or raw stderr as DB fields.
+The minimal repair may modify the owning runtime/lifecycle/container setup only
+when the failure phase proves it necessary. It must:
 
-```text
-Run:     queued -> running -> completed | failed | cancelled | timed_out
-RunTask: queued -> waiting_lease -> starting_browser -> running
-                    -> completed | failed | cancelled | timed_out
-```
+- keep the runtime non-root and preserve its no-Docker/no-host-port boundary;
+- keep data and logs per-user and persistent across runtime recreation;
+- avoid global sleeps, arbitrary repeat loops, smoke-only workarounds or
+  changes to unrelated control-plane/provisioner timeouts;
+- create no duplicate browser instance, profile lease, display reservation or
+  child process group;
+- make final unsuccessful launch leave a clean, retryable profile state without
+  affecting another profile or user.
 
-Dispatch is immediate. A profile with a manual lease yields `409 PROFILE_BUSY` at creation and creates no Run. There is no waiting queue: `waiting_lease` is only a durable race transition and must settle to a terminal result, never wait indefinitely.
+Do not alter CDP policy. If a proposed repair would require changing CDP
+timeout/retry/protocol, stop and report the evidence instead.
 
-### 4.2 Public and private API contracts
+### 4.3 Fresh-image verification
 
-All public routes require a control-plane session; mutations also require current CSRF. They reject query parameters and unknown body keys. `userId`, runtime host, Bearer credential and private route derive only server-side.
+Create or extend a Linux-only verification stage that starts one valid newly
+created profile in a fresh runtime image. It must use the existing safe
+browser/profile API, retain the current sanitized reporting discipline and
+remove only resources created by its invocation.
 
-| Public route | Request / response | Semantics |
-|---|---|---|
-| `POST /api/v1/runs` | strict body above → `201` safe Run DTO | validates enabled project, profile UUID and a running owner runtime, then creates/starts one task |
-| `GET /api/v1/runs/:runId` | no body → safe Run DTO | reads only the requesting user's runtime record |
-| `POST /api/v1/runs/:runId/cancel` | `{}` → safe Run DTO | idempotent; terminal Run is unchanged |
-| `GET /api/v1/runs/:runId/log` | no body → `text/plain; charset=utf-8` | bounded safe tail of this task log |
+Each run must prove:
 
-Safe DTO: `{ runId, projectId, profileId, status, createdAt, startedAt|null, completedAt|null, failure? }`. `failure` contains only a documented stable code and fixed safe message. It never includes an upstream response, source path, argv, env, stack, raw stderr, CDP address, Docker detail, token, cookie or secret.
+- a newly created profile reaches the existing successful browser lifecycle
+  state;
+- runtime remains UID/GID 10001, with no published browser ports or Docker
+  capability;
+- a forced/exercised process-launch failure leaves no active lease, orphan child
+  or stale durable instance; and
+- the script prints one aggregate PASS/FAIL result and exits nonzero on failure.
 
-Add exactly four matching literal operations in `RUNTIME_AUTOMATION_OPS` in `src/control-plane/runtime-gateway.js`, targeting one new private adapter such as `/api/automation-runtime/...`. Each has its own bounded JSON request/response size and timeout. The gateway accepts no arbitrary path, method, headers, redirects, upgrade or runtime target, and relays only validated safe DTOs/errors. Create responds after durable acceptance/dispatch, never child completion.
-
-Stable errors: `INVALID_RUN_INPUT` (400), `PROJECT_NOT_FOUND` (404), `PROJECT_NOT_ENABLED` (409), `PROFILE_NOT_FOUND` (404), `PROFILE_BUSY` (409), `RUN_NOT_FOUND` (404), `RUNTIME_NOT_READY` (409), `RUNTIME_UNAVAILABLE` (503), `RUN_CONFLICT` (409), `CSRF_FAILED` (403), `RUN_LOG_UNAVAILABLE` (503 only for unrecoverable log read). Disabled versus unknown projects must be non-enumerating for normal users.
-
-### 4.3 Fixed Python protocol and isolation
-
-The runtime image supplies one operator-configured absolute Python interpreter (`WEBMM_AUTOMATION_PYTHON`), validated at startup as an executable regular file. No UI/runtime Settings override or fallback to host/home/legacy `stAuto0_path` or `python_path` is allowed. Docker build/deployment docs state how interpreter and dependencies are supplied.
-
-For an accepted task the executor:
-
-1. atomically records the lease with owner `automation:<runId>:<runTaskId>`;
-2. starts an isolated browser via `BrowserLifecycleService` with `ownerType: 'automation'`;
-3. creates a private `0600` context file under a runtime temporary root containing only `runId`, `runTaskId`, `profileId`, internal CDP endpoint and resolved output directory;
-4. launches the fixed interpreter with validated entrypoint and exactly `--webmm-context-file <path>`; child `cwd` is per-task writable output/work, never `/automation`;
-5. captures stdout/stderr in `/logs/runs/<runId>/<runTaskId>/` with a documented maximum size;
-6. on exit/cancel/timeout/start failure/shutdown, terminates only the child process group (bounded graceful then forced cleanup), removes the context file, stops its browser, releases the lease and commits exactly one terminal state.
-
-The child receives a minimized allowlisted environment: no control-plane session, runtime Bearer, API token, Docker credential, proxy password, cookie values or host filesystem paths. CDP exists only in the `0600` file, not argv/env/log/events. Source is read-only; profile data and other user mounts are inaccessible; no Docker/socket/capability/seccomp weakening is permitted. Exit `0` completes; nonzero fails. Manifest `timeoutSeconds` is the task timeout. No child callback/status API is created.
-
-### 4.4 Ownership, recovery and logs
-
-`BrowserLifecycleService` must pass validated `ownerType` to durable lease acquisition rather than hard-code `manual`. Its stop path needs owner-aware authorization: public manual lifecycle cannot stop an automation lease; executor cleanup can stop only matching run/task-owned instance. Owner IDs never enter public browser DTOs.
-
-Before accepting private automation traffic on boot, reconcile nonterminal v1 tasks. Prove child ownership via recorded scoped identity; otherwise kill only that group, remove context, clean up its browser/lease and mark `failed` with `INTERRUPTED_BY_RESTART`. This is idempotent; never PID-only matching, `pkill`, wildcard kill/broad delete, or manual-instance cleanup. Persistent profile data and completed logs survive restart.
-
-Log retrieval is owner-scoped at both boundaries, follows no symlink, reads only the resolved task log below run-log root, returns a capped tail as `text/plain; charset=utf-8`, and never becomes generic file API. Context/private endpoints must never appear in logs. UI renders logs as text, not HTML.
-
-### 4.5 UI
-
-Extend the accepted v1 Projects experience. For each enabled project, user selects one own profile and starts a run. Disable action while runtime unavailable/request in flight. Show only safe status/timestamps/bounded log; cancel only while nonterminal. Do not re-enable legacy Matrix/Runs/Scheduler views, APIs or stores.
+The harness must not warm the browser first, restart Docker, prune Docker
+resources or remove volumes/networks outside its exact namespace.
 
 ## 5. Functional and security requirements
 
-1. User launches only one valid enabled project in their running runtime on one existing own profile.
-2. Successful request creates one v1 Run/Task; failure before durable creation creates none; later error yields one terminal record.
-3. Task owns an `automation` lease and new browser; it never attaches to a manual browser, and manual operations cannot steal/stop it.
-4. Source change/invalidity, browser or child failure, cancel, timeout and restart always settle stable terminal status and scoped cleanup.
-5. User can read/cancel only their Run; another user cannot infer its Run/log/status/source.
-6. Repeated cancel racing natural exit/timeout produces one terminal commit; late events never overwrite it.
-7. Use strict schemas, body limits, literal maps and DB transactions for atomic state/lease changes. Treat catalogue files and output as untrusted for parsing/rendering.
-8. Audit only safe `runId`, `runTaskId`, `projectId`, `profileId`, user/action/outcome; never context/log body/path/credentials/CDP/argv.
+1. The first valid profile launch in a fresh Linux runtime starts reliably when
+   the runtime/container prerequisites are healthy.
+2. Process start, terminal cleanup and lease lifecycle stay exactly scoped to
+   the profile/user that initiated the start.
+3. A failed product-owned launch never appears as running and leaves no active
+   process, orphan reservation or leaked lease.
+4. Existing safe public browser errors remain unchanged and contain no internal
+   runtime, Docker, path, credential or browser-process data.
+5. Automation and manual browser lifecycle retain their shared profile-lease
+   behavior.
 
-## 6. Implementation plan and affected areas
+## 6. Implementation plan
 
-1. Add focused v1 manifest snapshot validation shared only by control plane/runtime-safe code; scanning never imports/executes a project.
-2. Add additive v1 Run/Task schema and persistence in `src/db/schema.js` and a dedicated runtime module, including migration/reconciliation queries. Leave legacy tables untouched.
-3. Add runtime executor, process-group controller, bounded log/context helpers and narrow authenticated router; mount only this router from `src/core/app.js`.
-4. Correct `src/services/browser-lifecycle.js` and persistence only for true automation ownership and owner-aware cleanup; extend lifecycle tests.
-5. Add `RUNTIME_AUTOMATION_OPS` transport/serializers to `src/control-plane/runtime-gateway.js`; wire four public routes and error mapping in `src/control-plane/routes.js`.
-6. Add fixed runtime-image/deployment configuration for `WEBMM_AUTOMATION_PYTHON` and a harmless fixture catalogue project using `--webmm-context-file`, without external calls/secrets.
-7. Extend v1 Projects client/store/view only; no legacy automation fallback.
-8. Add tests/smoke and update `README.md`, `docs/API.md`, `docs/DATABASE.md`, `docs/DEPLOY.md`, `CHANGELOG.md`, `ToDo.md` strictly by implementation fact.
+1. Identify active Linux runtime composition and all product-owned launch phases
+   listed in §4.1. Record a compact sanitized failure-phase map before code
+   changes.
+2. Reproduce or collect three independent fresh-image first-launch samples.
+   Distinguish an environment/process-start failure from a script-side CDP
+   condition.
+3. Add focused tests for the evidenced failure and cleanup invariant.
+4. Implement the smallest repair in the owning runtime/lifecycle/container
+   setup; do not modify CDP policy or automation code.
+5. Extend/add the Linux cold-start verification from §4.3.
+6. Run focused tests, lint, GUI build, three fresh-image first-launch runs and
+   the complete existing automation-v1 smoke.
+7. Update README.md, docs/DEPLOY.md, CHANGELOG.md and ToDo.md only for verified
+   runtime-start behavior. Do not claim a CDP policy change.
 
-## 7. Migration and rollback
+## 7. Verification
 
-- Migration is additive per user runtime SQLite, safe on existing DBs and leaves all legacy records unchanged.
-- Rollback stops dispatch, cleans active v1 tasks with this bounded contract, then disables v1 route/image feature. It never deletes profiles, browser data, legacy tables or accepted logs.
-- If no validated fixed Python interpreter exists, automation readiness fails safely; do not guess a host/legacy path.
+Developer must report the exact focused suite names and run:
 
-## 8. Verification
+    npx vitest run <focused lifecycle/runtime suites>
+    npm run lint
+    npm run build
 
-Developer must record exact existing commands. At minimum:
+On the approved Linux Docker host:
 
-```powershell
-npx vitest run tests/unit/<automation-v1-tests> tests/unit/<lifecycle-owner-tests> tests/integration/<control-plane-automation-v1-tests>
-npm run lint
-npm run build
-```
+    bash -n scripts/automation-v1-docker-smoke.sh
+    bash scripts/<cold-start-verification>.sh
+    bash scripts/<cold-start-verification>.sh
+    bash scripts/<cold-start-verification>.sh
+    bash scripts/automation-v1-docker-smoke.sh
 
-On approved Linux Docker host, fresh image scoped smoke must prove:
+Evidence must include the final commit SHA, fresh image identity if available,
+aggregate PASS/FAIL totals and sanctioned safe phase/error codes only.
 
-1. enabled harmless fixture runs on one stopped owner profile and reaches `completed`, with log, browser closure and released automation lease;
-2. disabled/unknown/tampered manifest never spawns; manual busy profile creates no run/process;
-3. cancel and timeout terminate only task child/browser with no context/lease/process leak; repeat cancel is deterministic;
-4. context/CDP/token never appears in argv, DTOs, audit/app logs or returned log;
-5. runtime recreation marks active task `INTERRUPTED_BY_RESTART`, releases only its resources, preserves profile data/logs;
-6. second user cannot read/cancel/log first user's Run; user runtime has neither policy mount nor Docker capability.
+## 8. Acceptance criteria
 
-Evidence contains image/source identity and PASS/FAIL totals only, never secrets, CDP, raw manifest/context, host paths or Docker internals.
+1. The actual Linux production launch path is traced and the root cause is
+   either repaired or proven to be outside this task's runtime/container scope.
+2. Three independent fresh-image first-launch verifications pass completely for
+   valid fixtures.
+3. Focused regression tests cover the proven launch failure and exact cleanup;
+   lint and GUI build pass.
+4. A failure-path check proves release of the profile lease and absence of
+   orphan process/state without changing safe public error behavior.
+5. Full bash scripts/automation-v1-docker-smoke.sh passes its final total on the
+   final SHA.
+6. No CDP timeout/retry/protocol, Python automation script, executor, public
+   API, DB schema, Docker privilege or topology change is included.
 
-## 9. Acceptance criteria
+## 9. Risks and decisions
 
-1. `POST /api/v1/runs` accepts only one enabled valid project/owner profile, creates one safe v1 Run/Task and returns promptly.
-2. Fixture project completes through private CDP context; source is read-only, output/log is user-scoped, and legacy executor/settings/API do not participate.
-3. Manual/automation starts conflict through the same durable lease; persisted owner type is accurate and there is no second lock.
-4. Cancel, timeout, child/browser failure and restart leave no active task child/context/browser/lease; unrelated work stays intact.
-5. Disabled/malformed/changed/unavailable source cannot execute; client selects no path/command/timeout/env/endpoint/runtime/user.
-6. APIs reject invalid body/query/upstream data safely, preserve cross-user isolation, return only safe documented DTO/errors.
-7. Log is owner-scoped, bounded/text-only and cannot read arbitrary files or expose secrets/endpoints.
-8. Targeted tests, lint, GUI build and scoped fresh-image Linux Docker smoke pass; documentation matches contract and exclusions.
+- The observed 21/22 result may be host/cache variability. Evidence must
+  distinguish that from a product-owned runtime launch defect.
+- A vendor/CloakBrowser defect is not a reason to weaken isolation, run the
+  runtime as root or hide failure. Preserve safe behavior and report a
+  sanitized reproduction instead.
+- If only script-side CDP behavior remains, this task ends with the evidence
+  and a proposed separate script-system task; it does not mutate CDP policy.
 
-## 10. Risks and constraints
+## 10. Documentation requirements
 
-- This defines a new project protocol; existing operator scripts must adapt. Legacy stAuto0 flags/token callbacks are forbidden.
-- A shared catalogue can change while task waits. Snapshot check fails rather than runs changed code; atomic release pinning is a future task.
-- Child has private CDP for its selected browser and remains trusted operator code, not untrusted-code sandbox.
-- This proves secure one-task execution, not capacity/fair scheduling; concurrency, matrix, scheduler and multi-host admission are later work.
+Document only proven Linux runtime-start behavior and its verification command.
+Do not publish endpoint/process diagnostics, make a capacity promise or claim
+Windows support.
 
-## 11. Documentation requirements
+## 11. Persistent Goal
 
-Document the exact manifest snapshot identity, Python delivery/configuration, public/private routes/DTO/errors, v1 runtime schema, task state/cleanup/recovery, run-log bounds and operator fixture/deployment workflow. Move this candidate in `ToDo.md` only after accepted evidence; do not claim scheduler/batch/retry implemented.
+Complete WMM-20260930-02: determine and, when product-owned, repair the cause
+of unreliable first CloakBrowser process launch for a valid new profile in a
+fresh Linux user runtime. Preserve non-root execution, per-user isolation,
+persistent volumes, lifecycle cleanup, durable state, shared lease behavior and
+safe public errors. Never change CDP timeout, retry, protocol or automation
+script behavior in this task. After every partial result or failed run, perform
+the next concrete safe diagnostic, repair or verification step; do not end with
+a status-only report while a product-owned next step exists. Completion requires
+focused tests, lint/build, three independent fresh-image launch PASS totals and
+a full automation-v1 smoke PASS on the final SHA. Permitted stop conditions are
+unavailable required Linux/Docker access, a proven external/vendor blocker, or
+proof that only script-side CDP behavior remains; each requires sanitized
+evidence and the exact next safe action.
 
-## 12. Persistent Goal
+## 12. Definition of Done
 
-Implement WMM-20260930-01 completely: one authenticated owner safely runs, observes and cancels exactly one currently enabled trusted catalogue project on one own profile through the v1 control-plane/runtime boundary. Preserve read-only catalogue, user isolation, owner-aware durable lease, source snapshot and scoped cleanup. Continue after partial implementation, test failure or investigation with the next clear implementation/verification step; do not end with a status report while one exists. Completion requires every acceptance evidence, targeted tests, lint, GUI build and sanitized fresh-image Linux Docker smoke. Stop only for unavailable required external dependency/secret, a decision expanding scope, unavailable environment, or proven blocker with evidence and next safe action.
-
-## 13. Definition of Done
-
-All acceptance criteria are evidenced on final commit; public/private API, runtime schema, image/deployment and docs agree; legacy automation remains outside v1; and no security boundary or unrelated capability broadened.
+All acceptance criteria have final-commit evidence. Runtime/lifecycle behavior,
+security boundaries, regression verification and documentation agree. The
+commit contains no unrelated automation, CDP policy, API, schema or host-Docker
+cleanup change.
