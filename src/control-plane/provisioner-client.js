@@ -17,6 +17,7 @@ const { buildRequest } = require('../provisioner/protocol');
 // the graceful container stop budget, otherwise a slow drain surfaces as a
 // spurious PROVISIONER_UNAVAILABLE while the server still completes the op.
 const DEFAULT_TIMEOUT_MS = 60000;
+const MAX_TIMEOUT_MS = 60000;
 
 function correlationId() {
   return crypto.randomBytes(8).toString('hex');
@@ -87,11 +88,16 @@ function callProvisioner({ socketPath, authToken, method, params = {}, timeoutMs
 }
 
 function provisionerConfigFromEnv(env = process.env) {
+  const requested = Number(env.WEBMM_PROVISIONER_TIMEOUT_MS);
   return {
     socketPath: env.WEBMM_PROVISIONER_SOCKET || '/run/webmm/provisioner.sock',
     authToken: env.WEBMM_PROVISIONER_TOKEN || null,
-    timeoutMs: env.WEBMM_PROVISIONER_TIMEOUT_MS ? Number(env.WEBMM_PROVISIONER_TIMEOUT_MS) : DEFAULT_TIMEOUT_MS,
+    // Runtime creation is asynchronous. A gateway request must never hold a
+    // session/HTTP connection beyond this contract while Docker is unhealthy.
+    timeoutMs: Number.isFinite(requested) && requested > 0
+      ? Math.min(requested, MAX_TIMEOUT_MS)
+      : DEFAULT_TIMEOUT_MS,
   };
 }
 
-module.exports = { callProvisioner, provisionerConfigFromEnv, correlationId, DEFAULT_TIMEOUT_MS };
+module.exports = { callProvisioner, provisionerConfigFromEnv, correlationId, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS };

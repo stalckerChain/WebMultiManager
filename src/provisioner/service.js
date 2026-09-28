@@ -523,6 +523,37 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
     return { created: true };
   }
 
+  async function initializeRuntimeVolumes(names) {
+    // Named volumes are created root-owned by Docker. Prepare them through a
+    // short-lived, networkless provisioner-owned helper so the actual runtime
+    // never starts as root merely to repair its own storage permissions.
+    const name = `${names.containerName}-volume-init`;
+    const body = {
+      Image: RUNTIME_IMAGE,
+      User: '0:0',
+      Entrypoint: ['/bin/chown'],
+      Cmd: ['-R', `${UID}:${UID}`, '/data', '/logs'],
+      HostConfig: {
+        NetworkMode: 'none',
+        ReadonlyRootfs: true,
+        CapDrop: ['ALL'],
+        CapAdd: ['CHOWN'],
+        Binds: [`${names.dataVolume}:/data`, `${names.logsVolume}:/logs`],
+      },
+      Labels: { 'webmm.managed-by': 'webmm-provisioner', 'webmm.role': 'volume-init' },
+    };
+    const created = await docker('POST', `/containers/create?name=${encodeURIComponent(name)}`, body);
+    if (created.status !== 201) throw mapDockerError('volume initializer create', created);
+    try {
+      const started = await docker('POST', `/containers/${encodeURIComponent(name)}/start`, undefined);
+      if (started.status !== 204 && started.status !== 304) throw mapDockerError('volume initializer start', started);
+      const waited = await docker('POST', `/containers/${encodeURIComponent(name)}/wait`, undefined);
+      if (waited.status !== 200 || !waited.body || waited.body.StatusCode !== 0) throw Object.assign(new Error('volume initializer failed'), { code: 'PROVISIONING_FAILED' });
+    } finally {
+      await docker('DELETE', `/containers/${encodeURIComponent(name)}?force=1`, undefined).catch(() => {});
+    }
+  }
+
   async function cleanupCreated(names, created) {
     // Best-effort removal of ONLY newly-created labelled resources.
     try {
@@ -613,6 +644,7 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
             created.data = d.created;
             const l = await ensureVolume(names.logsVolume, 'user-logs', names.suffix);
             created.logs = l.created;
+            await initializeRuntimeVolumes(names);
             // No preliminary graceful stop here: the public stopRuntime path
             // already asked for one (30s grace), and a second blocking stop
             // would double the worst case toward the Docker client timeout on
@@ -651,6 +683,7 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
           created.data = d.created;
           const l = await ensureVolume(names.logsVolume, 'user-logs', names.suffix);
           created.logs = l.created;
+          await initializeRuntimeVolumes(names);
           if ((raw.State || {}).Running) {
             await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/stop?t=${STOP_TIMEOUT_SECS}`, undefined).catch(() => {});
           }
@@ -682,6 +715,7 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
         created.data = d.created;
         const l = await ensureVolume(names.logsVolume, 'user-logs', names.suffix);
         created.logs = l.created;
+        await initializeRuntimeVolumes(names);
         await createV1Container({ names, labels, apiToken });
         created.container = true;
         const start = await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/start`, undefined);

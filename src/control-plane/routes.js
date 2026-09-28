@@ -90,9 +90,9 @@ function getLogger() {
   try { return require('../logger').logger; } catch { return console; }
 }
 
-function audit(event, { userId = null, correlation = null, result = null } = {}) {
+function audit(event, { userId = null, correlation = null, result = null, gateway = null } = {}) {
   try {
-    getLogger().info({ component: 'control-plane', audit: event, userId, correlationId: correlation, result });
+    getLogger().info({ component: 'control-plane', audit: event, userId, correlationId: correlation, result, ...(gateway ? { gateway } : {}) });
   } catch { /* ignore */ }
 }
 
@@ -357,19 +357,20 @@ function createControlPlaneRouter(options = {}) {
     }
     if (err && err.code === 'RUNTIME_UPSTREAM') {
       const st = err.upstreamStatus;
+      const gateway = { operation: 'profile', upstreamStatus: Number.isInteger(st) ? st : null, errorClass: 'RUNTIME_UPSTREAM' };
       if (st === 404) {
-        audit(action, { userId, correlation, result: 'not_found' });
+        audit(action, { userId, correlation, result: 'not_found', gateway });
         return res.status(404).json({ error: { code: 'PROFILE_NOT_FOUND', message: 'Profile not found' } });
       }
       if (st === 409) {
-        audit(action, { userId, correlation, result: 'conflict' });
+        audit(action, { userId, correlation, result: 'conflict', gateway });
         return res.status(409).json({ error: { code: 'PROFILE_CONFLICT', message: 'Profile operation conflict' } });
       }
       if (st === 400) {
-        audit(action, { userId, correlation, result: 'invalid_input' });
+        audit(action, { userId, correlation, result: 'invalid_input', gateway });
         return res.status(400).json({ error: { code: 'INVALID_PROFILE_INPUT', message: 'Invalid profile input' } });
       }
-      audit(action, { userId, correlation, result: 'unavailable' });
+      audit(action, { userId, correlation, result: 'unavailable', gateway });
       return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
     }
     audit(action, { userId, correlation, result: 'unavailable' });
