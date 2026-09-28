@@ -229,31 +229,46 @@ security boundaries, regression verification and documentation agree. The
 commit contains no unrelated automation, CDP policy, API, schema or host-Docker
 cleanup change.
 
-## 13. Developer evidence (2026-09-28, final SHA bf8cf0a4a1f9b8c849c98cc4b8050053552ebfd3)
+## 13. Developer evidence (2026-09-29; runs on be23225, tip 5f1d828 differs by this text only)
 
-Outcome: permitted stop. No product-owned runtime/container defect found;
-browser process and runtime environment proven healthy, only CDP-level
-waiting remains. No CDP policy, automation, API, schema or topology change
-made. Deliverable `scripts/cold-start-docker-smoke.sh` (§4.3) added.
+Failure-path harness fixed per review: the proxy pre-check scenario is
+replaced by a real browser process failure — the harness SIGKILLs the actual
+`chrome` child mid-start inside the disposable runtime, then asserts terminal
+settlement, `lease=0 active=0` (read-only), no orphan chain via
+`runtime-chain-probe.js`, and clean retry. The new section is committed but
+not yet exercised end-to-end: all runs below fail at the first-launch gate
+before reaching it.
 
-Failure-phase map (§4.1, server-controlled codes only): profile prep OK,
-UID 10001 data/log ownership OK, Xvfb/display OK, spawn OK, immediate child
-exit OK under production seccomp v2 (only a non-production default-seccomp
-container failed with a sandbox error), terminal cleanup + lease release OK
-(`failed` + `BROWSER_START_FAILED`, retry permitted; covered by
+Three independent fresh-image runs of `scripts/cold-start-docker-smoke.sh`
+(`--no-cache` builds, control-plane path, one new profile, no warming) on
+be23225 — all FAIL identically:
+`first launch of new profile reaches running (start_call_s=20
+code=BROWSER_START_FAILED)`. 12/12 pre-gate checks PASS each time (fresh
+images, provisioner, control plane, user, runtime ready, no published ports,
+UID 10001 ownership, no Docker capability, profile created). Logs:
+`.smoke-reports/cold-start-cold-start-20260928-180643-4049201.log`,
+`...-182945-4063780.log`, plus the earlier `...-164833-4009852.log`
+(SHA bf8cf0a, same signature).
+
+Full `scripts/automation-v1-docker-smoke.sh` on be23225 —
+`SMOKE RESULT: FAIL (21 passes, 1 failures)`, failing check
+`v1 create/status/log completes`; all 21 other checks PASS, including the
+manual lease-conflict check immediately after (profile launchable on retry).
+Log: `.smoke-reports/automation-v1-automation-v1-20260928-193324-4101265.log`.
+
+Failure-phase map (§4.1, safe codes only): profile prep, UID 10001
+ownership, Xvfb/display, spawn all healthy; terminal cleanup + lease release
+healthy (`failed` + `BROWSER_START_FAILED`, covered by
 `browser-lifecycle-durable.test.js` "failed start writes failed row…").
-
-Fresh-image first-launch samples (runtime 146.0.7680.177.5):
-formal `cold-start-docker-smoke.sh` run → FAIL, first-launch start_call 20s,
-code `BROWSER_START_FAILED` (≈15s CDP budget + overhead; log
-`.smoke-reports/cold-start-cold-start-20260928-164833-4009852.log`);
-direct-API samples on the same fresh image → OK ~3s, OK ~10–13s (chain alive
-at t+8s), OK ~17–20s (chain alive at t+6/11/16s, profile init progressing),
-offline (`--network none`) OK 5.4s.
-
-Checks: focused suites 70 passed, `npm run lint` 0 errors, `npm run build`
-OK, `bash -n` OK for both smoke scripts. Runs #2/#3 and the full
-automation-v1 smoke were intentionally not pursued (load lottery, not product
-signal). Proposed separate task: cold-start readiness budget policy
+Direct-API samples on the same image lineage: OK ~3s, ~10–13s (chain alive
+at t+8s), ~17–20s (chain alive at t+6/11/16s, profile init progressing),
+offline OK 5.4s. Conclusion unchanged: browser process and runtime
+environment healthy, only CDP-level waiting (15s budget vs 3–20s cold
+first-run latency) remains. No CDP policy, automation, API, schema or
+topology change made. Checks: focused suites 70 passed, `npm run lint`
+0 errors, `npm run build` OK, `bash -n` OK both scripts. Note: host Docker
+daemon was sluggish (stuck container removal took minutes, one tool-timeout
+kill left scoped leftovers that were removed exactly; no prune/restart
+performed). Proposed separate task: cold-start readiness budget policy
 (lifecycle hardcoded `cdpReadyTimeoutMs: 15000` vs config default 30000 and
 gateway 45s; 30s smoke fixture timeout).
