@@ -104,7 +104,6 @@ A_COOKIE="$(auth smoke-a)"; A_CSRF="$(csrf smoke-a)"
 
 post() { curl -s --max-time 180 -H "Cookie: webmm_session=$1" -H "X-CSRF-Token: $2" -H 'Content-Type: application/json' -X POST "$API$3" -d "${4:-'{}'}"; }
 get() { curl -s --max-time 30 -H "Cookie: webmm_session=$1" "$API$2"; }
-put() { curl -s --max-time 30 -H "Cookie: webmm_session=$1" -H "X-CSRF-Token: $2" -H 'Content-Type: application/json' -X PUT "$API$3" -d "${4:-'{}'}"; }
 ensure() { curl -s --max-time 70 -o "$WORK/ensure-a.json" -w '%{http_code}' -H "Cookie: webmm_session=$1" -H "X-CSRF-Token: $2" -H 'Content-Type: application/json' -X POST "$API/api/v1/runtime/ensure" -d '{}'; }
 ENSURE_A_CODE="$(ensure "$A_COOKIE" "$A_CSRF")"
 [ "$ENSURE_A_CODE" = 200 ] && pass "ensureRuntime returns bounded acceptance" || fail "ensureRuntime returns bounded acceptance"
@@ -179,28 +178,101 @@ else
   fail "manual stop returns to stopped"
 fi
 
-# --- Forced launch failure: unreachable loopback proxy, then exact cleanup. ---
-# Loopback closed port only: no external traffic, fails fast in proxy check.
-PROXY_RESP="$(post "$A_COOKIE" "$A_CSRF" /api/v1/proxies '{"type":"http","host":"127.0.0.1","port":9}')"
-PROXY_ID="$(node -e "try{const b=JSON.parse(process.argv[1]);console.log(b.id||b.proxyId||'')}catch{console.log('')}" "$PROXY_RESP")"
-if [ -n "$PROXY_ID" ]; then pass "unreachable fixture proxy created"; else fail "unreachable fixture proxy created"; fi
-put "$A_COOKIE" "$A_CSRF" "/api/v1/profiles/$PA_ID" "{\"proxy_id\":$PROXY_ID}" > /dev/null
-FAIL_START="$(post "$A_COOKIE" "$A_CSRF" "/api/v1/profiles/$PA_ID/browser/start" '{}' || true)"
+# --- Forced REAL process-launch failure: SIGKILL the browser child mid-start.
+# A proxy failure dies in checkProxy before any spawn and proves nothing about
+# process cleanup. Here the start call runs in the background while the harness
+# (operator, disposable container only) kills the actual `chrome` child as soon
+# as it appears. The runtime must record an early exit, tear the attempt down
+# in reverse order, settle terminal state and release the lease. If the kill
+# lands after `running`, the crash path must do the same scoped settlement.
+# Read-only forensics below print counts only: no internals, paths or secrets.
+chain_count() {
+  docker exec -i "$A_CTR" node -e '
+let n=0; const target=process.argv[1];
+for (const p of require("fs").readdirSync("/proc")) {
+  if (!/^[0-9]+$/.test(p)) continue;
+  try { if (require("fs").readFileSync("/proc/"+p+"/comm","utf8").trim()===target) n+=1; } catch {}
+}
+console.log(n);' "$1" 2>/dev/null || echo 0
+}
+kill_chrome() {
+  docker exec -i "$A_CTR" node -e '
+let k=0;
+for (const p of require("fs").readdirSync("/proc")) {
+  if (!/^[0-9]+$/.test(p)) continue;
+  try {
+    if (require("fs").readFileSync("/proc/"+p+"/comm","utf8").trim()==="chrome") {
+      try { process.kill(Number(p),"SIGKILL"); k+=1; } catch {}
+    }
+  } catch {}
+}
+console.log(k);' 2>/dev/null || echo 0
+}
+durable_counts() {
+  # Read-only: active lease rows and non-terminal instance rows for the profile.
+  docker exec -i "$A_CTR" node -e '
+const D=require("/app/node_modules/better-sqlite3")("/data/app.db",{readonly:true});
+const pid=process.argv[1];
+const lease=D.prepare("SELECT COUNT(*) c FROM profile_leases WHERE profile_id=?").get(pid).c;
+const active=D.prepare("SELECT COUNT(*) c FROM browser_instances WHERE profile_id=? AND state IN (\x27starting\x27,\x27running\x27,\x27stopping\x27)").get(pid).c;
+console.log("lease="+lease+" active="+active);' "$1" 2>/dev/null || echo "lease=? active=?"
+}
+post "$A_COOKIE" "$A_CSRF" "/api/v1/profiles/$PA_ID/browser/start" '{}' > "$WORK/fail-start.json" 2>&1 &
+FAIL_CALL_PID="$!"
+KILLED=0
+for _ in $(seq 1 30); do
+  if ! kill -0 "$FAIL_CALL_PID" 2>/dev/null; then break; fi
+  if [ "$(chain_count chrome)" -gt 0 ]; then
+    KILLED="$(kill_chrome)"
+    break
+  fi
+  sleep 1
+done
+wait "$FAIL_CALL_PID" || true
+FAIL_START="$(cat "$WORK/fail-start.json" 2>/dev/null || true)"
+if [ "$KILLED" -gt 0 ]; then
+  pass "browser child killed mid-start (process-launch failure forced)"
+else
+  fail "browser child killed mid-start (no chrome child observed)"
+fi
 FAIL_STATUS="$(get "$A_COOKIE" "/api/v1/profiles/$PA_ID/browser/status")"
 if [ "$(browser_state "$FAIL_STATUS")" != running ]; then
-  pass "forced launch failure never appears as running (code=$(browser_code "$FAIL_STATUS"))"
+  pass "forced process failure never appears as running (code=$(browser_code "$FAIL_STATUS"))"
 else
-  fail "forced launch failure never appears as running"
+  fail "forced process failure never appears as running"
+fi
+# Bounded settle: crash-vs-start-failure orderings converge here.
+SETTLED=""
+for _ in $(seq 1 30); do
+  SETTLED="$(get "$A_COOKIE" "/api/v1/profiles/$PA_ID/browser/status")"
+  case "$(browser_state "$SETTLED")" in failed|stopped) break;; esac
+  sleep 2
+done
+if [ "$(browser_state "$SETTLED")" = failed ] || [ "$(browser_state "$SETTLED")" = stopped ]; then
+  pass "forced failure settles terminal state"
+else
+  fail "forced failure settles terminal state"
+fi
+DURABLE="$(durable_counts "$PA_ID")"
+if [ "$DURABLE" = "lease=0 active=0" ]; then
+  pass "forced failure leaves no active lease or stale instance ($DURABLE)"
+else
+  fail "forced failure leaves no active lease or stale instance ($DURABLE)"
 fi
 if docker exec -i "$A_CTR" node - stopped < "$REPO/scripts/runtime-chain-probe.js" >/dev/null 2>&1; then
   pass "forced failure leaves no orphan browser chain"
 else
   fail "forced failure leaves no orphan browser chain"
 fi
-put "$A_COOKIE" "$A_CSRF" "/api/v1/profiles/$PA_ID" '{"proxy_id":null}' > /dev/null
-# The retry start call itself (lease released -> running again proves it).
-RETRY_START="$(post "$A_COOKIE" "$A_CSRF" "/api/v1/profiles/$PA_ID/browser/start" '{}' || true)"
-if RETRY_STATUS="$(wait_browser "$A_COOKIE" "$PA_ID" running)"; then
+# Retry with backoff: a still-releasing lease surfaces as PROFILE_BUSY first.
+RETRIED=0
+for _ in $(seq 1 30); do
+  RETRY_START="$(post "$A_COOKIE" "$A_CSRF" "/api/v1/profiles/$PA_ID/browser/start" '{}' || true)"
+  if RETRY_STATUS="$(wait_browser "$A_COOKIE" "$PA_ID" running)"; then RETRIED=1; break; fi
+  if printf '%s' "$RETRY_START" | grep -q PROFILE_BUSY; then sleep 2; continue; fi
+  break
+done
+if [ "$RETRIED" = 1 ]; then
   pass "failed profile retries cleanly after lease release"
 else
   fail "failed profile retries cleanly after lease release (code=$(browser_code "$RETRY_START"))"
