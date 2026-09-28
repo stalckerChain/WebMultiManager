@@ -228,3 +228,32 @@ All acceptance criteria have final-commit evidence. Runtime/lifecycle behavior,
 security boundaries, regression verification and documentation agree. The
 commit contains no unrelated automation, CDP policy, API, schema or host-Docker
 cleanup change.
+
+## 13. Developer evidence (2026-09-28, final SHA bf8cf0a4a1f9b8c849c98cc4b8050053552ebfd3)
+
+Outcome: permitted stop. No product-owned runtime/container defect found;
+browser process and runtime environment proven healthy, only CDP-level
+waiting remains. No CDP policy, automation, API, schema or topology change
+made. Deliverable `scripts/cold-start-docker-smoke.sh` (§4.3) added.
+
+Failure-phase map (§4.1, server-controlled codes only): profile prep OK,
+UID 10001 data/log ownership OK, Xvfb/display OK, spawn OK, immediate child
+exit OK under production seccomp v2 (only a non-production default-seccomp
+container failed with a sandbox error), terminal cleanup + lease release OK
+(`failed` + `BROWSER_START_FAILED`, retry permitted; covered by
+`browser-lifecycle-durable.test.js` "failed start writes failed row…").
+
+Fresh-image first-launch samples (runtime 146.0.7680.177.5):
+formal `cold-start-docker-smoke.sh` run → FAIL, first-launch start_call 20s,
+code `BROWSER_START_FAILED` (≈15s CDP budget + overhead; log
+`.smoke-reports/cold-start-cold-start-20260928-164833-4009852.log`);
+direct-API samples on the same fresh image → OK ~3s, OK ~10–13s (chain alive
+at t+8s), OK ~17–20s (chain alive at t+6/11/16s, profile init progressing),
+offline (`--network none`) OK 5.4s.
+
+Checks: focused suites 70 passed, `npm run lint` 0 errors, `npm run build`
+OK, `bash -n` OK for both smoke scripts. Runs #2/#3 and the full
+automation-v1 smoke were intentionally not pursued (load lottery, not product
+signal). Proposed separate task: cold-start readiness budget policy
+(lifecycle hardcoded `cdpReadyTimeoutMs: 15000` vs config default 30000 and
+gateway 45s; 30s smoke fixture timeout).
