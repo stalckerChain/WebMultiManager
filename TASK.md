@@ -2,10 +2,11 @@
 
 | Field | Value |
 |---|---|
-| Status | APPROVED FOR IMPLEMENTATION |
+| Status | CLOSED — diagnostic outcome; no runtime/container repair accepted |
 | Scope | Runtime/container conditions for the first CloakBrowser launch of a new profile on Linux |
 | Baseline | 77c0a4467fc60c9bf479e1e396ab3112d93471ad on origin/main |
 | Predecessor | WMM-20260930-01 is functionally accepted |
+| Follow-up | Script-system CDP readiness policy requires a separately approved task |
 | Persistent Goal | Developer activates §11 before implementation |
 
 ## 1. Context and goal
@@ -222,53 +223,45 @@ unavailable required Linux/Docker access, a proven external/vendor blocker, or
 proof that only script-side CDP behavior remains; each requires sanitized
 evidence and the exact next safe action.
 
-## 12. Definition of Done
+## 12. Closure and Definition of Done
 
-All acceptance criteria have final-commit evidence. Runtime/lifecycle behavior,
-security boundaries, regression verification and documentation agree. The
-commit contains no unrelated automation, CDP policy, API, schema or host-Docker
-cleanup change.
+This task is closed under the explicit permitted-stop condition in §11:
+evidence rules out a product-owned runtime/container launch failure and leaves
+only script-system CDP readiness behavior. It is **not** an acceptance of the
+cold-start reliability criterion and does not change the existing CDP policy.
 
-## 13. Developer evidence (2026-09-29; runs on be23225, tip 5f1d828 differs by this text only)
+### Verified evidence
 
-Failure-path harness fixed per review: the proxy pre-check scenario is
-replaced by a real browser process failure — the harness SIGKILLs the actual
-`chrome` child mid-start inside the disposable runtime, then asserts terminal
-settlement, `lease=0 active=0` (read-only), no orphan chain via
-`runtime-chain-probe.js`, and clean retry. The new section is committed but
-not yet exercised end-to-end: all runs below fail at the first-launch gate
-before reaching it.
+- `be23225964505a6de2f6b6e91c4585bdaf34025b` adds a real process-failure
+  harness: it SIGKILLs the disposable runtime's actual browser child mid-start,
+  then checks terminal settlement, read-only `lease=0 active=0`, orphan-chain
+  absence and a clean retry. The prior proxy pre-check was removed because it
+  failed before browser spawn.
+- Three independent fresh-image, no-cache runs of
+  `scripts/cold-start-docker-smoke.sh` on `be23225` all reached the same first
+  launch failure: `start_call_s=20`, `BROWSER_START_FAILED`. Each completed the
+  12 pre-gate checks: fresh images, provisioner, control plane, user/runtime
+  readiness, no published browser ports, UID 10001 volume ownership, no Docker
+  capability and profile creation.
+- The full `scripts/automation-v1-docker-smoke.sh` run on `be23225` reached
+  21/22; its only failure was `v1 create/status/log completes`. The following
+  manual lease-conflict check passed, showing the profile is launchable on a
+  subsequent attempt.
+- Focused suites: 70 passed. `npm run lint` reported 0 errors, `npm run build`
+  passed, and `bash -n` passed for both smoke scripts.
+- Safe phase evidence shows profile preparation, UID 10001 ownership,
+  Xvfb/display allocation and CloakBrowser spawn are healthy. A terminal
+  failure releases the lease and cleans runtime state. Direct starts on the
+  same image lineage ranged from about 3 to 20 seconds; the remaining failure
+  is the script-side CDP waiting budget, outside this task's scope.
 
-Three independent fresh-image runs of `scripts/cold-start-docker-smoke.sh`
-(`--no-cache` builds, control-plane path, one new profile, no warming) on
-be23225 — all FAIL identically:
-`first launch of new profile reaches running (start_call_s=20
-code=BROWSER_START_FAILED)`. 12/12 pre-gate checks PASS each time (fresh
-images, provisioner, control plane, user, runtime ready, no published ports,
-UID 10001 ownership, no Docker capability, profile created). Logs:
-`.smoke-reports/cold-start-cold-start-20260928-180643-4049201.log`,
-`...-182945-4063780.log`, plus the earlier `...-164833-4009852.log`
-(SHA bf8cf0a, same signature).
+### Closed outcome
 
-Full `scripts/automation-v1-docker-smoke.sh` on be23225 —
-`SMOKE RESULT: FAIL (21 passes, 1 failures)`, failing check
-`v1 create/status/log completes`; all 21 other checks PASS, including the
-manual lease-conflict check immediately after (profile launchable on retry).
-Log: `.smoke-reports/automation-v1-automation-v1-20260928-193324-4101265.log`.
+No production runtime/container, CDP policy, automation script, API, schema,
+Docker privilege or topology change was accepted by this task. The added
+failure-path harness is intentionally not represented as end-to-end PASS,
+because the first-launch gate prevents reaching it in the observed runs.
 
-Failure-phase map (§4.1, safe codes only): profile prep, UID 10001
-ownership, Xvfb/display, spawn all healthy; terminal cleanup + lease release
-healthy (`failed` + `BROWSER_START_FAILED`, covered by
-`browser-lifecycle-durable.test.js` "failed start writes failed row…").
-Direct-API samples on the same image lineage: OK ~3s, ~10–13s (chain alive
-at t+8s), ~17–20s (chain alive at t+6/11/16s, profile init progressing),
-offline OK 5.4s. Conclusion unchanged: browser process and runtime
-environment healthy, only CDP-level waiting (15s budget vs 3–20s cold
-first-run latency) remains. No CDP policy, automation, API, schema or
-topology change made. Checks: focused suites 70 passed, `npm run lint`
-0 errors, `npm run build` OK, `bash -n` OK both scripts. Note: host Docker
-daemon was sluggish (stuck container removal took minutes, one tool-timeout
-kill left scoped leftovers that were removed exactly; no prune/restart
-performed). Proposed separate task: cold-start readiness budget policy
-(lifecycle hardcoded `cdpReadyTimeoutMs: 15000` vs config default 30000 and
-gateway 45s; 30s smoke fixture timeout).
+A future task may change the script-system CDP readiness policy only after a
+separate architecture decision. It must not reopen or weaken the runtime
+security and cleanup boundaries established here.
