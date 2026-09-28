@@ -402,6 +402,12 @@
     "operatorTitle": "目录策略",
     "empty": "暂无可用项目。请联系运营商启用目录项目。",
     "timeout": "超时 {seconds}秒",
-    "policyMalformed": "策略文件损坏或不可读；已启用列表为空（fail-closed）。保存将替换它。"
+    "policyMalformed": "策略文件损坏或不可读；已启用列表为空（fail-closed）。保存将替换它。",
+    "runTitle": "自动化运行",
+    "runStatus": "状态：{status}",
+    "runCreated": "创建时间：{value}",
+    "runStarted": "开始时间：{value}",
+    "runFinished": "结束时间：{value}",
+    "runFailure": "失败：{code}"
   }
 }

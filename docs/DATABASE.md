@@ -85,6 +85,12 @@ plaintext `username TEXT` / `password TEXT` в per-user runtime SQLite.
   single-task contract. Они не переиспользуют legacy `runs`/`run_tasks` и
   содержат только IDs, status/timestamps, bounded failure code и scoped child
   identity. CDP URL, argv, secrets, raw stderr и runtime paths не хранятся.
+  Lease берётся в `profile_leases` с `owner_type='automation'` и
+  `owner_id='automation:<runId>:<runTaskId>'` до запуска runtime — второго
+  лока нет; manual/automation конфликтуют через тот же PK. Snapshot source
+  хранится как JSON (`manifestSha256 + entrypointSha256 + projectId/version`)
+  и повторно сверяется при dispatch. Durable `waiting_lease` нет: создание
+  либо сразу резервирует lease, либо возвращает `PROFILE_BUSY` без записей.
 - `schedules` — расписания для scheduler
 - `system_config` — несекретные системные настройки
 

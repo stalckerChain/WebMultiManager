@@ -62,6 +62,16 @@
     (enabled+valid) и admin-only `GET|PUT /api/v1/operator/projects*`,
     read-only `/projects` + admin `/operator/projects` в UI; исполнение
     (Run/lease/CDP) — следующий срез. Scoped Linux Docker smoke **20/0**.
+    Срез исполнения single-task (WMM-20260930-01) реализован с evidence
+    (unit 20/20 automation-v1+lifecycle-owner+control-plane, lint 0 errors,
+    GUI build PASS, fresh-image Linux Docker smoke **22/22** дважды):
+    `POST/GET /api/v1/runs`, idempotent cancel, bounded `log`, automation
+    lease, snapshot-идентичность, fixed Python protocol, scoped cleanup;
+    acceptance — за ревьюером. Наблюдение для browser-слоя (не acceptance
+    automation): холодный первый старт CloakBrowser в свежем контейнере
+    периодически превышает CDP-budget 15с (`BROWSER_START_FAILED`, продукт
+    при этом корректно терминирует/чистит/освобождает lease) — кандидат
+    отдельной задачи, не менять унилатерально.
 
 ## Browser runtime
 

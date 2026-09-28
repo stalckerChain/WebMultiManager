@@ -1172,6 +1172,15 @@ function createControlPlaneRouter(options = {}) {
   // --- Trusted automation v1 (WMM-20260930-01) ----------------------------
   // The client selects only an enabled catalogue ID and one profile UUID.
   // Snapshot material and the fixed private runtime target are server-derived.
+  // Public failure codes are a closed set (WMM-20260930-01 §4.2). Any other
+  // upstream marker (raw errno, stack-derived code) degrades to a fixed safe
+  // code and never reaches the client verbatim.
+  const PUBLIC_RUN_FAILURES = new Set([
+    'BROWSER_START_FAILED', 'EXECUTION_SETUP_FAILED', 'PROCESS_START_FAILED',
+    'PROCESS_FAILED', 'TIMED_OUT', 'INTERRUPTED_BY_RESTART', 'EXECUTOR_UNAVAILABLE',
+    'PROJECT_SOURCE_CHANGED', 'PROJECT_UNAVAILABLE', 'PROFILE_BUSY',
+  ]);
+
   function safeRunDto(body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
     const keys = ['runId', 'projectId', 'profileId', 'status', 'createdAt', 'startedAt', 'completedAt', 'failure'];
@@ -1181,11 +1190,12 @@ function createControlPlaneRouter(options = {}) {
       || typeof body.projectId !== 'string' || !cataloguePolicy.isValidProjectId(body.projectId)
       || typeof body.profileId !== 'string' || !profileValidation.isValidProfileId(body.profileId)
       || !['queued', 'running', 'completed', 'failed', 'cancelled', 'timed_out'].includes(body.status)) return null;
+    const failureCode = body.failure ? String(body.failure) : '';
     return {
       runId: body.runId, projectId: body.projectId, profileId: body.profileId,
       status: body.status, createdAt: body.createdAt || null, startedAt: body.startedAt || null,
       completedAt: body.completedAt || null,
-      ...(body.failure ? { failure: { code: String(body.failure), message: 'Automation task failed' } } : {}),
+      ...(failureCode ? { failure: { code: PUBLIC_RUN_FAILURES.has(failureCode) ? failureCode : 'EXECUTION_FAILED', message: 'Automation task failed' } } : {}),
     };
   }
 
@@ -1214,13 +1224,28 @@ function createControlPlaneRouter(options = {}) {
     };
   }
 
+  // Upstream runtime bodies carry flat stable codes ({ error, code }); legacy
+  // ApiError bodies nest under error.code. Accept either shape, never relay.
+  function upstreamRunCode(err) {
+    const body = err && err.upstreamBody;
+    if (!body || typeof body !== 'object') return null;
+    if (typeof body.code === 'string') return body.code;
+    const nested = body.error;
+    if (nested && typeof nested === 'object' && typeof nested.code === 'string') return nested.code;
+    return null;
+  }
+
   function sendRunError(res, err) {
     const code = err && err.code;
     const map = {
       INVALID_RUN_INPUT: [400, 'Invalid run input'], PROJECT_NOT_FOUND: [404, 'Project not found'],
-      PROJECT_NOT_ENABLED: [409, 'Project is not enabled'], PROFILE_NOT_FOUND: [404, 'Profile not found'],
+      PROJECT_NOT_ENABLED: [409, 'Project is not enabled'],
+      PROJECT_SOURCE_CHANGED: [409, 'Automation source changed'],
+      PROJECT_UNAVAILABLE: [409, 'Automation source is unavailable'],
+      PROFILE_NOT_FOUND: [404, 'Profile not found'],
       PROFILE_BUSY: [409, 'Profile is busy'], RUN_NOT_FOUND: [404, 'Run not found'],
       RUN_CONFLICT: [409, 'Run conflict'], RUNTIME_NOT_READY: [409, 'Runtime is not running'],
+      RUN_LOG_UNAVAILABLE: [503, 'Run log is unavailable'],
     };
     const result = map[code] || [503, 'Runtime service is unavailable'];
     return res.status(result[0]).json({ error: { code: code && map[code] ? code : 'RUNTIME_UNAVAILABLE', message: result[1] } });
@@ -1248,9 +1273,15 @@ function createControlPlaneRouter(options = {}) {
       return res.status(201).json(dto);
     } catch (err) {
       if (err && err.code === 'RUNTIME_UPSTREAM') {
-        const upstream = err.upstreamBody && (err.upstreamBody.error || err.upstreamBody);
-        if (err.upstreamStatus === 404) err.code = 'PROFILE_NOT_FOUND';
-        else if (err.upstreamStatus === 409) err.code = upstream && upstream.code === 'PROFILE_BUSY' ? 'PROFILE_BUSY' : 'RUN_CONFLICT';
+        const upstreamCode = upstreamRunCode(err);
+        if (err.upstreamStatus === 400) err.code = 'INVALID_RUN_INPUT';
+        else if (err.upstreamStatus === 404) err.code = 'PROFILE_NOT_FOUND';
+        else if (err.upstreamStatus === 409) {
+          err.code = upstreamCode === 'PROFILE_BUSY' ? 'PROFILE_BUSY'
+            : upstreamCode === 'PROJECT_SOURCE_CHANGED' ? 'PROJECT_SOURCE_CHANGED'
+              : upstreamCode === 'PROJECT_UNAVAILABLE' ? 'PROJECT_UNAVAILABLE'
+                : 'RUN_CONFLICT';
+        }
       }
       return sendRunError(res, err);
     }
@@ -1268,7 +1299,19 @@ function createControlPlaneRouter(options = {}) {
       const dto = safeRunDto(upstream.body); if (!dto) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
       return res.json(dto);
     } catch (err) {
-      if (err && err.code === 'RUNTIME_UPSTREAM' && err.upstreamStatus === 404) err.code = 'RUN_NOT_FOUND';
+      if (err && err.code === 'RUNTIME_UPSTREAM') {
+        const upstreamCode = upstreamRunCode(err);
+        if (err.upstreamStatus === 404) err.code = 'RUN_NOT_FOUND';
+        else if (err.upstreamStatus === 400) err.code = 'INVALID_RUN_INPUT';
+        else if (err.upstreamStatus === 409) {
+          err.code = upstreamCode === 'PROFILE_BUSY' ? 'PROFILE_BUSY'
+            : upstreamCode === 'PROJECT_SOURCE_CHANGED' ? 'PROJECT_SOURCE_CHANGED'
+              : upstreamCode === 'PROJECT_UNAVAILABLE' ? 'PROJECT_UNAVAILABLE'
+                : 'RUN_CONFLICT';
+        } else if (err.upstreamStatus === 503 && upstreamCode === 'RUN_LOG_UNAVAILABLE') {
+          err.code = 'RUN_LOG_UNAVAILABLE';
+        }
+      }
       return sendRunError(res, err);
     }
   }

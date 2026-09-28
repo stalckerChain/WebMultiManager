@@ -13,6 +13,17 @@
   bounded text log retrieval.
 - Fixed Python process contract using `WEBMM_AUTOMATION_PYTHON`, a `0600`
   context file, task-specific writable output and scoped timeout/cancel cleanup.
+- Stable private/public error contract: runtime adapter returns
+  `INVALID_RUN_INPUT`/`RUN_NOT_FOUND`/`PROFILE_BUSY`/`PROJECT_SOURCE_CHANGED`/
+  `PROJECT_UNAVAILABLE`/`RUN_LOG_UNAVAILABLE`; control plane maps them 1:1
+  (plus `RUN_CONFLICT`, `RUNTIME_NOT_READY`, `RUNTIME_UNAVAILABLE`,
+  `CSRF_FAILED`); public `failure` is a closed code set with
+  `EXECUTION_FAILED` fallback; missing fixed interpreter fails safely as
+  `EXECUTOR_UNAVAILABLE`/`RUNTIME_UNAVAILABLE`.
+- Tests: `tests/unit/automation-v1.test.js` (9), `tests/unit/lifecycle-owner.test.js`
+  (4), `tests/integration/control-plane-automation-v1.test.js` (7);
+  `npm run lint` 0 errors; GUI production build PASS; v1 Projects view polls
+  nonterminal status and shows safe timestamps/failure (i18n en/ru/zh).
 
 ### Added (WMM-20260929-01: operator-managed trusted automation catalogue)
 

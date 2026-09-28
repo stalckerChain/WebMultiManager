@@ -90,7 +90,9 @@ async function runBootstrap(deps = {}) {
   // durable rows before this runtime is reported ready; no child is resumed.
   try {
     const { AutomationV1Executor } = require('./services/automation-v1-executor');
-    new AutomationV1Executor({ db }).reconcile();
+    new AutomationV1Executor({ db }).reconcile().catch((err) => {
+      logger.warn({ err: err && err.message }, 'Automation runtime reconciliation failed');
+    });
   } catch (err) {
     logger.warn({ err: err.message }, 'Automation runtime reconciliation failed');
   }
@@ -200,8 +202,9 @@ async function runBootstrap(deps = {}) {
     }
     await new Promise((resolve) => {
       server.listen(port, host, () => {
-        logger.info(`Core-движок запущен на http://${host}:${port}`);
-        logger.info(`WebSocket доступен на ws://${host}:${port}/ws`);
+        // Readiness is signalled without an endpoint shape: raw ws:// URLs
+        // must never reach container logs (WMM-20260930-01 leak gate).
+        logger.info('Core-движок запущен');
         resolve();
       });
     });

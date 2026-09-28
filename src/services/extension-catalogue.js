@@ -19,6 +19,8 @@ function dto(row) { return { id: row.id, name: row.name, version: row.version, d
 function contained(root, target) { const rel = path.relative(root, target); return !!rel && !rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel); }
 function safeEntry(name) {
   if (!name || typeof name !== 'string') return false;
+  // Control-character class is intentional input validation, not a mistake.
+  // eslint-disable-next-line no-control-regex
   if (name.includes('\0') || /[\x00-\x1f]/.test(name) || /^[/\\]|^[A-Za-z]:/.test(name)) return false;
   const normalized = name.replace(/\\/g, '/');
   // Valid ZIPs may contain explicit directory entries with a terminal slash.
@@ -33,6 +35,7 @@ function metadata(manifest) {
   const fields = ['name', 'version'];
   if (fields.some((key) => typeof manifest[key] !== 'string' || !manifest[key].trim() || manifest[key].length > 256)) throw error('INVALID_EXTENSION_INPUT');
   const description = typeof manifest.description === 'string' ? manifest.description.slice(0, 1024) : '';
+  // eslint-disable-next-line no-control-regex
   if (/[\x00-\x1f]/.test(manifest.name + manifest.version + description)) throw error('INVALID_EXTENSION_INPUT');
   return { name: manifest.name.trim(), version: manifest.version.trim(), description, manifestVersion: manifest.manifest_version };
 }

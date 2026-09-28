@@ -18,16 +18,20 @@
         </a-list-item>
       </template>
     </a-list>
-    <a-card v-if="run" class="mt-4" title="Automation run">
-      <p>{{ run.status }}</p>
-      <a-button v-if="!terminal" @click="cancel">Cancel</a-button>
-      <a-button class="ml-2" @click="loadLog">Log</a-button>
+    <a-card v-if="run" class="mt-4" :title="t('projects.runTitle')">
+      <p>{{ t('projects.runStatus', { status: run.status }) }}</p>
+      <p class="text-slate-500">{{ t('projects.runCreated', { value: run.createdAt || '—' }) }}</p>
+      <p class="text-slate-500">{{ t('projects.runStarted', { value: run.startedAt || '—' }) }}</p>
+      <p class="text-slate-500">{{ t('projects.runFinished', { value: run.completedAt || '—' }) }}</p>
+      <p v-if="run.failure" class="text-red-600">{{ t('projects.runFailure', { code: run.failure.code }) }}</p>
+      <a-button v-if="!terminal" @click="cancel">{{ t('common.cancel') }}</a-button>
+      <a-button class="ml-2" @click="loadLog">{{ t('automation.log') }}</a-button>
       <pre v-if="log" class="mt-3 whitespace-pre-wrap">{{ log }}</pre>
     </a-card>
   </div>
 </template>
 <script setup>
-import { computed, ref, watch } from 'vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
 import { useTranslation } from 'i18next-vue';
 import { useCatalogueStore } from '../stores/catalogue.js';
 import { useAppStore } from '../stores/app.js';
@@ -43,6 +47,20 @@ const activeRunId = ref('');
 const log = ref('');
 const run = computed(() => store.runs[activeRunId.value] || null);
 const terminal = computed(() => run.value && ['completed', 'failed', 'cancelled', 'timed_out'].includes(run.value.status));
+let pollTimer = null;
+
+function stopPolling() {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
+
+function startPolling() {
+  stopPolling();
+  pollTimer = setInterval(async () => {
+    if (!activeRunId.value || terminal.value) { stopPolling(); return; }
+    try { await store.refreshRun(activeRunId.value); } catch { /* status keeps last snapshot */ }
+    if (terminal.value) stopPolling();
+  }, 2000);
+}
 
 async function load() {
   try { await Promise.all([store.fetchPublic(), profilesStore.fetchAll()]); } catch { /* empty state stays */ }
@@ -50,10 +68,17 @@ async function load() {
 
 async function start(project) {
   starting.value = project.projectId;
-  try { const created = await store.startRun(project.projectId, selectedProfiles.value[project.projectId]); activeRunId.value = created.runId; log.value = ''; } finally { starting.value = ''; }
+  try {
+    const created = await store.startRun(project.projectId, selectedProfiles.value[project.projectId]);
+    activeRunId.value = created.runId;
+    log.value = '';
+    startPolling();
+  } finally { starting.value = ''; }
 }
 async function cancel() { if (run.value) await store.cancelRun(run.value.runId); }
 async function loadLog() { if (run.value) log.value = await store.getRunLog(run.value.runId); }
 
 watch(() => appStore.initialized, (ready) => { if (ready) load(); }, { immediate: true });
+watch(terminal, (done) => { if (done) stopPolling(); });
+onUnmounted(stopPolling);
 </script>

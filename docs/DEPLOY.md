@@ -318,6 +318,17 @@ user runtime на внутренний `userId` через host-side `webmm-prov
   dependencies; runtime не использует Settings, home/host paths или fallback.
   Проект получает только `--webmm-context-file <0600 path>` в task-specific
   writable output directory. `/automation` остаётся read-only.
+  Без валидного интерпретатора создание Run безопасно отклоняется
+  (`RUNTIME_UNAVAILABLE`), host-путь не угадывается. Безвредная фикстура
+  `automation/projects/webmm-fixture` (только `--webmm-context-file`,
+  без сети/секретов) и acceptance-harness
+  `scripts/automation-v1-docker-smoke.sh` (свежие images, два пользователя,
+  complete/cancel/timeout/tamper/restart/cross-user/leak доказательства,
+  только PASS/FAIL без секретов). Run-логи живут в user-scoped
+  `<dataDir>/automation-v1/runs/<runId>/run.log` внутри persistent data
+  volume (переживают recreation; отклонение от `TS.md` §5.4 `/logs/runs`
+  зафиксировано сознательно — retention `/logs` не должен затрагивать
+  активные Run).
 - Ownership cleanup: provisioner сверяет точное совпадение всех `webmm.*`
   labels перед reuse/mount/delete каждого volume/network (чужой или
   неразмеченный same-named ресурс → `RUNTIME_CONFLICT`, трогать запрещено);

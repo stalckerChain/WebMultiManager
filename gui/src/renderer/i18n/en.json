@@ -403,6 +403,12 @@
     "operatorTitle": "Catalogue Policy",
     "empty": "No projects available. Ask the operator to enable catalogue projects.",
     "timeout": "timeout {seconds}s",
-    "policyMalformed": "Policy file is malformed or unreadable; the enabled list is fail-closed empty. Saving replaces it."
+    "policyMalformed": "Policy file is malformed or unreadable; the enabled list is fail-closed empty. Saving replaces it.",
+    "runTitle": "Automation run",
+    "runStatus": "Status: {status}",
+    "runCreated": "Created: {value}",
+    "runStarted": "Started: {value}",
+    "runFinished": "Finished: {value}",
+    "runFailure": "Failure: {code}"
   }
 }

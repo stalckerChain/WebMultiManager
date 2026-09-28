@@ -45,7 +45,13 @@ class AutomationV1Executor {
     this.spawn = deps.spawn || childProcess.spawn; this.automationRoot = deps.automationRoot || process.env.WEBMM_AUTOMATION_ROOT || '/automation';
     this.python = deps.python || process.env.WEBMM_AUTOMATION_PYTHON; this.dataDir = deps.dataDir || getDataDir(); this.browser = deps.browserLifecycle || createBrowserLifecycleService(deps); this.running = new Map();
   }
-  _python() { if (!this.python || !path.isAbsolute(this.python)) throw safeError('EXECUTOR_UNAVAILABLE'); const st = fs.statSync(this.python); if (!st.isFile() || (st.mode & 0o111) === 0) throw safeError('EXECUTOR_UNAVAILABLE'); return this.python; }
+  _python() {
+    if (!this.python || !path.isAbsolute(this.python)) throw safeError('EXECUTOR_UNAVAILABLE');
+    let st = null;
+    try { st = fs.statSync(this.python); } catch { throw safeError('EXECUTOR_UNAVAILABLE'); }
+    if (!st.isFile() || (st.mode & 0o111) === 0) throw safeError('EXECUTOR_UNAVAILABLE');
+    return this.python;
+  }
   _runDir(runId) { return path.join(this.dataDir, 'automation-v1', 'runs', runId); }
   submit(request) {
     if (!request || typeof request !== 'object' || Array.isArray(request) || Object.keys(request).some((key) => !['snapshot', 'profileId'].includes(key))) throw safeError('INVALID_REQUEST');

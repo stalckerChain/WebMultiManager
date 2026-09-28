@@ -1,0 +1,317 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import express from 'express';
+import request from 'supertest';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+
+const cpDb = require('../../src/control-plane/db.js');
+const users = require('../../src/control-plane/users.js');
+const registry = require('../../src/control-plane/registry.js');
+const { createControlPlaneRouter } = require('../../src/control-plane/routes.js');
+
+const MASTER_KEY = 'automation-v1-test-master-key-0123456789ab';
+const PROFILE_UUID = '11111111-1111-4111-8111-111111111111';
+const RUN_UUID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const PROJECT_ID = 'demo-run';
+
+let tmpDir;
+let database;
+let catalogueRoot;
+let policyPath;
+
+function upstreamError(status, body) {
+  return Object.assign(new Error(`upstream ${status}`), {
+    code: 'RUNTIME_UPSTREAM',
+    upstreamStatus: status,
+    upstreamBody: body,
+  });
+}
+
+function unavailable() {
+  return Object.assign(new Error('timeout'), { code: 'RUNTIME_UNAVAILABLE' });
+}
+
+function manifest(projectId, overrides = {}) {
+  return {
+    manifestFormat: 'webmm-automation-project',
+    manifestVersion: 1,
+    projectId,
+    displayName: `Project ${projectId}`,
+    version: '1.2.3',
+    entrypoint: 'main.py',
+    timeoutSeconds: 120,
+    ...overrides,
+  };
+}
+
+function makeProject(projectId, overrides = {}) {
+  const dir = path.join(catalogueRoot, 'projects', projectId);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'main.py'), '# entry\n', 'utf8');
+  fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify(manifest(projectId, overrides)), 'utf8');
+}
+
+function enable(...ids) {
+  fs.mkdirSync(path.dirname(policyPath), { recursive: true });
+  fs.writeFileSync(policyPath, ids.length ? `${ids.join('\n')}\n` : '', 'utf8');
+}
+
+function runBody(overrides = {}) {
+  return {
+    runId: RUN_UUID,
+    projectId: PROJECT_ID,
+    profileId: PROFILE_UUID,
+    status: 'running',
+    createdAt: '2026-09-30T00:00:00.000Z',
+    startedAt: '2026-09-30T00:00:01.000Z',
+    completedAt: null,
+    ...overrides,
+  };
+}
+
+function buildApp({ profileRequest, automationRequest } = {}) {
+  const app = express();
+  app.use(express.json({ limit: '1mb' }));
+  app.use('/api/v1', createControlPlaneRouter({
+    provisionerCall: async () => ({ runtimeId: 'rt-x', state: 'running' }),
+    runtimeAuthKey: MASTER_KEY,
+    runtimeRequest: profileRequest || (async () => ({ status: 200, body: {} })),
+    automationRequest: automationRequest || (async () => { throw unavailable(); }),
+    catalogue: { catalogueRoot, policyPath },
+  }));
+  return app;
+}
+
+function loginCookies(res) {
+  return res.headers['set-cookie'][0].split(';')[0];
+}
+
+beforeEach(() => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-test-av1-'));
+  catalogueRoot = path.join(tmpDir, 'automation');
+  policyPath = path.join(tmpDir, 'policy', 'enabled-projects.txt');
+  fs.mkdirSync(path.join(catalogueRoot, 'projects'), { recursive: true });
+  process.env.WEBMM_CP_DB_PATH = path.join(tmpDir, 'cp.db');
+  process.env.WEBMM_RUNTIME_AUTH_KEY = MASTER_KEY;
+  database = cpDb.initControlPlaneDb();
+  users.ensureBootstrapAdmin(database, {
+    WEBMM_BOOTSTRAP_ADMIN_LOGIN: 'admin',
+    WEBMM_BOOTSTRAP_ADMIN_PASSWORD: 'supersecure-password-1',
+  });
+});
+
+afterEach(() => {
+  try { cpDb.closeControlPlaneDb(); } catch { /* ignore */ }
+  delete process.env.WEBMM_CP_DB_PATH;
+  delete process.env.WEBMM_RUNTIME_AUTH_KEY;
+  try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+});
+
+async function createRunningUser(app, login, password) {
+  const created = users.createUser(database, { login, password });
+  registry.ensureRow(database, created.userId);
+  registry.setState(database, created.userId, 'running');
+  const res = await request(app).post('/api/v1/auth/login').send({ login, password });
+  return { userId: created.userId, cookie: loginCookies(res), csrf: res.body.csrfToken };
+}
+
+describe('control-plane automation v1 (WMM-20260930-01)', () => {
+  it('rejects strict-shape violations before any runtime contact', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    let calls = 0;
+    const app = buildApp({ automationRequest: async () => { calls += 1; return { status: 202, body: runBody() }; } });
+    const { cookie, csrf } = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const H = { Cookie: cookie, 'X-CSRF-Token': csrf };
+    const bad = [
+      { projectId: PROJECT_ID, profileId: PROFILE_UUID, extra: 1 },
+      { projectId: PROJECT_ID },
+      { profileId: PROFILE_UUID },
+      { projectId: PROJECT_ID, profileId: 'not-a-uuid' },
+      { projectId: PROJECT_ID, profileId: PROFILE_UUID, timeoutSeconds: 5 },
+    ];
+    for (const body of bad) {
+      const res = await request(app).post('/api/v1/runs').set(H).send(body);
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe('INVALID_RUN_INPUT');
+    }
+    const query = await request(app).post('/api/v1/runs?x=1').set(H).send({ projectId: PROJECT_ID, profileId: PROFILE_UUID });
+    expect(query.status).toBe(400);
+    expect(query.body.error.code).toBe('INVALID_RUN_INPUT');
+    const noCsrf = await request(app).post('/api/v1/runs').set('Cookie', cookie).send({ projectId: PROJECT_ID, profileId: PROFILE_UUID });
+    expect(noCsrf.status).toBe(403);
+    expect(noCsrf.body.error.code).toBe('CSRF_FAILED');
+    expect(calls).toBe(0);
+  });
+
+  it('creates one run with a server snapshot and returns only the safe DTO', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    const seen = [];
+    const app = buildApp({
+      automationRequest: async (args) => { seen.push(args); return { status: 202, body: runBody() }; },
+    });
+    const { cookie, csrf } = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const res = await request(app).post('/api/v1/runs')
+      .set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send({ projectId: PROJECT_ID, profileId: PROFILE_UUID });
+    expect(res.status).toBe(201);
+    expect(Object.keys(res.body).sort()).toEqual(
+      ['completedAt', 'createdAt', 'profileId', 'projectId', 'runId', 'startedAt', 'status'],
+    );
+    expect(res.body).toMatchObject({ runId: RUN_UUID, projectId: PROJECT_ID, profileId: PROFILE_UUID, status: 'running' });
+    expect(JSON.stringify(res.body)).not.toMatch(/main\.py|entrypoint|cdp|token|argv/i);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].op).toBe('createRun');
+    expect(seen[0].body.profileId).toBe(PROFILE_UUID);
+    expect(seen[0].body.snapshot.projectId).toBe(PROJECT_ID);
+    expect(seen[0].body.snapshot.manifestSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(seen[0].body.snapshot.entrypointSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(JSON.stringify(seen[0])).not.toContain('alice');
+  });
+
+  it('maps catalogue states to stable codes without spawning', async () => {
+    makeProject(PROJECT_ID);
+    makeProject('other-project');
+    enable(PROJECT_ID);
+    let calls = 0;
+    const app = buildApp({ automationRequest: async () => { calls += 1; return { status: 202, body: runBody() }; } });
+    const { cookie, csrf } = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const H = { Cookie: cookie, 'X-CSRF-Token': csrf };
+    const send = (body) => request(app).post('/api/v1/runs').set(H).send(body);
+
+    const unknown = await send({ projectId: 'ghost-project', profileId: PROFILE_UUID });
+    expect(unknown.status).toBe(404);
+    expect(unknown.body.error.code).toBe('PROJECT_NOT_FOUND');
+
+    const disabled = await send({ projectId: 'other-project', profileId: PROFILE_UUID });
+    expect(disabled.status).toBe(409);
+    expect(disabled.body.error.code).toBe('PROJECT_NOT_ENABLED');
+
+    // Source changed after enable: fail-closed conflict, never spawns.
+    fs.writeFileSync(path.join(catalogueRoot, 'projects', PROJECT_ID, 'project.json'), '{"invalid":true}');
+    const tampered = await send({ projectId: PROJECT_ID, profileId: PROFILE_UUID });
+    expect(tampered.status).toBe(409);
+    expect(['PROJECT_NOT_ENABLED', 'PROJECT_UNAVAILABLE', 'PROJECT_SOURCE_CHANGED']).toContain(tampered.body.error.code);
+    expect(JSON.stringify(tampered.body)).not.toContain('runId');
+    expect(calls).toBe(0);
+  });
+
+  it('maps runtime upstream conflicts to stable public codes', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    const table = [
+      [409, { error: 'busy', code: 'PROFILE_BUSY' }, 409, 'PROFILE_BUSY'],
+      [409, { error: 'changed', code: 'PROJECT_SOURCE_CHANGED' }, 409, 'PROJECT_SOURCE_CHANGED'],
+      [409, { error: 'gone', code: 'PROJECT_UNAVAILABLE' }, 409, 'PROJECT_UNAVAILABLE'],
+      [409, { error: 'other', code: 'CONFLICT' }, 409, 'RUN_CONFLICT'],
+      [400, { error: 'bad', code: 'BAD_REQUEST' }, 400, 'INVALID_RUN_INPUT'],
+    ];
+    for (const [upstreamStatus, upstreamBody, status, code] of table) {
+      const app = buildApp({ automationRequest: async () => { throw upstreamError(upstreamStatus, upstreamBody); } });
+      const { cookie, csrf } = await createRunningUser(app, `u${status}${code}`, `pw-${status}-${code}-01`);
+      const res = await request(app).post('/api/v1/runs')
+        .set('Cookie', cookie).set('X-CSRF-Token', csrf)
+        .send({ projectId: PROJECT_ID, profileId: PROFILE_UUID });
+      expect(res.status).toBe(status);
+      expect(res.body.error.code).toBe(code);
+    }
+  });
+
+  it('reads, cancels idempotently and bounds failure codes to the public set', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    const app = buildApp({
+      automationRequest: async ({ op }) => {
+        if (op === 'getRun') return { status: 200, body: runBody({ status: 'failed', failure: 'ENOENT' }) };
+        if (op === 'cancelRun') return { status: 200, body: runBody({ status: 'cancelled' }) };
+        throw unavailable();
+      },
+    });
+    const { cookie, csrf } = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const H = { Cookie: cookie, 'X-CSRF-Token': csrf };
+
+    const badId = await request(app).get('/api/v1/runs/not-a-uuid').set('Cookie', cookie);
+    expect(badId.status).toBe(400);
+    expect(badId.body.error.code).toBe('INVALID_RUN_INPUT');
+
+    const got = await request(app).get(`/api/v1/runs/${RUN_UUID}`).set('Cookie', cookie);
+    expect(got.status).toBe(200);
+    expect(got.body.failure).toEqual({ code: 'EXECUTION_FAILED', message: 'Automation task failed' });
+
+    const badCancel = await request(app).post(`/api/v1/runs/${RUN_UUID}/cancel`).set(H).send({ now: 1 });
+    expect(badCancel.status).toBe(400);
+    expect(badCancel.body.error.code).toBe('INVALID_RUN_INPUT');
+
+    const cancelled = await request(app).post(`/api/v1/runs/${RUN_UUID}/cancel`).set(H).send({});
+    expect(cancelled.status).toBe(200);
+    expect(cancelled.body.status).toBe('cancelled');
+
+    const repeat = await request(app).post(`/api/v1/runs/${RUN_UUID}/cancel`).set(H).send({});
+    expect(repeat.status).toBe(200);
+    expect(repeat.body.status).toBe('cancelled');
+  });
+
+  it('serves bounded text logs and maps unrecoverable reads', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    const app = buildApp({
+      automationRequest: async ({ op }) => {
+        if (op === 'getRunLog') return { status: 200, body: 'fixture completed\n' };
+        if (op === 'getRun') return { status: 200, body: runBody() };
+        throw unavailable();
+      },
+    });
+    const { cookie } = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const log = await request(app).get(`/api/v1/runs/${RUN_UUID}/log`).set('Cookie', cookie);
+    expect(log.status).toBe(200);
+    expect(log.headers['content-type']).toContain('text/plain');
+    expect(log.text).toContain('fixture completed');
+
+    const missing = buildApp({ automationRequest: async () => { throw upstreamError(404, { error: 'x', code: 'NOT_FOUND' }); } });
+    const { cookie: cookie2 } = await createRunningUser(missing, 'bob', 'bob-secure-pw-01');
+    const gone = await request(missing).get(`/api/v1/runs/${RUN_UUID}/log`).set('Cookie', cookie2);
+    expect(gone.status).toBe(404);
+    expect(gone.body.error.code).toBe('RUN_NOT_FOUND');
+
+    const broken = buildApp({ automationRequest: async () => { throw upstreamError(503, { error: 'x', code: 'RUN_LOG_UNAVAILABLE' }); } });
+    const { cookie: cookie3 } = await createRunningUser(broken, 'carol', 'carol-secure-pw-01');
+    const failed = await request(broken).get(`/api/v1/runs/${RUN_UUID}/log`).set('Cookie', cookie3);
+    expect(failed.status).toBe(503);
+    expect(failed.body.error.code).toBe('RUN_LOG_UNAVAILABLE');
+  });
+
+  it('requires a running owner runtime and derives the target server-side', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    const seen = [];
+    const app = buildApp({
+      automationRequest: async (args) => { seen.push(args); return { status: 202, body: runBody() }; },
+    });
+    // Idle registry: no runtime contact, stable conflict.
+    const created = users.createUser(database, { login: 'idle', password: 'idle-secure-pw-01' });
+    registry.ensureRow(database, created.userId);
+    const login = await request(app).post('/api/v1/auth/login').send({ login: 'idle', password: 'idle-secure-pw-01' });
+    const idle = await request(app).post('/api/v1/runs')
+      .set('Cookie', loginCookies(login)).set('X-CSRF-Token', login.body.csrfToken)
+      .send({ projectId: PROJECT_ID, profileId: PROFILE_UUID });
+    expect(idle.status).toBe(409);
+    expect(idle.body.error.code).toBe('RUNTIME_NOT_READY');
+    expect(seen).toHaveLength(0);
+
+    // Two running users get distinct server-derived targets; the client
+    // never selects host, credential or user.
+    const a = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const b = await createRunningUser(app, 'bob', 'bob-secure-pw-01');
+    await request(app).post('/api/v1/runs').set('Cookie', a.cookie).set('X-CSRF-Token', a.csrf)
+      .send({ projectId: PROJECT_ID, profileId: PROFILE_UUID });
+    await request(app).post('/api/v1/runs').set('Cookie', b.cookie).set('X-CSRF-Token', b.csrf)
+      .send({ projectId: PROJECT_ID, profileId: PROFILE_UUID });
+    expect(seen).toHaveLength(2);
+    expect(seen[0].host).toBeTruthy();
+    expect(seen[1].host).toBeTruthy();
+    expect(seen[0].host).not.toBe(seen[1].host);
+    expect(seen[0].bearerToken).not.toBe(seen[1].bearerToken);
+  });
+});

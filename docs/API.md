@@ -460,8 +460,29 @@ failure? }`; он не содержит source path, argv, CDP, token, cookie и
 
 Допустимые terminal statuses: `completed`, `failed`, `cancelled`, `timed_out`.
 Стабильные ошибки: `INVALID_RUN_INPUT`, `PROJECT_NOT_FOUND`,
-`PROJECT_NOT_ENABLED`, `PROFILE_NOT_FOUND`, `PROFILE_BUSY`, `RUN_NOT_FOUND`,
-`RUN_CONFLICT`, `RUNTIME_NOT_READY`, `RUNTIME_UNAVAILABLE`, `CSRF_FAILED`.
+`PROJECT_NOT_ENABLED`, `PROJECT_SOURCE_CHANGED` (409: source не совпал со
+snapshot на момент создания — Run не создан, процесс не запущен),
+`PROJECT_UNAVAILABLE` (409: source нечитаем/невалиден в runtime),
+`PROFILE_NOT_FOUND`, `PROFILE_BUSY` (409: профиль занят manual lease —
+Run не создан), `RUN_NOT_FOUND`, `RUN_CONFLICT`, `RUNTIME_NOT_READY`,
+`RUNTIME_UNAVAILABLE`, `CSRF_FAILED`, `RUN_LOG_UNAVAILABLE` (503: только
+невосстановимое чтение лога; известный Run без готового лога вне этого
+кода не бывает — `run.log` создаётся синхронно при создании).
+
+Snapshot identity: `SHA-256(manifest bytes) + SHA-256(entrypoint bytes) +
+projectId/version`; control plane строит snapshot из валидного enabled
+manifest, runtime повторно сверяет его со своим `/automation:ro` до spawn
+и требует совпадения. Очереди ожидания нет: занятый профиль даёт
+`409 PROFILE_BUSY` сразу; durable `waiting_lease` как состояние не
+хранится. Поле `failure` — только стабильный код из закрытого набора
+(`BROWSER_START_FAILED`, `EXECUTION_SETUP_FAILED`, `PROCESS_START_FAILED`,
+`PROCESS_FAILED`, `TIMED_OUT`, `INTERRUPTED_BY_RESTART`,
+`EXECUTOR_UNAVAILABLE`, `PROJECT_SOURCE_CHANGED`, `PROJECT_UNAVAILABLE`,
+`PROFILE_BUSY`, иначе `EXECUTION_FAILED`) с фиксированным сообщением.
+Приватный адаптер `/api/automation-runtime/*` возвращает те же стабильные
+коды (`INVALID_RUN_INPUT` 400, `RUN_NOT_FOUND` 404, `PROFILE_BUSY` /
+`PROJECT_SOURCE_CHANGED` / `PROJECT_UNAVAILABLE` 409,
+`RUN_LOG_UNAVAILABLE` 503).
 
 ## Legacy API
 

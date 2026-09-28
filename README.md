@@ -104,7 +104,11 @@ Shared trusted automation catalogue (read-only, versioned)
     optimistic `If-Match`), `GET /api/v1/projects` (только enabled+valid,
     без entrypoint/путей) и admin-only `GET|PUT /api/v1/operator/projects*`
     (+ read-only `/projects` и admin `/operator/projects` в web UI);
-    исполнение (Run/lease/CDP) — следующий срез; см. [docs/API.md](docs/API.md)
+    срез `WMM-20260930-01` (implemented): single-task исполнение —
+    `POST /api/v1/runs` (один enabled проект на один свой профиль),
+    `GET /api/v1/runs/:runId`, idempotent `POST .../cancel`, bounded
+    `GET .../log` (`text/plain`); automation lease, snapshot-идентичность
+    source, fixed Python protocol и scoped cleanup; см. [docs/API.md](docs/API.md)
 - **User runtime container** — изолированная среда WebMM одного пользователя;
   Docker обязателен, runtime не получает Docker socket
 - **BrowserRuntime** — обязательная граница между domain logic и размещением браузера
