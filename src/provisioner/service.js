@@ -543,12 +543,21 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
       Labels: { 'webmm.managed-by': 'webmm-provisioner', 'webmm.role': 'volume-init' },
     };
     const created = await docker('POST', `/containers/create?name=${encodeURIComponent(name)}`, body);
-    if (created.status !== 201) throw mapDockerError('volume initializer create', created);
+    if (created.status !== 201) {
+      try { logger.warn({ component: 'provisioner', stage: 'volume_init_create', status: created.status }, 'Volume initializer failed'); } catch { /* ignore */ }
+      throw mapDockerError('volume initializer create', created);
+    }
     try {
       const started = await docker('POST', `/containers/${encodeURIComponent(name)}/start`, undefined);
-      if (started.status !== 204 && started.status !== 304) throw mapDockerError('volume initializer start', started);
+      if (started.status !== 204 && started.status !== 304) {
+        try { logger.warn({ component: 'provisioner', stage: 'volume_init_start', status: started.status }, 'Volume initializer failed'); } catch { /* ignore */ }
+        throw mapDockerError('volume initializer start', started);
+      }
       const waited = await docker('POST', `/containers/${encodeURIComponent(name)}/wait`, undefined);
-      if (waited.status !== 200 || !waited.body || waited.body.StatusCode !== 0) throw Object.assign(new Error('volume initializer failed'), { code: 'PROVISIONING_FAILED' });
+      if (waited.status !== 200 || !waited.body || waited.body.StatusCode !== 0) {
+        try { logger.warn({ component: 'provisioner', stage: 'volume_init_wait', status: waited.status, exitCode: waited.body && waited.body.StatusCode }, 'Volume initializer failed'); } catch { /* ignore */ }
+        throw Object.assign(new Error('volume initializer failed'), { code: 'PROVISIONING_FAILED' });
+      }
     } finally {
       await docker('DELETE', `/containers/${encodeURIComponent(name)}?force=1`, undefined).catch(() => {});
     }
