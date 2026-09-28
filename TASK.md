@@ -1,267 +1,240 @@
-# TASK — WMM-20260930-02: stable CloakBrowser cold-start in fresh Linux runtime
+# TASK — WMM-20260930-03: measured browser cold-start readiness budget
 
 | Field | Value |
 |---|---|
-| Status | CLOSED — diagnostic outcome; no runtime/container repair accepted |
-| Scope | Runtime/container conditions for the first CloakBrowser launch of a new profile on Linux |
-| Baseline | 77c0a4467fc60c9bf479e1e396ab3112d93471ad on origin/main |
-| Predecessor | WMM-20260930-01 is functionally accepted |
-| Follow-up | Script-system CDP readiness policy requires a separately approved task |
+| Status | APPROVED FOR IMPLEMENTATION |
+| Scope | Server-owned, bounded CDP readiness budget for first CloakBrowser start in a fresh Linux runtime |
+| Baseline | c7451f1d71d4b69f8573a4e7f96e576a4f5a4db4 on origin/main |
+| Architecture | Preserve desktop ownership: lifecycle starts browser and confirms CDP-ready before a trusted script receives its endpoint |
 | Persistent Goal | Developer activates §11 before implementation |
 
 ## 1. Context and goal
 
-WMM-20260930-01 has complete Linux fresh-image evidence: the same final commit
-passed the two-user automation smoke 22/22. One earlier fresh-image run reached
-21/22 because the first browser launch for a newly created profile did not
-become ready. The existing lifecycle correctly settled a safe failure, cleaned
-up and released the lease; a rerun of the same SHA subsequently passed 22/22.
+WMM-20260930-02 excluded a product-owned container, volume, Xvfb, spawn and
+cleanup defect. Three no-cache fresh-image samples instead showed a valid first
+CloakBrowser launch taking from roughly 3 to 20 seconds. The current lifecycle
+uses a hardcoded 15-second CDP readiness budget, so valid cold starts can be
+settled as BROWSER_START_FAILED before the browser becomes ready.
 
-Investigate and remove the confirmed cold-start cause in the Linux runtime or
-container launch environment. The target is a reliable first CloakBrowser
-process launch for a new profile on a fresh user-runtime image, not a redesign
-of browser automation.
+Preserve the desktop contract:
+
+    lifecycle starts browser -> lifecycle verifies CDP-ready -> profile is running
+    -> executor passes the internal endpoint to the trusted Python script
+    -> script performs its own automation through that ready connection
+
+Determine the observed minimum and maximum first-start readiness time on the
+approved Linux Docker host, select the smallest justified finite server budget,
+and make the current lifecycle use it. This is a bounded readiness-policy task,
+not a transfer of CDP readiness to scripts.
 
 ## 2. Scope
 
 In scope:
 
-- reproduce or characterize the first launch of a valid new profile in a fresh
-  Linux Docker runtime;
-- trace the production start path through profile preparation, persistent
-  data/log ownership, runtime environment, Xvfb, CloakBrowser spawn and
-  process/lifecycle cleanup;
-- identify and fix only an evidenced runtime, container setup, launch command,
-  filesystem ownership, display allocation or process-lifecycle defect;
-- retain correct terminal settlement, profile lease release and exact cleanup
-  on an unsuccessful launch;
-- add focused regression tests for the proven cause;
-- add a Linux fresh-image first-launch verification and produce evidence from
-  three independent fresh runs;
-- rerun the existing full automation-v1 smoke after the fix.
+- measure first-launch elapsed time from lifecycle start request to verified
+  internal CDP readiness for new profiles in fresh Linux user-runtime images;
+- collect a reproducible sample set and record observed minimum, maximum,
+  sample count, failed samples and measurement method using only sanitized data;
+- select and implement one server-owned finite readiness budget derived from
+  the observed maximum plus an explicit, small safety margin;
+- keep the total browser-start path bounded below all relevant upstream/client
+  bounds, or request a scope decision if that is impossible;
+- preserve terminal failure, durable browser-instance state, profile lease,
+  process-group cleanup and safe public BROWSER_START_FAILED behavior;
+- extend Linux-only cold-start verification and run the full existing automation
+  v1 smoke after the change;
+- document the observed range as host-specific evidence, not a capacity or
+  availability guarantee.
 
 Out of scope:
 
-- CDP timeout, retry, readiness semantics, endpoint format or protocol changes;
-- Python automation scripts, their CDP behavior, executor, Run/RunTask,
-  cancellation, timeout, scheduler or catalogue changes;
-- public browser/API error contract, DB schema or migration;
-- Docker network/provisioning topology, host Docker cleanup/prune, Docker daemon
-  settings, resource capacity work, Windows/desktop support or vendor upgrades.
-
-If evidence shows that the browser process and runtime environment are healthy
-and the only remaining condition is CDP-level waiting/behavior, record the
-sanitized evidence and stop for a separate script-system decision. Do not
-change the core CDP policy in this task.
+- moving CDP readiness or endpoint discovery into Python automation scripts;
+- changing context.json format, Python protocol, trusted project source,
+  executor ownership, Run/RunTask semantics, cancellation, timeout or scheduler;
+- generic retries, unbounded polling, browser warming before a measurement,
+  hidden automatic re-run of a failed smoke, or arbitrary global sleeps;
+- Docker topology/privileges, runtime non-root posture, API/DB schema, public
+  error-code redesign, host Docker restart/prune or Windows/desktop support.
 
 ## 3. Confirmed current state
 
-- TS.md requires Docker-first Linux deployment, a separate non-root runtime per
-  user, persistent user data/logs, internal browser endpoints and independent
-  browser lifecycle.
-- The user runtime runs as UID/GID 10001; its data and log volumes are prepared
-  by the provisioner-owned bounded initializer. Runtime does not receive Docker
-  socket or host browser ports.
-- src/services/browser-lifecycle.js owns profile lifecycle, durable state and
-  profile lease transitions. Runtime adapters own the actual local
-  Xvfb/CloakBrowser process start and cleanup.
-- scripts/automation-v1-docker-smoke.sh builds fresh images without source bind
-  mounts, provisions two isolated users, creates profiles and has exact
-  invocation-scoped cleanup plus a sanitized final PASS/FAIL total.
-- The prior failed smoke did not prove the cause. No timeout or retry tuning is
-  authorized by this task.
+- Desktop behavior is the required model: the browser profile is marked running
+  only after lifecycle discovers readiness; the script subsequently connects
+  over the supplied CDP endpoint.
+- src/services/automation-v1-executor.js awaits browser.start(), then obtains
+  the internal endpoint, writes context.json mode 0600 and only then spawns
+  Python. The script cannot wait for an endpoint it has not received.
+- src/services/browser-lifecycle.js currently calls runtime.start with a
+  server-owned cdpReadyTimeoutMs value of 15000 milliseconds.
+- The cold-start diagnostic evidence on be23225 shows process preparation,
+  UID 10001 ownership, Xvfb/display allocation and CloakBrowser spawn healthy;
+  terminal failure correctly releases the lease and cleans state. The remaining
+  observed issue is readiness exceeding the 15-second budget.
+- Existing scripts/cold-start-docker-smoke.sh is Linux-only, uses fresh images,
+  avoids browser warming and produces scoped sanitized PASS/FAIL evidence.
 
-## 4. Required approach
+## 4. Required design
 
-### 4.1 Diagnose launch, do not tune CDP
+### 4.1 Measurement protocol
 
-On the approved Linux Docker host, inspect the actual fresh-profile start path.
-Establish which of these product-owned phases fails or prove they all succeed:
+Measure readiness inside the approved Linux Docker acceptance environment.
+A sample begins immediately before the lifecycle browser-start request for a
+new profile in a newly provisioned runtime and ends only when the existing
+trusted lifecycle/runtime readiness check succeeds.
 
-1. profile directory and required runtime state preparation;
-2. UID/GID 10001 access to own data, logs and temporary locations;
-3. display/resource allocation and Xvfb startup;
-4. CloakBrowser command construction and child-process spawn;
-5. immediate child exit, signal, filesystem/permission or launch dependency
-   failure;
-6. attempt-owned terminal cleanup and lease release.
+For every sample record only:
 
-Diagnostics must use server-controlled phase names and safe error classes only.
-Do not publish CDP URL/port, PID, full command line, Docker ID, host path,
-cookie, token, request body or raw browser/daemon output.
+- integer elapsed milliseconds or seconds;
+- outcome: ready, bounded terminal failure, or harness/environment failure;
+- a stable phase/error code where applicable; and
+- final image identity and commit SHA for the sample set.
 
-### 4.2 Fix only the confirmed product-owned cause
+Do not write CDP endpoint/port, PID, command line, Docker ID, host path,
+cookie, token, raw browser output or request body to output, source-controlled
+fixtures or documentation.
 
-The minimal repair may modify the owning runtime/lifecycle/container setup only
-when the failure phase proves it necessary. It must:
+Use at least 10 independent fresh first-start samples. Each must use a new
+profile and a new disposable runtime container from a freshly built image;
+no browser may be started before the measured launch in that sample. A
+no-cache image rebuild is required at the beginning of the measurement set.
+If a host/environment failure prevents a sample, record it distinctly and
+replace it only after fixing the harness environment without changing the
+measurement result.
 
-- keep the runtime non-root and preserve its no-Docker/no-host-port boundary;
-- keep data and logs per-user and persistent across runtime recreation;
-- avoid global sleeps, arbitrary repeat loops, smoke-only workarounds or
-  changes to unrelated control-plane/provisioner timeouts;
-- create no duplicate browser instance, profile lease, display reservation or
-  child process group;
-- make final unsuccessful launch leave a clean, retryable profile state without
-  affecting another profile or user.
+Report observed minimum, observed maximum and all sample outcomes. These are
+empirical bounds for the tested host/image, not mathematical global bounds.
 
-Do not alter CDP policy. If a proposed repair would require changing CDP
-timeout/retry/protocol, stop and report the evidence instead.
+### 4.2 Budget selection
 
-### 4.3 Fresh-image verification
+After measurement, choose the smallest whole-second readiness budget that:
 
-Create or extend a Linux-only verification stage that starts one valid newly
-created profile in a fresh runtime image. It must use the existing safe
-browser/profile API, retain the current sanitized reporting discipline and
-remove only resources created by its invocation.
+1. is strictly greater than the observed maximum;
+2. includes a stated finite safety margin for ordinary host jitter;
+3. remains below the proven control-plane/gateway/request bound; and
+4. remains consistent with the automation task's existing finite timeout.
 
-Each run must prove:
+The developer must state the formula and selected value in evidence. Do not
+choose a value solely because it is a round number or silently change an
+unrelated gateway timeout. If the measured maximum plus the minimum safe margin
+cannot fit below an existing upstream bound, stop and request an explicit
+architecture decision with sanitized evidence.
 
-- a newly created profile reaches the existing successful browser lifecycle
-  state;
-- runtime remains UID/GID 10001, with no published browser ports or Docker
-  capability;
-- a forced/exercised process-launch failure leaves no active lease, orphan child
-  or stale durable instance; and
-- the script prints one aggregate PASS/FAIL result and exits nonzero on failure.
+The budget is a lifecycle-owned server configuration/constant. It is not
+client input and scripts cannot override it.
 
-The harness must not warm the browser first, restart Docker, prune Docker
-resources or remove volumes/networks outside its exact namespace.
+### 4.3 Lifecycle invariants
 
-## 5. Functional and security requirements
+- No browser instance becomes running and no CDP endpoint reaches the executor
+  or script before existing readiness verification succeeds.
+- A budget exhaustion produces exactly one safe BROWSER_START_FAILED terminal
+  outcome, releases the same profile lease, cleans only attempt-owned state and
+  permits a later legitimate start.
+- Existing manual and automation starts keep one shared profile lease.
+- No retry is added. A subsequent user/run start remains a new explicit start,
+  not a hidden retry of the failed attempt.
+- Public DTOs, logs and smoke summaries remain redacted. Internal CDP endpoint
+  stays in runtime/executor private context only.
 
-1. The first valid profile launch in a fresh Linux runtime starts reliably when
-   the runtime/container prerequisites are healthy.
-2. Process start, terminal cleanup and lease lifecycle stay exactly scoped to
-   the profile/user that initiated the start.
-3. A failed product-owned launch never appears as running and leaves no active
-   process, orphan reservation or leaked lease.
-4. Existing safe public browser errors remain unchanged and contain no internal
-   runtime, Docker, path, credential or browser-process data.
-5. Automation and manual browser lifecycle retain their shared profile-lease
-   behavior.
+## 5. Implementation plan
 
-## 6. Implementation plan
+1. Locate the active Linux runtime adapter and the exact existing 15-second
+   value/caller chain. Confirm every applicable upstream bound from code.
+2. Add or extend a Linux-only measurement stage in
+   scripts/cold-start-docker-smoke.sh or a focused companion harness. It must
+   follow §4.1 and retain exact invocation-scoped teardown.
+3. Collect and commit sanitized baseline evidence for at least 10 samples
+   before selecting the new budget.
+4. Implement the measured finite budget in the lifecycle-owned configuration or
+   constant. Do not change Python scripts, context handoff or CDP protocol.
+5. Add focused unit/integration tests proving the value is server-owned,
+   successful readiness becomes running before executor handoff, and exhausted
+   budget preserves failure/lease/cleanup behavior.
+6. Re-run the 10-sample fresh-image verification under the selected budget,
+   then run the existing full automation-v1 Docker smoke.
+7. Update README.md, docs/API.md, docs/DEPLOY.md, CHANGELOG.md and ToDo.md only
+   with verified behavior, observed range and the explicitly non-guaranteed
+   nature of the measurement.
 
-1. Identify active Linux runtime composition and all product-owned launch phases
-   listed in §4.1. Record a compact sanitized failure-phase map before code
-   changes.
-2. Reproduce or collect three independent fresh-image first-launch samples.
-   Distinguish an environment/process-start failure from a script-side CDP
-   condition.
-3. Add focused tests for the evidenced failure and cleanup invariant.
-4. Implement the smallest repair in the owning runtime/lifecycle/container
-   setup; do not modify CDP policy or automation code.
-5. Extend/add the Linux cold-start verification from §4.3.
-6. Run focused tests, lint, GUI build, three fresh-image first-launch runs and
-   the complete existing automation-v1 smoke.
-7. Update README.md, docs/DEPLOY.md, CHANGELOG.md and ToDo.md only for verified
-   runtime-start behavior. Do not claim a CDP policy change.
+## 6. Verification
 
-## 7. Verification
+Developer must report exact added/changed suite names and run:
 
-Developer must report the exact focused suite names and run:
-
-    npx vitest run <focused lifecycle/runtime suites>
+    npx vitest run <focused browser lifecycle, runtime and automation-v1 suites>
     npm run lint
     npm run build
 
 On the approved Linux Docker host:
 
-    bash -n scripts/automation-v1-docker-smoke.sh
-    bash scripts/<cold-start-verification>.sh
-    bash scripts/<cold-start-verification>.sh
-    bash scripts/<cold-start-verification>.sh
+    bash -n scripts/cold-start-docker-smoke.sh
+    bash scripts/cold-start-docker-smoke.sh --measure-samples 10
+    bash scripts/cold-start-docker-smoke.sh --measure-samples 10
     bash scripts/automation-v1-docker-smoke.sh
 
-Evidence must include the final commit SHA, fresh image identity if available,
-aggregate PASS/FAIL totals and sanctioned safe phase/error codes only.
+The first measurement run establishes baseline evidence; the second verifies
+the selected budget. If implementation uses another explicit harness argument
+or companion script, document its exact command and retain identical scope.
 
-## 8. Acceptance criteria
+Evidence must include final SHA, image identity if available, ten result values
+or sanitized aggregate, observed min/max, formula, selected budget, final
+PASS/FAIL totals and no secrets/internal endpoints.
 
-1. The actual Linux production launch path is traced and the root cause is
-   either repaired or proven to be outside this task's runtime/container scope.
-2. Three independent fresh-image first-launch verifications pass completely for
-   valid fixtures.
-3. Focused regression tests cover the proven launch failure and exact cleanup;
-   lint and GUI build pass.
-4. A failure-path check proves release of the profile lease and absence of
-   orphan process/state without changing safe public error behavior.
-5. Full bash scripts/automation-v1-docker-smoke.sh passes its final total on the
-   final SHA.
-6. No CDP timeout/retry/protocol, Python automation script, executor, public
-   API, DB schema, Docker privilege or topology change is included.
+## 7. Acceptance criteria
 
-## 9. Risks and decisions
+1. The final documentation records at least 10 valid fresh first-start samples,
+   their observed minimum and maximum, the chosen formula and the final finite
+   readiness budget.
+2. The selected budget is the smallest justified finite value above observed
+   maximum plus stated margin and below all verified upstream bounds.
+3. Ten fresh-image first-start samples pass under the final budget without a
+   false BROWSER_START_FAILED for a valid fixture.
+4. Full scripts/automation-v1-docker-smoke.sh passes its complete final total
+   on the final SHA.
+5. Focused lifecycle/runtime/automation tests, lint and GUI build pass.
+6. Python receives the CDP endpoint only after lifecycle readiness; context.json
+   format and trusted script protocol remain unchanged.
+7. Failure-path tests prove bounded failure, one terminal state, lease release,
+   exact cleanup, safe public error and no cross-user impact.
+8. No Docker privilege/topology, API/DB schema, desktop compatibility or
+   generic retry change is included.
 
-- The observed 21/22 result may be host/cache variability. Evidence must
-  distinguish that from a product-owned runtime launch defect.
-- A vendor/CloakBrowser defect is not a reason to weaken isolation, run the
-  runtime as root or hide failure. Preserve safe behavior and report a
-  sanitized reproduction instead.
-- If only script-side CDP behavior remains, this task ends with the evidence
-  and a proposed separate script-system task; it does not mutate CDP policy.
+## 8. Risks and stop conditions
 
-## 10. Documentation requirements
+- A 10-sample maximum is empirical rather than absolute. The task must state
+  this limitation; a later load/capacity task may revise it with new evidence.
+- A busy/failed Docker host is not evidence that a browser needs an unbounded
+  readiness budget. Repair or distinguish harness environment first.
+- If required budget exceeds an existing gateway/client/task bound, do not
+  widen all timeouts independently. Stop with the measured values and request a
+  scope decision.
+- A vendor browser defect remains a permitted blocker only with sanitized,
+  reproducible evidence after product-owned diagnosis is exhausted.
 
-Document only proven Linux runtime-start behavior and its verification command.
-Do not publish endpoint/process diagnostics, make a capacity promise or claim
-Windows support.
+## 9. Documentation requirements
+
+Describe the desktop-compatible readiness ownership, measurement command,
+observed min/max and finite budget policy. Explicitly state that scripts own
+automation after handoff, while lifecycle owns startup readiness. Do not expose
+CDP details or imply a capacity SLO.
+
+## 10. Definition of Done
+
+All acceptance criteria have final-commit evidence. The lifecycle, executor
+handoff, runtime security posture, Linux smoke harness and documentation agree.
+No script-side CDP protocol or unrelated production change is included.
 
 ## 11. Persistent Goal
 
-Complete WMM-20260930-02: determine and, when product-owned, repair the cause
-of unreliable first CloakBrowser process launch for a valid new profile in a
-fresh Linux user runtime. Preserve non-root execution, per-user isolation,
-persistent volumes, lifecycle cleanup, durable state, shared lease behavior and
-safe public errors. Never change CDP timeout, retry, protocol or automation
-script behavior in this task. After every partial result or failed run, perform
-the next concrete safe diagnostic, repair or verification step; do not end with
-a status-only report while a product-owned next step exists. Completion requires
-focused tests, lint/build, three independent fresh-image launch PASS totals and
-a full automation-v1 smoke PASS on the final SHA. Permitted stop conditions are
-unavailable required Linux/Docker access, a proven external/vendor blocker, or
-proof that only script-side CDP behavior remains; each requires sanitized
+Complete WMM-20260930-03: experimentally measure at least ten first-start
+CloakBrowser readiness samples in fresh Linux runtimes, record empirical
+minimum and maximum, then implement the smallest safe finite lifecycle-owned
+budget that covers the observed range with a stated margin and remains inside
+upstream bounds. Preserve the desktop handoff: lifecycle verifies CDP ready
+before Python receives the private endpoint. Preserve bounded failure, durable
+state, lease cleanup, non-root isolation and redaction. After any failed test
+or smoke, perform the next concrete safe diagnostic, measurement, repair or
+verification step; do not end with a status-only report while a code-owned
+next step exists. Completion requires final sample evidence, focused tests,
+lint/build and full automation-v1 smoke PASS. Stop only for an unavailable
+required Linux/Docker environment, a proven vendor blocker, or a measured
+upstream-bound conflict requiring an explicit decision; provide sanitized
 evidence and the exact next safe action.
-
-## 12. Closure and Definition of Done
-
-This task is closed under the explicit permitted-stop condition in §11:
-evidence rules out a product-owned runtime/container launch failure and leaves
-only script-system CDP readiness behavior. It is **not** an acceptance of the
-cold-start reliability criterion and does not change the existing CDP policy.
-
-### Verified evidence
-
-- `be23225964505a6de2f6b6e91c4585bdaf34025b` adds a real process-failure
-  harness: it SIGKILLs the disposable runtime's actual browser child mid-start,
-  then checks terminal settlement, read-only `lease=0 active=0`, orphan-chain
-  absence and a clean retry. The prior proxy pre-check was removed because it
-  failed before browser spawn.
-- Three independent fresh-image, no-cache runs of
-  `scripts/cold-start-docker-smoke.sh` on `be23225` all reached the same first
-  launch failure: `start_call_s=20`, `BROWSER_START_FAILED`. Each completed the
-  12 pre-gate checks: fresh images, provisioner, control plane, user/runtime
-  readiness, no published browser ports, UID 10001 volume ownership, no Docker
-  capability and profile creation.
-- The full `scripts/automation-v1-docker-smoke.sh` run on `be23225` reached
-  21/22; its only failure was `v1 create/status/log completes`. The following
-  manual lease-conflict check passed, showing the profile is launchable on a
-  subsequent attempt.
-- Focused suites: 70 passed. `npm run lint` reported 0 errors, `npm run build`
-  passed, and `bash -n` passed for both smoke scripts.
-- Safe phase evidence shows profile preparation, UID 10001 ownership,
-  Xvfb/display allocation and CloakBrowser spawn are healthy. A terminal
-  failure releases the lease and cleans runtime state. Direct starts on the
-  same image lineage ranged from about 3 to 20 seconds; the remaining failure
-  is the script-side CDP waiting budget, outside this task's scope.
-
-### Closed outcome
-
-No production runtime/container, CDP policy, automation script, API, schema,
-Docker privilege or topology change was accepted by this task. The added
-failure-path harness is intentionally not represented as end-to-end PASS,
-because the first-launch gate prevents reaching it in the observed runs.
-
-A future task may change the script-system CDP readiness policy only after a
-separate architecture decision. It must not reopen or weaken the runtime
-security and cleanup boundaries established here.
