@@ -2,11 +2,12 @@
 
 | Field | Value |
 |---|---|
-| Status | APPROVED FOR IMPLEMENTATION |
+| Status | COMPLETED — accepted, final SHA `4dfb5c1` (implementation) |
+| Completed | 2026-09-29, evidence below in §12 |
 | Scope | Server-owned, bounded CDP readiness budget for first CloakBrowser start in a fresh Linux runtime |
 | Baseline | c7451f1d71d4b69f8573a4e7f96e576a4f5a4db4 on origin/main |
 | Architecture | Preserve desktop ownership: lifecycle starts browser and confirms CDP-ready before a trusted script receives its endpoint |
-| Persistent Goal | Developer activates §11 before implementation |
+| Persistent Goal | Developer activates §11 before implementation — done, see §12 |
 
 ## 1. Context and goal
 
@@ -238,3 +239,31 @@ lint/build and full automation-v1 smoke PASS. Stop only for an unavailable
 required Linux/Docker environment, a proven vendor blocker, or a measured
 upstream-bound conflict requiring an explicit decision; provide sanitized
 evidence and the exact next safe action.
+
+## 12. Completion evidence (final, commit `4dfb5c1`)
+
+- [x] Measurement: `bash scripts/cold-start-docker-smoke.sh --measure-samples 10`
+  on fresh no-cache Linux image; per-sample new user/runtime + new profile,
+  no warming, per-sample disposal of own runtime network.
+- [x] Baseline at prior 15s budget: 9/10 ready, min 3303ms, max 20280ms
+  (1 bounded `BROWSER_START_FAILED`, lease released, scoped cleanup, retry allowed).
+- [x] Formula: `ceil(observed_max 20.28s) + margin 5s = 26s`;
+  `BROWSER_CDP_READY_TIMEOUT_MS=26000` in `src/services/browser-lifecycle.js`
+  (exported for tests; `CDP_READY_TIMEOUT_MS` fallback in
+  `current-process-runtime` aligned). 26s > observed max, < gateway Start 45s,
+  compatible with automation 30s fixture phase. Server-owned constant, not client input.
+- [x] Lifecycle invariants preserved: `running` + CDP handoff to executor/Python
+  only after verified readiness; `context.json`/Python protocol unchanged;
+  exhaustion = exactly one safe `BROWSER_START_FAILED`; shared manual/automation lease.
+- [x] Verification under 26s: twice 10/10 fresh-image first-start PASS;
+  full `scripts/automation-v1-docker-smoke.sh` 22/22 PASS.
+- [x] Tests: `tests/unit/browser-cold-start-budget.test.js` 6/6
+  (constant/bounds, server-ownership, handoff order, exhaustion lease/cleanup/retry,
+  profile isolation); adjacent lifecycle/runtime/automation suites PASS;
+  closure re-check 2026-09-29: focused 7 suites 56/56, `npm run lint` 0 errors,
+  `npm run build` PASS, `bash -n` both smoke scripts OK.
+- [x] Docs: `README.md`, `docs/API.md`, `docs/DEPLOY.md`, `CHANGELOG.md`
+  (Unreleased, WMM-20260930-03), `ToDo.md` (item 16 CLOSED) updated.
+  Observed range stated as host-specific evidence, not a capacity/availability SLO.
+- [x] Scope kept: no Docker topology/privilege, API/DB schema, desktop-compat,
+  generic retry, or script-side CDP change.
