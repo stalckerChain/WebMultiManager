@@ -1,269 +1,319 @@
-# TASK — WMM-20260930-03: measured browser cold-start readiness budget
+# TASK — WMM-20260930-04: multi-profile runs with bounded concurrency
 
 | Field | Value |
 |---|---|
-| Status | COMPLETED — accepted, final SHA `4dfb5c1` (implementation) |
-| Completed | 2026-09-29, evidence below in §12 |
-| Scope | Server-owned, bounded CDP readiness budget for first CloakBrowser start in a fresh Linux runtime |
-| Baseline | c7451f1d71d4b69f8573a4e7f96e576a4f5a4db4 on origin/main |
-| Architecture | Preserve desktop ownership: lifecycle starts browser and confirms CDP-ready before a trusted script receives its endpoint |
-| Persistent Goal | Developer activates §11 before implementation — done, see §12 |
+| Status | APPROVED FOR IMPLEMENTATION |
+| Scope | One trusted automation Run over N own profiles with server-owned per-run + global concurrency limits |
+| Baseline | 0d04ccb7cb614e79e1c14060e4cfd4357b3121b7 on origin/main |
+| Architecture | Control plane validates and routes; runtime executor owns queue, leases, browser start/stop, Python spawn and logs. Desktop handoff preserved: CDP endpoint reaches Python only after lifecycle verified readiness (budget 26s, WMM-20260930-03) |
+| Persistent Goal | Developer activates §11 before implementation |
 
 ## 1. Context and goal
 
-WMM-20260930-02 excluded a product-owned container, volume, Xvfb, spawn and
-cleanup defect. Three no-cache fresh-image samples instead showed a valid first
-CloakBrowser launch taking from roughly 3 to 20 seconds. The current lifecycle
-uses a hardcoded 15-second CDP readiness budget, so valid cold starts can be
-settled as BROWSER_START_FAILED before the browser becomes ready.
+WMM-20260930-01 delivered single-task execution: `POST /api/v1/runs`
+`{ projectId, profileId }` → one `automation_runs_v1` + one
+`automation_run_tasks_v1`, synchronous lease acquire at submit, sequential
+`execute()` of `getTasks()[0]`, idempotent cancel, bounded aggregate `run.log`.
+Cold-start budget 26s (WMM-20260930-03) is in place.
 
-Preserve the desktop contract:
+TS §15 requires the real domain model:
 
-    lifecycle starts browser -> lifecycle verifies CDP-ready -> profile is running
-    -> executor passes the internal endpoint to the trusted Python script
-    -> script performs its own automation through that ready connection
+```text
+Project x Profiles -> Run -> one RunTask per Project/Profile execution unit
+```
 
-Determine the observed minimum and maximum first-start readiness time on the
-approved Linux Docker host, select the smallest justified finite server budget,
-and make the current lifecycle use it. This is a bounded readiness-policy task,
-not a transfer of CDP readiness to scripts.
+with global + per-run concurrency limits, one active lease per profile, and
+`queued / running / completed / partial / failed / cancelling / cancelled`
+run states. The current 1×1 shape is an artificial limitation: a user cannot
+run one trusted project across their own profiles in a single run, and there
+is no admission control beyond the lease conflict.
+
+Goal of this slice: extend the v1 automation path — and only it — to
+multi-profile runs with bounded concurrency, queueing on busy leases, and
+deterministic run aggregation. No scheduler, no realtime transport, no UI
+redesign.
 
 ## 2. Scope
 
 In scope:
 
-- measure first-launch elapsed time from lifecycle start request to verified
-  internal CDP readiness for new profiles in fresh Linux user-runtime images;
-- collect a reproducible sample set and record observed minimum, maximum,
-  sample count, failed samples and measurement method using only sanitized data;
-- select and implement one server-owned finite readiness budget derived from
-  the observed maximum plus an explicit, small safety margin;
-- keep the total browser-start path bounded below all relevant upstream/client
-  bounds, or request a scope decision if that is impossible;
-- preserve terminal failure, durable browser-instance state, profile lease,
-  process-group cleanup and safe public BROWSER_START_FAILED behavior;
-- extend Linux-only cold-start verification and run the full existing automation
-  v1 smoke after the change;
-- document the observed range as host-specific evidence, not a capacity or
-  availability guarantee.
+- `POST /api/v1/runs` accepts one `projectId` and a bounded set of own
+  `profileIds`; creates one Run + N RunTasks atomically with a manifest
+  snapshot identical for all tasks;
+- server-owned concurrency: per-run `maxParallel` (optional client hint,
+  clamped) and global runtime cap (env, default stated in evidence);
+  effective parallelism = `min(per-run, global)`; a task never exceeds one
+  active lease per profile;
+- lease-wait queue: busy profile → task `waiting_lease`, bounded poll,
+  no hidden global retry of failed tasks; manual lease is never preempted;
+- deterministic run aggregation including `partial` for mixed outcomes;
+  idempotent cancel of queued + running tasks (graceful SIGTERM → SIGKILL
+  per task process group, scoped browser cleanup, lease release);
+- bounded per-task + aggregate logs, redacted (no CDP endpoint, secrets,
+  tokens); Python protocol and `context.json` format unchanged;
+- additive runtime-SQLite migration for the multi-task shape;
+- unit/integration tests + extended Linux Docker smoke for the multi path;
+- docs: `README.md`, `docs/API.md`, `docs/DEPLOY.md`, `CHANGELOG.md`
+  (Unreleased), `ToDo.md` — only verified behavior.
 
 Out of scope:
 
-- moving CDP readiness or endpoint discovery into Python automation scripts;
-- changing context.json format, Python protocol, trusted project source,
-  executor ownership, Run/RunTask semantics, cancellation, timeout or scheduler;
-- generic retries, unbounded polling, browser warming before a measurement,
-  hidden automatic re-run of a failed smoke, or arbitrary global sleeps;
-- Docker topology/privileges, runtime non-root posture, API/DB schema, public
-  error-code redesign, host Docker restart/prune or Windows/desktop support.
+- scheduler, cron/timezone/DST, missed-run policy, retries with backoff
+  beyond the bounded lease-wait poll;
+- WebSocket/Realtime events, polling UI, runs history views, GUI runs pages;
+- per-task public log endpoints beyond the existing aggregate contract
+  (internal per-task files allowed; public shape stays compatible);
+- proxy check/rotation, extension marketplace, cookies sync, fingerprint UI;
+- Docker topology/privileges, non-root posture, TLS/reverse-proxy,
+  PostgreSQL/multi-host, billing, untrusted code, desktop/Electron;
+- changes to cold-start budget (26s), gateway Start 45s, Python interpreter
+  selection, manifest format, catalogue policy.
 
-## 3. Confirmed current state
+## 3. Confirmed current state (code references)
 
-- Desktop behavior is the required model: the browser profile is marked running
-  only after lifecycle discovers readiness; the script subsequently connects
-  over the supplied CDP endpoint.
-- src/services/automation-v1-executor.js awaits browser.start(), then obtains
-  the internal endpoint, writes context.json mode 0600 and only then spawns
-  Python. The script cannot wait for an endpoint it has not received.
-- src/services/browser-lifecycle.js currently calls runtime.start with a
-  server-owned cdpReadyTimeoutMs value of 15000 milliseconds.
-- The cold-start diagnostic evidence on be23225 shows process preparation,
-  UID 10001 ownership, Xvfb/display allocation and CloakBrowser spawn healthy;
-  terminal failure correctly releases the lease and cleans state. The remaining
-  observed issue is readiness exceeding the 15-second budget.
-- Existing scripts/cold-start-docker-smoke.sh is Linux-only, uses fresh images,
-  avoids browser warming and produces scoped sanitized PASS/FAIL evidence.
+- `src/services/automation-v1-executor.js` (143 lines): `submit({snapshot,
+  profileId})` validates single UUID, acquires automation lease synchronously
+  (`lifecycleQueries.acquire`, `PROFILE_BUSY` thrown at submit), inserts one
+  run + one task, `void this.execute(id)`. `execute()` handles only
+  `getTasks(runId)[0]`; `_runTask` starts browser via lifecycle
+  (`preReserved: true`), reads CDP endpoint only after start, writes
+  `context.json` mode 0600, spawns fixed Python with allowlisted env,
+  redacts `[cdpEndpoint, contextPath]` from a bounded 1 MiB log, removes
+  context in `finally`, stops browser scoped. `running` map is keyed by
+  `runId` with a single child. `reconcile()` handles one task per run.
+- `src/db/automation-v1.js` (26 lines): `create(run, tasks)` transaction;
+  `markRun/markTask/requestCancel/listRecoverable` single-task oriented.
+- `src/db/schema.js:163-193` (`AUTOMATION_V1_TABLES_SQL`):
+  `automation_runs_v1(id, project_id, manifest_snapshot, profile_id NOT NULL,
+  status IN (queued,running,completed,failed,cancelled,timed_out), ...)` —
+  single `profile_id`, no `max_parallel`, no `partial/cancelling` states;
+  `automation_run_tasks_v1(..., UNIQUE(run_id, profile_id),
+  status IN (queued,running,completed,failed,cancelled,timed_out))` — no
+  `waiting_lease/starting_browser` states. Migration guard at
+  `schema.js:369-386`.
+- `src/control-plane/routes.js:1259-1320`: `POST /runs` requires exactly
+  `{ projectId, profileId }` (2 keys), preflights one `getProfile`, proxies
+  `createRun { snapshot, profileId }`; `proxyRun` for `getRun/cancelRun/
+  getRunLog`; `rejectRunQuery` forbids query strings.
+- `src/api/internal-runs.js` (92 lines): runtime-local run adapter
+  (`createRun/getRun/cancelRun/getRunLog`) behind the private per-user channel.
+- `src/services/browser-lifecycle.js:37`: `BROWSER_CDP_READY_TIMEOUT_MS =
+  26000`, passed as `cdpReadyTimeoutMs` (:513); gateway Start bound 45s
+  (`docs/API.md:236`).
+- `scripts/automation-v1-docker-smoke.sh`: fresh-image Linux harness for the
+  1×1 path (22/22); `scripts/cold-start-docker-smoke.sh --measure-samples 10`
+  for readiness evidence.
+- Legacy desktop `src/db/queries.js:692-818` (`runs/run_tasks`,
+  `parallel_limit`) is **not** the v1 contract and MUST NOT be reused or
+  migrated silently; v1 stays in `automation_runs_v1*` tables.
 
 ## 4. Required design
 
-### 4.1 Measurement protocol
+### 4.1 Run creation
 
-Measure readiness inside the approved Linux Docker acceptance environment.
-A sample begins immediately before the lifecycle browser-start request for a
-new profile in a newly provisioned runtime and ends only when the existing
-trusted lifecycle/runtime readiness check succeeds.
+- Public request: `{ projectId: string, profileIds: string[], maxParallel?: number }`.
+  Strict shape: exactly 2–3 keys, `projectId` matches existing slug regex,
+  `profileIds` is an array of 1..`MAX_TASKS_PER_RUN` canonical UUIDs,
+  deduplicated (duplicate → `INVALID_RUN_INPUT`, not two tasks), no query
+  string, session + CSRF required.
+- `MAX_TASKS_PER_RUN` is a server-owned constant (proposed 10; developer
+  confirms from code and states final value — small enough to keep the
+  aggregate log and Docker host bounded).
+- `maxParallel` is an optional client hint `1..MAX_TASKS_PER_RUN`, clamped
+  server-side; absent → server default (proposed 2; state final value).
+  It is a hint, not a reservation: effective cap is
+  `min(maxParallel, globalCap)`.
+- Control plane preflights **every** profile with the existing `getProfile`
+  op (stable 404 `PROFILE_NOT_FOUND` for foreign/absent UUIDs, no run record
+  created on preflight failure), resolves the manifest snapshot once via the
+  existing `runSnapshot(projectId)` path, and proxies a single
+  `createRun { snapshot, profileIds, maxParallel }` to the target runtime.
+- Runtime creates Run + N tasks in **one transaction** with one shared
+  `manifest_snapshot`. Run row keeps `profile_id` column for backward
+  compatibility (first profile, or legacy semantic documented) — or makes it
+  nullable via migration; tasks carry the per-profile identity with the
+  existing `UNIQUE(run_id, profile_id)` guard. Behavior change from 1×1 is
+  explicit and documented; single-profile requests keep working with
+  identical semantics (one task).
 
-For every sample record only:
+### 4.2 Concurrency and lease queue
 
-- integer elapsed milliseconds or seconds;
-- outcome: ready, bounded terminal failure, or harness/environment failure;
-- a stable phase/error code where applicable; and
-- final image identity and commit SHA for the sample set.
+- Global cap: `WEBMM_AUTOMATION_MAX_PARALLEL` (proposed default 4; state
+  final). Effective parallelism per run = `min(maxParallel, globalCap)`,
+  never exceeding the number of pending tasks.
+- Lease acquisition moves from submit-time to **execution-time per task**:
+  submit validates and records; each task acquires its automation lease when
+  a worker slot frees. A task finding `PROFILE_BUSY` transitions to
+  `waiting_lease` and re-polls with a bounded interval + bounded total wait
+  (proposed: poll 1s, total ≤ per-task wait budget derived from manifest
+  `timeoutSeconds`; state final values). Polling is lease-wait, not task
+  retry: a terminally failed task is never silently re-run.
+- Manual leases are never preempted; a waiting automation task does not block
+  other ready tasks of the same run (skip-and-continue scheduling within the
+  run's parallel slots).
+- Browser start per task reuses the existing `_runTask` path unchanged
+  (lifecycle start → CDP after readiness → `context.json` 0600 → spawn →
+  scoped stop + lease release). No second lease per task; no cross-task
+  browser reuse.
 
-Do not write CDP endpoint/port, PID, command line, Docker ID, host path,
-cookie, token, raw browser output or request body to output, source-controlled
-fixtures or documentation.
+### 4.3 States and aggregation
 
-Use at least 10 independent fresh first-start samples. Each must use a new
-profile and a new disposable runtime container from a freshly built image;
-no browser may be started before the measured launch in that sample. A
-no-cache image rebuild is required at the beginning of the measurement set.
-If a host/environment failure prevents a sample, record it distinctly and
-replace it only after fixing the harness environment without changing the
-measurement result.
+- Task states: `queued → waiting_lease → starting_browser → running →
+  succeeded | failed | timed_out | cancelled` (+ `cancelling` while a
+  running task drains after cancel). `succeeded` is the per-task terminal for
+  exit 0 (existing run-level `completed` naming is kept at run level to stay
+  compatible; if the existing task CHECK constraint says `completed`, keep
+  that literal and document the mapping — do not rename silently).
+- Run states add `partial` and `cancelling` to the existing set:
+  `queued → running → completed | partial | failed | timed_out | cancelled`
+  with `cancelling` as the transient after `requestCancel`. Aggregation rule
+  (stated in docs + tests): all ok → `completed`; all cancelled →
+  `cancelled`; mixed ok + fail/timeout → `partial`; all fail/timeout →
+  `failed`. Late callbacks from cancelled/timed-out tasks never change the
+  final run state.
+- Cancel stays idempotent: `requestCancel` flags the run; queued tasks go to
+  `cancelled` without spawn; running tasks get per-task SIGTERM, then SIGKILL
+  after the existing 5s grace; browser scoped cleanup + lease release run for
+  every task even on failure/cancel/timeout.
 
-Report observed minimum, observed maximum and all sample outcomes. These are
-empirical bounds for the tested host/image, not mathematical global bounds.
+### 4.4 Logs
 
-### 4.2 Budget selection
+- Keep the existing public `GET /runs/:runId/log` (`text/plain`, bounded,
+  redacted) byte-compatible. Internally the executor MAY write per-task
+  files (`runs/<runId>/<taskId>/...`) and keep/append a bounded aggregate;
+  total bounded (existing 1 MiB discipline extended, stated in evidence).
+  No CDP endpoint, context path, token, cookie, or env in any log.
 
-After measurement, choose the smallest whole-second readiness budget that:
+### 4.5 DB migration
 
-1. is strictly greater than the observed maximum;
-2. includes a stated finite safety margin for ordinary host jitter;
-3. remains below the proven control-plane/gateway/request bound; and
-4. remains consistent with the automation task's existing finite timeout.
-
-The developer must state the formula and selected value in evidence. Do not
-choose a value solely because it is a round number or silently change an
-unrelated gateway timeout. If the measured maximum plus the minimum safe margin
-cannot fit below an existing upstream bound, stop and request an explicit
-architecture decision with sanitized evidence.
-
-The budget is a lifecycle-owned server configuration/constant. It is not
-client input and scripts cannot override it.
-
-### 4.3 Lifecycle invariants
-
-- No browser instance becomes running and no CDP endpoint reaches the executor
-  or script before existing readiness verification succeeds.
-- A budget exhaustion produces exactly one safe BROWSER_START_FAILED terminal
-  outcome, releases the same profile lease, cleans only attempt-owned state and
-  permits a later legitimate start.
-- Existing manual and automation starts keep one shared profile lease.
-- No retry is added. A subsequent user/run start remains a new explicit start,
-  not a hidden retry of the failed attempt.
-- Public DTOs, logs and smoke summaries remain redacted. Internal CDP endpoint
-  stays in runtime/executor private context only.
+- Additive migration on runtime SQLite only: add `max_parallel` (and any
+  required status widening) to `automation_runs_v1*`; preserve existing 1×1
+  rows; `UNIQUE(run_id, profile_id)` stays the idempotency guard against
+  duplicate task creation on retry. Follow TS §20: backup before destructive
+  steps (prefer pure `ADD COLUMN`), `integrity_check` + `foreign_key_check`
+  after migration, documented rollback (recreate-previous-shape procedure,
+  no silent data loss). Legacy desktop `runs/run_tasks` untouched.
 
 ## 5. Implementation plan
 
-1. Locate the active Linux runtime adapter and the exact existing 15-second
-   value/caller chain. Confirm every applicable upstream bound from code.
-2. Add or extend a Linux-only measurement stage in
-   scripts/cold-start-docker-smoke.sh or a focused companion harness. It must
-   follow §4.1 and retain exact invocation-scoped teardown.
-3. Collect and commit sanitized baseline evidence for at least 10 samples
-   before selecting the new budget.
-4. Implement the measured finite budget in the lifecycle-owned configuration or
-   constant. Do not change Python scripts, context handoff or CDP protocol.
-5. Add focused unit/integration tests proving the value is server-owned,
-   successful readiness becomes running before executor handoff, and exhausted
-   budget preserves failure/lease/cleanup behavior.
-6. Re-run the 10-sample fresh-image verification under the selected budget,
-   then run the existing full automation-v1 Docker smoke.
-7. Update README.md, docs/API.md, docs/DEPLOY.md, CHANGELOG.md and ToDo.md only
-   with verified behavior, observed range and the explicitly non-guaranteed
-   nature of the measurement.
+1. Locate all v1 callers: `POST /runs` (control-plane), `internal-runs`
+   adapter, `AutomationV1Executor.submit/execute/_runTask/_spawnTask/
+   cancel/reconcile`, `automation-v1.js` queries, `schema.js` v1 DDL,
+   `tests/unit/automation-v1*.test.js`,
+   `tests/integration/control-plane-automation-v1.test.js`,
+   `scripts/automation-v1-docker-smoke.sh`. Confirm upstream bounds
+   (gateway Start 45s, CDP budget 26s, manifest timeout).
+2. DB: implement additive migration + new query methods
+   (create multi, claim/wait slot, aggregate states); unit-test migration
+   old→new with integrity/foreign-key checks.
+3. Executor: multi submit (transactional N tasks), worker-pool `execute()`
+   with `min(maxParallel, globalCap)` slots, `waiting_lease` transitions,
+   per-task browser lifecycle reuse, per-task cancel/timeout, run
+   aggregation, multi-aware `reconcile()`.
+4. Runtime adapter (`src/api/internal-runs.js`) + control-plane
+   (`routes.js:1259-1320`): new request shape, per-profile preflight,
+   clamped `maxParallel`, 1:1 error mapping
+   (`INVALID_RUN_INPUT/PROFILE_NOT_FOUND/PROFILE_BUSY/
+   PROJECT_SOURCE_CHANGED/PROJECT_UNAVAILABLE/RUN_NOT_FOUND/
+   RUN_CONFLICT/RUNTIME_NOT_READY/RUNTIME_UNAVAILABLE/CSRF_FAILED`
+   + bounded `RUN_LOG_UNAVAILABLE`); `safeRunDto` extended with tasks array
+   without leaking secrets/paths/endpoints.
+5. Tests: executor queue/concurrency/aggregation/wait/cancel/reconcile;
+   control-plane shape/clamp/preflight/isolation; migration test.
+6. Smoke: extend `scripts/automation-v1-docker-smoke.sh` (or a scoped
+   companion with identical teardown discipline): one run × N profiles
+   (proposed 3, `maxParallel` 2), lease-conflict vs manual start, cancel
+   mid-run, sanitized PASS/FAIL only.
+7. Docs: `README.md`, `docs/API.md`, `docs/DEPLOY.md`, `CHANGELOG.md`,
+   `ToDo.md` — verified behavior only, no capacity SLO claims.
 
 ## 6. Verification
 
-Developer must report exact added/changed suite names and run:
+Developer runs and reports exact suite names:
 
-    npx vitest run <focused browser lifecycle, runtime and automation-v1 suites>
-    npm run lint
-    npm run build
+```bash
+npx vitest run tests/unit/automation-v1.test.js tests/unit/automation-v1-remediation.test.js tests/unit/lifecycle-owner.test.js tests/integration/control-plane-automation-v1.test.js
+npm run lint
+npm run build
+bash -n scripts/automation-v1-docker-smoke.sh
+```
 
 On the approved Linux Docker host:
 
-    bash -n scripts/cold-start-docker-smoke.sh
-    bash scripts/cold-start-docker-smoke.sh --measure-samples 10
-    bash scripts/cold-start-docker-smoke.sh --measure-samples 10
-    bash scripts/automation-v1-docker-smoke.sh
+```bash
+bash scripts/automation-v1-docker-smoke.sh
+```
 
-The first measurement run establishes baseline evidence; the second verifies
-the selected budget. If implementation uses another explicit harness argument
-or companion script, document its exact command and retain identical scope.
-
-Evidence must include final SHA, image identity if available, ten result values
-or sanitized aggregate, observed min/max, formula, selected budget, final
-PASS/FAIL totals and no secrets/internal endpoints.
+Evidence: final SHA, `MAX_TASKS_PER_RUN`, default + global cap values and
+formula `effective = min(maxParallel, globalCap)`, lease-wait poll/wait
+values, multi-run PASS/FAIL totals, single-profile regression PASS, no
+secrets/endpoints in output.
 
 ## 7. Acceptance criteria
 
-1. The final documentation records at least 10 valid fresh first-start samples,
-   their observed minimum and maximum, the chosen formula and the final finite
-   readiness budget.
-2. The selected budget is the smallest justified finite value above observed
-   maximum plus stated margin and below all verified upstream bounds.
-3. Ten fresh-image first-start samples pass under the final budget without a
-   false BROWSER_START_FAILED for a valid fixture.
-4. Full scripts/automation-v1-docker-smoke.sh passes its complete final total
-   on the final SHA.
-5. Focused lifecycle/runtime/automation tests, lint and GUI build pass.
-6. Python receives the CDP endpoint only after lifecycle readiness; context.json
-   format and trusted script protocol remain unchanged.
-7. Failure-path tests prove bounded failure, one terminal state, lease release,
-   exact cleanup, safe public error and no cross-user impact.
-8. No Docker privilege/topology, API/DB schema, desktop compatibility or
-   generic retry change is included.
+1. One `POST /api/v1/runs` with N valid own profiles creates one Run + N
+   tasks atomically with an identical manifest snapshot; duplicates,
+   foreign UUIDs, oversize sets and bad `maxParallel` fail with stable
+   `INVALID_RUN_INPUT`/`PROFILE_NOT_FOUND` and create no record.
+2. Effective parallelism never exceeds `min(maxParallel, globalCap)`; two
+   tasks of one run execute concurrently when slots allow (proven by test
+   or smoke timestamps/state overlap, not by wall-clock sleep).
+3. Busy profile → task `waiting_lease`, run continues with ready tasks;
+   manual lease never preempted; second concurrent run on the same profile
+   gets `PROFILE_BUSY` semantics without spawn.
+4. Aggregation yields `completed/partial/failed/cancelled` per §4.3;
+   cancel is idempotent across queued + running tasks with scoped cleanup
+   and lease release per task.
+5. Single-profile requests keep 1×1 semantics; full existing automation-v1
+   smoke behavior is preserved (regression PASS).
+6. Logs stay bounded and redacted; `context.json`/Python protocol unchanged;
+   CDP reaches Python only after lifecycle readiness.
+7. Migration preserves existing rows, passes integrity/foreign-key checks,
+   and documents rollback.
+8. No scheduler, WebSocket, UI, Docker privilege/topology, API/DB (beyond
+   the additive v1 change), budget, or interpreter change is included.
 
 ## 8. Risks and stop conditions
 
-- A 10-sample maximum is empirical rather than absolute. The task must state
-  this limitation; a later load/capacity task may revise it with new evidence.
-- A busy/failed Docker host is not evidence that a browser needs an unbounded
-  readiness budget. Repair or distinguish harness environment first.
-- If required budget exceeds an existing gateway/client/task bound, do not
-  widen all timeouts independently. Stop with the measured values and request a
-  scope decision.
-- A vendor browser defect remains a permitted blocker only with sanitized,
-  reproducible evidence after product-owned diagnosis is exhausted.
+- N-way browser concurrency multiplies Xvfb/display/CPU/memory pressure on
+  the single host. Caps stay small; any load/capacity claim needs a separate
+  task with new evidence. A busy Docker host is harness environment, not a
+  reason to raise caps.
+- Lease-wait polling must stay bounded and jitter-free; unbounded wait or
+  hidden task retry is a scope violation — stop and request a decision.
+- If the additive migration cannot preserve 1×1 rows, stop before any
+  destructive step and request an explicit migration decision.
+- Candy扩张 scope (scheduler/realtime/UI/per-task public logs) is out;
+  each is a separate future slice.
 
 ## 9. Documentation requirements
 
-Describe the desktop-compatible readiness ownership, measurement command,
-observed min/max and finite budget policy. Explicitly state that scripts own
-automation after handoff, while lifecycle owns startup readiness. Do not expose
-CDP details or imply a capacity SLO.
+Document the multi shape, caps and formula, lease-wait behavior, aggregation
+table, cancel semantics and migration/rollback notes in `docs/API.md` /
+`docs/DEPLOY.md`; user-facing behavior in `README.md`; change entry in
+`CHANGELOG.md` Unreleased; close the item in `ToDo.md`. State that caps are
+host-specific policy, not a capacity SLO. No CDP/port/PID/paths/tokens in docs.
 
 ## 10. Definition of Done
 
-All acceptance criteria have final-commit evidence. The lifecycle, executor
-handoff, runtime security posture, Linux smoke harness and documentation agree.
-No script-side CDP protocol or unrelated production change is included.
+All acceptance criteria have final-commit evidence. Lifecycle, executor
+handoff (CDP only after readiness), lease isolation, runtime security
+posture, smoke harness and documentation agree. No scheduler, realtime, UI,
+or unrelated production change is included.
 
 ## 11. Persistent Goal
 
-Complete WMM-20260930-03: experimentally measure at least ten first-start
-CloakBrowser readiness samples in fresh Linux runtimes, record empirical
-minimum and maximum, then implement the smallest safe finite lifecycle-owned
-budget that covers the observed range with a stated margin and remains inside
-upstream bounds. Preserve the desktop handoff: lifecycle verifies CDP ready
-before Python receives the private endpoint. Preserve bounded failure, durable
-state, lease cleanup, non-root isolation and redaction. After any failed test
-or smoke, perform the next concrete safe diagnostic, measurement, repair or
+Complete WMM-20260930-04: implement one trusted-automation Run over N own
+profiles with server-owned `min(maxParallel, globalCap)` concurrency,
+lease-wait queueing without preempting manual leases, deterministic
+`completed/partial/failed/cancelled` aggregation, idempotent cancel with
+scoped per-task cleanup, bounded redacted logs and an additive runtime-SQLite
+migration preserving 1×1 rows. Preserve the desktop handoff (CDP only after
+verified 26s-budget readiness), non-root isolation and redaction. After any
+failed test or smoke, perform the next concrete safe diagnostic, repair or
 verification step; do not end with a status-only report while a code-owned
-next step exists. Completion requires final sample evidence, focused tests,
-lint/build and full automation-v1 smoke PASS. Stop only for an unavailable
-required Linux/Docker environment, a proven vendor blocker, or a measured
-upstream-bound conflict requiring an explicit decision; provide sanitized
-evidence and the exact next safe action.
-
-## 12. Completion evidence (final, commit `4dfb5c1`)
-
-- [x] Measurement: `bash scripts/cold-start-docker-smoke.sh --measure-samples 10`
-  on fresh no-cache Linux image; per-sample new user/runtime + new profile,
-  no warming, per-sample disposal of own runtime network.
-- [x] Baseline at prior 15s budget: 9/10 ready, min 3303ms, max 20280ms
-  (1 bounded `BROWSER_START_FAILED`, lease released, scoped cleanup, retry allowed).
-- [x] Formula: `ceil(observed_max 20.28s) + margin 5s = 26s`;
-  `BROWSER_CDP_READY_TIMEOUT_MS=26000` in `src/services/browser-lifecycle.js`
-  (exported for tests; `CDP_READY_TIMEOUT_MS` fallback in
-  `current-process-runtime` aligned). 26s > observed max, < gateway Start 45s,
-  compatible with automation 30s fixture phase. Server-owned constant, not client input.
-- [x] Lifecycle invariants preserved: `running` + CDP handoff to executor/Python
-  only after verified readiness; `context.json`/Python protocol unchanged;
-  exhaustion = exactly one safe `BROWSER_START_FAILED`; shared manual/automation lease.
-- [x] Verification under 26s: twice 10/10 fresh-image first-start PASS;
-  full `scripts/automation-v1-docker-smoke.sh` 22/22 PASS.
-- [x] Tests: `tests/unit/browser-cold-start-budget.test.js` 6/6
-  (constant/bounds, server-ownership, handoff order, exhaustion lease/cleanup/retry,
-  profile isolation); adjacent lifecycle/runtime/automation suites PASS;
-  closure re-check 2026-09-29: focused 7 suites 56/56, `npm run lint` 0 errors,
-  `npm run build` PASS, `bash -n` both smoke scripts OK.
-- [x] Docs: `README.md`, `docs/API.md`, `docs/DEPLOY.md`, `CHANGELOG.md`
-  (Unreleased, WMM-20260930-03), `ToDo.md` (item 16 CLOSED) updated.
-  Observed range stated as host-specific evidence, not a capacity/availability SLO.
-- [x] Scope kept: no Docker topology/privilege, API/DB schema, desktop-compat,
-  generic retry, or script-side CDP change.
+next step exists. Completion requires focused tests, lint/build and full
+Linux Docker automation-v1 smoke PASS. Stop only for an unavailable required
+Linux/Docker environment, a proven vendor blocker, or a measured bound
+conflict requiring an explicit decision; provide sanitized evidence and the
+exact next safe action.
