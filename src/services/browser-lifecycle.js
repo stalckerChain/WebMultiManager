@@ -24,6 +24,18 @@ function safeFailureForStart(err) {
   return { code: 'BROWSER_START_FAILED', message: 'Browser failed to start' };
 }
 
+// Server-owned bounded CDP readiness budget (WMM-20260930-03 §4.2).
+// Measured on the approved Linux Docker host with fresh no-cache images:
+// 10 independent fresh first-start samples gave min 3303ms, max 20280ms
+// (9 ready, 1 bounded BROWSER_START_FAILED under the prior 15s budget).
+// Formula: ceil(observed_max_s) + safety_margin_s = ceil(20.28) + 5 = 26s.
+// 26s is strictly above the observed maximum, carries an explicit 5s jitter
+// margin, stays below the control-plane gateway start bound (45s) and stays
+// consistent with the automation fixture timeout (30s, sequential phase
+// after browser start). Lifecycle-owned only; never client input and never
+// overridden by scripts.
+const BROWSER_CDP_READY_TIMEOUT_MS = 26000;
+
 // Process-wide concurrency guards (module state is shared by every service
 // instance in this runtime process; per-instance maps would not serialize
 // concurrent HTTP requests, which each build their own service).
@@ -498,7 +510,7 @@ class BrowserLifecycleService {
         browserInstanceId: durable && lc ? durableInstanceId : undefined,
         maxRetries: 3,
         retryDelayMs: 2000,
-        cdpReadyTimeoutMs: 15000,
+        cdpReadyTimeoutMs: BROWSER_CDP_READY_TIMEOUT_MS,
         loggers: { profileLogger, logQueries },
       }));
 
@@ -997,4 +1009,4 @@ class BrowserLifecycleService {
   }
 }
 
-module.exports = { BrowserLifecycleService };
+module.exports = { BrowserLifecycleService, BROWSER_CDP_READY_TIMEOUT_MS };

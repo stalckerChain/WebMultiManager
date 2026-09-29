@@ -18,7 +18,10 @@ const { BrowserInstanceRegistry } = require('./registry');
 const CDP_CLOSE_TIMEOUT_MS = 2000;
 const PROCESS_EXIT_TIMEOUT_MS = 8000;
 const SIGNAL_FALLBACK_TIMEOUT_MS = 5000;
-const CDP_READY_TIMEOUT_MS = 15000;
+// Server-owned fallback, kept equal to the lifecycle budget (WMM-20260930-03
+// §4.2: 26s measured budget). The lifecycle always passes an explicit value;
+// this fallback only preserves bounded behavior on direct runtime use.
+const CDP_READY_TIMEOUT_MS = 26000;
 const HEALTH_CHECK_INTERVAL_MS = 5000;
 // Bounded terminal-result cache: prevents unbounded Map growth over process lifetime.
 // Oldest entries are evicted FIFO; cache is also cleared on explicit cleanup/shutdown.

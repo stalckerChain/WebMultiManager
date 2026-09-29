@@ -73,6 +73,10 @@ Shared trusted automation catalogue (read-only, versioned)
   runtime (durable lease в runtime-SQLite, safe DTO, reconcile; stream viewing —
   следующий срез; live Docker parity и post-stop runtime recreate приняты:
    final control-plane smoke 93/0, Phase-0 smoke 19/19, см. docs/DEPLOY.md);
+   срез `WMM-20260930-03` (measured readiness): lifecycle проверяет CDP-ready
+   до `running` по server-owned бюджету 26с (замер 10 fresh first-start сэмплов,
+   observed max ~20–25с + margin 5с, внутри gateway Start 45с; desktop handoff
+   сохранён — скрипты получают endpoint только после readiness);
    срезы `WMM-20260925-02` + `WMM-20260926-01` (accepted): Open browser запрашивает
    короткоживущий one-use ticket и подключает noVNC через same-origin WSS;
     ticket/URL не раскрывают runtime target, CDP/VNC/websockify или credential;

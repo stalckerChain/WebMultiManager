@@ -113,6 +113,23 @@ processes исполняются только внутри назначенно�
 | `MM_RUNTIME_STOP_TIMEOUT_MS` | бюджет stop | `15000` |
 | `MM_RUNTIME_CHAIN_ATTEMPTS` | попыток полной цепочки при внешнем resource race (`1..10`) | `3` |
 
+Lifecycle всегда передаёт runtime явный server-owned бюджет
+`BROWSER_CDP_READY_TIMEOUT_MS=26000` (`src/services/browser-lifecycle.js`;
+`MM_RUNTIME_START_TIMEOUT_MS` остаётся только fallback-значением runtime
+на прямое использование). Бюджет измерен задачей WMM-20260930-03 на Linux
+Docker-хосте: один fresh no-cache image set, 10 независимых first-start
+сэмплов (новый пользователь/runtime + новый профиль каждый, без warming):
+baseline при 15с — min 3303ms / max 20280ms (9 ready + 1 bounded
+`BROWSER_START_FAILED`); формула `ceil(observed_max_s) + margin 5s =
+ceil(20.28) + 5 = 26s`. 26с строго выше observed max, ниже gateway Start 45с
+и совместимо с fixture timeout 30с (последовательная фаза после старта).
+Замер — host-specific evidence, не capacity SLO:
+`bash scripts/cold-start-docker-smoke.sh --measure-samples 10`
+(верификация — дважды 10/10 + полный `automation-v1-docker-smoke.sh` 22/22).
+Измерительный харнес удаляет disposable runtime-контейнер и его private
+сеть сразу после сэмпла (имена — только свои), чтобы не исчерпывать Docker
+address pools; чужие сети/вольюмы не трогает.
+
 Child-процессы получают строгий allowlist окружения (`PATH`, `HOME`,
 `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, `XDG_RUNTIME_DIR` — только непустые) плюс
 приватный `DISPLAY` только для CloakBrowser и x11vnc. Никакие серверные

@@ -234,7 +234,14 @@ Upstream — узкий runtime-адаптер `POST|GET
 приватный per-user канал; наследованный `/api/browser/*` wholesale не
 публикуется). Литеральный map `RUNTIME_BROWSER_OPS`; bounded timeouts:
 Start 45s (полная Xvfb→CDP→x11vnc→websockify readiness), Stop 20s, Status
-5s; ответы до 256 KiB с JSON-валидацией и сериализацией.
+5s; ответы до 256 KiB с JSON-валидацией и сериализацией. Внутри Start-бюджета
+lifecycle ждёт CDP-ready по server-owned константе
+`BROWSER_CDP_READY_TIMEOUT_MS=26000` (замер WMM-20260930-03: 10 fresh
+first-start сэмплов, observed max ~20–25с + margin 5с; значение — не client
+input, скрипты его не переопределяют). Desktop handoff сохранён: профиль
+`running`, а CDP endpoint — executor/скрипту только после verified readiness;
+формат `context.json` и Python-протокол не менялись. Исчерпание бюджета даёт
+ровно один safe `BROWSER_START_FAILED` с release lease и scoped cleanup.
 
 Durable-инвариант — максимум один нетерминальный lease на профиль в
 runtime-SQLite (`browser_instances` + `profile_leases`, PK на `profile_id`

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cold-start fresh-image Docker verification (WMM-20260930-02 §4.3).
+# Cold-start fresh-image Docker verification (WMM-20260930-02 §4.3, extended WMM-20260930-03 §4.1).
 #
 # Linux Docker-host proof that the FIRST CloakBrowser launch of a valid newly
 # created profile succeeds in a fresh user-runtime image, and that a forced
@@ -8,9 +8,27 @@
 # safe browser/profile API only. Prints sanitized PASS/FAIL evidence and one
 # aggregate result; exits nonzero on failure.
 #
+# Measurement mode (WMM-20260930-03 §4.1):
+#   bash scripts/cold-start-docker-smoke.sh --measure-samples 10
+# builds one fresh no-cache image set, then takes N independent fresh
+# first-start samples. Each sample uses a new user (new disposable runtime
+# container from the freshly built image) plus a new profile; no browser is
+# started before the measured launch in that sample. Records integer elapsed
+# milliseconds per sample, observed min/max and one aggregate PASS/FAIL.
+#
 # The harness never warms the browser first, never restarts Docker, never
 # prunes, and removes only resources named by this invocation.
 set -euo pipefail
+
+MEASURE_SAMPLES=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --measure-samples=*) MEASURE_SAMPLES="${1#--measure-samples=}"; shift ;;
+    --measure-samples) shift; MEASURE_SAMPLES="${1:-0}"; shift || true ;;
+    *) shift ;;
+  esac
+done
+case "$MEASURE_SAMPLES" in ''|*[!0-9]*) MEASURE_SAMPLES=0;; esac
 
 BLOCKED=3
 blocked() { echo "BLOCKED: $1" >&2; exit "$BLOCKED"; }
@@ -38,6 +56,7 @@ CP_CTR="webmm-control-plane"
 CP_VOL="webmm-$NS-cp-db"
 SOCK="$SOCKDIR/provisioner.sock"
 CP_PID=""; PROV_PID=""; PORT=""; A_CTR=""
+MEASURE_CTRS=""; MEASURE_NETS=""
 PASS=0; FAIL=0
 pass() { PASS=$((PASS + 1)); printf 'PASS: %s\n' "$1" | tee -a "$REPORT"; }
 fail() { FAIL=$((FAIL + 1)); printf 'FAIL: %s\n' "$1" | tee -a "$REPORT"; }
@@ -48,14 +67,22 @@ cleanup() {
   [ "${WEBMM_SMOKE_KEEP:-0}" = 1 ] && return
   [ -n "$CP_PID" ] && kill -0 "$CP_PID" 2>/dev/null && kill "$CP_PID" 2>/dev/null || true
   [ -n "$PROV_PID" ] && kill -0 "$PROV_PID" 2>/dev/null && kill "$PROV_PID" 2>/dev/null || true
-  docker rm -f "$CP_CTR" ${A_CTR:+"$A_CTR"} >/dev/null 2>&1 || true
+  docker rm -f "$CP_CTR" ${A_CTR:+"$A_CTR"} $MEASURE_CTRS >/dev/null 2>&1 || true
+  # Invocation-scoped network disposal for measurement samples only: each
+  # name was recorded from this invocation's own provisioned users. Volumes
+  # stay (persistent per-user data/logs by product design); foreign
+  # networks are never touched.
+  for _net in $MEASURE_NETS; do
+    docker network disconnect "$CP_CTR" "$_net" >/dev/null 2>&1 || true
+    docker network rm "$_net" >/dev/null 2>&1 || true
+  done
   docker volume rm -f "$CP_VOL" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
 
 {
-  printf 'SMOKE %s task=WMM-20260930-02 sha=%s\n' "$NS" "$(git -C "$REPO" rev-parse HEAD)"
+  printf 'SMOKE %s task=WMM-20260930-03 sha=%s measure_samples=%s\n' "$NS" "$(git -C "$REPO" rev-parse HEAD)" "$MEASURE_SAMPLES"
   printf 'docker=%s node=%s\n' "$(docker --version)" "$(node --version)"
 } > "$REPORT"
 
@@ -98,6 +125,109 @@ auth() { local n="$1"; grep -i '^set-cookie:' "$WORK/$n.h" | sed -n 's/.*webmm_s
 csrf() { node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/$1.json')).csrfToken)"; }
 ADMIN_CODE="$(login smoke-admin "$ADMIN_PASSWORD")"; ADMIN_COOKIE="$(auth smoke-admin)"; ADMIN_CSRF="$(csrf smoke-admin)"
 create_user() { curl -s -o /dev/null -w '%{http_code}' -X POST "$API/api/v1/operator/users" -H "Cookie: webmm_session=$ADMIN_COOKIE" -H "X-CSRF-Token: $ADMIN_CSRF" -H 'Content-Type: application/json' -d "$(node -e "console.log(JSON.stringify({action:'create',login:process.argv[1],password:process.argv[2],role:'user'}))" "$1" "$2")"; }
+
+# --- Measurement mode: N independent fresh first-start samples (WMM-20260930-03 §4.1). ---
+if [ "$MEASURE_SAMPLES" -gt 0 ] 2>/dev/null; then
+  mpost() { curl -s --max-time 180 -H "Cookie: webmm_session=$1" -H "X-CSRF-Token: $2" -H 'Content-Type: application/json' -X POST "$API$3" -d "${4:-'{}'}"; }
+  mget() { curl -s --max-time 30 -H "Cookie: webmm_session=$1" "$API$2"; }
+  mensure() { curl -s --max-time 70 -o "$WORK/mensure-$1.json" -w '%{http_code}' -H "Cookie: webmm_session=$2" -H "X-CSRF-Token: $3" -H 'Content-Type: application/json' -X POST "$API/api/v1/runtime/ensure" -d '{}'; }
+  mstate() { curl -s --max-time 5 -H "Cookie: webmm_session=$1" "$API/api/v1/runtime"; }
+  mhealth() { curl -s --max-time 5 -H "Cookie: webmm_session=$1" "$API/api/v1/runtime/health"; }
+  mwait_ready() { for _ in $(seq 1 30); do [ "$(mstate "$1" | tr -d '[:space:]')" = '{"state":"running"}' ] && [ "$(mhealth "$1" | tr -d '[:space:]')" = '{"status":"ok"}' ] && return 0; sleep 2; done; return 1; }
+  mnames() { docker exec "$CP_CTR" node -e "const D=require('/app/node_modules/better-sqlite3')('/var/lib/webmm/control-plane.db',{readonly:true});const {deriveResourceNames}=require('/app/src/control-plane/user-ids');const u=D.prepare('select user_id from cp_users where login_norm=?').get(process.argv[1]);console.log(deriveResourceNames(u.user_id).containerName)" "$1"; }
+  mbstate() { node -e "try{console.log(JSON.parse(process.argv[1]).state||'')}catch{console.log('')}" "$1"; }
+  mbcode() { node -e "try{const b=JSON.parse(process.argv[1]);console.log((b.failure&&b.failure.code)||(b.error&&b.error.code)||'')}catch{console.log('')}" "$1"; }
+  mwait_browser() {
+    local _c="$1" _p="$2" _want="$3" _body _st
+    for _ in $(seq 1 60); do
+      _body="$(mget "$_c" "/api/v1/profiles/$_p/browser/status")"
+      _st="$(mbstate "$_body")"
+      [ "$_st" = "$_want" ] && { printf '%s' "$_body"; return 0; }
+      [ "$_st" = failed ] && [ "$_want" != failed ] && { printf '%s' "$_body"; return 1; }
+      sleep 2
+    done
+    mget "$_c" "/api/v1/profiles/$_p/browser/status"
+    return 1
+  }
+  now_ms() { node -e "console.log(Date.now())"; }
+  mnetnames() { docker exec "$CP_CTR" node -e "const D=require('/app/node_modules/better-sqlite3')('/var/lib/webmm/control-plane.db',{readonly:true});const {deriveResourceNames}=require('/app/src/control-plane/user-ids');const u=D.prepare('select user_id from cp_users where login_norm=?').get(process.argv[1]);console.log(deriveResourceNames(u.user_id).networkName)" "$1"; }
+  # Per-sample disposal of this invocation's own disposable runtime: the
+  # measurement for the sample is complete, so its container and private
+  # network are removed promptly (exact names recorded above). This keeps
+  # Docker address-pool usage at most one sample runtime and never touches
+  # foreign networks/volumes. Persistent per-user data/log volumes stay.
+  mdispose() {
+    docker rm -f "$1" >/dev/null 2>&1 || true
+    docker network disconnect "$CP_CTR" "$2" >/dev/null 2>&1 || true
+    docker network rm "$2" >/dev/null 2>&1 || true
+  }
+  SAMPLE_MIN=""; SAMPLE_MAX=""; SAMPLE_OK=0; SAMPLE_FAIL=0; SAMPLE_ENV_FAIL=0
+  SAMPLE_VALUES=""
+  for _i in $(seq 1 "$MEASURE_SAMPLES"); do
+    _login="measure-$_i"; _pw="$(randhex 20)"
+    if [ "$(create_user "$_login" "$_pw")" != 201 ]; then
+      fail "sample $_i user provisioned"; SAMPLE_ENV_FAIL=$((SAMPLE_ENV_FAIL+1)); log "sample=$_i outcome=harness_failure"; continue
+    fi
+    login "$_login" "$_pw" >/dev/null
+    _c="$(auth "$_login")"; _csrf="$(csrf "$_login")"
+    _ctr="$(mnames "$_login")"; MEASURE_CTRS="$MEASURE_CTRS $_ctr"
+    _net="$(mnetnames "$_login")"; MEASURE_NETS="$MEASURE_NETS $_net"
+    # Bounded provision acceptance: the Docker daemon can transiently time
+    # out right after heavy no-cache builds. Retry only the unmeasured
+    # runtime provisioning (never the measured browser start, never warmed).
+    # A timed-out attempt can leave its bounded volume-init helper behind;
+    # drop only this sample's own helper before retrying (exact name).
+    _ensured=0
+    for _att in 1 2 3; do
+      if [ "$(mensure "$_i" "$_c" "$_csrf")" = 200 ]; then _ensured=1; break; fi
+      log "sample=$_i ensure_attempt=$_att outcome=retryable_harness"
+      docker rm -f "$_ctr-volume-init" >/dev/null 2>&1 || true
+      sleep 5
+    done
+    if [ "$_ensured" != 1 ]; then
+      fail "sample $_i runtime accepted"; SAMPLE_ENV_FAIL=$((SAMPLE_ENV_FAIL+1)); log "sample=$_i outcome=harness_failure"; mdispose "$_ctr" "$_net"; continue
+    fi
+    if ! mwait_ready "$_c"; then
+      fail "sample $_i runtime ready"; SAMPLE_ENV_FAIL=$((SAMPLE_ENV_FAIL+1)); log "sample=$_i outcome=harness_failure"; mdispose "$_ctr" "$_net"; continue
+    fi
+    if [ -n "$(docker port "$_ctr" 2>/dev/null)" ]; then fail "sample $_i no published browser ports"; SAMPLE_ENV_FAIL=$((SAMPLE_ENV_FAIL+1)); log "sample=$_i outcome=harness_failure"; mdispose "$_ctr" "$_net"; continue; fi
+    if [ "$(docker exec "$_ctr" id -u 2>/dev/null)" != 10001 ]; then fail "sample $_i runtime uid 10001"; SAMPLE_ENV_FAIL=$((SAMPLE_ENV_FAIL+1)); log "sample=$_i outcome=harness_failure"; mdispose "$_ctr" "$_net"; continue; fi
+    if docker inspect "$_ctr" --format '{{json .Mounts}}' 2>/dev/null | grep -q 'docker.sock'; then fail "sample $_i no docker capability"; SAMPLE_ENV_FAIL=$((SAMPLE_ENV_FAIL+1)); log "sample=$_i outcome=harness_failure"; mdispose "$_ctr" "$_net"; continue; fi
+    _pa="$(mpost "$_c" "$_csrf" /api/v1/profiles "{\"name\":\"measure-profile-$_i\",\"platform\":\"linux\",\"timezone\":\"UTC\"}")"
+    _pid="$(node -e "try{console.log(JSON.parse(process.argv[1]).id||'')}catch{console.log('')}" "$_pa")"
+    if [ -z "$_pid" ]; then fail "sample $_i profile created"; SAMPLE_ENV_FAIL=$((SAMPLE_ENV_FAIL+1)); log "sample=$_i outcome=harness_failure"; mdispose "$_ctr" "$_net"; continue; fi
+    _t0="$(now_ms)"
+    _start="$(mpost "$_c" "$_csrf" "/api/v1/profiles/$_pid/browser/start" '{}')"
+    if _st_body="$(mwait_browser "$_c" "$_pid" running)"; then
+      _t1="$(now_ms)"; _el="$((_t1 - _t0))"
+      pass "sample $_i first launch ready elapsed_ms=$_el"
+      log "sample=$_i elapsed_ms=$_el outcome=ready"
+      SAMPLE_VALUES="$SAMPLE_VALUES $_el"
+      SAMPLE_OK=$((SAMPLE_OK+1))
+      if [ -z "$SAMPLE_MIN" ] || [ "$_el" -lt "$SAMPLE_MIN" ]; then SAMPLE_MIN="$_el"; fi
+      if [ -z "$SAMPLE_MAX" ] || [ "$_el" -gt "$SAMPLE_MAX" ]; then SAMPLE_MAX="$_el"; fi
+    else
+      _t1="$(now_ms)"; _el="$((_t1 - _t0))"
+      fail "sample $_i first launch ready elapsed_ms=$_el code=$(mbcode "$_st_body")"
+      log "sample=$_i elapsed_ms=$_el outcome=bounded_terminal_failure code=$(mbcode "$_st_body")"
+      SAMPLE_VALUES="$SAMPLE_VALUES ${_el}F"
+      SAMPLE_FAIL=$((SAMPLE_FAIL+1))
+      if [ -z "$SAMPLE_MIN" ] || [ "$_el" -lt "$SAMPLE_MIN" ]; then SAMPLE_MIN="$_el"; fi
+      if [ -z "$SAMPLE_MAX" ] || [ "$_el" -gt "$SAMPLE_MAX" ]; then SAMPLE_MAX="$_el"; fi
+    fi
+    mpost "$_c" "$_csrf" "/api/v1/profiles/$_pid/browser/stop" '{}' >/dev/null || true
+    mdispose "$_ctr" "$_net"
+  done
+  log "samples_ok=$SAMPLE_OK samples_failed=$SAMPLE_FAIL harness_failures=$SAMPLE_ENV_FAIL min_ms=$SAMPLE_MIN max_ms=$SAMPLE_MAX values=$SAMPLE_VALUES"
+  if [ "$SAMPLE_OK" = "$MEASURE_SAMPLES" ] && [ "$SAMPLE_ENV_FAIL" = 0 ]; then
+    pass "measurement $MEASURE_SAMPLES/$MEASURE_SAMPLES first launches ready (min_ms=$SAMPLE_MIN max_ms=$SAMPLE_MAX)"
+  else
+    fail "measurement $SAMPLE_OK/$MEASURE_SAMPLES first launches ready (min_ms=$SAMPLE_MIN max_ms=$SAMPLE_MAX env_fail=$SAMPLE_ENV_FAIL)"
+  fi
+  log "SMOKE RESULT: $([ "$FAIL" = 0 ] && printf PASS || printf FAIL) ($PASS passes, $FAIL failures)"
+  [ "$FAIL" = 0 ]
+  exit $?
+fi
 [ "$ADMIN_CODE" = 200 ] && [ "$(create_user smoke-a "$A_PASSWORD")" = 201 ] && pass "isolated user created" || fail "user creation"
 login smoke-a "$A_PASSWORD" >/dev/null
 A_COOKIE="$(auth smoke-a)"; A_CSRF="$(csrf smoke-a)"
@@ -105,7 +235,19 @@ A_COOKIE="$(auth smoke-a)"; A_CSRF="$(csrf smoke-a)"
 post() { curl -s --max-time 180 -H "Cookie: webmm_session=$1" -H "X-CSRF-Token: $2" -H 'Content-Type: application/json' -X POST "$API$3" -d "${4:-'{}'}"; }
 get() { curl -s --max-time 30 -H "Cookie: webmm_session=$1" "$API$2"; }
 ensure() { curl -s --max-time 70 -o "$WORK/ensure-a.json" -w '%{http_code}' -H "Cookie: webmm_session=$1" -H "X-CSRF-Token: $2" -H 'Content-Type: application/json' -X POST "$API/api/v1/runtime/ensure" -d '{}'; }
-ENSURE_A_CODE="$(ensure "$A_COOKIE" "$A_CSRF")"
+names() { docker exec "$CP_CTR" node -e "const D=require('/app/node_modules/better-sqlite3')('/var/lib/webmm/control-plane.db',{readonly:true});const {deriveResourceNames}=require('/app/src/control-plane/user-ids');const u=D.prepare('select user_id from cp_users where login_norm=?').get(process.argv[1]);console.log(deriveResourceNames(u.user_id).containerName)" "$1"; }
+A_CTR="$(names smoke-a)"
+ENSURE_A_CODE=""
+for _att in 1 2 3; do
+  ENSURE_A_CODE="$(ensure "$A_COOKIE" "$A_CSRF")"
+  [ "$ENSURE_A_CODE" = 200 ] && break
+  log "default ensure_attempt=$_att outcome=retryable_harness"
+  # A daemon-timed-out attempt can leave its bounded volume-init helper in
+  # Created state; the next attempt would 409 on the same exact name. Remove
+  # only this invocation's own helper (derived name) before retrying.
+  docker rm -f "$A_CTR-volume-init" >/dev/null 2>&1 || true
+  sleep 5
+done
 [ "$ENSURE_A_CODE" = 200 ] && pass "ensureRuntime returns bounded acceptance" || fail "ensureRuntime returns bounded acceptance"
 runtime_state() { curl -s --max-time 5 -H "Cookie: webmm_session=$1" "$API/api/v1/runtime"; }
 runtime_health() { curl -s --max-time 5 -H "Cookie: webmm_session=$1" "$API/api/v1/runtime/health"; }
@@ -117,8 +259,7 @@ else
   log "SMOKE RESULT: FAIL ($PASS passes, $FAIL failures)"
   exit 1
 fi
-names() { docker exec "$CP_CTR" node -e "const D=require('/app/node_modules/better-sqlite3')('/var/lib/webmm/control-plane.db',{readonly:true});const {deriveResourceNames}=require('/app/src/control-plane/user-ids');const u=D.prepare('select user_id from cp_users where login_norm=?').get(process.argv[1]);console.log(deriveResourceNames(u.user_id).containerName)" "$1"; }
-A_CTR="$(names smoke-a)"
+# A_CTR resolved above (before ensure retries); names() retained for reuse.
 if [ -z "$(docker port "$A_CTR")" ]; then pass "runtime publishes no browser ports"; else fail "runtime publishes no browser ports"; fi
 if [ "$(docker exec "$A_CTR" id -u)" = 10001 ] \
   && docker exec "$A_CTR" sh -c 'touch /data/.smoke-owner && rm /data/.smoke-owner && touch /logs/.smoke-owner && rm /logs/.smoke-owner'; then
@@ -219,9 +360,12 @@ console.log("lease="+lease+" active="+active);' "$1" 2>/dev/null || echo "lease=
 }
 post "$A_COOKIE" "$A_CSRF" "/api/v1/profiles/$PA_ID/browser/start" '{}' > "$WORK/fail-start.json" 2>&1 &
 FAIL_CALL_PID="$!"
-KILLED=0
-for _ in $(seq 1 30); do
+KILLED=0; KILL_POLLS=0
+# Bounded observation window covers the 26s server readiness budget plus host
+# jitter; polls stay 1s so the kill still lands mid-start, never after settle.
+for _k in $(seq 1 90); do
   if ! kill -0 "$FAIL_CALL_PID" 2>/dev/null; then break; fi
+  KILL_POLLS="$_k"
   if [ "$(chain_count chrome)" -gt 0 ]; then
     KILLED="$(kill_chrome)"
     break
@@ -229,6 +373,7 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 wait "$FAIL_CALL_PID" || true
+log "kill_polls=$KILL_POLLS killed=$KILLED"
 FAIL_START="$(cat "$WORK/fail-start.json" 2>/dev/null || true)"
 if [ "$KILLED" -gt 0 ]; then
   pass "browser child killed mid-start (process-launch failure forced)"
@@ -259,7 +404,19 @@ if [ "$DURABLE" = "lease=0 active=0" ]; then
 else
   fail "forced failure leaves no active lease or stale instance ($DURABLE)"
 fi
-if docker exec -i "$A_CTR" node - stopped < "$REPO/scripts/runtime-chain-probe.js" >/dev/null 2>&1; then
+wait_no_orphan() {
+  # Bounded orphan-chain probe: crash teardown is asynchronous, so a
+  # single-shot probe can race it. Poll up to 30s; FAIL only on a persistent
+  # chain. Prints nothing internal; exit status only.
+  for _ in $(seq 1 15); do
+    if docker exec -i "$A_CTR" node - stopped < "$REPO/scripts/runtime-chain-probe.js" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+if wait_no_orphan; then
   pass "forced failure leaves no orphan browser chain"
 else
   fail "forced failure leaves no orphan browser chain"
@@ -278,7 +435,7 @@ else
   fail "failed profile retries cleanly after lease release (code=$(browser_code "$RETRY_START"))"
 fi
 post "$A_COOKIE" "$A_CSRF" "/api/v1/profiles/$PA_ID/browser/stop" '{}' >/dev/null || true
-if docker exec -i "$A_CTR" node - stopped < "$REPO/scripts/runtime-chain-probe.js" >/dev/null 2>&1; then
+if wait_no_orphan; then
   pass "final stop leaves no orphan browser chain"
 else
   fail "final stop leaves no orphan browser chain"

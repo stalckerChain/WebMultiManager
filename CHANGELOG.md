@@ -6,6 +6,30 @@
 
 ## Unreleased
 
+### Added (WMM-20260930-03: measured browser cold-start readiness budget)
+
+- Server-owned `BROWSER_CDP_READY_TIMEOUT_MS=26000` в
+  `src/services/browser-lifecycle.js` (экспорт для тестов; fallback
+  `CDP_READY_TIMEOUT_MS` в `current-process-runtime` выровнен): формула
+  `ceil(observed_max 20.28s) + margin 5s`, строго выше observed max, ниже
+  gateway Start 45s, совместимо с automation fixture 30s. Значение — не
+  client input; desktop handoff (endpoint только после verified readiness),
+  `context.json`, Python-протокол, лимиты и safe `BROWSER_START_FAILED`
+  (один терминал, release lease, scoped cleanup, retry разрешён) не менялись.
+- Измерительный режим `scripts/cold-start-docker-smoke.sh
+  --measure-samples 10`: один fresh no-cache image set, N независимых
+  first-start сэмплов (новый пользователь/runtime + новый профиль, без
+  warming), elapsed_ms/min/max, посэмпловый disposal своих runtime-сетей,
+  один aggregate PASS/FAIL. Baseline 9/10 (max 20280ms при бюджете 15с);
+  верификация дважды 10/10; полный automation-v1 smoke 22/22.
+- Self-inflicted Docker IPAM exhaustion (`all predefined address pools have
+  been fully subnetted`) от зависших сетей прошлых прогонов: удалены только
+  17 собственных debris-сетей (чужие не тронуты), pools verified free.
+- Tests: `tests/unit/browser-cold-start-budget.test.js` (6: константа и
+  границы, server-ownership, handoff-порядок, exhaustion lease/cleanup/retry,
+  изоляция профилей); смежные lifecycle/runtime/automation сюиты 74/74;
+  `npm run lint` 0 errors; GUI build PASS.
+
 ### Added (WMM-20260930-01: trusted automation single-task execution)
 
 - v1 control-plane/runtime Run routes, additive runtime SQLite records,
