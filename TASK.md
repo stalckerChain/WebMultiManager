@@ -378,3 +378,22 @@ DNS-гипотеза опровергнута: RESTART-тест PASS в том �
 
 Проверки: focused 49/49, lifecycle 36/36, lint 0 errors, build PASS,
 полный unit 1054/1059 (5 предсуществующих `profile-path`, см. ToDo п.14).
+
+## Smoke 20261001-070146 (25/26 PASS, единственный FAIL — lease-conflict)
+
+- Multi-create + multi-cancel впервые PASS (подтверждены фиксы DTO/claim/
+  спина/cancel). Spin-fix подтверждён отсутствием 100% CPU.
+- FAIL: обе задачи lease-conflict run упали `BROWSER_START_FAILED` за ~2с;
+  ручной старт тоже упал. К 07:24:53 умирают ВСЕ старты (manual+auto, оба
+  профиля); single-старты минутами ранее работали. Подозрения (по убыванию):
+  PID-лимит 1024 + зомби (`PidsLimit` в provisioner), stale X11-сокеты в
+  overlay /tmp после рестарта, утечка резерваций аллокатора при
+  cancel-mid-start. Не OOM (dmesg чист), не порты (13000-13999), не
+  дисплеи (99-199). Живые улики сохранены в volume
+  `webmm-fa6206108140-data` (`browser_instances.failure_*`,
+  `/v/logs/profile_*.log`).
+- Следующий шаг: отдельный runtime-срез — диагностика spawn-среды под
+  конкурентными стартами (pids.current/zombie Dreck в смок, milestone-логи
+  spawn/allocate, отдельный `unexpected_exit` vs тихий отказ), плюс
+  regression-тест двух конкурентных холодных стартов. Executor-слой (этот
+  срез) свою часть доказал: очередь, агрегация, cancel, DTO, миграция.
