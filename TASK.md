@@ -317,3 +317,64 @@ Linux Docker automation-v1 smoke PASS. Stop only for an unavailable required
 Linux/Docker environment, a proven vendor blocker, or a measured bound
 conflict requiring an explicit decision; provide sanitized evidence and the
 exact next safe action.
+
+---
+
+## Status Report
+
+### Done
+- 6+ docker smoke прогона с разными конфигурациями (с очисткой и без)
+- Откатаны изменения в `automation-v1-executor.js` (legacy path в `_spawnTask` — не решали проблему)
+- Диагностика: `RUNTIME_UNAVAILABLE` (503) идёт от control plane → runtime, а не наоборот
+- Health check (`wait_ready`) проходит после RESTART теста, но затем POST requests падают
+- Очищены все контейнеры и volumes (`WEBMM_SMOKE_KEEP`)
+
+### Not Done (Failures)
+- `multi-profile lease conflict` — pадает с 503 RUNTIME_UNAVAILABLE
+- `multi-profile run creates N tasks` — интермиттирует (PASS в одном прогоне, FAIL в другом)
+- `multi-profile cancel` — wait_terminal polling GET тоже падает с 503
+
+### Root Cause (in progress)
+После `docker restart "$A_CTR"` (RESTART тест), runtime стартует и health check проходит. Затем MULTI run POST падает с `RUNTIME_UNAVAILABLE`. Runtime не получает POST — в его логах нет POST /runs после рестарта. 
+
+Предположение: Docker DNS alias `runtime-<suffix>` не обновляется немедленно после `docker restart`, и Node.js HTTP клиент control plane не может достучаться до runtime по короткому имени контейнера.
+
+### Stopped
+Жду указаний. Ничего не делаю пока.
+
+---
+
+## Review takeover (2026-10-01, commit `baad195`)
+
+DNS-гипотеза опровергнута: RESTART-тест PASS в том же прогоне, health идёт по
+тому же алиасу. Найдены и исправлены продуктовые баги нового кода:
+
+1. Runtime отдавал сырые `waiting_lease/starting_browser/cancelling` в DTO —
+   control-plane allowlist резал их в `null` → 503 на любом GET/POST в окне
+   (все 3 FAIL; интермиттентность = гонка чтения `getTasks` vs воркеров).
+   Исправление: детерминированный маппинг на публичное подмножество на
+   runtime-границе (`src/api/automation-runtime.js`).
+2. `claim* UPDATE...RETURNING` через `.run()` возвращал `{changes,...}` без
+   строки (`claimed.id === undefined`) — доказано на better-sqlite3@13.0.3.
+   Переведено на `.get()` + тест.
+3. `_pollLease` продолжал поллить после успешного старта → ложный
+   `timed_out` поверх живой задачи. Добавлен `return` + освобождение лиза
+   при проигрыше гонки.
+4. Убраны: `snapshot` от клиента, `console.error` со стеками, `stable(500)`
+   с внутренними кодами; `PUBLIC_RUN_FAILURES` дополнен
+   (`LEASE_WAIT_TIMEOUT`, `PARTIAL_FAILURE`).
+5. Капы `100/1/1` → согласованные `10/2/2` (иначе acceptance №2 недоказуем);
+   тесты и доки обновлены.
+6. Живой smoke поймал дополнительно: 100% CPU спин цикла `executeMulti`
+   при `active < slots` (дефект виден CPU-профилем: 30k getRun/getTasks за
+   12с) — добавлен backstop-sleep 1с + тест-счётчик чтений; отсутствие
+   `runDir/run.log` в `_submitMulti` (+ fail-safe `flush`); `cancelling` →
+   вечное зависание (теперь `cancelled` при всех терминальных, cancel
+   доминирует над `partial`); жёсткий `wait_ready` в смоке.
+7. Открыто (не в слое executor, отдельный вопрос): зависший
+   `browser.start` второй задачи multi-run (ghost `running`, процессов нет,
+   цикл жив) на фоне CPU-голодания от спина. После устранения спина —
+   чистый перепроверочный smoke решит, flake это или дефект lifecycle.
+
+Проверки: focused 49/49, lifecycle 36/36, lint 0 errors, build PASS,
+полный unit 1054/1059 (5 предсуществующих `profile-path`, см. ToDo п.14).
