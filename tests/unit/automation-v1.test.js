@@ -355,3 +355,276 @@ describe('automation v1 executor (WMM-20260930-01)', () => {
     expect(result.status).toBe('cancelled');
   });
 });
+
+// WMM-20260930-04: multi-profile run aggregation and query-layer tests.
+describe('automation v1 multi-profile (WMM-20260930-04)', () => {
+  const PROFILE_A = '11111111-1111-4111-8111-111111111111';
+  const PROFILE_B = '22222222-2222-4222-8222-222222222222';
+  const PROFILE_C = '33333333-3333-4333-8333-333333333333';
+  const RUN_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
+  function multiDb() {
+    const db = new Database(':memory:');
+    createTables(db);
+    for (const pid of [PROFILE_A, PROFILE_B, PROFILE_C]) {
+      db.prepare("INSERT INTO profiles (id, number, name, fingerprint_seed, platform, user_agent, screen_resolution, hardware_cores, hardware_memory, extensions, tags, notes, status) VALUES (?, 1, 'p', 'seed', 'linux', 'ua', '1280x800', 2, 4, '[]', '[]', '', 'stopped')").run(pid);
+    }
+    return db;
+  }
+
+  it('createMulti persists one run + N tasks transactionally with shared max_parallel', () => {
+    const db = multiDb();
+    const now = new Date().toISOString();
+    const queries = createAutomationV1Queries(db);
+    queries.createMulti(
+      { id: RUN_ID, projectId: 'demo', profileId: PROFILE_A, maxParallel: 3, manifestSnapshot: '{}', now },
+      [
+        { id: crypto.randomUUID(), runId: RUN_ID, profileId: PROFILE_A, now },
+        { id: crypto.randomUUID(), runId: RUN_ID, profileId: PROFILE_B, now },
+        { id: crypto.randomUUID(), runId: RUN_ID, profileId: PROFILE_C, now },
+      ],
+    );
+    const run = queries.getRun(RUN_ID);
+    expect(run.max_parallel).toBe(3);
+    const tasks = queries.getTasks(RUN_ID);
+    expect(tasks).toHaveLength(3);
+    expect(tasks.map((t) => t.profile_id).sort()).toEqual([PROFILE_A, PROFILE_B, PROFILE_C]);
+    // UNIQUE guard prevents duplicate task for same profile within a run.
+    const dupRunId = crypto.randomUUID();
+    queries.createMulti(
+      { id: dupRunId, projectId: 'demo', profileId: PROFILE_A, maxParallel: 2, manifestSnapshot: '{}', now },
+      [{ id: crypto.randomUUID(), runId: dupRunId, profileId: PROFILE_A, now }],
+    );
+    const dupTaskId = crypto.randomUUID();
+    expect(() => queries.createMulti(
+      { id: dupRunId, projectId: 'demo', profileId: PROFILE_A, maxParallel: 2, manifestSnapshot: '{}', now },
+      [{ id: dupTaskId, runId: dupRunId, profileId: PROFILE_A, now }],
+    )).toThrow(); // UNIQUE(run_id, profile_id) violation
+    db.close();
+  });
+
+  it('aggregateRun yields completed when all tasks completed', () => {
+    const db = multiDb();
+    const queries = createAutomationV1Queries(db);
+    const now = new Date().toISOString();
+    const t1 = crypto.randomUUID(), t2 = crypto.randomUUID(), t3 = crypto.randomUUID();
+    queries.createMulti(
+      { id: RUN_ID, projectId: 'demo', profileId: PROFILE_A, maxParallel: 3, manifestSnapshot: '{}', now },
+      [{ id: t1, runId: RUN_ID, profileId: PROFILE_A, now }, { id: t2, runId: RUN_ID, profileId: PROFILE_B, now }, { id: t3, runId: RUN_ID, profileId: PROFILE_C, now }],
+    );
+    for (const t of [t1, t2, t3]) queries.markTask(t, 'completed', 0, null);
+    expect(queries.aggregateRun(RUN_ID)).toBe('completed');
+    db.close();
+  });
+
+  it('aggregateRun yields partial for mixed ok + failure', () => {
+    const db = multiDb();
+    const queries = createAutomationV1Queries(db);
+    const now = new Date().toISOString();
+    const t1 = crypto.randomUUID(), t2 = crypto.randomUUID();
+    queries.createMulti(
+      { id: RUN_ID, projectId: 'demo', profileId: PROFILE_A, maxParallel: 2, manifestSnapshot: '{}', now },
+      [{ id: t1, runId: RUN_ID, profileId: PROFILE_A, now }, { id: t2, runId: RUN_ID, profileId: PROFILE_B, now }],
+    );
+    queries.markTask(t1, 'completed', 0, null);
+    queries.markTask(t2, 'failed', 1, 'PROCESS_FAILED');
+    expect(queries.aggregateRun(RUN_ID)).toBe('partial');
+    db.close();
+  });
+
+  it('aggregateRun yields failed when all tasks fail', () => {
+    const db = multiDb();
+    const queries = createAutomationV1Queries(db);
+    const now = new Date().toISOString();
+    const t1 = crypto.randomUUID(), t2 = crypto.randomUUID();
+    queries.createMulti(
+      { id: RUN_ID, projectId: 'demo', profileId: PROFILE_A, maxParallel: 2, manifestSnapshot: '{}', now },
+      [{ id: t1, runId: RUN_ID, profileId: PROFILE_A, now }, { id: t2, runId: RUN_ID, profileId: PROFILE_B, now }],
+    );
+    queries.markTask(t1, 'failed', 1, 'PROCESS_FAILED');
+    queries.markTask(t2, 'timed_out', null, 'TIMED_OUT');
+    expect(queries.aggregateRun(RUN_ID)).toBe('failed');
+    db.close();
+  });
+
+  it('aggregateRun yields cancelled when all tasks cancelled', () => {
+    const db = multiDb();
+    const queries = createAutomationV1Queries(db);
+    const now = new Date().toISOString();
+    const t1 = crypto.randomUUID();
+    queries.createMulti(
+      { id: RUN_ID, projectId: 'demo', profileId: PROFILE_A, maxParallel: 1, manifestSnapshot: '{}', now },
+      [{ id: t1, runId: RUN_ID, profileId: PROFILE_A, now }],
+    );
+    queries.markTask(t1, 'cancelled', null, null);
+    expect(queries.aggregateRun(RUN_ID)).toBe('cancelled');
+    db.close();
+  });
+
+  it('aggregateRun yields running when some tasks non-terminal', () => {
+    const db = multiDb();
+    const queries = createAutomationV1Queries(db);
+    const now = new Date().toISOString();
+    const t1 = crypto.randomUUID(), t2 = crypto.randomUUID();
+    queries.createMulti(
+      { id: RUN_ID, projectId: 'demo', profileId: PROFILE_A, maxParallel: 2, manifestSnapshot: '{}', now },
+      [{ id: t1, runId: RUN_ID, profileId: PROFILE_A, now }, { id: t2, runId: RUN_ID, profileId: PROFILE_B, now }],
+    );
+    queries.markTask(t1, 'completed', 0, null);
+    queries.setTaskState(t2, 'running');
+    expect(queries.aggregateRun(RUN_ID)).toBe('running');
+    db.close();
+  });
+
+  it('requestCancel moves a queued run to cancellable', () => {
+    const db = multiDb();
+    const queries = createAutomationV1Queries(db);
+    const now = new Date().toISOString();
+    queries.createMulti(
+      { id: RUN_ID, projectId: 'demo', profileId: PROFILE_A, maxParallel: 2, manifestSnapshot: '{}', now },
+      [{ id: crypto.randomUUID(), runId: RUN_ID, profileId: PROFILE_A, now }, { id: crypto.randomUUID(), runId: RUN_ID, profileId: PROFILE_B, now }],
+    );
+    const run = queries.requestCancel(RUN_ID);
+    expect(run.cancel_requested).toBe(1);
+    db.close();
+  });
+});
+
+describe('automation v1 multi-profile fix verification (review)', () => {
+  const PROFILE_A = '11111111-1111-4111-8111-111111111111';
+  const PROFILE_B = '22222222-2222-4222-8222-222222222222';
+  const RUN_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+
+  function fixDb() {
+    const db = new Database(':memory:');
+    createTables(db);
+    for (const pid of [PROFILE_A, PROFILE_B]) {
+      db.prepare("INSERT INTO profiles (id, number, name, fingerprint_seed, platform, user_agent, screen_resolution, hardware_cores, hardware_memory, extensions, tags, notes, status) VALUES (?, 1, 'p', 'seed', 'linux', 'ua', '1280x800', 2, 4, '[]', '[]', '', 'stopped')").run(pid);
+    }
+    return db;
+  }
+
+  it('claim helpers return real task rows (UPDATE...RETURNING via .get)', () => {
+    const db = fixDb();
+    const queries = createAutomationV1Queries(db);
+    const now = new Date().toISOString();
+    const t1 = crypto.randomUUID();
+    queries.createMulti(
+      { id: RUN_ID, projectId: 'demo', profileId: PROFILE_A, maxParallel: 2, manifestSnapshot: '{}', now },
+      [{ id: t1, runId: RUN_ID, profileId: PROFILE_A, now }],
+    );
+    // Regression: .run() returned { changes, lastInsertRowid } with no id.
+    const claimed = queries.claimQueuedTask(RUN_ID, PROFILE_A);
+    expect(claimed && claimed.id).toBe(t1);
+    expect(claimed.profile_id).toBe(PROFILE_A);
+    const ready = queries.claimWaitingLeaseById(t1);
+    expect(ready && ready.id).toBe(t1);
+    // Second claim on the same task loses the race → null, not a phantom row.
+    expect(queries.claimWaitingLeaseById(t1)).toBeNull();
+    db.close();
+  });
+
+  it('runtime taskDto buckets internal states to the public subset', async () => {
+    const { taskDto, safeRunDto } = require('../../src/api/automation-runtime');
+    const base = { id: TASK_ID, profile_id: PROFILE_ID, exit_code: null, created_at: 't', started_at: null, completed_at: null, error_code: null };
+    expect(taskDto({ ...base, status: 'waiting_lease' }).status).toBe('queued');
+    expect(taskDto({ ...base, status: 'starting_browser' }).status).toBe('queued');
+    expect(taskDto({ ...base, status: 'cancelling' }).status).toBe('running');
+    expect(taskDto({ ...base, status: 'running' }).status).toBe('running');
+    expect(taskDto({ ...base, status: 'bogus' })).toBeNull();
+    // A run in transient cancelling with waiting tasks must serialize —
+    // previously it produced null → control plane 503 RUNTIME_UNAVAILABLE.
+    const run = { id: RUN_ID, project_id: 'demo', profile_id: PROFILE_ID, max_parallel: 2, manifest_snapshot: '{}', status: 'cancelling', created_at: 't', started_at: 't', completed_at: null, updated_at: 't', error_code: null };
+    const dto = safeRunDto(run, [{ ...base, status: 'waiting_lease' }]);
+    expect(dto && dto.status).toBe('cancelling');
+    expect(dto.tasks).toHaveLength(1);
+    expect(dto.tasks[0].status).toBe('queued');
+  });
+
+  it('server-owned caps match the agreed task bounds (10 / 2 / 2)', async () => {
+    const executor = require('../../src/services/automation-v1-executor');
+    expect(executor.MAX_TASKS_PER_RUN).toBe(10);
+    expect(executor.DEFAULT_MAX_PARALLEL).toBe(2);
+    expect(executor.GLOBAL_MAX_PARALLEL).toBe(2);
+    const cp = require('../../src/control-plane/routes');
+    expect(cp.MAX_TASKS_PER_RUN).toBe(10);
+    expect(cp.DEFAULT_MAX_PARALLEL).toBe(2);
+    expect(cp.MAX_PARALLEL_LIMIT).toBe(10);
+  });
+
+  it('_reconcileRun flips cancelling → cancelled once all tasks are terminal', () => {    const db = fixDb();
+    const queries = createAutomationV1Queries(db);
+    const lifecycleQueries = createBrowserLifecycleQueries(db);
+    const now = new Date().toISOString();
+    const t1 = crypto.randomUUID(), t2 = crypto.randomUUID();
+    queries.createMulti(
+      { id: RUN_ID, projectId: 'demo', profileId: PROFILE_A, maxParallel: 2, manifestSnapshot: '{}', now },
+      [{ id: t1, runId: RUN_ID, profileId: PROFILE_A, now }, { id: t2, runId: RUN_ID, profileId: PROFILE_B, now }],
+    );
+    queries.markRun(RUN_ID, 'running');
+    queries.requestCancel(RUN_ID);
+    const executor = new AutomationV1Executor({
+      db, queries, lifecycleQueries, dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'wmm-')), python: '/bin/sh', browserLifecycle: {},
+    });
+    // One task still active → transient cancelling, no stall to a wrong state.
+    queries.markTask(t1, 'cancelled', null, null);
+    executor._reconcileRun(RUN_ID);
+    expect(queries.getRun(RUN_ID).status).toBe('cancelling');
+    // All terminal → cancelled (previously stuck at cancelling forever).
+    queries.markTask(t2, 'cancelled', null, null);
+    executor._reconcileRun(RUN_ID);
+    expect(queries.getRun(RUN_ID).status).toBe('cancelled');
+    db.close();
+  });
+
+  it('executeMulti loop sleeps when active < slots (no 100% CPU spin)', async () => {
+    // Regression: with slots=2 and one ghost-running task, the loop re-read
+    // the same rows thousands of times per second (live CPU profile: 30k
+    // getRun/getTasks hits in 12s) because _awaitSlotFree returned instantly
+    // on a free slot. The loop must keep a ~1s backstop beat instead.
+    const db = fixDb();
+    const queries = createAutomationV1Queries(db);
+    const lifecycleQueries = createBrowserLifecycleQueries(db);
+    const now = new Date().toISOString();
+    const t1 = crypto.randomUUID(), t2 = crypto.randomUUID();
+    queries.createMulti(
+      { id: RUN_ID, projectId: 'demo', profileId: PROFILE_A, maxParallel: 2, manifestSnapshot: '{}', now },
+      [{ id: t1, runId: RUN_ID, profileId: PROFILE_A, now }, { id: t2, runId: RUN_ID, profileId: PROFILE_B, now }],
+    );
+    let releaseSecond = null;
+    const browserLifecycle = {
+      start: (args) => (args.profileId === PROFILE_A
+        ? Promise.reject(Object.assign(new Error('boom'), { code: 'BROWSER_START_FAILED' }))
+        : new Promise((resolve) => { releaseSecond = () => resolve({ browser_instance_id: args.browserInstanceId }); })),
+      stop: async () => ({}),
+      runtime: { getCdpEndpoint: async () => 'http://127.0.0.1:1/json' },
+    };
+    const executor = new AutomationV1Executor({
+      db, queries, lifecycleQueries,
+      dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'wmm-spin-')),
+      python: '/bin/sh', browserLifecycle,
+    });
+    const origGetTasks = queries.getTasks.bind(queries);
+    let reads = 0;
+    queries.getTasks = (...a) => { reads += 1; return origGetTasks(...a); };
+    const checked = { manifest: { timeoutSeconds: 5 }, entrypoint: '/x' };
+    const done = executor.executeMulti(RUN_ID, checked, 2);
+    // Let task A fail fast; task B stays active (ghost-like): active(1) < slots(2).
+    await new Promise((r) => setTimeout(r, 2200));
+    const spinning = reads;
+    // Cleanup: cancel, release the stuck start, await full termination.
+    executor.cancel(RUN_ID);
+    if (releaseSecond) releaseSecond();
+    await Promise.race([
+      done,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('loop did not exit')), 15000)),
+    ]);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(queries.getRun(RUN_ID).status).toBe('cancelled');
+    expect(executor.running.has(RUN_ID)).toBe(false);
+    // ~2 reads/iteration at 1s cadence → single digits; spinning loop did thousands.
+    expect(spinning).toBeLessThan(30);
+    db.close();
+  });
+});
+

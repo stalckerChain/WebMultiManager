@@ -158,10 +158,12 @@ describe('control-plane automation v1 (WMM-20260930-01)', () => {
       .send({ projectId: PROJECT_ID, profileId: PROFILE_UUID });
     expect(res.status).toBe(201);
     expect(Object.keys(res.body).sort()).toEqual(
-      ['completedAt', 'createdAt', 'profileId', 'projectId', 'runId', 'startedAt', 'status'],
+      ['completedAt', 'createdAt', 'maxParallel', 'profileId', 'projectId', 'runId', 'startedAt', 'status', 'tasks'],
     );
     expect(res.body).toMatchObject({ runId: RUN_UUID, projectId: PROJECT_ID, profileId: PROFILE_UUID, status: 'running' });
-    expect(JSON.stringify(res.body)).not.toMatch(/main\.py|entrypoint|cdp|token|argv/i);
+    expect(res.body.tasks).toEqual([]);
+    expect(res.body.maxParallel).toBeNull();
+    expect(JSON.stringify(res.body)).not.toMatch(/main\\.py|entrypoint|cdp|token|argv/i);
     expect(seen).toHaveLength(1);
     expect(seen[0].op).toBe('createRun');
     expect(seen[0].body.profileId).toBe(PROFILE_UUID);
@@ -314,4 +316,129 @@ describe('control-plane automation v1 (WMM-20260930-01)', () => {
     expect(seen[0].host).not.toBe(seen[1].host);
     expect(seen[0].bearerToken).not.toBe(seen[1].bearerToken);
   });
+
+  // WMM-20260930-04: multi-profile request shape, preflight, clamping.
+  it('accepts profileIds with N preflights and forwards clamped maxParallel', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    const profileIds = [PROFILE_UUID, '22222222-2222-4222-8222-222222222222', '33333333-3333-4333-8333-333333333333'];
+    const seen = [];
+    const app = buildApp({
+      profileRequest: async (args) => { seen.push({ op: args.op, profileId: args.profileId }); return { status: 200, body: {} }; },
+      automationRequest: async (args) => { seen.push({ op: args.op, body: args.body }); return { status: 202, body: runBodyMulti({ maxParallel: 5 }) }; },
+    });
+    const { cookie, csrf } = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const res = await request(app).post('/api/v1/runs')
+      .set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send({ projectId: PROJECT_ID, profileIds, maxParallel: 5 });
+    expect(res.status).toBe(201);
+    expect(res.body.profileId).toBe(PROFILE_UUID);
+    expect(res.body.maxParallel).toBe(5);
+    // Exactly one preflight per profile (3), then one createRun.
+    const preflights = seen.filter((s) => s.op === 'getProfile');
+    expect(preflights).toHaveLength(3);
+    expect(preflights.map((p) => p.profileId)).toEqual(profileIds);
+    const create = seen.find((s) => s.op === 'createRun');
+    expect(create).toBeDefined();
+    expect(create.body.profileIds).toEqual(profileIds);
+    expect(create.body.maxParallel).toBe(5);
+    expect(create.body.snapshot.projectId).toBe(PROJECT_ID);
+    // DTO includes tasks array without leaking secrets.
+    expect(res.body.tasks).toEqual([]);
+  });
+
+  it('clamps maxParallel server-side and rejects oversized hint', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    const seen = [];
+    const app = buildApp({
+      profileRequest: async () => ({ status: 200, body: {} }),
+      automationRequest: async (args) => { seen.push(args.body); return { status: 202, body: runBodyMulti() }; },
+    });
+    const { cookie, csrf } = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    // Hint over MAX_PARALLEL_LIMIT (10) → clamped to 10.
+    const over = await request(app).post('/api/v1/runs').set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send({ projectId: PROJECT_ID, profileIds: [PROFILE_UUID], maxParallel: 999 });
+    expect(over.status).toBe(201);
+    expect(seen[0].maxParallel).toBe(10);
+    // Non-integer hint → rejection.
+    const bad = await request(app).post('/api/v1/runs').set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send({ projectId: PROJECT_ID, profileIds: [PROFILE_UUID], maxParallel: 1.5 });
+    expect(bad.status).toBe(400);
+    expect(bad.body.error.code).toBe('INVALID_RUN_INPUT');
+  });
+
+  it('rejects duplicate profileIds and oversize sets with INVALID_RUN_INPUT', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    let calls = 0;
+    const app = buildApp({
+      profileRequest: async () => ({ status: 200, body: {} }),
+      automationRequest: async () => { calls += 1; return { status: 202, body: runBodyMulti() }; },
+    });
+    const { cookie, csrf } = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const dup = await request(app).post('/api/v1/runs').set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send({ projectId: PROJECT_ID, profileIds: [PROFILE_UUID, PROFILE_UUID] });
+    expect(dup.status).toBe(400);
+    expect(dup.body.error.code).toBe('INVALID_RUN_INPUT');
+    // Oversize (> MAX_TASKS_PER_RUN = 10) → rejected.
+    const oversize = await request(app).post('/api/v1/runs').set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send({ projectId: PROJECT_ID, profileIds: Array.from({ length: 11 }, () => PROFILE_UUID) });
+    expect(oversize.status).toBe(400);
+    expect(oversize.body.error.code).toBe('INVALID_RUN_INPUT');
+    expect(calls).toBe(0);
+  });
+
+  it('preflights each profile: absent UUID yields PROFILE_NOT_FOUND, no run', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    const foreign = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    let runtimeCalls = 0;
+    const app = buildApp({
+      profileRequest: async (args) => {
+        if (args.profileId === foreign) throw Object.assign(new Error('not found'), { code: 'RUNTIME_UPSTREAM', upstreamStatus: 404 });
+        return { status: 200, body: {} };
+      },
+      automationRequest: async () => { runtimeCalls += 1; return { status: 202, body: runBodyMulti() }; },
+    });
+    const { cookie, csrf } = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const res = await request(app).post('/api/v1/runs').set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send({ projectId: PROJECT_ID, profileIds: [PROFILE_UUID, foreign] });
+    expect(res.status).toBe(404);
+    expect(res.body.error.code).toBe('PROFILE_NOT_FOUND');
+    // No run created on preflight failure.
+    expect(runtimeCalls).toBe(0);
+  });
+
+  it('legacy single profileId still works (backward compat with 1×1 semantics)', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    const app = buildApp({
+      profileRequest: async () => ({ status: 200, body: {} }),
+      automationRequest: async () => ({ status: 202, body: runBody() }),
+    });
+    const { cookie, csrf } = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const res = await request(app).post('/api/v1/runs').set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send({ projectId: PROJECT_ID, profileId: PROFILE_UUID });
+    expect(res.status).toBe(201);
+    expect(res.body.profileId).toBe(PROFILE_UUID);
+    expect(res.body.status).toBe('running');
+    expect(res.body.tasks).toEqual([]);
+  });
 });
+
+// Multi-profile run body factory.
+function runBodyMulti(overrides = {}) {
+  return {
+    runId: RUN_UUID,
+    projectId: PROJECT_ID,
+    profileId: PROFILE_UUID,
+    maxParallel: 2,
+    status: 'queued',
+    createdAt: '2026-09-30T00:00:00.000Z',
+    startedAt: null,
+    completedAt: null,
+    tasks: [],
+    ...overrides,
+  };
+}

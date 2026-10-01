@@ -6,6 +6,41 @@
 
 ## Unreleased
 
+### Added (WMM-20260930-04: multi-profile runs with bounded concurrency)
+
+- `POST /api/v1/runs` accepts `{ projectId, profileIds[], maxParallel? }` (or legacy
+  `{ projectId, profileId }`); creates one Run + N RunTasks atomically with a shared
+  manifest snapshot. `MAX_TASKS_PER_RUN = 10`; `maxParallel` hint clamped to
+  `MAX_PARALLEL_LIMIT` (10), default 2; effective parallelism =
+  `min(maxParallel, globalCap)` where `globalCap = WEBMM_AUTOMATION_MAX_PARALLEL`
+  (default 2 — host-specific policy for full Xvfb+CloakBrowser instances, not a
+  capacity SLO).
+- Control plane preflights every profile (`getProfile`); `PROFILE_NOT_FOUND` for
+  foreign/absent UUIDs creates no run. Duplicates, oversize sets and non-integer
+  `maxParallel < 1` → `400 INVALID_RUN_INPUT`.
+- Executor `AutomationV1Executor.executeMulti()` — worker-pool with
+  `min(maxParallel, globalCap)` slots, `waiting_lease` transitions for busy profiles,
+  per-task browser lifecycle via existing `_runTask` path (CDP only after
+  readiness), deterministic run aggregation (`completed/partial/failed/cancelled`).
+- `safeRunDto` extended with always-present `maxParallel` + `tasks[]` (task DTOs
+  with `taskId/profileId/status/exitCode/timestamps/failure`); task failures
+  bucketed to `PUBLIC_RUN_FAILURES`; internal states (`waiting_lease`,
+  `starting_browser`, `cancelling`) never published.
+- Additive SQLite migration: `max_parallel` column on `automation_runs_v1`; widened
+  CHECK constraints (runs: +`partial`,`cancelling`; tasks:
+  +`waiting_lease`,`starting_browser`,`cancelling`). Existing 1×1 rows preserved;
+  integrity_check + foreign_key_check after migration. FK disabled during table
+  rebuild (DROP TABLE would cascade-delete child tasks via ON DELETE CASCADE).
+- `scripts/automation-v1-docker-smoke.sh` extended with multi-profile section:
+  one Run × N profiles (maxParallel 2), lease conflict (PROFILE_BUSY), cancel
+  mid-run idempotent across two rapid cancels, sanitized PASS/FAIL.
+- Tests: `tests/unit/automation-v1.test.js` (multi submit, claim/skip scheduling,
+  aggregateRun), `tests/unit/migration-automation.test.js` (widening preserves
+  1×1 rows, idempotent, integrity/FK checks),
+  `tests/integration/control-plane-automation-v1.test.js` (N-profile submit,
+  clamping, duplicate/oversize rejection, preflight, DTO shape).
+- `npm run lint` 0 errors; targeted test suite 40/40 PASS.
+
 ### Added (WMM-20260930-03: measured browser cold-start readiness budget)
 
 - Server-owned `BROWSER_CDP_READY_TIMEOUT_MS=26000` в

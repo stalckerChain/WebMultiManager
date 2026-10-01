@@ -454,18 +454,40 @@ admin-only `/operator/projects` (видимость по `role` из
 `/api/projects`, `/api/runs`, `/api/matrix`, `/api/schedules` в публичный
  v1 не монтируются.
 
-### Trusted single-task runs (WMM-20260930-01)
+### Trusted automation runs (WMM-20260930-01, multi-profile WMM-20260930-04)
 
-`POST /api/v1/runs` (session + CSRF) принимает только
-`{ "projectId": "...", "profileId": "uuid" }`. Control plane повторно
-проверяет enabled manifest и передаёт runtime только server-generated snapshot.
-`GET /api/v1/runs/:runId`, `POST /api/v1/runs/:runId/cancel` (CSRF) и
-`GET /api/v1/runs/:runId/log` доступны только владельцу runtime. Log возвращает
-bounded `text/plain` tail, не является file API. Safe DTO:
-`{ runId, projectId, profileId, status, createdAt, startedAt, completedAt,
-failure? }`; он не содержит source path, argv, CDP, token, cookie или secret.
+`POST /api/v1/runs` (session + CSRF) принимает:
 
-Допустимые terminal statuses: `completed`, `failed`, `cancelled`, `timed_out`.
+- **Multi-profile**: `{ "projectId": "...", "profileIds": ["uuid", ...], "maxParallel"?: number }`
+  — один Run + N RunTask атомарно с общим manifest snapshot.
+- **Legacy single-task**: `{ "projectId": "...", "profileId": "uuid" }` — один Run + один Task.
+
+`maxParallel` — необязательная подсказка `1..MAX_TASKS_PER_RUN` (server constant = 10),
+clamped server-side до `min(maxParallel, MAX_PARALLEL_LIMIT)` (10). Отсутствует → серверный
+default (2). Фактическая параллельность = `min(maxParallel, globalCap)`, где
+`globalCap = WEBMM_AUTOMATION_MAX_PARALLEL` (default 2 — host-specific policy, не SLO). Strict shape: ровно 2–3 ключа;
+дубликаты, foreign UUIDs, oversize (> 10 профилей) и non-integer `maxParallel < 1` →
+`400 INVALID_RUN_INPUT`, запуск не создаётся. Control plane preflight каждый `profileId`
+через `getProfile`; `PROFILE_NOT_FOUND` (404) для foreign/absent UUID, Run не создаётся.
+
+Control plane повторно проверяет enabled manifest и передаёт runtime только
+server-generated snapshot. `GET /api/v1/runs/:runId`, `POST /api/v1/runs/:runId/cancel`
+(CSRF) и `GET /api/v1/runs/:runId/log` доступны только владельцу runtime. Log возвращает
+bounded `text/plain` tail, не является file API. Safe DTO (всегда включает `maxParallel`
+и `tasks`):
+
+```
+{ runId, projectId, profileId, maxParallel, status, createdAt, startedAt, completedAt, tasks[], failure? }
+```
+
+Каждый task в `tasks[]` имеет: `{ taskId, profileId, status, exitCode, createdAt, startedAt, completedAt, failure? }`.
+DTO не содержит source path, argv, CDP, token, cookie или secret.
+
+Допустимые terminal run statuses: `completed`, `partial`, `failed`, `cancelled`,
+`timed_out`; transient `cancelling` после `POST /runs/:id/cancel`. Terminal task
+statuses: `completed`, `failed`, `cancelled`, `timed_out` (`waiting_lease` и
+`starting_browser` — internal-only, не публикуются); late callbacks from
+cancelled/timed-out tasks never change the final run state.
 Стабильные ошибки: `INVALID_RUN_INPUT`, `PROJECT_NOT_FOUND`,
 `PROJECT_NOT_ENABLED`, `PROJECT_SOURCE_CHANGED` (409: source не совпал со
 snapshot на момент создания — Run не создан, процесс не запущен),

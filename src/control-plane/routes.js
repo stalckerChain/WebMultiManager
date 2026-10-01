@@ -86,6 +86,13 @@ const browserSerializers = require('./browser-serializers');
 const streamTickets = require('./stream-tickets');
 const cataloguePolicy = require('./catalogue-policy');
 
+// WMM-20260930-04: server-owned caps for multi-profile runs. Must match the
+// runtime executor (single source of truth lives in the runtime; these are
+// pre-validation bounds only — the runtime clamps again before admission).
+const MAX_TASKS_PER_RUN = 10;
+const DEFAULT_MAX_PARALLEL = 2;
+const MAX_PARALLEL_LIMIT = 10;
+
 function getLogger() {
   try { return require('../logger').logger; } catch { return console; }
 }
@@ -1177,24 +1184,42 @@ function createControlPlaneRouter(options = {}) {
   // code and never reaches the client verbatim.
   const PUBLIC_RUN_FAILURES = new Set([
     'BROWSER_START_FAILED', 'EXECUTION_SETUP_FAILED', 'PROCESS_START_FAILED',
-    'PROCESS_FAILED', 'TIMED_OUT', 'INTERRUPTED_BY_RESTART', 'EXECUTOR_UNAVAILABLE',
+    'PROCESS_FAILED', 'TIMED_OUT', 'LEASE_WAIT_TIMEOUT', 'PARTIAL_FAILURE',
+    'INTERRUPTED_BY_RESTART', 'EXECUTOR_UNAVAILABLE',
     'PROJECT_SOURCE_CHANGED', 'PROJECT_UNAVAILABLE', 'PROFILE_BUSY',
   ]);
 
   function safeRunDto(body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
-    const keys = ['runId', 'projectId', 'profileId', 'status', 'createdAt', 'startedAt', 'completedAt', 'failure'];
+    const keys = ['runId', 'projectId', 'profileId', 'maxParallel', 'status', 'createdAt', 'startedAt', 'completedAt', 'tasks', 'failure'];
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
     if (Object.keys(body).some((key) => !keys.includes(key))
       || typeof body.runId !== 'string' || !uuid.test(body.runId)
       || typeof body.projectId !== 'string' || !cataloguePolicy.isValidProjectId(body.projectId)
       || typeof body.profileId !== 'string' || !profileValidation.isValidProfileId(body.profileId)
-      || !['queued', 'running', 'completed', 'failed', 'cancelled', 'timed_out'].includes(body.status)) return null;
+      || !['queued', 'running', 'completed', 'partial', 'cancelling', 'failed', 'cancelled', 'timed_out'].includes(body.status)) return null;
+    if (body.maxParallel !== undefined && body.maxParallel !== null) {
+      if (typeof body.maxParallel !== 'number' || !Number.isInteger(body.maxParallel) || body.maxParallel < 1 || body.maxParallel > MAX_PARALLEL_LIMIT) return null;
+    }
+    if (body.tasks !== undefined) {
+      if (!Array.isArray(body.tasks)) return null;
+      for (const t of body.tasks) {
+        if (!t || typeof t !== 'object' || Array.isArray(t)) return null;
+        const tk = Object.keys(t);
+        if (tk.some((k) => !['taskId', 'profileId', 'status', 'exitCode', 'createdAt', 'startedAt', 'completedAt', 'failure'].includes(k))) return null;
+        if (typeof t.taskId !== 'string' || !uuid.test(t.taskId)) return null;
+        if (typeof t.profileId !== 'string' || !profileValidation.isValidProfileId(t.profileId)) return null;
+        // Task statuses are a subset of run statuses (internal: waiting_lease,
+        // starting_browser, cancelling) — only the public subset is relayed.
+        if (!['queued', 'running', 'completed', 'failed', 'cancelled', 'timed_out'].includes(t.status)) return null;
+      }
+    }
     const failureCode = body.failure ? String(body.failure) : '';
     return {
       runId: body.runId, projectId: body.projectId, profileId: body.profileId,
+      maxParallel: typeof body.maxParallel === 'number' ? body.maxParallel : null,
       status: body.status, createdAt: body.createdAt || null, startedAt: body.startedAt || null,
-      completedAt: body.completedAt || null,
+      completedAt: body.completedAt || null, tasks: body.tasks || [],
       ...(failureCode ? { failure: { code: PUBLIC_RUN_FAILURES.has(failureCode) ? failureCode : 'EXECUTION_FAILED', message: 'Automation task failed' } } : {}),
     };
   }
@@ -1260,14 +1285,53 @@ function createControlPlaneRouter(options = {}) {
     const ctx = runContext(req, res); if (!ctx) return;
     try {
       rejectRunQuery(req);
-      if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)
-        || Object.keys(req.body).length !== 2 || typeof req.body.projectId !== 'string'
-        || !profileValidation.isValidProfileId(req.body.profileId)) throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
-      const snapshot = runSnapshot(req.body.projectId);
-      // A preflight read gives a stable 404 and prevents a run record for an
-      // absent profile; the runtime still enforces the lease atomically.
-      await profileRequest({ ...ctx.target, op: 'getProfile', profileId: req.body.profileId });
-      const upstream = await automationRequest({ ...ctx.target, op: 'createRun', body: { snapshot, profileId: req.body.profileId } });
+      const { profileId, profileIds, maxParallel } = req.body || {};
+      const isMulti = Array.isArray(profileIds);
+      const isLegacy = typeof profileId === 'string' && !isMulti;
+      if (!isMulti && !isLegacy) throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
+      if (typeof req.body !== 'object' || Array.isArray(req.body)) throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
+      const keys = Object.keys(req.body);
+      if (isMulti) {
+        // The manifest snapshot is always resolved server-side via
+        // runSnapshot(); a client-supplied snapshot is never accepted.
+        const extra = keys.filter((k) => !['projectId', 'profileIds', 'maxParallel'].includes(k));
+        if (extra.length > 0) throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
+      } else {
+        const extra = keys.filter((k) => !['projectId', 'profileId'].includes(k));
+        if (extra.length > 0) throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
+      }
+      if (typeof req.body.projectId !== 'string' || !cataloguePolicy.isValidProjectId(req.body.projectId)) throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
+      const runProfiles = isMulti ? profileIds : [profileId];
+      if (!isMulti && !profileValidation.isValidProfileId(profileId)) throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
+      if (isMulti) {
+        if (runProfiles.length < 1 || runProfiles.length > MAX_TASKS_PER_RUN) throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
+        const uniq = new Set();
+        for (const pid of runProfiles) {
+          if (typeof pid !== 'string' || !profileValidation.isValidProfileId(pid) || uniq.has(pid)) {
+            throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
+          }
+          uniq.add(pid);
+        }
+      }
+      let clampedParallel;
+      if (maxParallel === undefined || maxParallel === null) {
+        clampedParallel = DEFAULT_MAX_PARALLEL;
+      } else {
+        const n = Number(maxParallel);
+        // Per §4.1: invalid hint (< 1, non-integer) is rejected; values above
+        // the server cap are clamped, not rejected.
+        if (!Number.isInteger(n) || n < 1) throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
+        clampedParallel = Math.min(n, MAX_PARALLEL_LIMIT);
+      }
+      const snapshotResult = runSnapshot(req.body.projectId);
+      // WMM-20260930-04: preflight every profile — stable 404 for absent, no run record.
+      for (const pid of runProfiles) {
+        await profileRequest({ ...ctx.target, op: 'getProfile', profileId: pid });
+      }
+      const body = isMulti
+        ? { snapshot: snapshotResult, profileIds: runProfiles, maxParallel: clampedParallel }
+        : { snapshot: snapshotResult, profileId: profileId };
+      const upstream = await automationRequest({ ...ctx.target, op: 'createRun', body });
       const dto = safeRunDto(upstream.body); if (!dto) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
       audit('automation_run_create', { userId: ctx.userId, correlation: ctx.correlation, result: 'accepted' });
       return res.status(201).json(dto);
@@ -1496,4 +1560,4 @@ function createControlPlaneRouter(options = {}) {
   return router;
 }
 
-module.exports = { createControlPlaneRouter };
+module.exports = { createControlPlaneRouter, MAX_TASKS_PER_RUN, DEFAULT_MAX_PARALLEL, MAX_PARALLEL_LIMIT };

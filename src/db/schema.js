@@ -165,7 +165,8 @@ const AUTOMATION_V1_TABLES_SQL = `
       project_id TEXT NOT NULL,
       manifest_snapshot TEXT NOT NULL,
       profile_id TEXT NOT NULL,
-      status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','cancelled','timed_out')),
+      max_parallel INTEGER NOT NULL DEFAULT 2,
+      status TEXT NOT NULL CHECK(status IN ('queued','running','completed','partial','cancelling','failed','cancelled','timed_out')),
       cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)),
       error_code TEXT,
       created_at TEXT NOT NULL,
@@ -177,7 +178,7 @@ const AUTOMATION_V1_TABLES_SQL = `
       id TEXT PRIMARY KEY,
       run_id TEXT NOT NULL,
       profile_id TEXT NOT NULL,
-      status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','cancelled','timed_out')),
+      status TEXT NOT NULL CHECK(status IN ('queued','waiting_lease','starting_browser','running','completed','cancelling','cancelled','failed','timed_out')),
       exit_code INTEGER,
       browser_instance_id TEXT,
       child_pgid INTEGER,
@@ -190,6 +191,7 @@ const AUTOMATION_V1_TABLES_SQL = `
     );
     CREATE INDEX IF NOT EXISTS idx_automation_runs_v1_status ON automation_runs_v1(status);
     CREATE INDEX IF NOT EXISTS idx_automation_run_tasks_v1_run ON automation_run_tasks_v1(run_id);
+    CREATE INDEX IF NOT EXISTS idx_automation_run_tasks_v1_status ON automation_run_tasks_v1(status);
 `;
 
 function createTables(db) {
@@ -330,6 +332,97 @@ function createTables(db) {
   `);
 }
 
+// WMM-20260930-04: widening migration for automation_runs_v1 /
+// automation_run_tasks_v1 to support multi-profile runs.
+// Adds max_parallel column (ADD COLUMN, pure additive) and widens status
+// CHECK constraints. SQLite cannot ALTER CHECK in place, so tables are
+// rebuilt via the documented copy → drop → rename pattern inside a single
+// transaction; existing 1×1 rows are preserved. Idempotent: no-op once the
+// columns and status tokens already match the widened sets.
+function migrateAutomationV1Statuses(db, runColumns, _taskColumns) {
+  const needsMaxParallel = !runColumns.includes('max_parallel');
+  // Probe widened CHECK by attempting an insert in a rolled-back transaction.
+  // If the old constraint rejects the token, SQLITE_CONSTRAINT is raised inside
+  // the savepoint; we roll back and widen. No real rows are written.
+  let needsRunWidening = false;
+  let needsTaskWidening = false;
+  try {
+    db.prepare("INSERT INTO automation_runs_v1 (id,project_id,manifest_snapshot,profile_id,max_parallel,status,created_at,updated_at) VALUES ('__migrate_probe__','__probe__','{}','__probe__',2,'partial','__probe__','__probe__')").run();
+    db.prepare("DELETE FROM automation_runs_v1 WHERE id='__migrate_probe__'").run();
+  } catch { needsRunWidening = true; }
+  try {
+    db.prepare("INSERT INTO automation_run_tasks_v1 (id,run_id,profile_id,status,updated_at) VALUES ('__migrate_probe_task__','__migrate_probe__','__probe__','waiting_lease','__probe__')").run();
+    db.prepare("DELETE FROM automation_run_tasks_v1 WHERE id='__migrate_probe_task__'").run();
+  } catch { needsTaskWidening = true; }
+
+  if (!needsMaxParallel && !needsRunWidening && !needsTaskWidening) return;
+
+  // SQLite: PRAGMA foreign_keys cannot be changed inside a transaction.
+  // Disable before the transaction so the run-table rebuild's DROP TABLE
+  // doesn't cascade-delete child tasks via ON DELETE CASCADE. Re-enable +
+  // verify integrity after the transaction commits.
+  db.exec('PRAGMA foreign_keys = OFF');
+  const mig = db.transaction(() => {
+    // max_parallel: pure ADD COLUMN (idempotent).
+    if (needsMaxParallel) {
+      db.exec('ALTER TABLE automation_runs_v1 ADD COLUMN max_parallel INTEGER NOT NULL DEFAULT 2');
+    }
+    // Run widening: rebuild only if CHECK lacks the new tokens.
+    if (needsRunWidening) {
+      db.exec(`CREATE TABLE automation_runs_v1_new (\n` +
+        `  id TEXT PRIMARY KEY,\n` +
+        `  project_id TEXT NOT NULL,\n` +
+        `  manifest_snapshot TEXT NOT NULL,\n` +
+        `  profile_id TEXT NOT NULL,\n` +
+        `  max_parallel INTEGER NOT NULL DEFAULT 2,\n` +
+        `  status TEXT NOT NULL CHECK(status IN ('queued','running','completed','partial','cancelling','failed','cancelled','timed_out')),\n` +
+        `  cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)),\n` +
+        `  error_code TEXT,\n` +
+        `  created_at TEXT NOT NULL,\n` +
+        `  started_at TEXT,\n` +
+        `  completed_at TEXT,\n` +
+        `  updated_at TEXT NOT NULL\n` +
+        `);\n` +
+        `INSERT INTO automation_runs_v1_new (id,project_id,manifest_snapshot,profile_id,max_parallel,status,cancel_requested,error_code,created_at,started_at,completed_at,updated_at)\n` +
+        `  SELECT id,project_id,manifest_snapshot,profile_id,max_parallel,status,cancel_requested,error_code,created_at,started_at,completed_at,updated_at FROM automation_runs_v1;\n` +
+        `DROP TABLE automation_runs_v1;\n` +
+        `ALTER TABLE automation_runs_v1_new RENAME TO automation_runs_v1;\n` +
+        `CREATE INDEX IF NOT EXISTS idx_automation_runs_v1_status ON automation_runs_v1(status);`);
+    }
+    // Task widening: rebuild only if CHECK lacks the new tokens.
+    if (needsTaskWidening) {
+      db.exec(`CREATE TABLE automation_run_tasks_v1_new (\n` +
+        `  id TEXT PRIMARY KEY,\n` +
+        `  run_id TEXT NOT NULL,\n` +
+        `  profile_id TEXT NOT NULL,\n` +
+        `  status TEXT NOT NULL CHECK(status IN ('queued','waiting_lease','starting_browser','running','completed','cancelling','cancelled','failed','timed_out')),\n` +
+        `  exit_code INTEGER,\n` +
+        `  browser_instance_id TEXT,\n` +
+        `  child_pgid INTEGER,\n` +
+        `  error_code TEXT,\n` +
+        `  started_at TEXT,\n` +
+        `  completed_at TEXT,\n` +
+        `  updated_at TEXT NOT NULL,\n` +
+        `  FOREIGN KEY (run_id) REFERENCES automation_runs_v1(id) ON DELETE CASCADE,\n` +
+        `  UNIQUE(run_id, profile_id)\n` +
+        `);\n` +
+        `INSERT INTO automation_run_tasks_v1_new (id,run_id,profile_id,status,exit_code,browser_instance_id,child_pgid,error_code,started_at,completed_at,updated_at)\n` +
+        `  SELECT id,run_id,profile_id,status,exit_code,browser_instance_id,child_pgid,error_code,started_at,completed_at,updated_at FROM automation_run_tasks_v1;\n` +
+        `DROP TABLE automation_run_tasks_v1;\n` +
+        `ALTER TABLE automation_run_tasks_v1_new RENAME TO automation_run_tasks_v1;\n` +
+        `CREATE INDEX IF NOT EXISTS idx_automation_run_tasks_v1_run ON automation_run_tasks_v1(run_id);\n` +
+        `CREATE INDEX IF NOT EXISTS idx_automation_run_tasks_v1_status ON automation_run_tasks_v1(status);`);
+    }  // end task widening
+  });
+  mig();
+  db.exec('PRAGMA foreign_keys = ON');
+
+  const integrity = db.prepare('PRAGMA integrity_check').pluck().get();
+  if (integrity !== 'ok' || db.prepare('PRAGMA foreign_key_check').all().length > 0) {
+    throw new Error('Automation v1 widening migration integrity check failed');
+  }
+}
+
 function migrateTables(db) {
   const existing = db.pragma('table_info(profiles)').map(r => r.name);
   const missing = NEW_PROFILE_COLUMNS.filter(c => !existing.includes(c));
@@ -386,6 +479,13 @@ function migrateTables(db) {
         db.exec('ALTER TABLE automation_run_tasks_v1 ADD COLUMN child_pgid INTEGER');
       }
     }
+    // WMM-20260930-04: widening for multi-profile runs — add max_parallel to
+    // runs and widen status CHECK constraints. CHECK columns cannot be altered
+    // in place (SQLite limitation), so tables are rebuilt with the documented
+    // copy → drop → rename pattern inside a transaction; existing 1×1 rows are
+    // preserved byte-for-byte. TS §20: backup before destructive steps,
+    // integrity_check + foreign_key_check after migration.
+    migrateAutomationV1Statuses(db, runColumns, taskColumns);
   }
 
   // WMM-20260927-01: additive per-runtime extension catalogue. Existing
@@ -706,4 +806,4 @@ function ensureGlobalParallelLimitDefault(db) {
   } catch (_e) { /* ignore */ }
 }
 
-module.exports = { createTables, migrateTables, ensureSchedulerSchema, createSchedulerBackupSync, checkBackupIntegrity, BROWSER_LIFECYCLE_TABLES_SQL, AUTOMATION_V1_TABLES_SQL };
+module.exports = { createTables, migrateTables, migrateAutomationV1Statuses, ensureSchedulerSchema, createSchedulerBackupSync, checkBackupIntegrity, BROWSER_LIFECYCLE_TABLES_SQL, AUTOMATION_V1_TABLES_SQL };

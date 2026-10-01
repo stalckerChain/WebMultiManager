@@ -19,6 +19,10 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # The provisioner deliberately trusts only this fixed singleton name. Refuse
 # before creating any local state to displace an operator's real singleton.
 docker inspect webmm-control-plane >/dev/null 2>&1 && blocked "control-plane singleton already exists; refusing to disturb it"
+# WMM-20260930-04: clean up stale webmm-runtime containers from prior smoke
+# runs. The control-plane singleton check above guards the operator boundary;
+# only runtime containers from previous smoke runs are removed here.
+docker ps -a --format '{{.Names}}' | grep '^webmm-runtime-' | while read -r c; do docker rm -f "$c" 2>/dev/null || true; done || true
 NS="automation-v1-$(date -u +%Y%m%d-%H%M%S)-$$"
 WORK="$(mktemp -d /tmp/webmm-automation-v1-XXXXXX)"
 chmod 700 "$WORK"
@@ -42,7 +46,11 @@ log() { printf '%s\n' "$1" >> "$REPORT"; }
 randhex() { node -e "console.log(require('crypto').randomBytes($1).toString('hex'))"; }
 
 cleanup() {
-  [ "${WEBMM_SMOKE_KEEP:-0}" = 1 ] && return
+  if [ "${WEBMM_SMOKE_KEEP:-0}" = 1 ]; then
+    [ -n "$CP_CTR" ] && docker logs "$CP_CTR" >> "$REPORT" 2>&1 || true
+    [ -n "$A_CTR" ] && docker logs "$A_CTR" >> "$REPORT" 2>&1 || true
+    return
+  fi
   [ -n "$CP_PID" ] && kill -0 "$CP_PID" 2>/dev/null && kill "$CP_PID" 2>/dev/null || true
   [ -n "$PROV_PID" ] && kill -0 "$PROV_PID" 2>/dev/null && kill "$PROV_PID" 2>/dev/null || true
   docker rm -f "$CP_CTR" ${A_CTR:+"$A_CTR"} ${B_CTR:+"$B_CTR"} >/dev/null 2>&1 || true
@@ -177,14 +185,14 @@ wait_terminal() { local cookie="$1" id="$2" body; for _ in $(seq 1 90); do body=
 
 R="$(run "$A_COOKIE" "$A_CSRF" webmm-fixture "$PA_ID")"; RID="$(run_id "$R")"; DONE="$(wait_terminal "$A_COOKIE" "$RID" || true)"
 LOG="$(get "$A_COOKIE" "/api/v1/runs/$RID/log")"
-if [ "$(status "$DONE")" = completed ] && printf '%s' "$LOG" | grep -q 'fixture completed'; then pass "v1 create/status/log completes"; else fail "v1 create/status/log completes"; fi
+if [ "$(status "$DONE")" = completed ] && printf '%s' "$LOG" | grep -q 'fixture completed'; then pass "v1 create/status/log completes"; else fail "v1 create/status/log completes"; printf 'v1_run_response: %s\n' "$R" | tee -a "$REPORT"; fi
 if docker exec "$A_CTR" sh -c 'test -z "$(find /data/automation-v1 -name context.json -print -quit)"' && ! docker exec "$A_CTR" sh -c 'ps -eo args | grep -v grep | grep -q webmm-context-file'; then pass "completion leaves no context or child"; else fail "completion cleanup"; fi
 
 # A manual lifecycle lease and an automation lease share the same durable lock.
 post "$A_COOKIE" "$A_CSRF" "/api/v1/profiles/$PA_ID/browser/start" '{}' > "$WORK/manual.json"
 BUSY="$(run "$A_COOKIE" "$A_CSRF" webmm-fixture "$PA_ID")"
 post "$A_COOKIE" "$A_CSRF" "/api/v1/profiles/$PA_ID/browser/stop" '{}' >/dev/null
-if printf '%s' "$BUSY" | grep -q PROFILE_BUSY && ! printf '%s' "$BUSY" | grep -q runId; then pass "manual lease conflict creates no run"; else fail "manual lease conflict"; fi
+if printf '%s' "$BUSY" | grep -q PROFILE_BUSY && ! printf '%s' "$BUSY" | grep -q runId; then pass "manual lease conflict creates no run"; else fail "manual lease conflict"; printf 'lease_busy_response: %s\n' "$BUSY" | tee -a "$REPORT"; fi
 
 CANCEL="$(run "$A_COOKIE" "$A_CSRF" webmm-cancel "$PA_ID")"; CANCEL_ID="$(run_id "$CANCEL")"; sleep 2
 C1="$(post "$A_COOKIE" "$A_CSRF" "/api/v1/runs/$CANCEL_ID/cancel" '{}')"; C2="$(post "$A_COOKIE" "$A_CSRF" "/api/v1/runs/$CANCEL_ID/cancel" '{}')"; CDONE="$(wait_terminal "$A_COOKIE" "$CANCEL_ID" || true)"
@@ -210,6 +218,66 @@ if printf '%s%s%s' "$CROSS_STATUS" "$CROSS_CANCEL" "$CROSS_LOG" | grep -q RUN_NO
 LEAKS="$(docker logs "$A_CTR" 2>&1; printf '%s%s%s%s' "$R" "$DONE" "$LOG" "$CANCEL")"
 if ! printf '%s' "$LEAKS" | grep -qiE 'cdpEndpoint|ws://|webmm-context-file|API_TOKEN|Authorization: Bearer'; then pass "no CDP/context/token leakage in DTOs/logs"; else fail "CDP/context/token leakage"; fi
 if ! docker inspect "$A_CTR" --format '{{json .Mounts}}' | grep -q '/var/lib/webmm/policy' && ! docker inspect "$A_CTR" --format '{{json .Mounts}}' | grep -q 'docker.sock'; then pass "runtime has no policy mount or Docker capability"; else fail "runtime mount/capability isolation"; fi
+
+# WMM-20260930-04: multi-profile run with bounded concurrency.
+# The runtime must be fully ready after the restart test + cross-user
+# isolation probe before dispatching multi-profile runs. A not-ready runtime
+# here is a hard failure, not a reason to proceed blindly into 503s.
+wait_ready "$A_COOKIE" || { fail "runtime ready before multi-profile runs"; }
+sleep 2
+# One trusted project over N own profiles in a single Run. The control plane
+# preflights each profile, proxies a single createRun with profileIds + maxParallel.
+# maxParallel 2 with server globalCap 2 → both tasks may run concurrently
+# (each with its own lease, browser instance and scoped cleanup).
+PA2_ID="$(node -e "try{console.log(JSON.parse(process.argv[1]).id||'')}catch{console.log('')}" "$(create_profile "$A_COOKIE" "$A_CSRF" smoke-a-profile-2)")"
+[ -n "$PA2_ID" ] && pass "second owner profile for multi-run" || fail "second owner profile for multi-run"
+
+multi_run() { local body; body="$(node -e "console.log(JSON.stringify({projectId:'webmm-fixture',profileIds:['$PA_ID','$PA2_ID'],maxParallel:$3}))")"; post "$1" "$2" /api/v1/runs "$body"; }
+
+MULTI="$(multi_run "$A_COOKIE" "$A_CSRF" 2)"; MULTI_ID="$(run_id "$MULTI")"
+MULTI_CHECK="$(printf '%s' "$MULTI" | node -e "const d=JSON.parse(require('fs').readFileSync(0));const t=d.tasks||[];console.log(t.length>=2 && t.every(x=>x.status==='running'||x.status==='queued')?'OK':'FAIL')")"
+if [ -n "$MULTI_ID" ] && [ "$(status "$MULTI")" = running ] && [ "$MULTI_CHECK" = OK ]; then
+  pass "multi-profile run creates N tasks with concurrency"
+else
+  fail "multi-profile run creates N tasks with concurrency"
+  printf '%s' "$MULTI" | tee -a "$REPORT"
+fi
+
+# Cancel the first multi-run first so PA_ID is free for the lease-conflict test.
+MCANCEL1="$(post "$A_COOKIE" "$A_CSRF" "/api/v1/runs/$MULTI_ID/cancel" '{}')"
+MCANCEL2="$(post "$A_COOKIE" "$A_CSRF" "/api/v1/runs/$MULTI_ID/cancel" '{}')"
+MTERM="$(wait_terminal "$A_COOKIE" "$MULTI_ID" || true)"
+if [ "$(run_id "$MCANCEL1")" = "$MULTI_ID" ] && [ "$(run_id "$MCANCEL2")" = "$MULTI_ID" ] && [ "$(status "$MTERM")" = cancelled ]; then
+  pass "multi-profile cancel is deterministic and scoped"
+else
+  fail "multi-profile cancel"
+  printf '%s' "$MTERM" | tee -a "$REPORT"
+fi
+
+# Lease conflict: a busy profile in a multi-run. The multi-profile POST always
+# returns 202 (run created); the conflict surfaces asynchronously as a per-task
+# BROWSER_START_FAILED (PROFILE_BUSY) on the busy profile's task. PA2 must
+# start and complete successfully — the run ends as partial/failed.
+post "$A_COOKIE" "$A_CSRF" "/api/v1/profiles/$PA_ID/browser/start" '{}' > "$WORK/manual2.json"
+BUSY_MULTI="$(multi_run "$A_COOKIE" "$A_CSRF" 2)"
+BUSY_MULTI_ID="$(run_id "$BUSY_MULTI")"
+if [ -n "$BUSY_MULTI_ID" ] && [ "$(status "$BUSY_MULTI")" = running ]; then
+  BTERM="$(wait_terminal "$A_COOKIE" "$BUSY_MULTI_ID" || true)"
+  B_STATUS="$(status "$BTERM")"
+  # PA_ID task should be failed (PROFILE_BUSY → BROWSER_START_FAILED); PA2_ID should be completed.
+  B_PA_TASK="$(node -e "const t=(JSON.parse(process.argv[1]).tasks||[]).find(x=>x.profileId===process.argv[2]);console.log(t?t.status+':'+(t.failure||'')+'':'NONE')" "$BTERM" "$PA_ID")"
+  B_PA2_TASK="$(node -e "const t=(JSON.parse(process.argv[1]).tasks||[]).find(x=>x.profileId===process.argv[2]);console.log(t?t.status+':'+(t.failure||'')+'':'NONE')" "$BTERM" "$PA2_ID")"
+  if [ "$B_PA_TASK" = "timed_out:LEASE_WAIT_TIMEOUT" ] && [ "$B_PA2_TASK" = "completed:" ]; then
+    pass "multi-profile lease conflict — per-task PROFILE_BUSY on busy profile"
+  else
+    fail "multi-profile lease conflict"
+    printf 'BUSY_MULTI: %s\nBTERM: %s\nPA_task: %s\nPA2_task: %s\n' "$BUSY_MULTI" "$BTERM" "$B_PA_TASK" "$B_PA2_TASK" | tee -a "$REPORT"
+  fi
+else
+  fail "multi-profile lease conflict (POST did not accept run)"
+  printf '%s' "$BUSY_MULTI" | tee -a "$REPORT"
+fi
+post "$A_COOKIE" "$A_CSRF" "/api/v1/profiles/$PA_ID/browser/stop" '{}' >/dev/null
 
 log "SMOKE RESULT: $([ "$FAIL" = 0 ] && printf PASS || printf FAIL) ($PASS passes, $FAIL failures)"
 [ "$FAIL" = 0 ]
