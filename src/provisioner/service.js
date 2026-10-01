@@ -240,7 +240,13 @@ function buildContainerConfig({ names, labels, seccompJson, configBind, automati
         ShmSize: 256 * 1024 * 1024,
         NanoCpus: 2 * 1000 * 1000 * 1000,
         Memory: 4 * 1024 * 1024 * 1024,
-        PidsLimit: 1024,
+        // WMM-20261002-01: 4096 pids. A cold CloakBrowser (Chromium) instance
+        // is thread/process-heavy (zygote, GPU, renderers, utility); two
+        // concurrent cold starts plus Xvfb/x11vnc/websockify/Python/node land
+        // around 300-500 worst case. 1024 died late-run with instant start
+        // failures (smoke 20261001-070146); 4096 keeps ~8x headroom while
+        // staying an explicit bound. Host-specific policy, not a SLO.
+        PidsLimit: 4096,
         CapDrop: ['ALL'],
         Privileged: false,
         SecurityOpt: ['no-new-privileges:true', `seccomp=${seccompJson}`],

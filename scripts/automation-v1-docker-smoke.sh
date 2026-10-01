@@ -45,6 +45,19 @@ fail() { FAIL=$((FAIL + 1)); printf 'FAIL: %s\n' "$1" | tee -a "$REPORT"; }
 log() { printf '%s\n' "$1" >> "$REPORT"; }
 randhex() { node -e "console.log(require('crypto').randomBytes($1).toString('hex'))"; }
 
+# WMM-20261002-01: spawn-environment snapshot. Sanitized counts only — never
+# PIDs, paths, sockets or process args. A rising pids.current across the run
+# distinguishes a leak (re-scope) from a one-time need (this bump suffices).
+spawn_env() {
+  local ctr="$1" tag="$2" pids zombies x11 oom limit
+  pids="$(docker exec "$ctr" sh -c 'cat /sys/fs/cgroup/pids.current 2>/dev/null || cat /sys/fs/cgroup/pids/pids.current 2>/dev/null' 2>/dev/null || echo '?')"
+  zombies="$(docker exec "$ctr" sh -c 'ps -eo stat= 2>/dev/null | grep -c Z' 2>/dev/null || echo '?')"
+  x11="$(docker exec "$ctr" sh -c 'ls /tmp/.X11-unix 2>/dev/null | wc -l' 2>/dev/null || echo '?')"
+  oom="$(docker inspect "$ctr" --format '{{.State.OOMKilled}}' 2>/dev/null || echo '?')"
+  limit="$(docker inspect "$ctr" --format '{{.HostConfig.PidsLimit}}' 2>/dev/null || echo '?')"
+  log "spawn_env $tag $ctr pids_current=$pids pids_max=$limit zombies=$zombies x11_sockets=$x11 oom=$oom"
+}
+
 cleanup() {
   if [ "${WEBMM_SMOKE_KEEP:-0}" = 1 ]; then
     [ -n "$CP_CTR" ] && docker logs "$CP_CTR" >> "$REPORT" 2>&1 || true
@@ -148,6 +161,8 @@ provisioning_diagnostics() {
 }
 if wait_ready "$A_COOKIE" && wait_ready "$B_COOKIE"; then
   pass "two user runtimes ready"
+  spawn_env "$A_CTR" baseline
+  [ -n "${B_CTR:-}" ] && spawn_env "$B_CTR" baseline || true
 else
   fail "two user runtimes ready"
   provisioning_diagnostics
@@ -224,6 +239,7 @@ if ! docker inspect "$A_CTR" --format '{{json .Mounts}}' | grep -q '/var/lib/web
 # isolation probe before dispatching multi-profile runs. A not-ready runtime
 # here is a hard failure, not a reason to proceed blindly into 503s.
 wait_ready "$A_COOKIE" || { fail "runtime ready before multi-profile runs"; }
+spawn_env "$A_CTR" pre-multi
 sleep 2
 # One trusted project over N own profiles in a single Run. The control plane
 # preflights each profile, proxies a single createRun with profileIds + maxParallel.
@@ -255,9 +271,9 @@ else
 fi
 
 # Lease conflict: a busy profile in a multi-run. The multi-profile POST always
-# returns 202 (run created); the conflict surfaces asynchronously as a per-task
-# BROWSER_START_FAILED (PROFILE_BUSY) on the busy profile's task. PA2 must
-# start and complete successfully — the run ends as partial/failed.
+# returns 202 (run created); the busy profile's task waits on the lease and
+# settles `timed_out:LEASE_WAIT_TIMEOUT` after the bounded wait, while PA2
+# starts and completes successfully.
 post "$A_COOKIE" "$A_CSRF" "/api/v1/profiles/$PA_ID/browser/start" '{}' > "$WORK/manual2.json"
 BUSY_MULTI="$(multi_run "$A_COOKIE" "$A_CSRF" 2)"
 BUSY_MULTI_ID="$(run_id "$BUSY_MULTI")"
@@ -271,10 +287,12 @@ if [ -n "$BUSY_MULTI_ID" ] && [ "$(status "$BUSY_MULTI")" = running ]; then
     pass "multi-profile lease conflict — per-task PROFILE_BUSY on busy profile"
   else
     fail "multi-profile lease conflict"
+    spawn_env "$A_CTR" lease-conflict-fail
     printf 'BUSY_MULTI: %s\nBTERM: %s\nPA_task: %s\nPA2_task: %s\n' "$BUSY_MULTI" "$BTERM" "$B_PA_TASK" "$B_PA2_TASK" | tee -a "$REPORT"
   fi
 else
   fail "multi-profile lease conflict (POST did not accept run)"
+  spawn_env "$A_CTR" lease-conflict-post-fail
   printf '%s' "$BUSY_MULTI" | tee -a "$REPORT"
 fi
 post "$A_COOKIE" "$A_CSRF" "/api/v1/profiles/$PA_ID/browser/stop" '{}' >/dev/null

@@ -288,7 +288,8 @@ describe('provisioner service (fake Docker Engine)', () => {
     expect(body.HostConfig.ShmSize).toBe(256 * 1024 * 1024);
     expect(body.HostConfig.NanoCpus).toBe(2 * 1000 * 1000 * 1000);
     expect(body.HostConfig.Memory).toBe(4 * 1024 * 1024 * 1024);
-    expect(body.HostConfig.PidsLimit).toBe(1024);
+    // WMM-20261002-01: PID headroom for two concurrent cold Chromium starts.
+    expect(body.HostConfig.PidsLimit).toBe(4096);
     expect(body.HostConfig.Init).toBe(true);
   });
 

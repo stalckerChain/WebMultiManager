@@ -187,9 +187,12 @@ Preflight до резервации проверяет платформу (то�
   `./config:/config:ro` и `./automation:/automation:ro`;
   read-only root (совместим: доказано, что CloakBrowser требует
   writable `~/.config` — добавлен tmpfs) + tmpfs `/tmp`,
-  `~/.cache`, `~/.config`; smoke-limits CPU `2.0` / memory `4g` / PIDs
-  `1024` / `shm_size 256m` (не доказанная density; PIDs подняты с 256:
-  измерено ~110 kernel tasks на chain, при 229/256 старт падает); `cap_drop: ALL`,
+   `~/.cache`, `~/.config`; smoke-limits CPU `2.0` / memory `4g` / PIDs
+   `4096` / `shm_size 256m` (не доказанная density; PIDs: было 256, подняты
+   до 1024 по замеру ~110 kernel tasks на chain при падении на 229/256, затем
+   до 4096 задачей WMM-20261002-01 — два конкурентных холодных Chromium
+   плюс потоки/zygote/GPU упирались в 1024 в конце длинных прогонов;
+   запас ~8×, явный bound сохранён); `cap_drop: ALL`,
   `no-new-privileges:true`, без host сети/привилегий/Docker socket;
   bounded healthcheck существующего `/health` (за auth по тестируемому
   контракту — check переиспользует операторский токен окружения, новых
