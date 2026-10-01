@@ -35,11 +35,21 @@
   one Run × N profiles (maxParallel 2), lease conflict (PROFILE_BUSY), cancel
   mid-run idempotent across two rapid cancels, sanitized PASS/FAIL.
 - Tests: `tests/unit/automation-v1.test.js` (multi submit, claim/skip scheduling,
-  aggregateRun), `tests/unit/migration-automation.test.js` (widening preserves
-  1×1 rows, idempotent, integrity/FK checks),
+  aggregateRun, claim-row identity, public status bucketing, caps 10/2/2,
+  cancelling→cancelled, no-spin beat), `tests/unit/migration-automation.test.js`
+  (widening preserves 1×1 rows, idempotent, integrity/FK checks),
   `tests/integration/control-plane-automation-v1.test.js` (N-profile submit,
   clamping, duplicate/oversize rejection, preflight, DTO shape).
-- `npm run lint` 0 errors; targeted test suite 40/40 PASS.
+- `npm run lint` 0 errors; focused suites 49/49 PASS; GUI build PASS.
+- Review-фиксы: маппинг внутренних статусов на runtime-границе, claim
+  `UPDATE...RETURNING` через `.get()`, single-ownership `_pollLease`, запрет
+  client-`snapshot`, cancel-доминирование над `partial`, backstop-sleep против
+  100% CPU спина, `runDir/run.log` в `_submitMulti`.
+- Приёмка: Linux Docker smoke 20261001-070146 — **25/26 PASS** (multi-create и
+  multi-cancel PASS, весь 1×1 регресс PASS). Один FAIL (`lease-conflict`: все
+  старты браузеров в конце прогона) передан отдельным runtime-срезом
+  (подозрения: PID-лимит/zombie/X11-stale/утечка аллокатора; улики в
+  `webmm-fa6206108140-data`).
 
 ### Added (WMM-20260930-03: measured browser cold-start readiness budget)
 

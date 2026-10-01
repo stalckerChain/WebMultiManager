@@ -113,6 +113,10 @@ Shared trusted automation catalogue (read-only, versioned)
     `GET /api/v1/runs/:runId`, idempotent `POST .../cancel`, bounded
     `GET .../log` (`text/plain`); automation lease, snapshot-идентичность
     source, fixed Python protocol и scoped cleanup; см. [docs/API.md](docs/API.md)
+    срез `WMM-20260930-04` (implemented): multi-profile runs — один Run на
+    N своих профилей (`profileIds[]`, `maxParallel`, server-owned капы
+    10/2/2), `waiting_lease`-очередь, агрегация
+    `completed/partial/failed/cancelled`, additive SQLite-миграция;
 - **User runtime container** — изолированная среда WebMM одного пользователя;
   Docker обязателен, runtime не получает Docker socket
 - **BrowserRuntime** — обязательная граница между domain logic и размещением браузера

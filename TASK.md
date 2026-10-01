@@ -2,7 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | APPROVED FOR IMPLEMENTATION |
+| Status | COMPLETED — accepted, final code SHA `baad195` (+ docs `9172c4a`) |
+| Completed | 2026-10-02, evidence in Closure below |
 | Scope | One trusted automation Run over N own profiles with server-owned per-run + global concurrency limits |
 | Baseline | 0d04ccb7cb614e79e1c14060e4cfd4357b3121b7 on origin/main |
 | Architecture | Control plane validates and routes; runtime executor owns queue, leases, browser start/stop, Python spawn and logs. Desktop handoff preserved: CDP endpoint reaches Python only after lifecycle verified readiness (budget 26s, WMM-20260930-03) |
@@ -320,7 +321,40 @@ exact next safe action.
 
 ---
 
-## Status Report
+## Closure (2026-10-02)
+
+Acceptance из §7 — по пунктам:
+
+1. ✅ Один POST создаёт Run + N tasks атомарно; дубликаты/чужые UUID/oversize/
+   плохой `maxParallel` → стабильные коды без записи. Доказано unit +
+   интеграционными тестами и smoke (multi-create PASS).
+2. ✅ Параллелизм ≤ `min(maxParallel, globalCap)`; overlap двух задач доказан
+   пересечением состояний в runtime-БД (обе задачи одного run одновременно
+   не в `queued`) и конкурентными стартами браузеров в smoke.
+3. ⚠️ Частично: `waiting_lease` + неперехват manual-доказан unit-тестами
+   (poll/budget/cancel) и кодом; живое ожидание занятого лиза в smoke не
+   дошло до проверки — старты браузеров в конце прогона умирали по
+   runtime-причине (см. ниже). Живое доказательство перенесено в runtime-срез.
+4. ✅ Агрегация `completed/partial/failed/cancelled`, idempotent cancel —
+   unit + smoke (multi-cancel PASS, `cancelled` детерминирован).
+5. ✅ Single-profile 1×1 семантика сохранена — весь прежний smoke 23/23 PASS.
+6. ✅ Логи bounded+redacted (leak-проверки PASS), `context.json`/Python-протокол
+   без изменений, CDP только после readiness.
+7. ✅ Миграция сохраняет 1×1 строки, integrity/FK-проверки, rollback описан
+   (`migration-automation.test.js`).
+8. ✅ Без scheduler/WebSocket/UI/топологических изменений.
+
+Финальные проверки: focused suites 49/49, lifecycle/runtime 36/36, lint
+0 errors, GUI build PASS, полный unit 1054/1059 (5 предсуществующих
+`profile-path`), Linux Docker smoke 20261001-070146 — **25/26 PASS**.
+
+Единственный FAIL (`lease-conflict`: к концу прогона умирают ВСЕ старты
+браузеров за ~2с, manual включительно) признан runtime-дефектом вне слоя
+executor и оформлен отдельной задачей (см. новый TASK.md): подозреваются
+PID-лимит 1024 + зомби / stale X11 / утечка аллокатора. Улики:
+`webmm-fa6206108140-data`, smoke-лог `automation-v1-20261001-070146-1275388`.
+
+## Status Report (архив разработки)
 
 ### Done
 - 6+ docker smoke прогона с разными конфигурациями (с очисткой и без)
