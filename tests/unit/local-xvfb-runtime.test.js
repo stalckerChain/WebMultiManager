@@ -18,10 +18,29 @@ const FORBIDDEN_KEYS = ['pid', 'cdpEndpoint', 'cdpUrl', 'vnc', 'display', 'argv'
  */
 function createFakeChild(pid) {
   const listeners = new Map();
+  const makeStream = () => {
+    const streamListeners = new Map();
+    return {
+      on(event, cb) {
+        if (!streamListeners.has(event)) streamListeners.set(event, []);
+        streamListeners.get(event).push(cb);
+        return this;
+      },
+      removeListener(event, cb) {
+        const arr = streamListeners.get(event) || [];
+        streamListeners.set(event, arr.filter((e) => e !== cb));
+        return this;
+      },
+      emit(event, ...args) {
+        for (const cb of [...(streamListeners.get(event) || [])]) cb(...args);
+        return true;
+      },
+    };
+  };
   const child = {
     pid,
-    stdout: { on: () => {} },
-    stderr: { on: () => {} },
+    stdout: makeStream(),
+    stderr: makeStream(),
     on(event, cb) {
       if (!listeners.has(event)) listeners.set(event, []);
       listeners.get(event).push({ cb, once: false });
@@ -550,6 +569,35 @@ describe('LocalXvfbRuntime — start diagnostics (WMM-20261002-01)', () => {
     expect(typeof detail.elapsedMs).toBe('number');
     // Sanitized: no args, endpoints, ports, paths or stdio in the record.
     expect(JSON.stringify(detail)).not.toMatch(/127\.0\.0\.1|--|\/data\/|\/opt\/|ws:\/\//i);
+  });
+
+  it('dead component stderr tail is captured, redacted and capped', async () => {
+    const logs = [];
+    const serviceLogger = { info: (...a) => logs.push(['info', ...a]), warn: (...a) => logs.push(['warn', ...a]), error: (...a) => logs.push(['error', ...a]) };
+    let releaseCdp = null;
+    const cdpGate = new Promise((resolve) => { releaseCdp = resolve; });
+    const h = makeHarness({
+      readiness: {
+        waitDisplay: async () => true,
+        waitCdp: async () => { await cdpGate; return false; },
+        waitListener: async () => true,
+      },
+    });
+    h.runtime.serviceLogger = serviceLogger;
+    const pending = h.runtime.start(startSpec());
+    await new Promise((r) => setTimeout(r, 20));
+    const instanceId = h.runtime.getRegistry().findActiveByProfileId('p1').browserInstanceId;
+    const browser = childOf(h, instanceId, 'browser');
+    browser.stderr.emit('data', Buffer.from('Check failed: sandbox/policy.cc --proxy-server=socks5://u:p@h:1 ws://127.0.0.1:9/x\n'));
+    browser.emit('exit', 1, null);
+    releaseCdp();
+    await expect(pending).rejects.toMatchObject({ code: 'BROWSER_START_FAILED' });
+    const failLog = logs.find(([level, , msg]) => level === 'warn' && msg === 'Local browser start failed');
+    expect(failLog).toBeDefined();
+    expect(failLog[1].tail).toContain('Check failed');
+    expect(failLog[1].tail).not.toMatch(/u:p@h|127\.0\.0\.1/);
+    expect(failLog[1].tail).toContain('[REDACTED');
+    expect(failLog[1].tail.length).toBeLessThanOrEqual(1024);
   });
 
   it('chain milestones log component + elapsed only', async () => {

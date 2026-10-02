@@ -49,13 +49,15 @@ randhex() { node -e "console.log(require('crypto').randomBytes($1).toString('hex
 # PIDs, paths, sockets or process args. A rising pids.current across the run
 # distinguishes a leak (re-scope) from a one-time need (this bump suffices).
 spawn_env() {
-  local ctr="$1" tag="$2" pids zombies x11 oom limit
+  local ctr="$1" tag="$2" pids zombies x11 oom limit tmpuse shmuse
   pids="$(docker exec "$ctr" sh -c 'cat /sys/fs/cgroup/pids.current 2>/dev/null || cat /sys/fs/cgroup/pids/pids.current 2>/dev/null' 2>/dev/null || echo '?')"
   zombies="$(docker exec "$ctr" sh -c 'ps -eo stat= 2>/dev/null | grep -c Z' 2>/dev/null || echo '?')"
   x11="$(docker exec "$ctr" sh -c 'ls /tmp/.X11-unix 2>/dev/null | wc -l' 2>/dev/null || echo '?')"
+  tmpuse="$(docker exec "$ctr" sh -c 'df -m /tmp 2>/dev/null | awk "NR==2{print \$3\"/\"\$2\"M\"}"' 2>/dev/null || echo '?')"
+  shmuse="$(docker exec "$ctr" sh -c 'df -m /dev/shm 2>/dev/null | awk "NR==2{print \$3\"/\"\$2\"M\"}"' 2>/dev/null || echo '?')"
   oom="$(docker inspect "$ctr" --format '{{.State.OOMKilled}}' 2>/dev/null || echo '?')"
   limit="$(docker inspect "$ctr" --format '{{.HostConfig.PidsLimit}}' 2>/dev/null || echo '?')"
-  log "spawn_env $tag $ctr pids_current=$pids pids_max=$limit zombies=$zombies x11_sockets=$x11 oom=$oom"
+  log "spawn_env $tag $ctr pids_current=$pids pids_max=$limit zombies=$zombies x11_sockets=$x11 tmp_used=$tmpuse shm_used=$shmuse oom=$oom"
 }
 
 cleanup() {

@@ -170,7 +170,8 @@ class LocalXvfbRuntime extends BrowserRuntime {
      * @type {Map<string, {children: Map<string, Object>, exited: Set<Object>,
      *   timers: Set<Object>, terminal: boolean, terminalPromise: Promise|null,
      *   donePromise: Promise, resolveDone: Function, startFailed: Object|null,
-     *   earlyListeners: Array, crashListeners: Array}>}
+     *   earlyListeners: Array, crashListeners: Array, tails: Map<string, Buffer>,
+     *   tailListeners: Array}>}
      */
     this.monitored = new Map();
     /** @type {Map<string, Object>} */
@@ -238,6 +239,10 @@ class LocalXvfbRuntime extends BrowserRuntime {
       startFailed: null,
       earlyListeners: [],
       crashListeners: [],
+      // WMM-20261002-01: bounded per-component stderr tail for start-failure
+      // diagnosis (also drains piped stdio so a verbose child can never
+      // block on a full pipe buffer mid-start). Cap 4 KiB per component.
+      tails: new Map(),
     });
   }
 
@@ -684,9 +689,45 @@ class LocalXvfbRuntime extends BrowserRuntime {
         child.once('exit', onEarlyExit);
         child.once('error', onEarlyError);
         entry.earlyListeners.push({ child, markExited, onEarlyExit, onEarlyError });
+        // Drain piped stdio into a bounded tail (see _trackInstance). Without
+        // readers a verbose child stalls on a full pipe buffer; the tail also
+        // preserves the browser's last words (CHECK failures print here).
+        const feedTail = (chunk) => {
+          try {
+            const prev = entry.tails.get(component) || Buffer.alloc(0);
+            entry.tails.set(component, Buffer.concat([prev, Buffer.from(chunk)]).subarray(-4096));
+          } catch { /* tail is best-effort */ }
+        };
+        entry.tailListeners = entry.tailListeners || [];
+        for (const stream of [child.stdout, child.stderr]) {
+          if (stream && typeof stream.on === 'function' && typeof stream.removeListener === 'function') {
+            stream.on('data', feedTail);
+            entry.tailListeners.push({ stream, feedTail });
+          }
+        }
       }
     }
     return child;
+  }
+
+  /**
+   * Redacted tail of a dead component's output for the fail log.
+   * Secrets (proxy URLs, endpoint URLs) can never appear: they are scrubbed
+   * before the slice, and the result is capped at 1 KiB.
+   */
+  _redactedTail(browserInstanceId, component) {
+    try {
+      const entry = this.monitored.get(browserInstanceId);
+      const raw = entry && entry.tails ? entry.tails.get(component) : null;
+      if (!raw || raw.length === 0) return null;
+      return raw.toString('utf8')
+        .replace(/--proxy-server=\S+/g, '--proxy-server=[REDACTED]')
+        .replace(/wss?:\/\/\S+/g, '[REDACTED-URL]')
+        .replace(/https?:\/\/\S+/g, '[REDACTED-URL]')
+        .slice(-1024) || null;
+    } catch {
+      return null;
+    }
   }
 
   _removeEarlyListeners(browserInstanceId) {
@@ -700,6 +741,16 @@ class LocalXvfbRuntime extends BrowserRuntime {
           child.removeListener('error', onEarlyError);
         }
       } catch { /* ignore */ }
+    }
+    if (entry.tailListeners) {
+      for (const { stream, feedTail } of entry.tailListeners) {
+        try {
+          if (stream && typeof stream.removeListener === 'function') {
+            stream.removeListener('data', feedTail);
+          }
+        } catch { /* ignore */ }
+      }
+      entry.tailListeners = [];
     }
     entry.earlyListeners = [];
   }
@@ -958,6 +1009,7 @@ class LocalXvfbRuntime extends BrowserRuntime {
       code: (recorded && typeof recorded.code === 'number') ? recorded.code : null,
       signal: (recorded && typeof recorded.signal === 'string') ? recorded.signal : null,
       elapsedMs: null,
+      tail: null,
     };
     try {
       const rec = this.registry.hasInstance(browserInstanceId)
@@ -968,6 +1020,11 @@ class LocalXvfbRuntime extends BrowserRuntime {
         if (Number.isFinite(t)) detail.elapsedMs = Date.now() - t;
       }
     } catch { /* timing is best-effort */ }
+    // The dead component's last words (redacted, capped). Read before
+    // _abortAttempt/_releaseScoped drop listeners and tails below.
+    if (detail.component) {
+      detail.tail = this._redactedTail(browserInstanceId, detail.component);
+    }
     try {
       if (this.registry.hasInstance(browserInstanceId)) {
         this.registry.markFailed(browserInstanceId, 'START_FAILED', message);
