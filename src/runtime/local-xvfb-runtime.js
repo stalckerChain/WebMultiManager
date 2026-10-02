@@ -307,6 +307,9 @@ class LocalXvfbRuntime extends BrowserRuntime {
         });
         return result;
       } catch (err) {
+        // Snapshot the recorded early-exit detail BEFORE _abortAttempt clears
+        // it — _failStart below would otherwise always see null.
+        const recorded = this._checkStartFailed(browserInstanceId);
         // Tear down this attempt's children only; never reuse them.
         await this._abortAttempt(browserInstanceId);
         if (err && err.retryableCollision && attempt < maxChainAttempts) {
@@ -314,11 +317,11 @@ class LocalXvfbRuntime extends BrowserRuntime {
           continue;
         }
         if (err && err.retryableCollision) {
-          await this._failStart(browserInstanceId, profileId, 'Display/port collision on every attempt');
+          await this._failStart(browserInstanceId, profileId, 'Display/port collision on every attempt', recorded);
           throw new RuntimeResourceExhaustedError();
         }
         const message = (err && err.message) || 'Browser start failed';
-        await this._failStart(browserInstanceId, profileId, message);
+        await this._failStart(browserInstanceId, profileId, message, recorded);
         throw new BrowserStartFailedError(message, err);
       }
     }
@@ -335,6 +338,13 @@ class LocalXvfbRuntime extends BrowserRuntime {
   async _runChain(browserInstanceId, profileId, { browserPath, appArgs, resources, deadline }) {
     const displaySpec = `:${resources.display}`;
     const displayEnv = { DISPLAY: displaySpec };
+    // WMM-20261002-01: chain milestones. Sanitized by construction: only the
+    // component name and elapsed ms are logged — never args, paths, ports,
+    // URLs or child stdio.
+    const chainStartMs = Date.now();
+    const milestone = (component) => {
+      this._log('info', { profileId, component, elapsedMs: Date.now() - chainStartMs }, 'Browser start milestone');
+    };
 
     const spawnComponent = (component, bin, componentArgs, env) => {
       let child = null;
@@ -353,6 +363,7 @@ class LocalXvfbRuntime extends BrowserRuntime {
     if (!await this._waitDisplay(resources.display, deadline, browserInstanceId)) {
       throw this._chainFailure(browserInstanceId, 'Xvfb display readiness timeout');
     }
+    milestone('xvfb');
 
     // 2. CloakBrowser headful -> wait CDP readiness.
     spawnComponent('browser', browserPath, [
@@ -363,6 +374,7 @@ class LocalXvfbRuntime extends BrowserRuntime {
     if (!await this._waitCdp(resources.cdpPort, deadline, browserInstanceId)) {
       throw this._chainFailure(browserInstanceId, 'Browser CDP readiness timeout');
     }
+    milestone('browser');
 
     // 3. x11vnc loopback-only -> wait listener readiness.
     spawnComponent('x11vnc', this.config.x11vncBin, [
@@ -376,6 +388,7 @@ class LocalXvfbRuntime extends BrowserRuntime {
     if (!await this._waitListener(resources.vncPort, deadline, browserInstanceId)) {
       throw this._chainFailure(browserInstanceId, 'x11vnc readiness timeout');
     }
+    milestone('x11vnc');
 
     // 4. websockify loopback-only -> wait listener readiness.
     spawnComponent('websockify', this.config.websockifyBin, [
@@ -385,6 +398,7 @@ class LocalXvfbRuntime extends BrowserRuntime {
     if (!await this._waitListener(resources.wsPort, deadline, browserInstanceId)) {
       throw this._chainFailure(browserInstanceId, 'websockify readiness timeout');
     }
+    milestone('websockify');
 
     // All components ready: publish internal endpoints and mark running.
     const pids = {};
@@ -932,7 +946,28 @@ class LocalXvfbRuntime extends BrowserRuntime {
     })();
   }
 
-  async _failStart(browserInstanceId, profileId, message) {
+  async _failStart(browserInstanceId, profileId, message, recordedOverride = null) {
+    // WMM-20261002-01: the recorded detail must arrive as a parameter —
+    // _abortAttempt clears the monitored entry, so reading it here would
+    // always see null. Sanitized: fixed component names, numeric code,
+    // signal string, elapsed ms. Never args/paths/URLs/stdio.
+    const recorded = recordedOverride || this._checkStartFailed(browserInstanceId);
+    const detail = {
+      profileId,
+      component: (recorded && typeof recorded.component === 'string') ? recorded.component : null,
+      code: (recorded && typeof recorded.code === 'number') ? recorded.code : null,
+      signal: (recorded && typeof recorded.signal === 'string') ? recorded.signal : null,
+      elapsedMs: null,
+    };
+    try {
+      const rec = this.registry.hasInstance(browserInstanceId)
+        ? this.registry.getInstance(browserInstanceId)
+        : null;
+      if (rec && rec.createdAt) {
+        const t = Date.parse(rec.createdAt);
+        if (Number.isFinite(t)) detail.elapsedMs = Date.now() - t;
+      }
+    } catch { /* timing is best-effort */ }
     try {
       if (this.registry.hasInstance(browserInstanceId)) {
         this.registry.markFailed(browserInstanceId, 'START_FAILED', message);
@@ -954,7 +989,7 @@ class LocalXvfbRuntime extends BrowserRuntime {
       await this._stopScoped(browserInstanceId, COMPONENT_STOP_TIMEOUT_MS);
     } catch { /* ignore */ }
     this._releaseScoped(browserInstanceId, { keepReservation: false, removeRecord: true });
-    this._log('warn', { profileId }, 'Local browser start failed');
+    this._log('warn', detail, 'Local browser start failed');
   }
 
   /**

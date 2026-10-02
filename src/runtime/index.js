@@ -51,7 +51,10 @@ function createBrowserRuntime(deps = {}) {
     platform: deps.platform,
     isExecutable: deps.isExecutable,
     onTerminalEvent: deps.onTerminalEvent || null,
-    logger: deps.logger,
+    // WMM-20261002-01: production default logger. Without it the runtime is
+    // mute (all _log calls no-op) and start-failure detail is lost — exactly
+    // the diagnostic gap behind the late-run BROWSER_START_FAILED cliff.
+    logger: deps.logger || (() => { try { return require('../logger').logger; } catch { return null; } })(),
   });
 }
 

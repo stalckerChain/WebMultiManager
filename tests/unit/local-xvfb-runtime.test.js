@@ -521,6 +521,61 @@ describe('LocalXvfbRuntime — partial start failures', () => {
   });
 });
 
+describe('LocalXvfbRuntime — start diagnostics (WMM-20261002-01)', () => {
+  it('early browser exit surfaces sanitized component/code/elapsed in the fail log', async () => {
+    const logs = [];
+    const serviceLogger = { info: (...a) => logs.push(['info', ...a]), warn: (...a) => logs.push(['warn', ...a]), error: (...a) => logs.push(['error', ...a]) };
+    let releaseCdp = null;
+    const cdpGate = new Promise((resolve) => { releaseCdp = resolve; });
+    const h = makeHarness({
+      readiness: {
+        waitDisplay: async () => true,
+        waitCdp: async () => { await cdpGate; return false; },
+        waitListener: async () => true,
+      },
+    });
+    h.runtime.serviceLogger = serviceLogger;
+    const pending = h.runtime.start(startSpec());
+    // Let the chain reach the browser gate, then kill the browser child.
+    await new Promise((r) => setTimeout(r, 20));
+    const instanceId = h.runtime.getRegistry().findActiveByProfileId('p1').browserInstanceId;
+    childOf(h, instanceId, 'browser').emit('exit', 1, null);
+    releaseCdp();
+    await expect(pending).rejects.toMatchObject({ code: 'BROWSER_START_FAILED' });
+    const failLog = logs.find(([level, , msg]) => level === 'warn' && msg === 'Local browser start failed');
+    expect(failLog).toBeDefined();
+    const detail = failLog[1];
+    expect(detail.component).toBe('browser');
+    expect(detail.code).toBe(1);
+    expect(typeof detail.elapsedMs).toBe('number');
+    // Sanitized: no args, endpoints, ports, paths or stdio in the record.
+    expect(JSON.stringify(detail)).not.toMatch(/127\.0\.0\.1|--|\/data\/|\/opt\/|ws:\/\//i);
+  });
+
+  it('chain milestones log component + elapsed only', async () => {
+    const logs = [];
+    const serviceLogger = { info: (...a) => logs.push(['info', ...a]), warn: (...a) => logs.push(['warn', ...a]), error: (...a) => logs.push(['error', ...a]) };
+    const h = makeHarness();
+    h.runtime.serviceLogger = serviceLogger;
+    await h.runtime.start(startSpec());
+    const milestones = logs.filter(([, , msg]) => msg === 'Browser start milestone');
+    expect(milestones.map(([, obj]) => obj.component)).toEqual(['xvfb', 'browser', 'x11vnc', 'websockify']);
+    for (const [, obj] of milestones) {
+      expect(typeof obj.elapsedMs).toBe('number');
+      expect(JSON.stringify(obj)).not.toMatch(/127\.0\.0\.1|--|\/data\/|\/opt\//i);
+    }
+  });
+
+  it('production composition wires a default logger so the runtime is not mute', async () => {
+    const { createRequire } = await import('module');
+    const requireCjs = createRequire(import.meta.url);
+    const runtimeModule = requireCjs('../../src/runtime/index.js');
+    const runtime = runtimeModule.createBrowserRuntime({ kind: 'local', platform: 'linux' });
+    expect(runtime.serviceLogger).toBeDefined();
+    expect(typeof runtime.serviceLogger.warn).toBe('function');
+  });
+});
+
 describe('LocalXvfbRuntime — crash', () => {
   it.each(['xvfb', 'browser', 'x11vnc', 'websockify'])('unexpected exit of %s settles one terminal transaction with no leftovers', async (component) => {
     const h = makeHarness();
