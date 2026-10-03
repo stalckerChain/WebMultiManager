@@ -92,9 +92,13 @@ add("webmm-timeout",1,protocol+"import time; time.sleep(10)\n");
 chmod -R a+rX "$CATALOGUE"; chmod 777 "$POLICY"
 pass "harmless fixture catalogue staged"
 
-# Fresh images are required: no source bind mount is used by either image.
-if docker build --no-cache -f "$REPO/Dockerfile" -t "$RT_IMAGE" "$REPO" >> "$REPORT" 2>&1; then pass "fresh user-runtime image built"; else fail "fresh user-runtime image build"; fi
-if docker build --no-cache -f "$REPO/Dockerfile.control-plane" -t "$CP_IMAGE" "$REPO" >> "$REPORT" 2>&1; then pass "fresh control-plane image built"; else fail "fresh control-plane image build"; fi
+# Fresh images are required for final acceptance: no source bind mount is
+# used by either image. WEBMM_SMOKE_FRESH=0 reuses layer cache for fast
+# intermediate iterations (NOT valid as acceptance evidence).
+BUILD_FLAGS="--no-cache"
+[ "${WEBMM_SMOKE_FRESH:-1}" = 0 ] && BUILD_FLAGS=""
+if docker build $BUILD_FLAGS -f "$REPO/Dockerfile" -t "$RT_IMAGE" "$REPO" >> "$REPORT" 2>&1; then pass "fresh user-runtime image built"; else fail "fresh user-runtime image build"; fi
+if docker build $BUILD_FLAGS -f "$REPO/Dockerfile.control-plane" -t "$CP_IMAGE" "$REPO" >> "$REPORT" 2>&1; then pass "fresh control-plane image built"; else fail "fresh control-plane image build"; fi
 [ "$FAIL" = 0 ] || { log "SMOKE RESULT: FAIL ($PASS passes, $FAIL failures)"; exit 1; }
 log "runtime_image=$(docker image inspect "$RT_IMAGE" --format '{{.Id}}')"
 log "control_plane_image=$(docker image inspect "$CP_IMAGE" --format '{{.Id}}')"
