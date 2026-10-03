@@ -189,3 +189,14 @@ requires focused tests, lint and full smoke PASS. Stop only for an
 unavailable Linux/Docker environment, a proven vendor blocker, or evidence
 that PIDs are healthy while failures persist (then deliver spawn milestone
 logging and the exact next safe action instead of another numeric change).
+
+## Status (2026-10-03)
+
+- PID bump 1024→4096 внедрён; первый же `spawn_env`-замер убил PID-теорию
+  (`pids_current=15/4096, zombies=0, oom=false`) — второго бампа нет.
+- Milestone-логирование доставлено (рантайм был немым — проброшен логер);
+  оно же дало точку отказа: `component=browser, signal=SIGTRAP`,
+  `tail=chrome_crashpad_handler: --database is required + socket reset`.
+- Фикс: `--disable-crash-reporter --no-crash-upload` в `_buildArgs`.
+  Быстрые циклы: **30/30 OK**, 120 майлстоунов, ноль crashpad/SIGTRAP.
+- Полный smoke с флагами запущен (PID 2075682); финиш решит закрытие.

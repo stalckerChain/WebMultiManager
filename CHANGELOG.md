@@ -6,7 +6,27 @@
 
 ## Unreleased
 
-### Added (WMM-20260930-04: multi-profile runs with bounded concurrency)
+### Added (WMM-20261002-01: runtime spawn headroom and start-failure diagnostics)
+
+- `PidsLimit: 1024 → 4096` для user runtime (`src/provisioner/service.js`;
+  ~300–500 pids/threads worst case при двух конкурентных холодных Chromium,
+  запас ~8×, bound сохранён). Контракт-тест обновлён.
+- Smoke-диагностика `spawn_env` (`pids.current/max`, zombies, X11-сокеты,
+  `/tmp`+`/dev/shm` usage, OOMKilled): baseline, pre-multi, on-failure.
+  Первый же замер убил PID-теорию (`15/4096, zombies=0, oom=false`).
+- Рантайм больше не немой в проде: default Pino-логер в композиции;
+  майлстоуны цепочки (`xvfb/browser/x11vnc/websockify` + elapsedMs);
+  warn-лог отказа с `component/code/signal/elapsedMs`; bounded (4 KiB)
+  redacted stderr-tail умершего компонента (заодно draining pipe-буферов).
+  По пути исправлен порядок захвата детали (`_abortAttempt` стирал её).
+- Корень late-run `BROWSER_START_FAILED`: Crashpad handler не стартует
+  (`--database is required` + `socket reset`), браузер падает в SIGTRAP
+  ~1.7с. Фикс: `--disable-crash-reporter --no-crash-upload` в `_buildArgs`
+  (не трогает fingerprint/sandbox/CDP; закрывает exfil дампов памяти).
+  Доказано быстрыми циклами: **30/30 старт/стоп OK**, 120 майлстоунов,
+  ноль crashpad/SIGTRAP. Финальное доказательство — полный smoke (в работе).
+- Тесты: `local-xvfb-runtime` 35/35 (detail/milestone/tail/default-logger),
+  `browser-start-await` + `automation-v1` без регрессий; lint 0 errors.
 
 - `POST /api/v1/runs` accepts `{ projectId, profileIds[], maxParallel? }` (or legacy
   `{ projectId, profileId }`); creates one Run + N RunTasks atomically with a shared
