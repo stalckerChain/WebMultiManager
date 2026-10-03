@@ -59,6 +59,8 @@ describe('Browser start — anti-detect args (real _buildArgs)', () => {
       '--disable-features=CalculateNativeWinOcclusion',
       '--fingerprint-timezone=Asia/Bishkek',
       '--fingerprint-storage-quota=10240',
+      '--disable-crash-reporter',
+      '--no-crash-upload',
     ]) {
       expect(args).toContain(flag);
     }

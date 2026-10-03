@@ -844,6 +844,14 @@ class BrowserLifecycleService {
       '--disable-features=CalculateNativeWinOcclusion',
       `--fingerprint-timezone=${timezone}`,
       '--fingerprint-storage-quota=10240',
+      // WMM-20261002-01: disable the crash reporter. Late-run evidence shows
+      // the Crashpad handler failing to start (--database error + socket
+      // reset) with the browser aborting SIGTRAP ~1.7s later. Crash uploads
+      // serve no product purpose and could exfiltrate memory contents
+      // (cookies/secrets) past the redaction boundary. These flags do not
+      // touch fingerprinting, sandbox or CDP.
+      '--disable-crash-reporter',
+      '--no-crash-upload',
     ];
 
     // WMM-20260926-02 rev3: exact proven Phase-0 inline CloakBrowser
