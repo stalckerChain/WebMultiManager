@@ -27,6 +27,13 @@
   ноль crashpad/SIGTRAP. Финальное доказательство — полный smoke (в работе).
 - Тесты: `local-xvfb-runtime` 35/35 (detail/milestone/tail/default-logger),
   `browser-start-await` + `automation-v1` без регрессий; lint 0 errors.
+- Приёмка: полный Linux Docker smoke **26/26 PASS** (включая multi
+  lease-conflict: `timed_out:LEASE_WAIT_TIMEOUT` + `completed` → `partial`);
+  пик `pids.current` 123/4096, zombies 0, OOMKilled false; в `core.log` —
+  36 стартовых майлстоунов, ноль crashpad/SIGTRAP/`Local browser start
+  failed`. Корень late-run смертей доказан и устранён: root-owned 755
+  `$HOME/.config` делал Crashpad-БД незаписываемой → SIGTRAP; фикс
+  `uid/gid` в tmpfs опциях (живое доказательство: рестарт перестал убивать).
 
 - `POST /api/v1/runs` accepts `{ projectId, profileIds[], maxParallel? }` (or legacy
   `{ projectId, profileId }`); creates one Run + N RunTasks atomically with a shared

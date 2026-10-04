@@ -2,7 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | APPROVED FOR IMPLEMENTATION |
+| Status | COMPLETED — accepted, final SHA `34868c7` |
+| Completed | 2026-10-05, evidence in Closure below |
 | Scope | Prove or eliminate process-count exhaustion as the cause of late-run browser start failures; add spawn-environment diagnostics to the smoke harness |
 | Baseline | 5c370d5 on origin/main |
 | Architecture | Control plane provisions per-user runtimes with a bounded resource envelope; runtime starts browsers via LocalXvfbRuntime. No topology/privilege change: only the numeric PID bound moves, everything else stays pinned |
@@ -189,6 +190,39 @@ requires focused tests, lint and full smoke PASS. Stop only for an
 unavailable Linux/Docker environment, a proven vendor blocker, or evidence
 that PIDs are healthy while failures persist (then deliver spawn milestone
 logging and the exact next safe action instead of another numeric change).
+
+## Closure (2026-10-05)
+
+Acceptance из §7 — по пунктам:
+
+1. ✅ `PidsLimit` 4096 в провижионере + контракт-тесте + DEPLOY-таблице;
+   ничего больше в envelope не менялось.
+2. ✅ `spawn_env` пишет baseline / pre-multi / on-failure (pids, zombies,
+   X11, tmp/shm, OOMKilled).
+3. ✅ Полный smoke **26/26 PASS**, включая `multi-profile lease conflict`
+   (`timed_out:LEASE_WAIT_TIMEOUT` + `completed`); в `core.log` — 36
+   майлстоунов, ноль crashpad/SIGTRAP/`Local browser start failed`.
+4. ✅ Пик `pids.current` = 123/4096 (в прошлых прогонах 15/4096), zombies 0,
+   OOMKilled false везде.
+5. ✅ Без executor/lifecycle-логики сверх принятой диагностики, без
+   scheduler/UI/привилегий.
+
+По пути (доказанные находки, все в коде/доках):
+- PID-теория убита замером; второго бампа не было.
+- Рантайм был немым в проде — проброшен логер; майлстоуны + redacted
+  stderr-tail; порядок захвата детали исправлен (тест ловил).
+- Корень late-run смертей: root-owned 755 `$HOME/.config` → дохлый
+  Crashpad-БД → SIGTRAP; фикс `uid/gid` в tmpfs опциях (изнутри нельзя —
+  нет CAP_CHOWN). Живое доказательство: рестарт перестал убивать.
+- Crash-флаги `--disable-crash-reporter` не помогли (Cloak их игнорирует) —
+  оставлены как безвредные + exfil-защита, фиксом не считаются.
+- IPAM-пулы забивались висячими `webmm-net-*` убитых стендов — cleanup
+  смоков теперь удаляет и сети + дока в `docs/DEV.md`.
+- Харнес-баги: смерть на пустом JSON под `set -e`; `partial` не был
+  терминальным для `wait_terminal` (стоил суток) — оба исправлены.
+
+Проверки: provisioner/lifecycle/runtime suites PASS, lint 0 errors,
+`bash -n` обоих смоков, полный Linux Docker smoke **26/0**.
 
 ## Status (2026-10-04) — ROOT CAUSE PROVEN + FIXED LIVE
 

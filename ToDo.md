@@ -77,6 +77,13 @@
     server-owned бюджет 26с (`ceil(max)+5s`, внутри gateway 45с),
     верификация дважды 10/10 + automation-v1 22/22; desktop handoff и safe
     ошибки не менялись.
+17. ~~Runtime spawn headroom и диагностика стартов (WMM-20261002-01)~~ ✅ —
+    `PidsLimit 1024→4096`, `uid/gid` в tmpfs (`/tmp`, `.cache`, `.config`;
+    root-owned `.config` убивал Crashpad-БД → SIGTRAP, изнутри не чинится —
+    нет CAP_CHOWN), немая раньше диагностика (майлстоуны, detail, redacted
+    stderr-tail), `spawn_env` в смоке, чистка per-user сетей + дока IPAM.
+    Evidence: suites PASS, lint 0, полный Linux Docker smoke **26/26**,
+    ноль crashpad/SIGTRAP в `core.log`.
 
 ## Browser runtime
 
