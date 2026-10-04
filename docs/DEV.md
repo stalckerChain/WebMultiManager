@@ -62,3 +62,19 @@ fixture, Git или логи.
 При IP-pool или resource conflict зафиксируйте точный scoped blocker. Не
 используйте `docker system prune`, `docker network prune` и не удаляйте
 неизвестные `webmm-*` containers, networks или volumes.
+
+## Мусор Smoke-прогонов (IPAM)
+
+Каждый smoke создаёт per-user bridge `webmm-net-<suffix>` через provisioner.
+`provisioner.removeRuntime` сети чистит, но trap'ы смоков делают сырой
+`docker rm` — теперь cleanup каждого харнеса удаляет и сеть своего рантайма
+(см. `cleanup()` в `scripts/*-smoke.sh`). Если смок убит до trap
+(`kill -9`, обрыв сессии), сети остаются и демон со временем отвечает
+`all predefined address pools have been fully subnetted`. Проверка и
+точечная чистка только своих debris-сетей (чужие не трогать):
+
+```bash
+docker network ls --format '{{.Name}}' | grep -E '^webmm-'
+# удалить только те, чьи рантаймы уже мертвы/удалены:
+docker network rm webmm-net-<suffix>
+```

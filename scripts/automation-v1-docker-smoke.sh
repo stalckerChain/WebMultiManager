@@ -70,6 +70,13 @@ cleanup() {
   [ -n "$PROV_PID" ] && kill -0 "$PROV_PID" 2>/dev/null && kill "$PROV_PID" 2>/dev/null || true
   docker rm -f "$CP_CTR" ${A_CTR:+"$A_CTR"} ${B_CTR:+"$B_CTR"} >/dev/null 2>&1 || true
   docker volume rm -f "$CP_VOL" >/dev/null 2>&1 || true
+  # WMM-20261002-01: per-user bridge networks are provisioner-owned and are
+  # NOT removed by `docker rm`. Without this, every run leaks one subnet and
+  # the daemon eventually refuses with "all predefined address pools have
+  # been fully subnetted". Scoped to this run's runtimes only.
+  for ctr in ${A_CTR:-} ${B_CTR:-}; do
+    case "$ctr" in webmm-runtime-*) docker network rm "webmm-net-${ctr#webmm-runtime-}" >/dev/null 2>&1 || true;; esac
+  done
   rm -rf "$WORK"
 }
 trap cleanup EXIT

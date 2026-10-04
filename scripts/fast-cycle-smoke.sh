@@ -20,6 +20,9 @@ cleanup() {
   [ -n "$PROV_PID" ] && kill "$PROV_PID" 2>/dev/null || true
   docker rm -f "$CP_CTR" ${A_CTR:+"$A_CTR"} >/dev/null 2>&1 || true
   docker volume rm -f "$CP_VOL" >/dev/null 2>&1 || true
+  # Per-user bridge networks are not removed by `docker rm` (see
+  # automation-v1-docker-smoke.sh): remove this run's network explicitly.
+  case "${A_CTR:-}" in webmm-runtime-*) docker network rm "webmm-net-${A_CTR#webmm-runtime-}" >/dev/null 2>&1 || true;; esac
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -67,11 +70,17 @@ A_COOKIE="$(login fc-a "$A_PW")"; A_CSRF="$(csrf fc-a)"
 post() { curl -s --max-time 120 -H "Cookie: webmm_session=$1" -H "X-CSRF-Token: $2" -H 'Content-Type: application/json' -X POST "$API$3" -d "${4:-'{}'}"; }
 get() { curl -s --max-time 30 -H "Cookie: webmm_session=$1" "$API$2"; }
 echo "provisioning runtime..."
-ENSURE_RAW="$(post "$A_COOKIE" "$A_CSRF" /api/v1/runtime/ensure)"
-ENSURE_CODE="$(printf '%s' "$ENSURE_RAW" | node -e "try{const d=JSON.parse(require('fs').readFileSync(0));console.log(d.error?('ERR:'+d.error.code):('STATE:'+(d.state||'?')))}catch{console.log('PARSE')}")"
-echo "ensure: $ENSURE_CODE"
+ENSURE_RAW=""; ENSURE_CODE="RETRY"
+# Control plane can report /health OK before user/provisioner subsystems
+# finish initializing: retry ensure, it is idempotent by design.
+for _ in $(seq 1 6); do
+  ENSURE_RAW="$(post "$A_COOKIE" "$A_CSRF" /api/v1/runtime/ensure)"
+  ENSURE_CODE="$(printf '%s' "$ENSURE_RAW" | node -e "try{const d=JSON.parse(require('fs').readFileSync(0));console.log(d.error?('ERR:'+d.error.code):('STATE:'+(d.state||'?')))}catch{console.log('PARSE')}")"
+  echo "ensure: $ENSURE_CODE"
+  case "$ENSURE_CODE" in STATE:starting|STATE:running) break;; *) sleep 10;; esac
+done
 printf 'ensure_raw: %s\n' "$ENSURE_RAW" | head -c 500; echo
-[ "$ENSURE_CODE" = OK ] || [ "$ENSURE_CODE" = STATE:starting ] || [ "$ENSURE_CODE" = STATE:running ] || { echo "FAIL: ensure failed"; exit 1; }
+[ "$ENSURE_CODE" = STATE:starting ] || [ "$ENSURE_CODE" = STATE:running ] || { echo "FAIL: ensure failed"; exit 1; }
 for _ in $(seq 1 30); do
   ST="$(get "$A_COOKIE" /api/v1/runtime | tr -d '[:space:]')"; H="$(get "$A_COOKIE" /api/v1/runtime/health | tr -d '[:space:]')"
   [ "$ST" = '{"state":"running"}' ] && [ "$H" = '{"status":"ok"}' ] && break; sleep 2
