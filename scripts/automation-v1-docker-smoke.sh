@@ -174,8 +174,6 @@ provisioning_diagnostics() {
 }
 if wait_ready "$A_COOKIE" && wait_ready "$B_COOKIE"; then
   pass "two user runtimes ready"
-  spawn_env "$A_CTR" baseline
-  [ -n "${B_CTR:-}" ] && spawn_env "$B_CTR" baseline || true
 else
   fail "two user runtimes ready"
   provisioning_diagnostics
@@ -185,6 +183,7 @@ fi
 # Trusted local lookup is used solely for scoped lifecycle/recreate assertions.
 names() { docker exec "$CP_CTR" node -e "const D=require('/app/node_modules/better-sqlite3')('/var/lib/webmm/control-plane.db',{readonly:true});const {deriveResourceNames}=require('/app/src/control-plane/user-ids');const u=D.prepare('select user_id from cp_users where login_norm=?').get(process.argv[1]);console.log(deriveResourceNames(u.user_id).containerName)" "$1"; }
 A_CTR="$(names smoke-a)"; B_CTR="$(names smoke-b)"
+spawn_env "$A_CTR" baseline; spawn_env "$B_CTR" baseline
 if [ "$A_CTR" != "$B_CTR" ] && [ -z "$(docker port "$A_CTR")" ] && [ -z "$(docker port "$B_CTR")" ]; then pass "runtime network and port isolation"; else fail "runtime network and port isolation"; fi
 if [ "$(docker exec "$A_CTR" id -u)" = 10001 ] && [ "$(docker exec "$B_CTR" id -u)" = 10001 ] \
   && docker exec "$A_CTR" sh -c 'touch /data/.smoke-owner && rm /data/.smoke-owner && touch /logs/.smoke-owner && rm /logs/.smoke-owner' \
@@ -209,7 +208,7 @@ fi
 run() { post "$1" "$2" /api/v1/runs "{\"projectId\":\"$3\",\"profileId\":\"$4\"}"; }
 run_id() { node -e "try{console.log(JSON.parse(process.argv[1]).runId||'')}catch{console.log('')}" "$1"; }
 status() { node -e "try{console.log(JSON.parse(process.argv[1]).status||'')}catch{console.log('')}" "$1"; }
-wait_terminal() { local cookie="$1" id="$2" body; for _ in $(seq 1 90); do body="$(get "$cookie" "/api/v1/runs/$id")"; case "$(status "$body")" in completed|failed|cancelled|timed_out) printf '%s' "$body"; return 0;; esac; sleep 1; done; return 1; }
+wait_terminal() { local cookie="$1" id="$2" body; for _ in $(seq 1 90); do body="$(get "$cookie" "/api/v1/runs/$id")"; case "$(status "$body")" in completed|partial|failed|cancelled|timed_out) printf '%s' "$body"; return 0;; esac; sleep 1; done; return 1; }
 
 R="$(run "$A_COOKIE" "$A_CSRF" webmm-fixture "$PA_ID")"; RID="$(run_id "$R")"; DONE="$(wait_terminal "$A_COOKIE" "$RID" || true)"
 LOG="$(get "$A_COOKIE" "/api/v1/runs/$RID/log")"
