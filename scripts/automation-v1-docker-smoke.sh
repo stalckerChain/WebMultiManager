@@ -264,7 +264,7 @@ PA2_ID="$(node -e "try{console.log(JSON.parse(process.argv[1]).id||'')}catch{con
 multi_run() { local body; body="$(node -e "console.log(JSON.stringify({projectId:'webmm-fixture',profileIds:['$PA_ID','$PA2_ID'],maxParallel:$3}))")"; post "$1" "$2" /api/v1/runs "$body"; }
 
 MULTI="$(multi_run "$A_COOKIE" "$A_CSRF" 2)"; MULTI_ID="$(run_id "$MULTI")"
-MULTI_CHECK="$(printf '%s' "$MULTI" | node -e "const d=JSON.parse(require('fs').readFileSync(0));const t=d.tasks||[];console.log(t.length>=2 && t.every(x=>x.status==='running'||x.status==='queued')?'OK':'FAIL')")"
+MULTI_CHECK="$(printf '%s' "$MULTI" | node -e "try{const d=JSON.parse(require('fs').readFileSync(0));const t=d.tasks||[];console.log(t.length>=2 && t.every(x=>x.status==='running'||x.status==='queued')?'OK':'FAIL')}catch{console.log('FAIL')}")"
 if [ -n "$MULTI_ID" ] && [ "$(status "$MULTI")" = running ] && [ "$MULTI_CHECK" = OK ]; then
   pass "multi-profile run creates N tasks with concurrency"
 else
@@ -293,9 +293,12 @@ BUSY_MULTI_ID="$(run_id "$BUSY_MULTI")"
 if [ -n "$BUSY_MULTI_ID" ] && [ "$(status "$BUSY_MULTI")" = running ]; then
   BTERM="$(wait_terminal "$A_COOKIE" "$BUSY_MULTI_ID" || true)"
   B_STATUS="$(status "$BTERM")"
-  # PA_ID task should be failed (PROFILE_BUSY → BROWSER_START_FAILED); PA2_ID should be completed.
-  B_PA_TASK="$(node -e "const t=(JSON.parse(process.argv[1]).tasks||[]).find(x=>x.profileId===process.argv[2]);console.log(t?t.status+':'+(t.failure||'')+'':'NONE')" "$BTERM" "$PA_ID")"
-  B_PA2_TASK="$(node -e "const t=(JSON.parse(process.argv[1]).tasks||[]).find(x=>x.profileId===process.argv[2]);console.log(t?t.status+':'+(t.failure||'')+'':'NONE')" "$BTERM" "$PA2_ID")"
+  # PA_ID task should wait out the bounded lease window
+  # (timed_out:LEASE_WAIT_TIMEOUT); PA2_ID should be completed.
+  # try/catch: an empty/unreadable wait_terminal body must FAIL the check,
+  # never kill the harness under `set -e`.
+  B_PA_TASK="$(node -e "try{const t=(JSON.parse(process.argv[1]||'{}').tasks||[]).find(x=>x.profileId===process.argv[2]);console.log(t?t.status+':'+(t.failure||'')+'':'NONE')}catch{console.log('NONE')}" "$BTERM" "$PA_ID")"
+  B_PA2_TASK="$(node -e "try{const t=(JSON.parse(process.argv[1]||'{}').tasks||[]).find(x=>x.profileId===process.argv[2]);console.log(t?t.status+':'+(t.failure||'')+'':'NONE')}catch{console.log('NONE')}" "$BTERM" "$PA2_ID")"
   if [ "$B_PA_TASK" = "timed_out:LEASE_WAIT_TIMEOUT" ] && [ "$B_PA2_TASK" = "completed:" ]; then
     pass "multi-profile lease conflict — per-task PROFILE_BUSY on busy profile"
   else
