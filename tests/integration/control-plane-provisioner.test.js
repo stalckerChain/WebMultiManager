@@ -280,9 +280,9 @@ describe('provisioner service (fake Docker Engine)', () => {
     // launch-irrelevant on the target host, so it stays pinned as-is to
     // prevent silent divergence in either direction.
     expect(body.HostConfig.Tmpfs).toEqual({
-      '/tmp': 'rw,noexec,nosuid,size=256m',
-      '/home/multimanager/.cache': 'rw,noexec,nosuid,size=64m',
-      '/home/multimanager/.config': 'rw,noexec,nosuid,size=64m',
+      '/tmp': 'rw,noexec,nosuid,uid=10001,gid=10001,size=256m',
+      '/home/multimanager/.cache': 'rw,noexec,nosuid,uid=10001,gid=10001,size=64m',
+      '/home/multimanager/.config': 'rw,noexec,nosuid,uid=10001,gid=10001,size=64m',
     });
     // Smoke-sized resource envelope (sizing only, not proven density).
     expect(body.HostConfig.ShmSize).toBe(256 * 1024 * 1024);

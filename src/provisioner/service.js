@@ -233,9 +233,16 @@ function buildContainerConfig({ names, labels, seccompJson, configBind, automati
         Binds: binds,
         ReadonlyRootfs: true,
         Tmpfs: {
-          '/tmp': 'rw,noexec,nosuid,size=256m',
-          '/home/multimanager/.cache': 'rw,noexec,nosuid,size=64m',
-          '/home/multimanager/.config': 'rw,noexec,nosuid,size=64m',
+          // WMM-20261002-01: uid/gid pin ownership to the runtime user.
+          // Fresh tmpfs roots are root-owned by default; entrypoint runs as
+          // multimanager and cannot chown (no CAP_CHOWN). A root-owned 755
+          // $HOME/.config makes Chrome's Crashpad database unwritable:
+          // the handler dies (--database error) and the browser aborts with
+          // SIGTRAP ~1.7s after spawn (proven live: red container root/755,
+          // green container writable). Owner-writable, always.
+          '/tmp': 'rw,noexec,nosuid,uid=10001,gid=10001,size=256m',
+          '/home/multimanager/.cache': 'rw,noexec,nosuid,uid=10001,gid=10001,size=64m',
+          '/home/multimanager/.config': 'rw,noexec,nosuid,uid=10001,gid=10001,size=64m',
         },
         ShmSize: 256 * 1024 * 1024,
         NanoCpus: 2 * 1000 * 1000 * 1000,

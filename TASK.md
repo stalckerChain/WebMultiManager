@@ -190,16 +190,29 @@ unavailable Linux/Docker environment, a proven vendor blocker, or evidence
 that PIDs are healthy while failures persist (then deliver spawn milestone
 logging and the exact next safe action instead of another numeric change).
 
-## Status (2026-10-03)
+## Status (2026-10-04) — ROOT CAUSE PROVEN + FIXED LIVE
 
-- PID bump 1024→4096 внедрён; первый же `spawn_env`-замер убил PID-теорию
-  (`pids_current=15/4096, zombies=0, oom=false`) — второго бампа нет.
-- Milestone-логирование доставлено (рантайм был немым — проброшен логер);
-  оно же дало точку отказа: `component=browser, signal=SIGTRAP`,
-  `tail=chrome_crashpad_handler: --database is required + socket reset`.
-- Фикс: `--disable-crash-reporter --no-crash-upload` в `_buildArgs`.
-  Быстрые циклы: **30/30 OK**, 120 майлстоунов, ноль crashpad/SIGTRAP.
-- Полный smoke с флагами запущен (PID 2075682); финиш решит закрытие.
+Живая ловля дала цепочку целиком:
+
+1. Crashpad-БД хрома лежит в `$HOME/.config/chromium` (видно в argv живого
+   браузера). В красном контейнере `.config` — root/755, писать нельзя.
+2. Handler падает (`--database is required` + `socket reset`), браузер
+   абортит SIGTRAP ~1.7с. Xvfb жив, PIDs/OOM/диск/DB/профили/env/образ —
+   всё чисто (проверено по пунктам).
+3. Чинится детерминированно на стороне демона: `uid=10001,gid=10001` в
+   tmpfs-опциях `/tmp`, `.cache`, `.config` (`src/provisioner/service.js`;
+   изнутри не починить — нет CAP_CHOWN). Entrypoint как multimanager chown
+   сделать не может — поэтому только mount options.
+4. Доказательство: свежий рантайм с фиксом — `.config` multimanager-owned,
+   WRITABLE; старт OK; **`docker restart` → health ok → старт снова OK**.
+   Рестарт-смерть устранена в корне.
+5. Crash-флаги (`--disable-crash-reporter`) НЕ помогли (Cloak их игнорирует
+   либо crashpad симптом) — оставлены как безвредные + exfil-защита, но
+   фиксом не считаются.
+
+Остаток по задаче: финальный полный smoke (свежие образы уже содержат
+uid-фикс) для формального закрытия; provisioner-контракт (PidsLimit 4096 +
+tmpfs uid) покрыт обновлённым пином.
 
 ## Findings 2026-10-04 — crash-флаги НЕ помогли, триггер = docker restart
 
