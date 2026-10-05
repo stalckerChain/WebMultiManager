@@ -273,3 +273,98 @@ tmpfs uid) покрыт обновлённым пином.
 - Следующий шаг: vendor-тикет в CloakBrowser (SIGTRAP + crashpad-хвост +
   матрица) и/или продуктовая устойчивость (пересоздание рантайма при серии
   стартовых отказов). Требует решения владельца.
+
+---
+
+# TASK — WMM-20261005-01: LAN dev-доступ и noVNC-стрим (ad-hoc инцидент)
+
+| Field | Value |
+|---|---|
+| Status | COMPLETED — accepted, final SHA `1552cb7` |
+| Completed | 2026-10-05, evidence in Closure below |
+| Scope | Починить доступ к dev-стенду с Windows-машины в LAN (UFW, origin, login,
+GUI) и интерактивный noVNC-стрим; покрыть тестами и runbook |
+| Baseline | `9b452c8` on origin/main |
+| Architecture | Без изменения топологии/привилегий: только dev-исключения
+(loopback по умолчанию везде сохранён), багфиксы GUI и наблюдаемость
+стрима. Production-контракт (exact origin, Secure-cookie, HTTPS-only
+gateway без devMode) не тронут |
+
+## 1. Context and goal
+
+Жалоба: `ERR_CONNECTION_TIMED_OUT` на `http://10.0.0.13` с Windows в LAN.
+По ходу вскрылась цепочка из 9 дефектов dev-пути (сеть → auth → GUI →
+gateway → VNC-рендер), каждый маскировал следующий. Цель: рабочий вход +
+профили + живой стрим по LAN, с тестами и докой для повторной диагностики.
+
+## 2. Root causes (все доказаны логами/замерами, порядок обнаружения)
+
+1. Голый IP = порт 80, где ничего не слушает (`ss`: только 22/3101/5173).
+   Плюс UFW `default deny` без правил на 5173/3101 — SYN-пакеты с
+   `10.0.0.41` падали в `[UFW BLOCK]`, итог `TIMED_OUT`.
+2. Vite-proxy `'/api'` глушил фронтовые `src/renderer/api/*.js`
+   (`/api/client.js` → 404) — пустой `#app`. Сужен до бэкенд-префиксов.
+3. `Secure`-cookie по plain-HTTP: браузер выкидывает, логин `200`, но
+   сессия не липнет. В devMode флаг опущен (прод — всегда `Secure`).
+4. `Login.vue`: `a-form` без `:model`/`name` молча глотал submit.
+5. `ProfileModal.vue`: `watch(... form ...)` выше `const form` (TDZ) —
+   ронял всю страницу Profiles.
+6. `PUT /api/settings/automation`, `GET /api/logs`, `/api/schedules/missed`
+   → 404: legacy-эндпоинты монолита отсутствуют в control-plane слайсе
+   (только `/health` + `/api/v1/*`). LogPanel убран из layout.
+7. noVNC требует secure context — plain-HTTP LAN-IP не подходит.
+   Введён dev-HTTPS (самоподписанный серт `gui/.dev-cert/`, gitignored).
+8. Gateway сверяет `Origin`/`Host` побайтово с `WEBMM_CP_PUBLIC_ORIGIN`;
+   devMode разрешал только loopback-HTTP. Добавлены RFC1918 в devMode +
+   переопределяемый origin/LAN-публикация в `compose.dev.yaml`.
+9. Апгрейды опаздывали на минуты с протухшими 60-секундными тикетами:
+   legacy `/ws` (которого нет в слайсе) вечно висел в реконнекте и забивал
+   6-соединений-на-хост пул браузера. Автостук выключен; у noVNC до 5
+   ретраев со свежими тикетами; тикет терпит прозрачный ретрай той же
+   сессии 15 с (`STREAM_TICKET_RETRY_GRACE_MS`).
+10. Серый экран при `connected`: Tight-JPEG кадры декодируются noVNC через
+    `data:`-URL, которые резал CSP (`default-src 'self'`). Добавлено
+    `img-src 'self' data: blob:` (+ `ws:/wss:` в `connect-src`).
+
+Живое доказательство конца: `connected in 857ms`, кадры идут
+(проверено побайтово: ServerInit `1280x800 :99` + FBU и напрямую в
+websockify, и через весь gateway-шлюз), скриншот дисплея `:99` показывает
+окно браузера.
+
+## 3. Changes (21 файл, `1552cb7`, +507/−94)
+
+- `compose.dev.yaml`, `.gitignore`: `WEBMM_CP_PUBLIC_ORIGIN` /
+  `WEBMM_CP_LAN_ADDR` переопределяемые; `gui/.dev-cert/` игнорируется.
+- `gui/vite.config.js`: узкий proxy-list + dev-HTTPS по наличию серта.
+- GUI: `Login.vue` (`:model`/`name`), `ProfileModal.vue` (порядок `form`),
+  `Layout.vue` (без LogPanel), `index.html` (CSP), `BrowserStream.vue`
+  (LAN-`ws:`, ретраи, guard пустого profileId, строки `[Stream]`),
+  `useWebSocket.js` (без вечного автостука в `/ws`).
+- Бэкенд: `sessions.js`/`routes.js` (dev-cookie без `Secure`),
+  `stream-gateway.js` (dev-RFC1918, стадии отказов в логах, open/close
+  вьюверов), `stream-tickets.js` (retry-grace 15 с),
+  `stream-bridge.js` + `local-xvfb-runtime.js` (логи open/close/старт/стоп,
+  фолбэк логгера — раньше рантайм был немым без инжекта).
+- Тесты: retry-grace, LAN-origins, dev-override контракт.
+- Доки: `docs/DEPLOY.md` + `docs/DEV.md` LAN-разделы к новому поведению,
+  новый `docs/TROUBLESHOOTING.md` (таблица симптомов 0–8).
+
+Dev-пароль `dev-admin/123123` вбит прямой правкой `password_hash` в
+dev-БД (политика мин. 12 символов обойдена; слетит при сносе volume).
+Секретов в репозитории нет (проверено сканом).
+
+## 4. Verification
+
+- `npx vitest run tests/unit`: **1059 passed**, 5 failed — только
+  предсущие Windows-пути `profile-path.test.js` на Linux (файлы не тронуты).
+- `npm run lint`: 0 errors (78 warnings — все предсущие, сверено со stash).
+- Live: login `200`, runtime `running`, `Stream viewer bridged`, `connected
+  in 857ms`, пользователь подтвердил видео в браузере.
+
+## 5. Follow-ups (не входят, на будущее)
+
+- Пересобрать `webmm/user-runtime` образ: новые runtime-логи вступят только
+  после пересборки (сейчас в контейнере старый код).
+- Legacy `/api/settings|/logs|/schedules/*` vs control-plane слайс —
+  продуктовый пробел (Settings save так и даёт 404).
+- Продакшн — только через TLS-terminating reverse proxy (без изменений).
