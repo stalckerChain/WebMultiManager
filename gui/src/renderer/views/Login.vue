@@ -1,11 +1,11 @@
 <template>
   <div class="h-full min-h-0 flex items-center justify-center">
     <a-card :title="t('auth.loginTitle')" class="w-full max-w-sm">
-      <a-form layout="vertical" @finish="handleLogin">
-        <a-form-item :label="t('auth.login')" required>
+      <a-form layout="vertical" :model="form" @finish="handleLogin">
+        <a-form-item :label="t('auth.login')" name="login" required>
           <a-input v-model:value="form.login" autocomplete="username" />
         </a-form-item>
-        <a-form-item :label="t('auth.password')" required>
+        <a-form-item :label="t('auth.password')" name="password" required>
           <a-input-password v-model:value="form.password" autocomplete="current-password" />
         </a-form-item>
         <a-alert v-if="error" type="error" show-icon :message="error" class="mb-3" />

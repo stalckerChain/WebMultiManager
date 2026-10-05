@@ -149,6 +149,31 @@ function undoSecretCleared(field) {
   form[field] = '';
 }
 
+const form = reactive({
+  name: '',
+  tags: [],
+  platform: 'windows',
+  proxy_id: null,
+  extensions: [],
+  notes: '',
+  user_agent: '',
+  screen_resolution: '',
+  timezone: '',
+  email: '',
+  email_password: '',
+  twitter_username: '',
+  twitter_password: '',
+  twitter_auth_token: '',
+  twitter_email: '',
+  discord_username: '',
+  discord_password: '',
+  discord_token: '',
+  discord_email: '',
+  wallet_evm_address: '',
+  wallet_sol_address: '',
+  wallet_password: '',
+});
+
 // Typing a new value cancels a pending clear for that field.
 watch(
   () => SECRET_FIELDS.map((f) => form[f]),
@@ -185,31 +210,6 @@ function filterTimezone(input, option) {
 function getAccountsCount(proxyId) {
   return profilesStore.profiles.filter(p => p.proxy_id === proxyId).length;
 }
-
-const form = reactive({
-  name: '',
-  tags: [],
-  platform: 'windows',
-  proxy_id: null,
-  extensions: [],
-  notes: '',
-  user_agent: '',
-  screen_resolution: '',
-  timezone: '',
-  email: '',
-  email_password: '',
-  twitter_username: '',
-  twitter_password: '',
-  twitter_auth_token: '',
-  twitter_email: '',
-  discord_username: '',
-  discord_password: '',
-  discord_token: '',
-  discord_email: '',
-  wallet_evm_address: '',
-  wallet_sol_address: '',
-  wallet_password: '',
-});
 
 async function fetchExtensions() {
   extensionsLoading.value = true;

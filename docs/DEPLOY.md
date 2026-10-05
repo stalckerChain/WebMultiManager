@@ -587,12 +587,43 @@ COPY gui/dist /usr/share/nginx/html
 COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
 ```
 
-### Требования
+## Локальная сеть / DMZ (доверенная сеть, без выхода наружу)
 
-- SPA fallback (`index.html` для всех путей)
-- API и WebSocket проксируются на backend (тот же origin)
-- TLS termination на reverse proxy
-- Для stream gateway задаётся точный `WEBMM_CP_PUBLIC_ORIGIN` (без wildcard)
+Штатный `compose.yaml` публикует control plane только на host-loopback
+(`127.0.0.1:${WEBMM_CP_HOST_PORT:-3101}:3101`). Для просмотра с другой машины
+в той же доверенной LAN/DMZ слушайте все интерфейсы через явный override —
+порты user runtime, CDP, VNC и websockify при этом никогда не публикуются:
+
+```bash
+# Только control-plane наружу в LAN; runtime-порты не маппить.
+WEBMM_CP_HOST_PORT=3101 docker compose up -d --no-deps --force-recreate control-plane
+# + временный override портов, например:
+# ports: ["0.0.0.0:3101:3101"]  # либо конкретный LAN-IP вместо 0.0.0.0
+```
+
+Правила LAN-режима:
+
+- `WEBMM_CP_PUBLIC_ORIGIN` — ровно тот origin, который видит браузер второй
+  машины (один, без wildcard/path/query). Gateway сверяет `Origin` и `Host`
+  с ним побайтово; чужой/отсутствующий Upgrade закрывается до auth/ticket.
+- Код gateway (`src/control-plane/stream-gateway.js`) принимает только
+  `https:` на любой host либо `http:` на loopback при явном
+  `WEBMM_CP_DEV_MODE=true` (в dev-режиме дополнительно разрешён plain-HTTP
+  с RFC1918-локалки — см. [DEV.md](DEV.md); production без devMode —
+  строго `https:`). Поэтому plain-`http://192.168.x.x:...` для
+  noVNC-стрима **отклоняется** — для LAN со стримом нужен TLS-terminating
+  reverse proxy даже внутри сети (подойдёт внутренний CA / самоподписанный
+  серт, установленный на второй машине) и
+  `WEBMM_CP_PUBLIC_ORIGIN=https://<lan-host>`.
+- Без TLS (только REST/профили без стрима) LAN по HTTP возможен, но это
+  не production-конфигурация: `Secure`-cookies, CSRF/Origin и перехват
+  сессии не защищены. За DMZ без TLS не выносить.
+- Firewall: открыть только TCP на LAN-IP control plane (и reverse proxy
+  443/80 при его наличии). Docker `-p 127.0.0.1` остальному наружу не
+  светить; `docker network ls | grep webmm-net` — per-user bridge остаются
+  внутренними.
+
+### Требования
    и reverse proxy передаёт upgrade/Host/Origin. Gateway принимает Origin только
    при точном совпадении с этой настройкой, а Host только при совпадении с host
    origin; отсутствующий Origin и любой foreign/query upgrade закрываются.

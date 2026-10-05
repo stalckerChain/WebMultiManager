@@ -8,6 +8,13 @@ export function useWebSocket() {
   const appStore = useAppStore();
   const profilesStore = useProfilesStore();
   const connected = ref(false);
+  // Bounded retries: the legacy monolith /ws endpoint does not exist in the
+  // control-plane slice, so an unreachable socket must not spin forever and
+  // clog the browser's per-host connection pool (which starves the real
+  // browser-stream upgrades). Give up after a few consecutive failures.
+  const MAX_CONSECUTIVE_FAILURES = 5;
+  let consecutiveFailures = 0;
+  let gaveUp = false;
   let ws = null;
   let reconnectDelay = 1000;
   let reconnectTimer = null;
@@ -30,6 +37,8 @@ export function useWebSocket() {
     ws.onopen = () => {
       connected.value = true;
       reconnectDelay = 1000;
+      consecutiveFailures = 0;
+      gaveUp = false;
       profilesStore.fetchAll();
       try {
         const automationStore = useAutomationStore();
@@ -107,6 +116,13 @@ export function useWebSocket() {
 
     ws.onclose = () => {
       connected.value = false;
+      consecutiveFailures += 1;
+      if (gaveUp) return;
+      if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+        gaveUp = true;
+        console.log('[WS] Giving up after', consecutiveFailures, 'consecutive failures');
+        return;
+      }
       console.log('[WS] Disconnected. Reconnecting in', reconnectDelay, 'ms');
       if (!manualDisconnect) {
         scheduleReconnect();
@@ -146,10 +162,18 @@ export function useWebSocket() {
     }
   }
 
-  // Watch session changes - reconnect when the user logs in or out.
-  watch(() => appStore.user, () => {
+  // NOTE (control-plane slice): the legacy monolith /ws endpoint does not
+  // exist here — the dev proxy has no /ws route and such upgrades hang until
+  // the browser times them out, each occupying a per-host connection slot
+  // for a long time. Auto-connecting on every login therefore starves the
+  // real browser-stream upgrades (single-use 60 s tickets expire while
+  // queued) and spams reconnects forever. Auto-connect is disabled until a
+  // backend actually serves /ws again; use connect() explicitly if needed.
+  // Watch session changes only to drop a stale socket on logout.
+  watch(() => appStore.user, (user) => {
+    consecutiveFailures = 0;
+    gaveUp = false;
     disconnect();
-    connect();
   });
 
   onUnmounted(() => disconnect());

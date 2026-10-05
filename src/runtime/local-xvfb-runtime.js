@@ -222,7 +222,15 @@ class LocalXvfbRuntime extends BrowserRuntime {
   _log(level, obj, msg) {
     if (this.serviceLogger && typeof this.serviceLogger[level] === 'function') {
       this.serviceLogger[level](obj, msg);
+      return;
     }
+    // Production fallback: without an injected logger lifecycle events were
+    // completely silent (milestones, failures). Log to the module logger so
+    // browser start/stop diagnosis is possible from container logs.
+    try {
+      const fallback = require('../logger').logger;
+      if (fallback && typeof fallback[level] === 'function') fallback[level]({ component: 'local-xvfb-runtime', ...obj }, msg);
+    } catch { /* ignore */ }
   }
 
   _trackInstance(browserInstanceId) {
@@ -417,6 +425,7 @@ class LocalXvfbRuntime extends BrowserRuntime {
     });
     this._attachCrashMonitors(browserInstanceId);
     this.registry.markRunning(browserInstanceId);
+    this._log('info', { profileId, browserInstanceId }, 'Browser instance running');
 
     const record = this.registry.getInstance(browserInstanceId);
     return {
@@ -523,6 +532,7 @@ class LocalXvfbRuntime extends BrowserRuntime {
     };
     this._cacheTerminalResult(browserInstanceId, result);
     this._releaseScoped(browserInstanceId, { keepReservation: false, removeRecord: true });
+    this._log('info', { profileId, browserInstanceId }, 'Browser instance stopped');
     return result;
   }
 

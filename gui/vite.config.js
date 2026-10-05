@@ -1,6 +1,7 @@
 import { defineConfig } from 'vite';
 import vue from '@vitejs/plugin-vue';
 import { resolve } from 'path';
+import { existsSync, readFileSync } from 'fs';
 
 const defaultControlPlaneTarget = 'http://127.0.0.1:3101';
 
@@ -29,6 +30,23 @@ function stripCrossorigin() {
   };
 }
 
+function resolveDevHttps() {
+  // Self-signed dev TLS (LAN-IP https so the page is a secure context for
+  // noVNC). Enabled when gui/.dev-cert holds dev-cert.pem + dev-key.pem;
+  // plain HTTP otherwise. Never used in production builds.
+  try {
+    const certPath = resolve(__dirname, '.dev-cert/dev-cert.pem');
+    const keyPath = resolve(__dirname, '.dev-cert/dev-key.pem');
+    if (process.env.WEBMM_DEV_HTTPS === 'false') return undefined;
+    if (existsSync(certPath) && existsSync(keyPath)) {
+      return { cert: readFileSync(certPath), key: readFileSync(keyPath) };
+    }
+  } catch {
+    // Fall through to plain HTTP.
+  }
+  return undefined;
+}
+
 export default defineConfig({
   plugins: [vue(), stripCrossorigin()],
   root: resolve(__dirname, 'src/renderer'),
@@ -40,13 +58,31 @@ export default defineConfig({
   server: {
     port: 5173,
     strictPort: true,
-    proxy: {
-      '/api': {
-        target: resolveControlPlaneTarget(),
-        changeOrigin: false,
-        ws: true,
-      },
-    },
+    https: resolveDevHttps(),
+    // NOTE: never proxy bare '/api' — it shadows the frontend source dir
+    // src/renderer/api/*.js (client.js, endpoint-resolver.js) and breaks
+    // the dev page with a blank #app. Proxy only real backend prefixes.
+    proxy: Object.fromEntries(
+      [
+        '/api/v1',
+        '/api/settings',
+        '/api/logs',
+        '/api/matrix',
+        '/api/runs',
+        '/api/projects',
+        '/api/schedules',
+        '/api/profiles',
+        '/api/extensions',
+        '/api/account-setup',
+      ].map((prefix) => [
+        prefix,
+        {
+          target: resolveControlPlaneTarget(),
+          changeOrigin: false,
+          ws: true,
+        },
+      ]),
+    ),
   },
   resolve: {
     alias: {

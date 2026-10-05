@@ -263,7 +263,7 @@ describe('public stream gateway handshake', () => {
     expect(dialCalls).toBe(0);
   });
 
-  it('consumes one-use: replay fails, cross-user fails', async () => {
+  it('tolerates a same-session handshake retry, still rejects cross-user use', async () => {
     await startGateway();
     const alice = await createRunningUser('alice', 'alice-secure-pw-01');
     const bob = await createRunningUser('bob', 'bob-secure-pw-01');
@@ -273,16 +273,20 @@ describe('public stream gateway handshake', () => {
     expect(dialCalls).toBe(1);
     first.close();
     await waitCloseReason(first);
-    // Replay by the same session.
+    // Transparent retry of the identical upgrade by the same session (e.g.
+    // the browser resends the handshake when the first TCP attempt dies):
+    // succeeds within the grace window instead of stranding the viewer.
     const replay = await connect({ protocol: tickets.protocolForToken(ticket.token), cookie: alice.cookie, origin });
-    const replayClosed = await waitCloseReason(replay);
-    expect(replayClosed).toEqual({ code: 1008, reason: 'STREAM_UNAUTHORIZED' });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(replay.readyState).toBe(WebSocket.OPEN);
+    replay.close();
+    await waitCloseReason(replay);
     // Another user's ticket presented on Alice's session.
     const bobTicket = makeTicket(bob);
     const cross = await connect({ protocol: tickets.protocolForToken(bobTicket.token), cookie: alice.cookie, origin });
     const crossClosed = await waitCloseReason(cross);
     expect(crossClosed).toEqual({ code: 1008, reason: 'STREAM_UNAUTHORIZED' });
-    expect(dialCalls).toBe(1);
+    expect(dialCalls).toBe(2);
   });
 
   it('reports BROWSER_NOT_RUNNING for a non-running registry without upstream contact', async () => {
@@ -386,6 +390,13 @@ describe('public stream gateway handshake', () => {
     expect(gateway.createOriginPolicy({ publicOrigin: 'https://app.example.com/' })).toEqual({ origin: 'https://app.example.com' });
     expect(() => gateway.createOriginPolicy({ publicOrigin: 'http://localhost:3101' })).toThrow();
     expect(gateway.createOriginPolicy({ publicOrigin: 'http://localhost:3101', devMode: true })).toEqual({ origin: 'http://localhost:3101' });
+    // Trusted-LAN development HTTP (RFC 1918) is allowed only in devMode.
+    expect(gateway.createOriginPolicy({ publicOrigin: 'http://10.0.0.13:5173', devMode: true })).toEqual({ origin: 'http://10.0.0.13:5173' });
+    expect(gateway.createOriginPolicy({ publicOrigin: 'http://192.168.1.10:5173', devMode: true })).toEqual({ origin: 'http://192.168.1.10:5173' });
+    expect(gateway.createOriginPolicy({ publicOrigin: 'http://172.16.5.4:5173', devMode: true })).toEqual({ origin: 'http://172.16.5.4:5173' });
+    expect(() => gateway.createOriginPolicy({ publicOrigin: 'http://10.0.0.13:5173' })).toThrow();
+    expect(() => gateway.createOriginPolicy({ publicOrigin: 'http://11.0.0.1:5173', devMode: true })).toThrow();
+    expect(() => gateway.createOriginPolicy({ publicOrigin: 'http://10.0.0.999:5173', devMode: true })).toThrow();
   });
 
   it('enforces a configured public origin exactly', async () => {

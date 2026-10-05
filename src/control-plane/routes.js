@@ -162,7 +162,11 @@ function createControlPlaneRouter(options = {}) {
     }
     const session = createSession(database, { userId: row.user_id });
     audit('login_success', { userId: row.user_id, correlation, result: 'ok' });
-    res.setHeader('Set-Cookie', sessionCookieHeader(session.rawId));
+    // Dev loop runs over plain HTTP (http://127.0.0.1:5173 / LAN IP); a
+    // Secure cookie would be dropped by the browser and login would never
+    // stick. Production stays Secure (fail-closed).
+    const cookieSecure = process.env.WEBMM_CP_DEV_MODE !== 'true';
+    res.setHeader('Set-Cookie', sessionCookieHeader(session.rawId, { secure: cookieSecure }));
     return res.json({
       user: { userId: row.user_id, login: row.login_display, role: row.role },
       csrfToken: session.csrfToken,
@@ -180,7 +184,8 @@ function createControlPlaneRouter(options = {}) {
       }
     } catch { /* ignore */ }
     audit('logout', { userId: req.cpUser.user_id, result: 'ok' });
-    res.setHeader('Set-Cookie', clearSessionCookieHeader());
+    const logoutCookieSecure = process.env.WEBMM_CP_DEV_MODE !== 'true';
+    res.setHeader('Set-Cookie', clearSessionCookieHeader({ secure: logoutCookieSecure }));
     return res.json({ ok: true });
   });
 

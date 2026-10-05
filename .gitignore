@@ -19,6 +19,7 @@ gui/src/proxy/
 gui/src/typing/
 tmp/
 build/
+gui/.dev-cert/
 .smoke-reports/
 .opencode/
 .mimocode/

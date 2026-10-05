@@ -22,7 +22,9 @@ describe('development Docker workflow contract', () => {
     expect(developmentCompose).toContain('read_only: true');
     expect(developmentCompose).toContain('entrypoint: ["node", "--watch", "scripts/webmm-control-plane.js"]');
     expect(developmentCompose).not.toContain('command:');
-    expect(developmentCompose).toContain('WEBMM_CP_PUBLIC_ORIGIN: http://127.0.0.1:5173');
+    expect(developmentCompose).toContain('WEBMM_CP_PUBLIC_ORIGIN: ${WEBMM_CP_PUBLIC_ORIGIN:-http://127.0.0.1:5173}');
+    // Dev-only LAN publish stays parameterized (no hardcoded IP:port pair).
+    expect(developmentCompose).toContain('WEBMM_CP_LAN_ADDR');
     expect(developmentCompose).not.toMatch(/docker\.sock|node_modules|\.env|repository root/i);
   });
 

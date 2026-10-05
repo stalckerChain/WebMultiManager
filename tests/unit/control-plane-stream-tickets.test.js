@@ -172,22 +172,35 @@ describe('stream ticket repository', () => {
     })).not.toBeNull();
   });
 
-  it('gateway consumption binds user+session and routes fixed profile/instance once', () => {
-    const created = makeTicket();
+  it('gateway consumption binds user+session and tolerates a same-session retry', () => {
+    const now = Date.now();
+    const created = makeTicket({ nowMs: now });
     const first = tickets.consumeStreamTicketForSession(database, {
       token: created.token,
       userId: alice.userId,
       sessionHash,
+      nowMs: now,
     });
     expect(first).not.toBeNull();
     expect(first.ticketId).toBe(created.ticketId);
     expect(first.profileId).toBe(PROFILE_UUID);
     expect(first.browserInstanceId).toBe(INSTANCE_UUID);
-    // Replay and cross-session/user consume fail identically.
+    // Transparent retry of the identical upgrade by the same session within
+    // the grace window succeeds instead of stranding the viewer.
+    const retry = tickets.consumeStreamTicketForSession(database, {
+      token: created.token,
+      userId: alice.userId,
+      sessionHash,
+      nowMs: now + 5 * 1000,
+    });
+    expect(retry).not.toBeNull();
+    expect(retry.ticketId).toBe(created.ticketId);
+    // Past the grace window the consumed ticket is single-use again.
     expect(tickets.consumeStreamTicketForSession(database, {
       token: created.token,
       userId: alice.userId,
       sessionHash,
+      nowMs: now + 30 * 1000,
     })).toBeNull();
     const other = makeTicket();
     expect(tickets.consumeStreamTicketForSession(database, {

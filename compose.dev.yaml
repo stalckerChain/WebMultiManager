@@ -22,9 +22,17 @@ services:
         target: /app/scripts/webmm-control-plane.js
         read_only: true
     entrypoint: ["node", "--watch", "scripts/webmm-control-plane.js"]
+    # Dev-only LAN publish alongside the loopback-only production port in
+    # compose.yaml. Docker allows both bindings for one container port.
+    # Default fits this machine; override per checkout when the LAN differs.
+    # Host firewall (UFW) stays the access backstop.
+    ports:
+      - "${WEBMM_CP_LAN_ADDR:-10.0.0.13}:${WEBMM_CP_HOST_PORT:-3101}:3101"
     environment:
       NODE_ENV: development
       WEBMM_CP_DEV_MODE: "true"
-      WEBMM_CP_PUBLIC_ORIGIN: http://127.0.0.1:5173
+      # LAN-IP dev access (e.g. http://10.0.0.13:5173) needs the LAN origin
+      # here to match the browser Origin/Host exactly; default stays loopback.
+      WEBMM_CP_PUBLIC_ORIGIN: ${WEBMM_CP_PUBLIC_ORIGIN:-http://127.0.0.1:5173}
       WEBMM_CATALOGUE_ROOT: /automation
       WEBMM_CP_POLICY_PATH: /var/lib/webmm/policy/enabled-projects.txt

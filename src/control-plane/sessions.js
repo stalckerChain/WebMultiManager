@@ -5,9 +5,10 @@
  *
  * - Login creates a random 32-byte session identifier; only sha256(rawId) is
  *   stored (`session_hash`) with userId, creation/expiry/revocation metadata.
- * - Raw identifier is sent only in an HttpOnly, Secure, SameSite=Lax,
+ * - Raw identifier is sent only in an HttpOnly, SameSite=Lax,
  *   path-scoped cookie (`webmm_session`). Production requires HTTPS (see
- *   docs/DEPLOY.md); the Secure attribute is always set.
+ *   docs/DEPLOY.md) and sets the Secure attribute; the dev loop
+ *   (WEBMM_CP_DEV_MODE=true, plain HTTP) omits it so the browser keeps it.
  * - Each session carries a CSRF token (32 bytes hex); only its sha256 is
  *   stored (`csrf_hash`). Mutations must present it via `x-csrf-token`.
  * - Default TTL 24h, absolute. Logout revokes immediately. Disabling a user
@@ -97,8 +98,10 @@ function sessionCookieHeader(rawId, { secure = true } = {}) {
   return parts.join('; ');
 }
 
-function clearSessionCookieHeader() {
-  return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure`;
+function clearSessionCookieHeader({ secure = true } = {}) {
+  const parts = [`${SESSION_COOKIE}=`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
+  if (secure) parts.push('Secure');
+  return parts.join('; ');
 }
 
 function parseSessionCookie(header) {

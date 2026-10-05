@@ -61,6 +61,17 @@ function invalidOriginConfig(message) {
   return Object.assign(new Error(message), { code: 'INVALID_ORIGIN_CONFIG' });
 }
 
+function isPrivateLanIpv4(host) {
+  // RFC 1918 private ranges only (dev loop origin). Octets are validated so
+  // strings like '10.0.0.999' never match.
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return false;
+  const octets = m.slice(1).map(Number);
+  if (octets.some((n) => n > 255)) return false;
+  const [a, b] = octets;
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
 function normalizeConfiguredOrigin(value, { allowLocalDev = false } = {}) {
   if (typeof value !== 'string' || value.trim() === '') {
     throw invalidOriginConfig('WEBMM_CP_PUBLIC_ORIGIN is required');
@@ -74,7 +85,13 @@ function normalizeConfiguredOrigin(value, { allowLocalDev = false } = {}) {
   }
   if (parsed.protocol === 'https:') return parsed.origin;
   const localHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
-  if (allowLocalDev && parsed.protocol === 'http:' && localHosts.has(parsed.hostname.toLowerCase())) return parsed.origin;
+  if (allowLocalDev && parsed.protocol === 'http:') {
+    const host = parsed.hostname.toLowerCase();
+    // Explicit loopback development HTTP, plus plain-HTTP access from the
+    // same trusted LAN (RFC 1918) when the operator opens the dev server by
+    // LAN IP. Production (devMode off) still requires HTTPS.
+    if (localHosts.has(host) || isPrivateLanIpv4(host)) return parsed.origin;
+  }
   throw invalidOriginConfig('Origin must be HTTPS (or explicit loopback development HTTP)');
 }
 
@@ -302,24 +319,30 @@ function attachStreamGateway(server, deps = {}) {
     let stage = 'auth';
     const authDeadline = setTimeout(() => {
       logger.warn({ component: 'stream-gateway', reason: 'stream unavailable', stage }, 'Stream gateway timeout');
-      failClosed(ws, FAIL_UNAVAILABLE);
+      deny( FAIL_UNAVAILABLE);
     }, authTimeoutMs);
     if (authDeadline && typeof authDeadline.unref === 'function') authDeadline.unref();
+    const deny = (reason) => {
+      // Permanent diagnostics: every rejected upgrade logs its gate stage.
+      // No tokens, sessions, hosts or origins are logged — stage only.
+      logger.warn({ component: 'stream-gateway', reason, stage }, 'Stream gateway upgrade rejected');
+      failClosed(ws, reason);
+    };
     try {
       // 1. Strict transport shape: GET, exact path, no query.
       if (String(req.method || '').toUpperCase() !== 'GET') {
-        failClosed(ws, FAIL_UNAUTHORIZED);
+        deny( FAIL_UNAUTHORIZED);
         return;
       }
       // 2. Exactly one opaque stream subprotocol.
       const token = tokenFromProtocolHeader(req.headers && req.headers['sec-websocket-protocol']);
       if (!token) {
-        failClosed(ws, FAIL_UNAUTHORIZED);
+        deny( FAIL_UNAUTHORIZED);
         return;
       }
       // 3. Origin/Host before any session or runtime work.
       if (!checkGatewayOrigin(req, originPolicy)) {
-        failClosed(ws, FAIL_UNAUTHORIZED);
+        deny( FAIL_UNAUTHORIZED);
         return;
       }
       // 4. Session from the HttpOnly cookie only — never a URL token.
@@ -329,19 +352,19 @@ function attachStreamGateway(server, deps = {}) {
       try {
         database = getDatabase(deps);
       } catch {
-        failClosed(ws, FAIL_UNAVAILABLE);
+        deny( FAIL_UNAVAILABLE);
         return;
       }
       const verified = rawId ? sessions.verifySession(database, rawId) : null;
       if (!verified) {
-        failClosed(ws, FAIL_UNAUTHORIZED);
+        deny( FAIL_UNAUTHORIZED);
         return;
       }
       const userId = verified.user.user_id;
       const sessionHash = verified.session.session_hash;
       // 5. Rate limit per session before ticket consumption.
       if (!checkRateLimit(rateBuckets, `session:${sessionHash}`, { max: rateMax, windowMs: rateWindow, nowMs })) {
-        failClosed(ws, FAIL_UNAVAILABLE);
+        deny( FAIL_UNAVAILABLE);
         return;
       }
       // 6. Atomic one-use consumption; fixed profile/instance from the row.
@@ -354,7 +377,7 @@ function attachStreamGateway(server, deps = {}) {
         nowMs: nowMs(),
       });
       if (!ticket) {
-        failClosed(ws, FAIL_UNAUTHORIZED);
+        deny( FAIL_UNAUTHORIZED);
         return;
       }
       // 7. Registry gate: no implicit ensure, no upstream call when the
@@ -363,7 +386,7 @@ function attachStreamGateway(server, deps = {}) {
       stage = 'registry';
       const entry = registryStore.getEntry(database, userId);
       if (!entry || entry.state !== 'running') {
-        failClosed(ws, FAIL_NOT_RUNNING);
+        deny( FAIL_NOT_RUNNING);
         return;
       }
       // Track the viewer before the async bridge dial: a Stop/logout in the
@@ -382,7 +405,7 @@ function attachStreamGateway(server, deps = {}) {
         target = resolveTarget(userId);
       } catch {
         logger.warn({ component: 'stream-gateway', reason: 'target unavailable' }, 'Stream target resolution failed');
-        failClosed(ws, FAIL_UNAVAILABLE);
+        deny( FAIL_UNAVAILABLE);
         return;
       }
       // 9. Private bridge: the only component that dials the loopback target.
@@ -404,7 +427,7 @@ function attachStreamGateway(server, deps = {}) {
           reason: 'bridge unavailable',
           bridgeStatus: err && Number.isInteger(err.bridgeStatus) ? err.bridgeStatus : null,
         }, 'Private bridge dial failed');
-        failClosed(ws, FAIL_UNAVAILABLE);
+        deny( FAIL_UNAVAILABLE);
         return;
       }
       registry.track({
@@ -414,10 +437,17 @@ function attachStreamGateway(server, deps = {}) {
         userId,
       }, upstream);
       early.attach(upstream);
+      // Observability: viewer bridged (user/instance only, never tokens).
+      // Success was previously silent, which made stream diagnosis blind.
+      const bridgedAt = Date.now();
+      logger.info({ component: 'stream-gateway', userId, browserInstanceId: ticket.browserInstanceId }, 'Stream viewer bridged');
+      ws.once('close', (code) => {
+        logger.info({ component: 'stream-gateway', userId, browserInstanceId: ticket.browserInstanceId, code: Number.isInteger(code) ? code : null, durationMs: Date.now() - bridgedAt }, 'Stream viewer close');
+      });
     } catch {
       logger.warn({ component: 'stream-gateway', reason: 'stream unavailable', stage }, 'Stream gateway failed');
       try { clearTimeout(authDeadline); } catch { /* ignore */ }
-      failClosed(ws, FAIL_UNAVAILABLE);
+      deny( FAIL_UNAVAILABLE);
     }
   }
 
@@ -473,6 +503,7 @@ module.exports = {
   normalizeConfiguredOrigin,
   createOriginPolicy,
   checkGatewayOrigin,
+  isPrivateLanIpv4,
   createStreamRegistry,
   attachStreamGateway,
 };

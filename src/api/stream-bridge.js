@@ -427,6 +427,13 @@ function attachStreamBridge(server, deps = {}) {
       track(ws);
       track(upstream);
       buffered.attach(upstream);
+      // Observability: open/close per bridge (profile/instance only, never
+      // tokens or frame contents). The runtime side is otherwise silent.
+      const openedAt = Date.now();
+      logger.info({ component: 'stream-bridge', profileId, browserInstanceId }, 'Stream bridge open');
+      ws.once('close', (code) => {
+        logger.info({ component: 'stream-bridge', profileId, browserInstanceId, code: Number.isInteger(code) ? code : null, durationMs: Date.now() - openedAt }, 'Stream bridge close');
+      });
     });
   }
 

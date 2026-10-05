@@ -8,7 +8,11 @@
  *   touches SQLite, logs, audit, errors or reports.
  * - TTL exactly 60 s. Consumption is a conditional UPDATE bound to
  *   token hash + user/session/profile/instance + unexpired + unused +
- *   unrevoked, so exactly one concurrent upgrade wins.
+ *   unrevoked, so exactly one concurrent upgrade wins. A transparent
+ *   same-session handshake retry within a short grace window reuses the
+ *   already-consumed ticket instead of failing: browsers may resend the
+ *   identical upgrade (same token) when the first TCP/TLS attempt dies
+ *   before a response arrives, and failing that retry strands the viewer.
  * - No raw SQL outside this module: routes and WebSocket handlers use only
  *   these functions.
  */
@@ -16,6 +20,11 @@
 const crypto = require('crypto');
 
 const STREAM_TICKET_TTL_MS = 60 * 1000;
+// Idempotent same-session retry window after first consumption. Covers a
+// transparent browser handshake retry of the identical upgrade; any other
+// caller still sees single-use semantics (different session/user/instance
+// or an older ticket gets null).
+const STREAM_TICKET_RETRY_GRACE_MS = 15 * 1000;
 const STREAM_TICKET_RETENTION_MS = 24 * 60 * 60 * 1000;
 const STREAM_TICKET_BYTES = 32;
 const STREAM_PROTOCOL_PREFIX = 'webmm.stream.';
@@ -191,14 +200,30 @@ function consumeStreamTicketForSession(database, {
     ).get(tokenHash);
     if (!row) return null;
     if (row.user_id !== userId || row.session_hash !== sessionHash) return null;
-    if (row.used_at || row.revoked_at) return null;
+    if (row.revoked_at) return null;
     if (Number.isNaN(Date.parse(row.expires_at)) || Date.parse(row.expires_at) <= nowMs) return null;
-    const usedAt = toIsoUtcMs(nowMs);
-    const info = database.prepare(
-      `UPDATE cp_stream_tickets SET used_at = ?
-       WHERE token_hash = ? AND used_at IS NULL AND revoked_at IS NULL`
-    ).run(usedAt, tokenHash);
-    if (!info || info.changes !== 1) return null;
+    if (!row.used_at) {
+      const usedAt = toIsoUtcMs(nowMs);
+      const info = database.prepare(
+        `UPDATE cp_stream_tickets SET used_at = ?
+         WHERE token_hash = ? AND used_at IS NULL AND revoked_at IS NULL`
+      ).run(usedAt, tokenHash);
+      if (!info || info.changes !== 1) return null;
+      return {
+        ticketId: row.ticket_id,
+        userId: row.user_id,
+        sessionHash: row.session_hash,
+        profileId: row.profile_id,
+        browserInstanceId: row.browser_instance_id,
+        expiresAt: row.expires_at,
+        usedAt,
+      };
+    }
+    // Already consumed: tolerate a transparent same-session handshake retry
+    // within the grace window (same user/session/instance, unexpired). The
+    // retrying viewer proceeds to its own bridge; both viewers are tracked
+    // and scoped close still applies to the shared ticket/instance.
+    if (Date.parse(row.used_at) + STREAM_TICKET_RETRY_GRACE_MS < nowMs) return null;
     return {
       ticketId: row.ticket_id,
       userId: row.user_id,
@@ -206,7 +231,7 @@ function consumeStreamTicketForSession(database, {
       profileId: row.profile_id,
       browserInstanceId: row.browser_instance_id,
       expiresAt: row.expires_at,
-      usedAt,
+      usedAt: row.used_at,
     };
   });
   const result = consumeTx(hash);
@@ -254,6 +279,7 @@ function revokeInstanceTickets(database, { userId, browserInstanceId } = {}, now
 
 module.exports = {
   STREAM_TICKET_TTL_MS,
+  STREAM_TICKET_RETRY_GRACE_MS,
   STREAM_TICKET_RETENTION_MS,
   STREAM_TICKET_BYTES,
   STREAM_PROTOCOL_PREFIX,
