@@ -375,7 +375,7 @@ dev-БД (политика мин. 12 символов обойдена; сле�
 
 | Field | Value |
 |---|---|
-| Status | IMPLEMENTED — ready for review, evidence in §15 below (uncommitted tree) |
+| Status | COMPLETED — accepted, final SHA `6679594` |
 | Scope | Админка пользователей (список/создание/имя/пароль/disable/квота), `max_profiles` с enforcement, переезд всего persistent state на единый host-root с bind-mounts |
 | Baseline | `59ff224` on current branch |
 | Architecture | Топология без изменений (control plane + per-user runtime через restricted provisioner). Меняется только storage driver (named volumes → binds под одним корнем) + новая policy-колонка. Привилегии/границы не расширяются |
@@ -638,3 +638,10 @@ Acceptance §9 — по пунктам:
 для smoke); компоненты покрыты build + store-контрактом API. Миграция
 старых volumes не делалась сознательно (fresh root). Коммита нет —
 по прямому указанию.
+
+## Closure (2026-10-06)
+
+Принято владельцем. Финальный SHA `6679594` (push в `main`).
+Acceptance §9 — всё зелёное, evidence в §15. Follow-ups — в §13
+(`login_norm`-rename, удаление с данными, загрузка проектов через UI,
+FS-квоты, отдельный срез под `control-plane-provisioning-smoke.sh`).
