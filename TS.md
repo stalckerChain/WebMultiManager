@@ -806,6 +806,30 @@ MVP поддерживает минимум:
 
 Retry допускается только для классифицированных transient errors, имеет максимальное число попыток и backoff. Configuration/auth/validation errors не повторяются бесконечно.
 
+### 16.6. Host-arbiter dispatch (обязательная модель)
+
+Рантайм не принимает решение о старте сам. Scheduler tick в user runtime вычисляет
+due occurrences и offer-ит хосту только идентификаторы (`runId/profileId/taskIds`,
+без секретов/CDP/путей). Host-арбитр в control plane хранит FIFO offers, гранты и
+heartbeat в своей SQLite и выдаёт грант только при одновременном выполнении:
+
+- свободные глобальные слоты (`active_grants < max_concurrent_runtimes`, задаётся
+  админом, default 2);
+- per-user лимиты (`manual_limit` для ручных runs, `scheduled_limit` для scheduled,
+  задаются админом при создании/правке юзера, default оба = 1);
+- открытый load-gate хоста (новые гранты paused при перегрузе, текущие не убиваются).
+
+Единица отработки — аккаунт (`profileId`) и все его tasks из Run. Раздача грантов —
+строгий round-robin по runtime-докерам независимо от числа акков. Пока задачи рана
+не выполнены, а гранта нет — раннер спит 30с и переопрашивает. Heartbeat раннера
+(`idle|waiting|running` — всё = alive) каждые 30с; hold гранта 900с (долгие задачи
+не убиваются раньше); reclaim только по `released|cancelled|hold_until` или stale
+heartbeat свыше hold-окна. Ручные runs тоже требуют грант (`manual_limit`).
+
+### 16.7. Scheduler UI
+
+Scheduler CRUD UI — отдельный срез после API/dispatch; API-срез без UI целостен.
+
 ## 17. Authentication и access model
 
 ### 17.1. MVP tenancy

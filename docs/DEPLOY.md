@@ -211,6 +211,12 @@ host-loopback порт DNAT'ится на eth0 контейнера, котор�
 host-запуска не изменилось), `API_TOKEN` (disposable операторский токен),
 остальные `MM_*` — дефолты `LocalXvfbRuntime`.
 
+### Host-arbiter dispatch (WMM-20261007-01, DRAFT — не реализовано)
+
+Целевые host-specific policy (см. `TASK.md`, `TS.md §16.6`): `max_concurrent_runtimes`
+default 2 (админка), per-user `manual_limit/scheduled_limit` default 1/1, poll/sleep
+рантайма 30с, hold гранта 900с, load-gate по `loadavg/mem`. До реализации кодом не действует.
+
 ### Custom seccomp profile, option C (статус: принят и доказан smoke 19/19)
 
 Дефолтный seccomp-профиль Docker запрещает непривилегированным процессам

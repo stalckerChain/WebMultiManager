@@ -645,3 +645,247 @@ Acceptance §9 — по пунктам:
 Acceptance §9 — всё зелёное, evidence в §15. Follow-ups — в §13
 (`login_norm`-rename, удаление с данными, загрузка проектов через UI,
 FS-квоты, отдельный срез под `control-plane-provisioning-smoke.sh`).
+
+---
+
+# TASK — WMM-20261007-01: Host-arbiter scheduler (per-user лимиты + глобальные слоты + FIFO)
+
+| Field | Value |
+|---|---|
+| Status | DRAFT — согласована архитектура (вариант A: CP SQLite + poll), ожидает реализации |
+| Scope | Рантайм не стартует сам: due-задачи (пачка аккаунта `profileId` + его tasks) offer-ятся хосту, host-арбитр в control plane раздаёт гранты по FIFO/round-robin с учётом per-user лимитов, глобальных слотов и загрузки хоста; раннер поллит грант (30с sleep если пусто), heartbeat + hold-таймаут 900с |
+| Baseline | `06e8239` on main (после WMM-20261006-01) |
+| Architecture | Scheduler tick остаётся в user runtime (там executor/lease/браузер), но dispatch gated хостом. CP хранит очередь/гранты/heartbeat в своей SQLite, выставляет `max_concurrent_runtimes` (N) и per-user `manual_limit/scheduled_limit` (default 1/1). Runtime→CP — только allowlist offer/heartbeat/poll по HMAC-каналу (как `RUNTIME_AUTOMATION_OPS`); CP→runtime — существующий gateway. Никакого Docker socket в runtime, никакого file-FIFO |
+| Persistent Goal | §14 ниже, активировать до реализации |
+
+## 1. Context and goal
+
+Согласовано с владельцем (2026-10-06): legacy scheduler «сам рулил тасками и потоками»,
+в Docker-модели так нельзя — у рантаймов жёсткие CPU/mem/PID-лимиты, а бесконтрольный
+самостарт N рантаймов кладёт хост. Поэтому вводится host-арбитр:
+
+- единица отработки — аккаунт (`profileId`) и все его задачи из Run (пачка), а не
+  одиночная task;
+- рантайм вычисляет due и offer-ит хосту только id (`runId/taskIds/profileId`), решения
+  не принимает;
+- хост держит FIFO и по одному гранту раздаёт не более чем N докерам одновременно
+  (N задаётся в админке; пример: 4 докера, N=2 → гранты у 2, остальные ждут);
+- распределение — строгий round-robin по докерам, независимо от числа акков;
+- пока задачи рана не выполнены, а очередь грантов пуста — раннер спит 30с и
+  переопрашивает;
+- хост видит жив ли раннер (heartbeat; «нет текущих или в ожидании» — всё равно жив);
+- админ при создании/правке юзера задаёт два лимита: на ручной run и на задачи по
+  расписанию; default оба = 1;
+- учитывается загруженность хоста (loadavg/mem gate).
+
+Цель среза: минимальный целостный vertical slice — schedule CRUD + occurrences +
+offer/grant/heartbeat + арбитр (лимиты/слоты/round-robin/load-gate) + admin UI/API
+для лимитов и N + smoke/доки. Полный cron-парсер и Scheduler UI — follow-ups.
+
+## 2. Scope
+
+In scope:
+
+- CP DB (аддитивно, `migrateControlPlaneTables`): `cp_users.manual_limit`,
+  `cp_users.scheduled_limit` (INTEGER 1..1000, default 1, backfill 1);
+  `system_config`/CP-таблица `max_concurrent_runtimes` (default 2, 1..1000);
+  `cp_schedule_offers` (`offer_id/user_id/run_id/profile_id/task_ids_json/planned_at/status offered|granted|cancelled|expired`);
+  `cp_dispatch_grants` (`grant_id/user_id/offer_id/issued_at/hold_until_900s/released_at`);
+  `cp_runner_heartbeat` (`user_id/updated_at/state idle|waiting|running`);
+- Runtime scheduler v1 (в runtime SQLite аддитивно `automation_schedules_v1` +
+  `automation_schedule_occurrences_v1`, UTC + IANA TZ, `UNIQUE(schedule,plannedStartAt)`,
+  `time_of_day+days_of_week` как legacy, без полного cron): tick вычисляет due,
+  создаёт offer через runtime→CP client, poll grant каждые 30с, sleep 30с если run
+  не пуст а гранта нет; heartbeat каждые 30с (`idle|waiting|running` — все = alive);
+- CP arbiter: FIFO по `offered_at`, round-robin по `user_id` (cursor в памяти + персист
+  курсора для fairness после рестарта); грант только если: (a) свободные глобальные
+  слоты (`active_grants < N`); (b) per-user слоты (`user_running < scheduled_limit`
+  для scheduled, `manual_limit` для ручных — ручные тоже идут через грант);
+  (c) load-gate хоста (`loadavg1 < cpu_count`, mem free > порога, иначе pause dispatch
+  с `DISPATCH_PAUSED_OVERLOAD`); hold гранта 900с, reclaim по `hold_until` или
+  `heartbeat stale > 900с` (долгие задачи не убиваются раньше);
+- API: runtime→CP private `POST /internal/scheduler/offer|heartbeat|poll` (HMAC
+  per-runtime, fixed ops, без host/path input — по образцу `RUNTIME_AUTOMATION_OPS`);
+  public v1 через существующий gateway: `POST/GET /api/v1/schedules`,
+  `GET/PATCH/DELETE /api/v1/schedules/:id`, `GET .../occurrences`,
+  `POST .../occurrences/:id/run-now|.../cancel`; operator:
+  `PATCH /operator/users/:id {manualLimit,scheduledLimit}`,
+  `PUT /operator/dispatch {maxConcurrentRuntimes}`; safe DTO без путей/портов/argv/CDP;
+  ошибки `SCHEDULE_*`, `DISPATCH_BUSY` (429 или 409 — фиксировать в срезе),
+  `DISPATCH_PAUSED_OVERLOAD` (503), `QUOTA_EXCEEDED` (409 `{used,limit}`);
+- Admin UI: поля лимитов в `AdminUsers.vue` + блок dispatch N (read-only каталог-стиль,
+  без host-путей); scheduler CRUD UI — НЕ входит (только API+dispatch);
+- Missed-policy только `skip|run_once` (одна компенсация, bounded), retry только
+  transient с backoff (validation/auth — без retry), idempotency
+  `UNIQUE(schedule,plannedStartAt)`;
+- Docs: `TS.md` (§16 + новый § host-arbiter), `ToDo.md`, `docs/API.md`,
+  `docs/DATABASE.md`, `docs/DEPLOY.md`, `CHANGELOG.md`; smoke
+  `scripts/scheduler-arbiter-docker-smoke.sh`.
+
+Out of scope:
+
+- полный cron-expression парсер, seconds-precision, timezone-перенос истории;
+- Scheduler CRUD UI (отдельный срез после API);
+- FS-квоты, CPU/mem hard-preemption задач (только gate на выдачу);
+- ручной kill чужого гранта из UI; переименование `login_norm`; удаление с данными;
+- изменение Docker envelope (CPU/mem/PID/shm/seccomp) и provisioner-топологии;
+- WebSocket push грантов (только poll 30с в этом срезе).
+
+## 3. Confirmed current state (code references)
+
+- `src/control-plane/db.js:38-96` — `cp_users` (`max_profiles`, без лимитов),
+  `cp_runtime_registry`, `cp_stream_tickets`; `migrateControlPlaneTables` backfill-паттерн.
+- `src/control-plane/users.js:92-272` — `createUser/disableUser/listUsers/setDisplay/setPassword/setQuota/enableUser`; лимитов run нет.
+- `src/control-plane/routes.js:95-97,1392-1492` — `MAX_TASKS_PER_RUN=10`,
+  `DEFAULT_MAX_PARALLEL=2`, runs через `requestAutomationRuntime`; schedules в v1 нет
+  (grep `/api/v1/schedules` пуст).
+- `src/control-plane/runtime-gateway.js:127-132,340,479-481` — `RUNTIME_AUTOMATION_OPS`
+  + `requestAutomationRuntime` (образец для runtime→CP allowlist в обратную сторону).
+- `src/services/automation-v1-executor.js:21-23,139-182` — `MAX_TASKS_PER_RUN=10`,
+  `GLOBAL_MAX_PARALLEL=2`, `_submitMulti` пачкой по `profileIds[]` (прообраз «пачки аккаунта»).
+- Legacy scheduler (материал, не контракт): `src/scheduler/index.js:1-270`
+  (`POLL_MS=15000`, `computeNextSlot`, `handleOverdueAndMissed` с лимитом 100,
+  `createRunFromTemplateAtomically`), `src/db/schema.js:72-99` (`schedules`,
+  `scheduled_runs` + `UNIQUE(schedule_id,planned_start_at)`), `src/api/schedules.js:46-84`
+  (валидация `time_of_day/days/parallel_limit/pairs|template`).
+- `src/provisioner/service.js:232-254` — envelope pinned (CPU/mem/PID 4096/shm, `Init:true`,
+  RO root, `cap_drop ALL`); self-start N браузеров без арбитра упирается в него.
+
+## 4. Required design
+
+### 4.1 Offer/grant/heartbeat (вариант A)
+
+- Runtime tick (существующий `POLL_MS`-стиль, значение фиксировать в срезе, напр. 15с
+  вычисление due + 30с poll гранта — два разных таймера) никогда не вызывает
+  `executor.submit` напрямую: сначала `offer {runId,profileId,taskIds[],plannedAt}`
+  в CP (runtime→CP HMAC, `0600`-контекст не нужен — только ids, без секретов/CDP).
+- CP `offers` таблица — единственный writer CP; дедуп по
+  `UNIQUE(user_id,run_id,profile_id,planned_at)`; повторный offer идемпотентен.
+- Arbiter loop в CP (интервал напр. 5с, фиксировать): while `active_grants < N`
+  и load-gate открыт → взять head FIFO с учётом round-robin cursor → проверить
+  per-user лимит → выдать grant `hold_until = now+900s`.
+- Runtime poll `GET grant?offer_id=` каждые 30с; грант есть → `submitMulti` пачки
+  аккаунта (тот же `_submitMulti` путь, snapshot-идентичность, lease через
+  `profile_leases automation:<runId>:<taskId>`); гранта нет и run не пуст → sleep 30с.
+- Heartbeat `POST {state}` каждые 30с из runtime (scheduler loop + executor state);
+  CP считает alive если `now-updated_at < 90с` (3 пропуска); грант живёт до 900с
+  независимо (долгие задачи), reclaim только по `released|cancelled|hold_until<now`
+  или `heartbeat stale > 900с` + `active grant` → `expired` + audit.
+- Ручные runs тоже требуют грант (`manual_limit`, default 1): `POST /api/v1/runs`
+  сначала `acquireManualSlot`, нет слота → `409 MANUAL_QUOTA_EXCEEDED`/`429 DISPATCH_BUSY`.
+
+### 4.2 Limits & slots
+
+- `cp_users.manual_limit / scheduled_limit` INTEGER 1..1000 default 1 (backfill 1);
+  правит только admin (`PATCH /operator/users/:id` + self-read в `/auth/me`);
+  нарушение → `409 {code: *_QUOTA_EXCEEDED, details:{used,limit}}`, без host-путей.
+- `max_concurrent_runtimes` (default 2) — только admin (`PUT /operator/dispatch`),
+  audit без секретов, pagination где списки (TS §18).
+- Effective параллельность пачки = `min(scheduled_limit|manual_limit, maxParallel, globalCap)`;
+  глобальные слоты N — поверх (докер занят пока есть running task из гранта).
+
+### 4.3 Time/missed/retry
+
+- Хранение UTC ISO, schedule хранит IANA TZ; DST-gap пропуск детерминирован
+  (наследуем `isValidLocalTime`-подход legacy), смена TZ — только будущие occurrences.
+- `missed: skip|run_once` (одна компенсация, bounded); создание всей истории запрещено.
+- Retry только transient (network/timeout/5xx upstream) с backoff и max attempts
+  (напр. 3, фиксировать); validation/auth/config — без retry.
+
+## 5. Functional / non-functional requirements
+
+- 4 докера + N=2: offer от 4 → гранты ровно у 2, round-robin следующий — освободившемуся;
+  порядок доказывается smoke-логом (ids + grant order).
+- Долгая задача 901с+ не убивается hold-таймаутом раньше 900с (hold только на старт
+  слота, не на kill running — kill только по cancel/timeout проекта).
+- CP restart не теряет offers/grants/heartbeat-cursor (SQLite), не дублирует Runs
+  (`UNIQUE` + claim `UPDATE...RETURNING`).
+- Runtime restart: offers `offered` переживают, grants `hold` перевыдаются по poll,
+  heartbeat восстанавливается первым tick.
+- Load-gate: при `loadavg1 >= ncpu` или `memfree < 10%` новые гранты не выдаются
+  (`DISPATCH_PAUSED_OVERLOAD`), текущие не убиваются.
+- Non-root/RO-root/cap_drop/seccomp/Docker-socket запрет — без изменений; runtime→CP
+  только derived HMAC, без client host/port/path.
+
+## 6. Migration and rollback
+
+- CP DB только аддитивно (`ALTER TABLE` + `CREATE TABLE IF NOT EXISTS` в
+  `migrateControlPlaneTables`, `integrity_check` + `foreign_key_check`); downgrade =
+  ignore columns/tables; backup/restore — файл `control-plane.db` при остановленном writer.
+- Runtime DB аддитивно (`automation_schedules_v1` + occurrences); старые
+  `schedules/scheduled_runs` legacy не трогаются (не server migration).
+- Rollback: остановить, вернуть предыдущий образ+конфиг; новые таблицы игнорируются,
+  старые runs/profiles не задеты. Fresh root не требуется (в отличие от WMM-20261006-01).
+
+## 7. Implementation plan
+
+1. CP DB: колонки лимитов + таблицы offers/grants/heartbeat + тесты (`db.js`, migration helper).
+2. `users.js` + `routes.js` (operator лимиты/dispatch, `PATCH /auth/me` read), error mapping, audit, pagination.
+3. Runtime scheduler v1: таблицы, `computeDue` (time+days+tz), offer/heartbeat/poll client, 30с sleep-loop, интеграция с `_submitMulti` только по гранту.
+4. CP arbiter loop + load-gate (`os.loadavg/freemem`), round-robin cursor, hold 900с/reclaim, manual-slot gate на `POST /runs`.
+5. Gateway: runtime→CP allowlist (HMAC, fixed ops) + расширение `RUNTIME_*_OPS` для schedules read-only proxy; без generic proxy.
+6. GUI: лимиты в `AdminUsers.vue` + dispatch-блок; scheduler UI — нет.
+7. Docs: `TS.md`, `API.md`, `DATABASE.md`, `DEPLOY.md`, `CHANGELOG.md`.
+8. Проверки §8; `ToDo.md` только после acceptance.
+
+## 8. Verification
+
+```bash
+npx vitest run tests/unit tests/integration/control-plane-scheduler-arbiter.test.js
+npm run lint
+npm run build --prefix gui
+bash -n scripts/scheduler-arbiter-docker-smoke.sh
+```
+
+На approved Linux Docker host (host-root из WMM-20261006-01):
+
+```bash
+bash scripts/scheduler-arbiter-docker-smoke.sh
+# сценарий: 4 юзера + N=2 → offers от 4 → гранты ровно 2 → round-robin порядок →
+# лимит 1/1: второй ручной 409 → heartbeat stale → reclaim после 900с (ускорено
+# тестовым флагом, прод 900с) → load-gate pause → restart CP без дублей Runs
+```
+
+## 9. Acceptance criteria
+
+1. Offer без гранта не стартует executor (доказано логом: offered без running).
+2. N=2 при 4 докерах: одновременно running ровно ≤2, раздача round-robin по докерам.
+3. Per-user `manual/scheduled` default 1: второй параллельный — `409 *_QUOTA_EXCEEDED` с `used/limit`.
+4. Пустая очередь при непустом run → sleep 30с и повторный poll (лог-интервалы).
+5. Heartbeat различает alive независимо от `idle|waiting|running`; stale >900с → reclaim гранта, audit без секретов.
+6. Load-gate: новые гранты paused при перегрузе, текущие не убиты.
+7. Suites PASS, lint 0 errors, GUI build PASS, Linux Docker arbiter-smoke green + regression `automation-v1` smoke.
+
+## 10. Risks and stop conditions
+
+- Часы/TZ/DST: хранить UTC, TZ только для вычисления due; при споре — тест с DST-gap.
+- Гонка двух offer на один plannedAt — гасится `UNIQUE` + `UPDATE...RETURNING`; дубль Run = fail среза.
+- CP single writer (SQLite WAL) — arbiter loop короткий, без долгих транзакций; при `SQLITE_BUSY` — backoff, не пропуск лимита.
+- 900с hold при зависшем рантайме держит слот — это цена долгих задач; форсированный revoke только admin-операцией (follow-up).
+- Занятый Docker daemon — harness-env, не продукт; различать по daemon timings.
+
+## 11. Documentation requirements
+
+`TS.md` (§16 + host-arbiter), `docs/API.md` (schedules/dispatch/limits/errors),
+`docs/DATABASE.md` (новые таблицы/лимиты), `docs/DEPLOY.md` (N, load-gate, 30с/900с),
+`CHANGELOG.md` Unreleased. Capacity SLO не заявлять (N — host-specific policy).
+
+## 12. Definition of Done
+
+Все критерии §9 с evidence на финальном коммите. Очередь/гранты/heartbeat,
+лимиты, API, UI-блок и доки согласованы. Посторонних изменений (envelope,
+provisioner-топология, полный cron, scheduler UI) нет.
+
+## 13. Follow-ups (не входят)
+
+Полный cron, Scheduler CRUD UI, ручной revoke чужого гранта, FS-квоты,
+hard-preemption, WebSocket-push грантов, `login_norm`-rename, удаление с данными.
+
+## 14. Persistent Goal
+
+Довести WMM-20261007-01 до green: лимиты 1/1 + N + FIFO/round-robin + 30с poll/sleep +
+heartbeat/hold 900с + load-gate с доказательствами (suites, lint, build, fresh Linux
+Docker arbiter-smoke + regression automation-v1). После любого failure — следующий
+конкретный безопасный шаг (диагностика/фикс/проверка), не статус-отчёт. Стоп только при
+недоступной Linux/Docker-среде, доказанном вендор-блокере или требующем решения
+расширении scope.

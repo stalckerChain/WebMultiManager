@@ -8,6 +8,11 @@
 
 ## Ближайшие кандидаты после текущей задачи
 
+Текущая согласованная задача: **WMM-20261007-01 host-arbiter scheduler** (см. [TASK.md](TASK.md)):
+per-user `manual_limit/scheduled_limit` default 1/1, глобальные слоты N default 2,
+FIFO offers + round-robin гранты, poll/sleep 30с, heartbeat + hold 900с, load-gate.
+Scheduler CRUD UI и полный cron — следующие срезы после API/dispatch.
+
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))
 3. ~~Отделить browser-compatible Vue renderer от Electron~~ ✅ ([docs/WEB_RENDERER_SEPARATION_RESULT.md](docs/WEB_RENDERER_SEPARATION_RESULT.md))

@@ -541,3 +541,10 @@ Admin-only (`role: admin` + CSRF; остальные получают `403 FORBI
 профили в собственном runtime до создания; превышение →
 `409 { error: { code: 'PROFILE_QUOTA_EXCEEDED', details: { used, limit } } }`.
 Недоступный runtime → `503 RUNTIME_UNAVAILABLE` (fail-closed, не пропуск).
+
+### Host-arbiter scheduler (WMM-20261007-01, DRAFT — не реализовано)
+
+Целевой контракт (см. `TASK.md`, `TS.md §16.6`): рантайм offer-ит due-ids хосту,
+хост выдаёт гранты (FIFO + round-robin, слоты N, per-user `manual/scheduled` лимиты
+default 1/1, load-gate, hold 900с, poll/sleep 30с). Public v1 schedules/dispatch и
+operator лимиты появятся этим срезом; до реализации кодом контракт не действует.
