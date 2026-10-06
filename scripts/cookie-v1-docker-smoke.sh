@@ -33,15 +33,17 @@ NS="ck-smoke-$(date +%Y%m%d-%H%M%S)-$$"
 WORK="$(mktemp -d /tmp/webmm-ck-smoke-XXXXXX)"
 chmod 700 "$WORK"
 PROV_SOCK_DIR="$WORK/provsock"
-mkdir -p "$PROV_SOCK_DIR"
-chmod 700 "$PROV_SOCK_DIR"
+HOST_ROOT="$WORK/hostroot"
+mkdir -p "$PROV_SOCK_DIR" "$HOST_ROOT/automation" "$HOST_ROOT/control-plane"
+chmod 777 "$HOST_ROOT/control-plane"
+chmod 700 "$PROV_SOCK_DIR" "$HOST_ROOT/automation" "$HOST_ROOT/control-plane"
+cp -r "$REPO/automation/." "$HOST_ROOT/automation/"
 PROV_SOCK="$PROV_SOCK_DIR/provisioner.sock"
 REPORT_DIR="$REPO/.smoke-reports"
 mkdir -p "$REPORT_DIR"
 REPORT="$REPORT_DIR/cookie-v1-$NS.log"
 PROV_PID=""
 SINGLETON_CTR="webmm-control-plane"
-SINGLETON_VOL="webmm-$NS-singleton-db"
 ADMIN_LOGIN="ck-admin"
 ADMIN_PASSWORD=""
 USER_A_LOGIN="ck-alice"
@@ -59,7 +61,6 @@ cleanup() {
   docker logs "$SINGLETON_CTR" 2>&1 | tail -n 30 | tr '\n' ';' | head -c 4000 >>"$REPORT" 2>/dev/null || true
   echo "" >>"$REPORT" 2>/dev/null || true
   docker rm -f "$SINGLETON_CTR" >/dev/null 2>&1 || true
-  docker volume rm -f "$SINGLETON_VOL" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -98,7 +99,8 @@ export WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN"
 export WEBMM_RUNTIME_AUTH_KEY="$RUNTIME_AUTH_KEY"
 export WEBMM_DOCKER_SOCKET="${DOCKER_SOCK:-/var/run/docker.sock}"
 export WEBMM_RUNTIME_IMAGE="$IMAGE_REF"
-export WEBMM_AUTOMATION_ROOT="$REPO/automation"
+export WEBMM_HOST_ROOT="$HOST_ROOT"
+unset WEBMM_AUTOMATION_ROOT
 unset WEBMM_CONFIG_ROOT
 node "$REPO/scripts/webmm-provisioner.js" >>"$REPORT" 2>&1 &
 PROV_PID="$!"
@@ -114,7 +116,7 @@ stat -c 'sockdir=%a %u %g sock=%a' "$PROV_SOCK_DIR" >>"$REPORT" 2>&1 || true
 SINGLETON_PORT="$(node -e "const s=require('net').createServer();s.listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close()})")"
 docker run -d --name "$SINGLETON_CTR" \
   --label "webmm.component=control-plane" --label "webmm.managed-by=operator" --label "webmm.gateway-contract=v1" \
-  --read-only --tmpfs /tmp -v "$SINGLETON_VOL:/var/lib/webmm" \
+  --read-only --tmpfs /tmp -v "$HOST_ROOT/control-plane:/var/lib/webmm" \
   --group-add "$SOCKET_GID" \
   -v "$PROV_SOCK_DIR:/run/webmm" \
   -e MULTIMANAGER_DATA_DIR=/tmp/mm-data \

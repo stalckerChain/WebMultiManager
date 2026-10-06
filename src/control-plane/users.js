@@ -21,6 +21,9 @@ const { hashPassword } = require('./password');
 const LOGIN_RE = /^[a-z0-9][a-z0-9._-]{2,47}$/;
 const MIN_PASSWORD_LEN = 12;
 const MAX_PASSWORD_LEN = 256;
+const DEFAULT_MAX_PROFILES = 10;
+const MIN_MAX_PROFILES = 1;
+const MAX_MAX_PROFILES = 1000;
 
 function normalizeLogin(login) {
   if (typeof login !== 'string') return '';
@@ -44,6 +47,34 @@ function validatePassword(password) {
     throw err;
   }
   return password;
+}
+
+function validateDisplayName(display) {
+  if (typeof display !== 'string') {
+    const err = new Error('Invalid display name');
+    err.code = 'INVALID_DISPLAY_NAME';
+    throw err;
+  }
+  const trimmed = display.trim();
+  if (trimmed.length < 1 || trimmed.length > 64) {
+    const err = new Error('Invalid display name');
+    err.code = 'INVALID_DISPLAY_NAME';
+    throw err;
+  }
+  return trimmed;
+}
+
+function validateMaxProfiles(value, role) {
+  if (value === undefined || value === null) {
+    if (role === 'admin') return null;
+    return DEFAULT_MAX_PROFILES;
+  }
+  if (!Number.isInteger(value) || value < MIN_MAX_PROFILES || value > MAX_MAX_PROFILES) {
+    const err = new Error('Invalid profile quota');
+    err.code = 'INVALID_MAX_PROFILES';
+    throw err;
+  }
+  return value;
 }
 
 function getLogger() {
@@ -75,6 +106,7 @@ function publicUser(row) {
     userId: row.user_id,
     login: row.login_display,
     role: row.role,
+    maxProfiles: row.max_profiles === undefined || row.max_profiles === null ? null : row.max_profiles,
     createdAt: row.created_at,
     disabledAt: row.disabled_at || null,
   };
@@ -111,13 +143,21 @@ function ensureBootstrapAdmin(database, env = process.env) {
 
 /**
  * Narrow operator path: admin creates a user. Role is 'admin'|'user'.
+ * WMM-20261006-01: accepts optional maxProfiles (int 1..1000); admin+absent
+ * means unlimited (NULL), user default is 10.
  */
-function createUser(database, { login, password, role = 'user' }) {
+function createUser(database, { login, password, role = 'user', maxProfiles }) {
   const loginNorm = validateLogin(login);
   validatePassword(password);
   if (role !== 'admin' && role !== 'user') {
     const err = new Error('Invalid role');
     err.code = 'INVALID_ROLE';
+    throw err;
+  }
+  const quota = validateMaxProfiles(maxProfiles, role);
+  if (quota === null && role !== 'admin') {
+    const err = new Error('Invalid profile quota');
+    err.code = 'INVALID_MAX_PROFILES';
     throw err;
   }
   if (getUserByLoginNorm(database, loginNorm)) {
@@ -128,8 +168,8 @@ function createUser(database, { login, password, role = 'user' }) {
   const userId = generateUserId();
   const passwordHash = hashPassword(password);
   database.prepare(
-    'INSERT INTO cp_users (user_id, login_norm, login_display, password_hash, role) VALUES (?, ?, ?, ?, ?)'
-  ).run(userId, loginNorm, String(login).trim(), passwordHash, role);
+    'INSERT INTO cp_users (user_id, login_norm, login_display, password_hash, role, max_profiles) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(userId, loginNorm, String(login).trim(), passwordHash, role, quota);
   const row = getUserById(database, userId);
   audit('user_created', { userId, result: 'ok' });
   return publicUser(row);
@@ -158,17 +198,103 @@ function isDisabled(row) {
   return !!row.disabled_at;
 }
 
+/**
+ * WMM-20261006-01 admin user management.
+ */
+
+function listUsers(database, { limit = 50, offset = 0 } = {}) {
+  const lim = Math.min(Math.max(Number(limit) || 50, 1), 200);
+  const off = Math.max(Number(offset) || 0, 0);
+  const rows = database.prepare(
+    'SELECT * FROM cp_users ORDER BY created_at ASC, login_norm ASC LIMIT ? OFFSET ?'
+  ).all(lim, off);
+  const total = database.prepare('SELECT COUNT(*) AS c FROM cp_users').get().c;
+  return { users: rows.map(publicUser), total };
+}
+
+function setDisplayName(database, { userId, loginDisplay }) {
+  const row = getUserById(database, userId);
+  if (!row) {
+    const err = new Error('User not found');
+    err.code = 'USER_NOT_FOUND';
+    throw err;
+  }
+  const trimmed = validateDisplayName(loginDisplay);
+  database.prepare('UPDATE cp_users SET login_display = ? WHERE user_id = ?').run(trimmed, userId);
+  audit('user_renamed', { userId, result: 'ok' });
+  return publicUser(getUserById(database, userId));
+}
+
+function setPassword(database, { userId, password }) {
+  const row = getUserById(database, userId);
+  if (!row) {
+    const err = new Error('User not found');
+    err.code = 'USER_NOT_FOUND';
+    throw err;
+  }
+  validatePassword(password);
+  const passwordHash = hashPassword(password);
+  database.prepare('UPDATE cp_users SET password_hash = ? WHERE user_id = ?').run(passwordHash, userId);
+  audit('user_password_changed', { userId, result: 'ok' });
+  return publicUser(getUserById(database, userId));
+}
+
+function setMaxProfiles(database, { userId, maxProfiles }) {
+  const row = getUserById(database, userId);
+  if (!row) {
+    const err = new Error('User not found');
+    err.code = 'USER_NOT_FOUND';
+    throw err;
+  }
+  if (maxProfiles === null && row.role !== 'admin') {
+    const err = new Error('Invalid profile quota');
+    err.code = 'INVALID_MAX_PROFILES';
+    throw err;
+  }
+  const quota = validateMaxProfiles(maxProfiles, row.role);
+  if (quota === null && row.role !== 'admin') {
+    const err = new Error('Invalid profile quota');
+    err.code = 'INVALID_MAX_PROFILES';
+    throw err;
+  }
+  database.prepare('UPDATE cp_users SET max_profiles = ? WHERE user_id = ?').run(quota, userId);
+  audit('user_quota_changed', { userId, result: 'ok' });
+  return publicUser(getUserById(database, userId));
+}
+
+function enableUser(database, { userId }) {
+  const row = getUserById(database, userId);
+  if (!row) {
+    const err = new Error('User not found');
+    err.code = 'USER_NOT_FOUND';
+    throw err;
+  }
+  database.prepare('UPDATE cp_users SET disabled_at = NULL WHERE user_id = ?').run(userId);
+  audit('user_enabled', { userId, result: 'ok' });
+  return publicUser(getUserById(database, userId));
+}
+
 module.exports = {
   normalizeLogin,
   validateLogin,
   validatePassword,
+  validateDisplayName,
+  validateMaxProfiles,
   ensureBootstrapAdmin,
   createUser,
   disableUser,
+  enableUser,
+  listUsers,
+  setDisplayName,
+  setPassword,
+  setMaxProfiles,
   getUserByLoginNorm,
   getUserById,
   publicUser,
   isDisabled,
   LOGIN_RE,
   MIN_PASSWORD_LEN,
+  DEFAULT_MAX_PROFILES,
+  MIN_MAX_PROFILES,
+  MAX_MAX_PROFILES,
 };

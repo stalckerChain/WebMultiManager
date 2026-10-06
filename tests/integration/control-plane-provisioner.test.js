@@ -112,7 +112,9 @@ function startFakeDocker() {
       if (req.method === 'POST' && p === '/containers/create') {
         const name = url.searchParams.get('name');
         if (state.containers.has(name)) return send(409, { message: 'name in use' });
-        state.containerBodies.push(json);
+        // Volume-init helper (chown) is harness scaffolding, not a runtime:
+        // keep it out of the server-owned contract bodies.
+        if (!(json.Labels && json.Labels['webmm.role'] === 'volume-init')) state.containerBodies.push(json);
         const info = {
           Id: `id-${name}`,
           Name: name,
@@ -125,6 +127,12 @@ function startFakeDocker() {
         return send(201, { Id: `id-${name}` });
       }
       // Start/stop/remove
+      const w = p.match(/^\/containers\/([^/]+)\/wait$/);
+      if (req.method === 'POST' && w) {
+        const entry = state.containers.get(decodeURIComponent(w[1]));
+        if (!entry) return send(404, { message: 'No such container' });
+        return send(200, { StatusCode: 0 });
+      }
       const m = p.match(/^\/containers\/([^/]+)\/(start|stop)$/);
       if (req.method === 'POST' && m) {
         state.calls.push(`POST ${p}`);
@@ -170,12 +178,17 @@ function startFakeDocker() {
 let fake;
 let provDir;
 let provSock;
+let hostRoot;
 
 beforeEach(async () => {
   fake = await startFakeDocker();
   provDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-test-prov-'));
   provSock = path.join(provDir, 'provisioner.sock');
-  process.env.WEBMM_AUTOMATION_ROOT = path.resolve('automation');
+  // Host-root layout (WMM-20261006-01): fresh tmp root with automation source.
+  hostRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-test-hostroot-'));
+  fs.mkdirSync(path.join(hostRoot, 'automation'), { recursive: true });
+  process.env.WEBMM_HOST_ROOT = hostRoot;
+  delete process.env.WEBMM_AUTOMATION_ROOT;
   delete process.env.WEBMM_CONFIG_ROOT;
   process.env.WEBMM_RUNTIME_AUTH_KEY = 'provisioner-legacy-test-master-key-0123456789abcdef';
   // v1 gateway singleton required for ensure (WMM-20260922-01 §4.1).
@@ -195,6 +208,8 @@ afterEach(async () => {
   await new Promise((r) => fake.server.close(r));
   try { fs.rmSync(fake.dir, { recursive: true, force: true }); } catch { /* ignore */ }
   try { fs.rmSync(provDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  try { fs.rmSync(hostRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+  delete process.env.WEBMM_HOST_ROOT;
   delete process.env.WEBMM_AUTOMATION_ROOT;
   delete process.env.WEBMM_RUNTIME_AUTH_KEY;
 });
@@ -235,7 +250,11 @@ describe('provisioner service (fake Docker Engine)', () => {
     expect(r1.runtimeId).toBe(r2.runtimeId);
     // Singleton + exactly one user runtime.
     expect(fake.state.containers.size).toBe(2);
-    expect(fake.state.volumes.size).toBe(2);
+    const { userStateDirs } = require('../../src/provisioner/service.js');
+    const { deriveResourceNames: deriveHostNames } = require('../../src/control-plane/user-ids.js');
+    const hostDirs = userStateDirs(process.env.WEBMM_HOST_ROOT, deriveHostNames(USER_A).suffix);
+    expect(fs.existsSync(hostDirs.dataDir)).toBe(true);
+    expect(fs.existsSync(hostDirs.logsDir)).toBe(true);
     expect(fake.state.networks.has('webmm-net-' + r1.runtimeId.slice(3))).toBe(true);
   });
 
@@ -264,6 +283,12 @@ describe('provisioner service (fake Docker Engine)', () => {
       expect(bind).not.toContain('/var/run/docker.sock');
     }
     expect(body.HostConfig.Binds.some((b) => b.endsWith(':/automation:ro'))).toBe(true);
+    // Host-root binds (WMM-20261006-01): data/logs from <ROOT>/users/<suffix>, never named volumes.
+    const { deriveResourceNames: deriveBindNames } = require('../../src/control-plane/user-ids.js');
+    const svcDirs = require('../../src/provisioner/service.js').userStateDirs(process.env.WEBMM_HOST_ROOT, deriveBindNames(USER_A).suffix);
+    expect(body.HostConfig.Binds.some((b) => b === `${svcDirs.dataDir}:/data`)).toBe(true);
+    expect(body.HostConfig.Binds.some((b) => b === `${svcDirs.logsDir}:/logs`)).toBe(true);
+    expect(body.HostConfig.Binds.some((b) => b.startsWith('webmm-'))).toBe(false);
     // v1 Env carries exactly the derived API_TOKEN and no other secret.
     const tokenEntries = body.Env.filter((e) => String(e).startsWith('API_TOKEN='));
     expect(tokenEntries).toHaveLength(1);
@@ -302,15 +327,21 @@ describe('provisioner service (fake Docker Engine)', () => {
     expect(a.runtimeId).not.toBe(b.runtimeId);
     // Singleton + two user runtimes.
     expect(fake.state.containers.size).toBe(3);
-    expect(fake.state.volumes.size).toBe(4);
-    const before = new Set(fake.state.volumes.keys());
+    const { userStateDirs: userDirsFn } = require('../../src/provisioner/service.js');
+    const { deriveResourceNames: deriveAB } = require('../../src/control-plane/user-ids.js');
+    const dirsA = userDirsFn(process.env.WEBMM_HOST_ROOT, deriveAB(USER_A).suffix);
+    const dirsB = userDirsFn(process.env.WEBMM_HOST_ROOT, deriveAB(USER_B).suffix);
+    expect(fs.existsSync(dirsA.dataDir)).toBe(true);
+    expect(fs.existsSync(dirsB.dataDir)).toBe(true);
     await call('removeRuntime', { userId: USER_A });
     await call('removeRuntime', { userId: USER_A }); // idempotent
     // Singleton + B remain.
     expect(fake.state.containers.size).toBe(2);
-    // Only A's volumes removed; B's pair intact.
-    expect(fake.state.volumes.size).toBe(2);
-    for (const v of fake.state.volumes.keys()) expect(before.has(v)).toBe(true);
+    // Host state dirs are NEVER deleted (disable keeps data); B's network intact.
+    expect(fs.existsSync(dirsA.dataDir)).toBe(true);
+    expect(fs.existsSync(dirsB.dataDir)).toBe(true);
+    expect(fake.state.networks.has(deriveAB(USER_B).networkName)).toBe(true);
+    expect(fake.state.networks.has(deriveAB(USER_A).networkName)).toBe(false);
     const status = await call('getRuntimeStatus', { userId: USER_A });
     expect(status.state).toBe('absent');
   });
@@ -358,36 +389,30 @@ describe('provisioner service (fake Docker Engine)', () => {
     expect(svc.webmmLabelsMatch({ ...expected, 'com.docker.foo': 'bar' }, expected)).toBe(true);
   });
 
-  it('ensure fails closed on same-named foreign volumes/networks, creates nothing', async () => {
+  it('ensure fails closed on same-named foreign network, creates nothing', async () => {
     const prov = makeProvisioner();
     await prov.start();
     const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
     const { deriveResourceNames } = require('../../src/control-plane/user-ids.js');
     const names = deriveResourceNames(USER_A);
-    // Foreign pre-existing resources: one unlabeled, one mis-scoped.
-    fake.state.volumes.set(names.dataVolume, {});
+    // Foreign pre-existing network (mis-scoped labels).
     fake.state.networks.set(names.networkName, { 'webmm.managed-by': 'someone-else' });
     await expect(call('ensureRuntime', { userId: USER_A })).rejects.toMatchObject({ code: 'RUNTIME_CONFLICT' });
-    // Nothing created (only singleton), foreign resources untouched.
+    // Nothing created (only singleton), foreign network untouched.
     expect(fake.state.containers.size).toBe(1);
-    expect(fake.state.volumes.get(names.dataVolume)).toEqual({});
     expect(fake.state.networks.get(names.networkName)).toEqual({ 'webmm.managed-by': 'someone-else' });
   });
 
-  it('removeRuntime never deletes same-named foreign volumes/networks', async () => {
+  it('removeRuntime never deletes same-named foreign network', async () => {
     const prov = makeProvisioner();
     await prov.start();
     const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
     const { deriveResourceNames } = require('../../src/control-plane/user-ids.js');
     const names = deriveResourceNames(USER_A);
-    // No owned container; foreign same-named resources exist.
-    fake.state.volumes.set(names.dataVolume, { 'webmm.managed-by': 'someone-else' });
-    fake.state.volumes.set(names.logsVolume, {});
+    // No owned container; foreign same-named network exists.
     fake.state.networks.set(names.networkName, { 'webmm.scope': 'user-deadbeefcafe' });
     await expect(call('removeRuntime', { userId: USER_A })).rejects.toMatchObject({ code: 'RUNTIME_CONFLICT' });
-    // Foreign resources are intact.
-    expect(fake.state.volumes.has(names.dataVolume)).toBe(true);
-    expect(fake.state.volumes.has(names.logsVolume)).toBe(true);
+    // Foreign network is intact.
     expect(fake.state.networks.has(names.networkName)).toBe(true);
   });
 
@@ -405,8 +430,9 @@ describe('provisioner service (fake Docker Engine)', () => {
     const second = await call('ensureRuntime', { userId: USER_A });
     expect(second.runtimeId).toBe(first.runtimeId);
     expect(second.state).toBe('starting');
-    // Exactly one DELETE fired (no duplicate) and one replacement created.
-    expect(fake.state.calls.filter((c) => c.startsWith('DELETE /containers/'))).toHaveLength(1);
+    // Exactly one runtime DELETE fired (no duplicate) and one replacement
+    // created (volume-init helper DELETEs are harness scaffolding).
+    expect(fake.state.calls.filter((c) => c.startsWith('DELETE /containers/') && !c.includes('-volume-init'))).toHaveLength(1);
     expect(fake.state.containerBodies.length).toBe(bodiesBefore + 1);
     expect(fake.state.containers.get(names.containerName).info.State.Running).toBe(true);
   }, 20000);
@@ -423,10 +449,12 @@ describe('provisioner service (fake Docker Engine)', () => {
     const bodiesBefore = fake.state.containerBodies.length;
     await expect(call('ensureRuntime', { userId: USER_A })).rejects.toMatchObject({ code: 'PROVISIONING_FAILED' });
     fake.state.retainOnDelete = false;
-    // Nothing created over the stuck container; volumes/network intact.
+    // Nothing created over the stuck container; host dirs/network intact.
     expect(fake.state.containerBodies.length).toBe(bodiesBefore);
     expect(fake.state.containers.has(names.containerName)).toBe(true);
-    expect(fake.state.volumes.size).toBe(2);
+    const { userStateDirs: stuckDirsFn } = require('../../src/provisioner/service.js');
+    const { deriveResourceNames: deriveStuck } = require('../../src/control-plane/user-ids.js');
+    expect(fs.existsSync(stuckDirsFn(process.env.WEBMM_HOST_ROOT, deriveStuck(USER_A).suffix).dataDir)).toBe(true);
   }, 20000);
 
   it('DELETE 404 races to a fresh create', async () => {
@@ -483,7 +511,9 @@ describe('provisioner service (fake Docker Engine)', () => {
     // browser chain on the target host, so it must never be revived).
     const entry = fake.state.containers.get(names.containerName);
     entry.info.State = { Running: false, Status: 'exited', ExitCode: 0 };
-    const volumesBefore = new Map(fake.state.volumes);
+    const { userStateDirs: keepDirsFn } = require('../../src/provisioner/service.js');
+    const keepDirs = keepDirsFn(process.env.WEBMM_HOST_ROOT, names.suffix);
+    fs.writeFileSync(path.join(keepDirs.dataDir, '.keep-probe'), 'keep');
     const networksBefore = new Set(fake.state.networks.keys());
     const bodiesBefore = fake.state.containerBodies.length;
     const callsBefore = fake.state.calls.length;
@@ -494,17 +524,17 @@ describe('provisioner service (fake Docker Engine)', () => {
     expect(fake.state.containerBodies.length).toBe(bodiesBefore + 1);
     expect(fake.state.containerBodies[1].Labels).toEqual(fake.state.containerBodies[0].Labels);
     expect(fake.state.containerBodies[1].HostConfig.Tmpfs).toEqual(fake.state.containerBodies[0].HostConfig.Tmpfs);
-    // Volumes and network retained, never deleted or recreated.
-    expect(fake.state.volumes).toEqual(volumesBefore);
+    // Host data and network retained, never deleted or recreated.
+    expect(fs.readFileSync(path.join(keepDirs.dataDir, '.keep-probe'), 'utf8')).toBe('keep');
     expect(new Set(fake.state.networks.keys())).toEqual(networksBefore);
     // Call order proves remove+create: DELETE then exactly one start, and no
-    // volume/network DELETE anywhere in the run.
-    const recent = fake.state.calls.slice(callsBefore);
+    // network DELETE anywhere in the run (helper chown calls excluded).
+    const recent = fake.state.calls.slice(callsBefore).filter((c) => !c.includes('-volume-init'));
     expect(recent).toEqual([
       `DELETE /containers/${names.containerName}`,
       `POST /containers/${names.containerName}/start`,
     ]);
-    expect(fake.state.calls.some((c) => c.startsWith('DELETE /volumes/') || c.startsWith('DELETE /networks/'))).toBe(false);
+    expect(fake.state.calls.some((c) => c.startsWith('DELETE /networks/'))).toBe(false);
     // Labels still exact-owned after recreate.
     expect(svc.webmmLabelsMatch(
       fake.state.containers.get(names.containerName).info.Config.Labels,
@@ -522,11 +552,11 @@ describe('provisioner service (fake Docker Engine)', () => {
     const callsBefore = fake.state.calls.length;
     await call('ensureRuntime', { userId: USER_A });
     expect(fake.state.calls.slice(callsBefore)).toEqual([]);
-    // Stopped container: remove+create with no stop call either.
+    // Stopped container: remove+create with no stop call either (helper excluded).
     fake.state.containers.get(names.containerName).info.State = { Running: false, Status: 'exited', ExitCode: 0 };
     const callsBefore2 = fake.state.calls.length;
     await call('ensureRuntime', { userId: USER_A });
-    expect(fake.state.calls.slice(callsBefore2)).toEqual([
+    expect(fake.state.calls.slice(callsBefore2).filter((c) => !c.includes('-volume-init'))).toEqual([
       `DELETE /containers/${names.containerName}`,
       `POST /containers/${names.containerName}/start`,
     ]);
@@ -566,12 +596,11 @@ describe('provisioner service (fake Docker Engine)', () => {
     expect(fake.state.containers.has(names.containerName)).toBe(true);
   });
 
-  it('recreate fails closed on divergent volume labels, stopped container untouched', async () => {
+  it('recreate fails closed on divergent network labels, stopped container untouched', async () => {
     const prov = makeProvisioner();
     await prov.start();
     const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
     const { deriveResourceNames, expectedLabels } = require('../../src/control-plane/user-ids.js');
-    const svc = require('../../src/provisioner/service.js');
     const names = deriveResourceNames(USER_A);
     const labels = expectedLabels(USER_A, names.runtimeId);
     fake.state.containers.set(names.containerName, {
@@ -584,15 +613,13 @@ describe('provisioner service (fake Docker Engine)', () => {
       },
       config: {},
     });
-    fake.state.networks.set(names.networkName, svc.expectedNetworkLabels(names.suffix));
-    fake.state.volumes.set(names.dataVolume, { 'webmm.managed-by': 'someone-else' });
-    fake.state.volumes.set(names.logsVolume, svc.expectedVolumeLabels('user-logs', names.suffix));
+    fake.state.networks.set(names.networkName, { 'webmm.managed-by': 'someone-else' });
     await expect(call('ensureRuntime', { userId: USER_A })).rejects.toMatchObject({ code: 'RUNTIME_CONFLICT' });
-    // Stopped container never deleted/started; foreign volume intact; nothing created.
+    // Stopped container never deleted/started; foreign network intact; nothing created.
     const kept = fake.state.containers.get(names.containerName);
     expect(kept).toBeDefined();
     expect(kept.info.State.Running).toBe(false);
-    expect(fake.state.volumes.get(names.dataVolume)).toEqual({ 'webmm.managed-by': 'someone-else' });
+    expect(fake.state.networks.get(names.networkName)).toEqual({ 'webmm.managed-by': 'someone-else' });
     expect(fake.state.calls.some((c) => c.startsWith('DELETE') || c.includes('/start'))).toBe(false);
     expect(fake.state.containerBodies.length).toBe(0);
   });

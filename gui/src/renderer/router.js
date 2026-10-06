@@ -8,6 +8,7 @@ import Proxies from './views/Proxies.vue';
 import Extensions from './views/Extensions.vue';
 import Projects from './views/Projects.vue';
 import OperatorProjects from './views/OperatorProjects.vue';
+import AdminUsers from './views/AdminUsers.vue';
 import { useAppStore } from './stores/app.js';
 
 // Deferred screens: extension catalogue management and automation are
@@ -26,6 +27,7 @@ const routes = [
   // screens below stay unavailable.
   { path: '/projects', name: 'projects', component: Projects },
   { path: '/operator/projects', name: 'operator-projects', component: OperatorProjects, meta: { admin: true } },
+  { path: '/admin/users', name: 'admin-users', component: AdminUsers, meta: { admin: true } },
   { path: '/settings', name: 'settings', component: Settings },
   { path: '/automation/matrix', name: 'automation-matrix', component: NotAvailable, meta: { unavailable: true } },
   { path: '/automation/runs', name: 'automation-runs', component: NotAvailable, meta: { unavailable: true } },

@@ -111,7 +111,9 @@ function startFakeDocker() {
       if (req.method === 'POST' && p === '/containers/create') {
         const name = url.searchParams.get('name');
         if (state.containers.has(name)) return send(409, { message: 'name in use' });
-        state.containerBodies.push(json);
+        // Volume-init helper (chown) is harness scaffolding, not a runtime:
+        // keep it out of the server-owned contract bodies.
+        if (!(json.Labels && json.Labels['webmm.role'] === 'volume-init')) state.containerBodies.push(json);
         const info = {
           Id: `id-${name}`,
           Name: name,
@@ -126,6 +128,12 @@ function startFakeDocker() {
         for (const [net, cfg] of Object.entries(nets)) info._aliases[net] = (cfg && cfg.Aliases) || [];
         state.containers.set(name, { info, config: json });
         return send(201, { Id: `id-${name}` });
+      }
+      const w = p.match(/^\/containers\/([^/]+)\/wait$/);
+      if (req.method === 'POST' && w) {
+        const entry = state.containers.get(decodeURIComponent(w[1]));
+        if (!entry) return send(404, { message: 'No such container' });
+        return send(200, { StatusCode: 0 });
       }
       const m = p.match(/^\/containers\/([^/]+)\/(start|stop)$/);
       if (req.method === 'POST' && m) {
@@ -165,12 +173,16 @@ function seedSingleton(fake) {
 let fake;
 let provDir;
 let provSock;
+let hostRoot;
 
 beforeEach(async () => {
   fake = await startFakeDocker();
   provDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-test-prov-gw-'));
   provSock = path.join(provDir, 'provisioner.sock');
-  process.env.WEBMM_AUTOMATION_ROOT = path.resolve('automation');
+  hostRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-test-hostroot-gw-'));
+  fs.mkdirSync(path.join(hostRoot, 'automation'), { recursive: true });
+  process.env.WEBMM_HOST_ROOT = hostRoot;
+  delete process.env.WEBMM_AUTOMATION_ROOT;
   process.env.WEBMM_RUNTIME_AUTH_KEY = MASTER_KEY;
   delete process.env.WEBMM_CONFIG_ROOT;
   seedSingleton(fake);
@@ -180,6 +192,8 @@ afterEach(async () => {
   await new Promise((r) => fake.server.close(r));
   try { fs.rmSync(fake.dir, { recursive: true, force: true }); } catch { /* ignore */ }
   try { fs.rmSync(provDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  try { fs.rmSync(hostRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+  delete process.env.WEBMM_HOST_ROOT;
   delete process.env.WEBMM_AUTOMATION_ROOT;
   delete process.env.WEBMM_RUNTIME_AUTH_KEY;
 });
@@ -291,9 +305,8 @@ describe('provisioner gateway contract (fake Docker)', () => {
     await startProv();
     const names = deriveResourceNames(USER_A);
     const v0labels = expectedLabelsV0(USER_A, names.runtimeId);
-    // Pre-create owned v0 resources: volumes + network + stopped v0 container.
-    fake.state.volumes.set(names.dataVolume, { 'webmm.managed-by': 'webmm-provisioner', 'webmm.volume-role': 'user-data', 'webmm.scope': `user-${names.suffix}` });
-    fake.state.volumes.set(names.logsVolume, { 'webmm.managed-by': 'webmm-provisioner', 'webmm.volume-role': 'user-logs', 'webmm.scope': `user-${names.suffix}` });
+    // Pre-create owned v0 resources: network + stopped v0 container.
+    // Host state dirs are created by ensure (binds); volumes are gone.
     fake.state.networks.set(names.networkName, { Labels: { 'webmm.managed-by': 'webmm-provisioner', 'webmm.component': 'user-runtime', 'webmm.scope': `user-${names.suffix}` }, Containers: {} });
     fake.state.containers.set(names.containerName, {
       info: { Id: `id-${names.containerName}`, Name: names.containerName, Config: { Labels: v0labels, Env: ['API_TOKEN=old-arbitrary'] }, State: { Running: false, Status: 'exited', ExitCode: 0 }, HostConfig: {} },
@@ -301,9 +314,11 @@ describe('provisioner gateway contract (fake Docker)', () => {
     });
     const r = await call('ensureRuntime', { userId: USER_A });
     expect(['starting', 'running']).toContain(r.state);
-    // Volumes/network retained (same objects, not recreated).
-    expect(fake.state.volumes.has(names.dataVolume)).toBe(true);
-    expect(fake.state.volumes.has(names.logsVolume)).toBe(true);
+    // Host dirs/network retained (same objects, not recreated).
+    const { userStateDirs: gwDirsFn } = require('../../src/provisioner/service.js');
+    const gwDirs = gwDirsFn(process.env.WEBMM_HOST_ROOT, names.suffix);
+    expect(fs.existsSync(gwDirs.dataDir)).toBe(true);
+    expect(fs.existsSync(gwDirs.logsDir)).toBe(true);
     expect(fake.state.networks.has(names.networkName)).toBe(true);
     // Exactly one container now, with v1 labels + derived token.
     const entry = fake.state.containers.get(names.containerName);

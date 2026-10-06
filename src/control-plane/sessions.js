@@ -91,6 +91,12 @@ function revokeAllUserSessions(database, userId) {
   database.prepare('UPDATE cp_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(now, userId);
 }
 
+function revokeOtherUserSessions(database, userId, keepRawId) {
+  const now = new Date().toISOString();
+  database.prepare('UPDATE cp_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL AND session_hash != ?')
+    .run(now, userId, sha256Hex(String(keepRawId || '')));
+}
+
 function sessionCookieHeader(rawId, { secure = true } = {}) {
   // HttpOnly, Secure, SameSite=Lax, Path=/, Max-Age 24h.
   const parts = [`${SESSION_COOKIE}=${rawId}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${Math.floor(DEFAULT_TTL_MS / 1000)}`];
@@ -126,6 +132,7 @@ module.exports = {
   verifyCsrf,
   revokeSession,
   revokeAllUserSessions,
+  revokeOtherUserSessions,
   sessionCookieHeader,
   clearSessionCookieHeader,
   parseSessionCookie,

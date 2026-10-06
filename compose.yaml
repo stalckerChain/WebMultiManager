@@ -25,6 +25,7 @@
 #
 # Required operator configuration (never committed; export in shell or a
 # gitignored `.env` next to this file):
+#   WEBMM_HOST_ROOT                   absolute host state root (e.g. /srv/webmm)
 #   WEBMM_PROVISIONER_TOKEN           deployment token for the provisioner socket
 #   WEBMM_RUNTIME_AUTH_KEY            per-runtime master key (min 32 bytes entropy, required)
 #   WEBMM_BOOTSTRAP_ADMIN_LOGIN / _PASSWORD (first boot on empty DB only)
@@ -55,22 +56,29 @@ services:
       - "${WEBMM_SOCKET_GID:-12000}"
     user: "10001:10001"
     volumes:
-      - control-plane-data:/var/lib/webmm
-      # Single operator source shared with every user runtime (P1 fix):
+      # Host-root layout (WMM-20261006-01): all persistent state lives under
+      # one operator-owned ${WEBMM_HOST_ROOT} and is bind-mounted. Control-plane
+      # DB/policy at <ROOT>/control-plane, shared catalogue at <ROOT>/automation,
+      # per-user state at <ROOT>/users/<suffix>/{data,logs,config} (mounted by
+      # the provisioner, never deleted). Named volumes are gone.
+      - type: bind
+        source: ${WEBMM_HOST_ROOT:?WEBMM_HOST_ROOT is required — absolute host state root (e.g. /srv/webmm)}/control-plane
+        target: /var/lib/webmm
+      # Single operator source shared with every user runtime:
       # the provisioner bind-mounts this exact host path as /automation:ro
       # into each runtime (src/provisioner/service.js resolveBinds), so the
       # control plane must read the same host directory read-only here —
       # never a separate volume. Keep WEBMM_AUTOMATION_ROOT identical for
       # the host provisioner process and this compose file.
       - type: bind
-        source: ${WEBMM_AUTOMATION_ROOT:?WEBMM_AUTOMATION_ROOT is required — set the same absolute host catalogue path in compose and /etc/webmm/provisioner.env}
+        source: ${WEBMM_HOST_ROOT:?WEBMM_HOST_ROOT is required}/automation
         target: /automation
         read_only: true
-      - control-plane-policy:/var/lib/webmm/policy
       - type: bind
         source: /run/webmm/provisioner.sock
         target: /run/webmm/provisioner.sock
     environment:
+      WEBMM_HOST_ROOT: ${WEBMM_HOST_ROOT:?WEBMM_HOST_ROOT is required}
       WEBMM_CP_DB_PATH: /var/lib/webmm/control-plane.db
       # Trusted automation catalogue (WMM-20260929-01 §4.2): operator-owned
       # source root, read-only here and identical in every user runtime.
@@ -80,7 +88,7 @@ services:
       WEBMM_CP_POLICY_PATH: /var/lib/webmm/policy/enabled-projects.txt
       # This marker is the same interpolation used by the /automation bind
       # source. The control plane validates it is absolute at startup.
-      WEBMM_HOST_AUTOMATION_ROOT: ${WEBMM_AUTOMATION_ROOT:?WEBMM_AUTOMATION_ROOT is required}
+      WEBMM_HOST_AUTOMATION_ROOT: ${WEBMM_HOST_ROOT:?WEBMM_HOST_ROOT is required}/automation
       # Logger/scratch root (the image is read-only; /tmp is tmpfs).
       # The control-plane DB above stays on its named volume.
       MULTIMANAGER_DATA_DIR: /tmp/mm-data
@@ -116,19 +124,3 @@ services:
       timeout: 5s
       retries: 6
       start_period: 20s
-
-volumes:
-  control-plane-data:
-    labels:
-      webmm.component: "control-plane"
-      webmm.managed-by: "operator"
-  # Operator-populated trusted catalogue source (WMM-20260929-01) is the
-  # host directory ${WEBMM_AUTOMATION_ROOT} bind-mounted
-  # above — intentionally NOT a named volume, so control plane and every
-  # user runtime read the identical source.
-  # Control-plane-only writable policy root for enabled-projects.txt.
-  # Never mounted into provisioner or user runtime containers.
-  control-plane-policy:
-    labels:
-      webmm.component: "control-plane-policy"
-      webmm.managed-by: "operator"

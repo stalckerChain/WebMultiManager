@@ -24,3 +24,5 @@ gui/.dev-cert/
 .opencode/
 .mimocode/
 _dream_inspect.js
+/control-plane/
+/users/

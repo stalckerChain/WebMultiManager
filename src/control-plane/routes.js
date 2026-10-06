@@ -42,7 +42,10 @@
  *   GET  /api/v1/operator/projects (admin session)
  *   PUT  /api/v1/operator/projects/enabled { projectIds } (admin session + CSRF, If-Match optional)
  * Plus a narrow operator endpoint (admin session, same deployment boundary):
- *   POST /api/v1/operator/users { action: 'create'|'disable', ... }
+ *   GET  /api/v1/operator/users (admin session, pagination)
+ *   POST /api/v1/operator/users { action: 'create'|'disable'|'enable', ... }
+ *   PATCH /api/v1/operator/users/:userId { loginDisplay?, password?, maxProfiles? }
+ *   PATCH /api/v1/auth/me { loginDisplay?, password? } (self-service)
  *
  * - No request field/query/header selects userId, image or Docker options.
  *   ensure/status/stop derive userId exclusively from the verified session.
@@ -168,7 +171,7 @@ function createControlPlaneRouter(options = {}) {
     const cookieSecure = process.env.WEBMM_CP_DEV_MODE !== 'true';
     res.setHeader('Set-Cookie', sessionCookieHeader(session.rawId, { secure: cookieSecure }));
     return res.json({
-      user: { userId: row.user_id, login: row.login_display, role: row.role },
+      user: { userId: row.user_id, login: row.login_display, role: row.role, maxProfiles: row.max_profiles === null || row.max_profiles === undefined ? null : row.max_profiles },
       csrfToken: session.csrfToken,
     });
   });
@@ -206,7 +209,40 @@ function createControlPlaneRouter(options = {}) {
     if (!csrfToken) {
       return res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Invalid or expired session' } });
     }
-    return res.json({ user: { userId: u.user_id, login: u.login_display, role: u.role }, csrfToken });
+    return res.json({ user: { userId: u.user_id, login: u.login_display, role: u.role, maxProfiles: u.max_profiles === null || u.max_profiles === undefined ? null : u.max_profiles }, csrfToken });
+  });
+
+  // Self-service profile (WMM-20261006-01): user edits own display name and/or
+  // password. Password change revokes every other session of the same user.
+  router.patch('/auth/me', requireSession, requireCsrf, (req, res) => {
+    const correlation = correlationId();
+    const userId = req.cpUser.user_id;
+    const { loginDisplay, password } = req.body || {};
+    if (loginDisplay === undefined && password === undefined) {
+      return res.status(400).json({ error: { code: 'INVALID_INPUT', message: 'Nothing to update' } });
+    }
+    let database;
+    try { database = db(); } catch {
+      return res.status(503).json({ error: { code: 'CONTROL_PLANE_UNAVAILABLE', message: 'Control plane is not initialized' } });
+    }
+    try {
+      const users = require('./users');
+      let updated = require('./users').getUserById(database, userId);
+      if (!updated) return res.status(404).json({ error: { code: 'USER_NOT_FOUND', message: 'User not found' } });
+      if (loginDisplay !== undefined) updated = users.setDisplayName(database, { userId, loginDisplay });
+      if (password !== undefined) {
+        updated = users.setPassword(database, { userId, password });
+        const { revokeOtherUserSessions } = require('./sessions');
+        revokeOtherUserSessions(database, userId, req.cpSessionId);
+      }
+      audit('self_update', { userId, correlation, result: 'ok' });
+      return res.json({ user: updated });
+    } catch (err) {
+      if (err.code === 'INVALID_DISPLAY_NAME' || err.code === 'UNSAFE_PASSWORD') {
+        return res.status(400).json({ error: { code: err.code, message: err.message } });
+      }
+      return res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Update failed' } });
+    }
   });
 
   // --- My runtime ----------------------------------------------------------
@@ -394,6 +430,41 @@ function createControlPlaneRouter(options = {}) {
     return profileValidation.bodyByteSize(body) <= limit;
   }
 
+  // WMM-20261006-01: profile quota preflight. Counts profiles in the caller's
+  // own runtime and fails closed (503) when the runtime is unreachable, so a
+  // blind create can never bypass the limit. Admin with NULL quota is unlimited.
+  async function checkProfileQuota({ database, userId, target, additional = 1 }) {
+    const row = database.prepare('SELECT user_id, role, max_profiles FROM cp_users WHERE user_id = ?').get(userId);
+    if (!row) {
+      const err = new Error('User not found');
+      err.code = 'USER_NOT_FOUND';
+      throw err;
+    }
+    if (row.max_profiles === null || row.max_profiles === undefined) return { used: null, limit: null };
+    const upstream = await profileRequest({ bearerToken: target.bearerToken, host: target.host, op: 'listProfiles' });
+    const list = profileSerializers.serializeProfileList(upstream.body);
+    if (!list) {
+      const err = new Error('Runtime service is unavailable');
+      err.code = 'RUNTIME_UNAVAILABLE';
+      throw err;
+    }
+    const used = list.length;
+    const limit = row.max_profiles;
+    if (used + additional > limit) {
+      const err = new Error('Profile quota exceeded');
+      err.code = 'PROFILE_QUOTA_EXCEEDED';
+      err.used = used;
+      err.limit = limit;
+      throw err;
+    }
+    return { used, limit };
+  }
+
+  function sendQuotaExceeded(res, err, { userId, correlation, action }) {
+    audit(action, { userId, correlation, result: 'quota_exceeded' });
+    return res.status(409).json({ error: { code: 'PROFILE_QUOTA_EXCEEDED', message: 'Profile limit reached', details: { used: err.used, limit: err.limit } } });
+  }
+
   async function ensureReferences(target, data, items) {
     // Resolve proxy/extension assignments only inside the current runtime.
     // Unknown references are a stable safe 404, never a cross-user lookup.
@@ -514,13 +585,29 @@ function createControlPlaneRouter(options = {}) {
       return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_create' });
     }
     try {
-      await ensureReferences(ctx.target, data, null);
-      const upstream = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'createProfile', body: data });
-      const item = profileSerializers.serializeProfile(upstream.body);
-      if (!item) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      const result = await serializeUser(ctx.userId, async () => {
+        let database;
+        try { database = db(); } catch {
+          const err = new Error('Control plane is not initialized');
+          err.code = 'CONTROL_PLANE_UNAVAILABLE';
+          throw err;
+        }
+        await checkProfileQuota({ database, userId: ctx.userId, target: ctx.target, additional: 1 });
+        await ensureReferences(ctx.target, data, null);
+        const upstream = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'createProfile', body: data });
+        const item = profileSerializers.serializeProfile(upstream.body);
+        if (!item) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+        return item;
+      });
       audit('profile_create', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
-      return res.status(201).json(item);
+      return res.status(201).json(result);
     } catch (err) {
+      if (err && err.code === 'PROFILE_QUOTA_EXCEEDED') {
+        return sendQuotaExceeded(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_create' });
+      }
+      if (err && err.code === 'CONTROL_PLANE_UNAVAILABLE') {
+        return res.status(503).json({ error: { code: 'CONTROL_PLANE_UNAVAILABLE', message: 'Control plane is not initialized' } });
+      }
       return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_create' });
     }
   });
@@ -536,13 +623,29 @@ function createControlPlaneRouter(options = {}) {
       return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_batch' });
     }
     try {
-      await ensureReferences(ctx.target, null, data.accounts);
-      const upstream = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'batchCreate', body: data });
-      const list = profileSerializers.serializeProfileList(upstream.body);
-      if (!list) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      const result = await serializeUser(ctx.userId, async () => {
+        let database;
+        try { database = db(); } catch {
+          const err = new Error('Control plane is not initialized');
+          err.code = 'CONTROL_PLANE_UNAVAILABLE';
+          throw err;
+        }
+        await checkProfileQuota({ database, userId: ctx.userId, target: ctx.target, additional: data.accounts.length });
+        await ensureReferences(ctx.target, null, data.accounts);
+        const upstream = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'batchCreate', body: data });
+        const list = profileSerializers.serializeProfileList(upstream.body);
+        if (!list) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+        return list;
+      });
       audit('profile_batch', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
-      return res.status(201).json(list);
+      return res.status(201).json(result);
     } catch (err) {
+      if (err && err.code === 'PROFILE_QUOTA_EXCEEDED') {
+        return sendQuotaExceeded(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_batch' });
+      }
+      if (err && err.code === 'CONTROL_PLANE_UNAVAILABLE') {
+        return res.status(503).json({ error: { code: 'CONTROL_PLANE_UNAVAILABLE', message: 'Control plane is not initialized' } });
+      }
       return sendProfileError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'profile_batch' });
     }
   });
@@ -1529,10 +1632,33 @@ function createControlPlaneRouter(options = {}) {
   });
 
   // --- Narrow operator endpoint (admin only, same deployment boundary) ------
+  // WMM-20261006-01: full admin user management. Passwords never leave the
+  // server except inbound; list/patch carry quota + status, never secrets or
+  // host paths.
+  router.get('/operator/users', requireSession, (req, res) => {
+    if (req.cpUser.role !== 'admin') {
+      return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Administrator access required' } });
+    }
+    let database;
+    try { database = db(); } catch {
+      return res.status(503).json({ error: { code: 'CONTROL_PLANE_UNAVAILABLE', message: 'Control plane is not initialized' } });
+    }
+    try {
+      const users = require('./users');
+      const limit = req.query.limit !== undefined ? Number(req.query.limit) : 50;
+      const offset = req.query.offset !== undefined ? Number(req.query.offset) : 0;
+      const result = users.listUsers(database, { limit, offset });
+      audit('operator_user_list', { userId: req.cpUser.user_id, correlation: correlationId(), result: 'ok' });
+      return res.json(result);
+    } catch {
+      return res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Operator action failed' } });
+    }
+  });
+
   router.post('/operator/users', requireSession, requireCsrf, (req, res) => {    if (req.cpUser.role !== 'admin') {
       return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Administrator access required' } });
     }
-    const { action, login, password, role } = req.body || {};
+    const { action, login, password, role, maxProfiles, userId } = req.body || {};
     let database;
     try { database = db(); } catch {
       return res.status(503).json({ error: { code: 'CONTROL_PLANE_UNAVAILABLE', message: 'Control plane is not initialized' } });
@@ -1540,22 +1666,72 @@ function createControlPlaneRouter(options = {}) {
     try {
       const users = require('./users');
       if (action === 'create') {
-        const created = users.createUser(database, { login, password, role: role || 'user' });
+        const created = users.createUser(database, { login, password, role: role || 'user', maxProfiles });
         return res.status(201).json({ user: created });
       }
       if (action === 'disable') {
-        const disabled = users.disableUser(database, { login });
+        const target = userId
+          ? users.getUserById(database, String(userId))
+          : (login ? users.getUserByLoginNorm(database, users.normalizeLogin(login)) : null);
+        if (!target) return res.status(404).json({ error: { code: 'USER_NOT_FOUND', message: 'User not found' } });
+        const disabled = users.disableUser(database, { login: target.login_norm });
         streamTickets.revokeUserTickets(database, disabled.userId);
         if (streamRegistry && typeof streamRegistry.closeUser === 'function') {
           streamRegistry.closeUser(disabled.userId);
         }
         return res.json({ user: disabled });
       }
-      return res.status(400).json({ error: { code: 'INVALID_ACTION', message: "Action must be 'create' or 'disable'" } });
+      if (action === 'enable') {
+        if (!userId || typeof userId !== 'string') {
+          return res.status(400).json({ error: { code: 'INVALID_INPUT', message: 'userId is required' } });
+        }
+        const enabled = users.enableUser(database, { userId });
+        return res.json({ user: enabled });
+      }
+      return res.status(400).json({ error: { code: 'INVALID_ACTION', message: "Action must be 'create', 'disable' or 'enable'" } });
     } catch (err) {
       if (err.code === 'LOGIN_CONFLICT') return res.status(409).json({ error: { code: 'LOGIN_CONFLICT', message: 'Login already exists' } });
       if (err.code === 'USER_NOT_FOUND') return res.status(404).json({ error: { code: 'USER_NOT_FOUND', message: 'User not found' } });
-      if (err.code === 'INVALID_LOGIN' || err.code === 'UNSAFE_PASSWORD' || err.code === 'INVALID_ROLE') {
+      if (err.code === 'INVALID_LOGIN' || err.code === 'UNSAFE_PASSWORD' || err.code === 'INVALID_ROLE' || err.code === 'INVALID_MAX_PROFILES') {
+        return res.status(400).json({ error: { code: err.code, message: err.message } });
+      }
+      return res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Operator action failed' } });
+    }
+  });
+
+  router.patch('/operator/users/:userId', requireSession, requireCsrf, (req, res) => {
+    if (req.cpUser.role !== 'admin') {
+      return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Administrator access required' } });
+    }
+    const targetId = String(req.params.userId || '');
+    const { loginDisplay, password, maxProfiles } = req.body || {};
+    if (loginDisplay === undefined && password === undefined && maxProfiles === undefined) {
+      return res.status(400).json({ error: { code: 'INVALID_INPUT', message: 'Nothing to update' } });
+    }
+    let database;
+    try { database = db(); } catch {
+      return res.status(503).json({ error: { code: 'CONTROL_PLANE_UNAVAILABLE', message: 'Control plane is not initialized' } });
+    }
+    try {
+      const users = require('./users');
+      let updated = users.getUserById(database, targetId);
+      if (!updated) return res.status(404).json({ error: { code: 'USER_NOT_FOUND', message: 'User not found' } });
+      if (loginDisplay !== undefined) updated = users.setDisplayName(database, { userId: targetId, loginDisplay });
+      if (maxProfiles !== undefined) updated = users.setMaxProfiles(database, { userId: targetId, maxProfiles });
+      if (password !== undefined) {
+        updated = users.setPassword(database, { userId: targetId, password });
+        const { revokeAllUserSessions } = require('./sessions');
+        revokeAllUserSessions(database, targetId);
+        streamTickets.revokeUserTickets(database, targetId);
+        if (streamRegistry && typeof streamRegistry.closeUser === 'function') {
+          streamRegistry.closeUser(targetId);
+        }
+      }
+      audit('operator_user_update', { userId: req.cpUser.user_id, correlation: correlationId(), result: 'ok' });
+      return res.json({ user: updated });
+    } catch (err) {
+      if (err.code === 'USER_NOT_FOUND') return res.status(404).json({ error: { code: 'USER_NOT_FOUND', message: 'User not found' } });
+      if (err.code === 'INVALID_DISPLAY_NAME' || err.code === 'UNSAFE_PASSWORD' || err.code === 'INVALID_MAX_PROFILES') {
         return res.status(400).json({ error: { code: err.code, message: err.message } });
       }
       return res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Operator action failed' } });

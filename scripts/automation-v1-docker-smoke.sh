@@ -26,17 +26,24 @@ docker ps -a --format '{{.Names}}' | grep '^webmm-runtime-' | while read -r c; d
 NS="automation-v1-$(date -u +%Y%m%d-%H%M%S)-$$"
 WORK="$(mktemp -d /tmp/webmm-automation-v1-XXXXXX)"
 chmod 700 "$WORK"
-CATALOGUE="$WORK/catalogue"
-POLICY="$WORK/policy"
+# Host-root layout (WMM-20261006-01): everything persistent lives here.
+HOST_ROOT="$WORK/hostroot"
+CATALOGUE="$HOST_ROOT/automation"
+POLICY="$HOST_ROOT/control-plane/policy"
+CP_DATA="$HOST_ROOT/control-plane"
 SOCKDIR="$WORK/socket"
-mkdir -p "$CATALOGUE/projects" "$POLICY" "$SOCKDIR"
-chmod 755 "$WORK"; chmod 700 "$CATALOGUE" "$POLICY" "$SOCKDIR"
+mkdir -p "$CATALOGUE/projects" "$POLICY" "$SOCKDIR" "$CP_DATA"
+chmod 755 "$WORK"; chmod 700 "$CATALOGUE" "$POLICY" "$SOCKDIR" "$CP_DATA"
+# Bind sources shadow the image's multimanager-owned dirs, so the throwaway
+# control-plane state root must be writable by UID 10001 (named volumes used
+# to inherit image ownership from Docker; binds do not). Same reason POLICY
+# below is 777. Production operators chown 10001 instead (see DEPLOY.md).
+chmod 777 "$CP_DATA"
 REPORT_DIR="$REPO/.smoke-reports"; mkdir -p "$REPORT_DIR"
 REPORT="$REPORT_DIR/automation-v1-$NS.log"
 CP_IMAGE="webmm/control-plane:$NS"
 RT_IMAGE="webmm/user-runtime:$NS"
 CP_CTR="webmm-control-plane"
-CP_VOL="webmm-$NS-cp-db"
 SOCK="$SOCKDIR/provisioner.sock"
 CP_PID=""; PROV_PID=""; PORT=""; A_CTR=""; B_CTR=""
 PASS=0; FAIL=0
@@ -69,7 +76,6 @@ cleanup() {
   [ -n "$CP_PID" ] && kill -0 "$CP_PID" 2>/dev/null && kill "$CP_PID" 2>/dev/null || true
   [ -n "$PROV_PID" ] && kill -0 "$PROV_PID" 2>/dev/null && kill "$PROV_PID" 2>/dev/null || true
   docker rm -f "$CP_CTR" ${A_CTR:+"$A_CTR"} ${B_CTR:+"$B_CTR"} >/dev/null 2>&1 || true
-  docker volume rm -f "$CP_VOL" >/dev/null 2>&1 || true
   # WMM-20261002-01: per-user bridge networks are provisioner-owned and are
   # NOT removed by `docker rm`. Without this, every run leaks one subnet and
   # the daemon eventually refuses with "all predefined address pools have
@@ -115,16 +121,16 @@ PROV_TOKEN="$(randhex 24)"; AUTH_KEY="$(randhex 32)"; SOCKET_GID="$(id -g)"
 PORT="$(node -e "const s=require('net').createServer();s.listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close()})")"
 export WEBMM_PROVISIONER_SOCKET="$SOCK" WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN"
 export WEBMM_RUNTIME_AUTH_KEY="$AUTH_KEY" WEBMM_RUNTIME_IMAGE="$RT_IMAGE"
-export WEBMM_AUTOMATION_ROOT="$CATALOGUE" WEBMM_DOCKER_SOCKET="${DOCKER_SOCK:-/var/run/docker.sock}"
+export WEBMM_HOST_ROOT="$HOST_ROOT" WEBMM_DOCKER_SOCKET="${DOCKER_SOCK:-/var/run/docker.sock}"
+unset WEBMM_AUTOMATION_ROOT
 node "$REPO/scripts/webmm-provisioner.js" >> "$REPORT" 2>&1 & PROV_PID="$!"
 for _ in $(seq 1 50); do [ -S "$SOCK" ] && break; sleep .2; done
 [ -S "$SOCK" ] && pass "private provisioner ready" || fail "private provisioner ready"
 chmod 0750 "$SOCKDIR"
 chgrp "$SOCKET_GID" "$SOCKDIR"
-docker volume create "$CP_VOL" >> "$REPORT" 2>&1
 docker run -d --name "$CP_CTR" --label webmm.component=control-plane --label webmm.managed-by=operator --label webmm.gateway-contract=v1 \
   --read-only --tmpfs /tmp --user 10001:10001 --group-add "$SOCKET_GID" --cap-drop ALL --security-opt no-new-privileges:true \
-  -v "$CP_VOL:/var/lib/webmm" -v "$CATALOGUE:/automation:ro" -v "$POLICY:/var/lib/webmm/policy" -v "$SOCKDIR:/run/webmm" \
+  -v "$CP_DATA:/var/lib/webmm" -v "$CATALOGUE:/automation:ro" -v "$SOCKDIR:/run/webmm" \
   -p "127.0.0.1:$PORT:3101" -e WEBMM_CP_DB_PATH=/var/lib/webmm/control-plane.db -e MULTIMANAGER_DATA_DIR=/tmp/mm-data \
   -e WEBMM_CATALOGUE_ROOT=/automation -e WEBMM_CP_POLICY_PATH=/var/lib/webmm/policy/enabled-projects.txt \
   -e WEBMM_BOOTSTRAP_ADMIN_LOGIN=smoke-admin -e WEBMM_BOOTSTRAP_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
@@ -169,7 +175,8 @@ provisioning_diagnostics() {
   timeout 15s docker exec "$CP_CTR" node -e "const D=require('/app/node_modules/better-sqlite3')('/var/lib/webmm/control-plane.db',{readonly:true});for(const r of D.prepare('select state from cp_runtime_registry order by user_id').all())console.log('registry_state='+r.state)" >> "$REPORT" 2>&1 || log "registry_state=UNAVAILABLE"
   printf 'docker_ps_a:\n' >> "$REPORT"; docker ps -a --format '{{.Names}} {{.Status}}' | grep -E 'webmm-(runtime|control-plane)' >> "$REPORT" 2>&1 || true
   printf 'docker_networks:\n' >> "$REPORT"; docker network ls --format '{{.Name}}' | grep '^webmm-' >> "$REPORT" 2>&1 || true
-  printf 'docker_volumes:\n' >> "$REPORT"; docker volume ls --format '{{.Name}}' | grep '^webmm-' >> "$REPORT" 2>&1 || true
+  printf 'docker_volumes:\n' >> "$REPORT"; docker volume ls --format '{{.Name}}' | grep -c '^webmm-' >> "$REPORT" 2>&1 || true
+  printf 'hostroot_users=%s\n' "$(ls "$HOST_ROOT/users" 2>/dev/null | wc -l)" >> "$REPORT"
   log "provisioning_diagnostics=end"
 }
 if wait_ready "$A_COOKIE" && wait_ready "$B_COOKIE"; then
@@ -311,6 +318,28 @@ else
   printf '%s' "$BUSY_MULTI" | tee -a "$REPORT"
 fi
 post "$A_COOKIE" "$A_CSRF" "/api/v1/profiles/$PA_ID/browser/stop" '{}' >/dev/null
+
+# WMM-20261006-01: profile quota. smoke-a holds PA + PA2 (2 profiles, limit 10):
+# 8 more must 201, the 11th must 409 PROFILE_QUOTA_EXCEEDED with used/limit.
+QUOTA_OK=0
+for i in 1 2 3 4 5 6 7 8; do
+  QCODE="$(create_profile "$A_COOKIE" "$A_CSRF" "smoke-a-q$i" | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{try{const x=JSON.parse(d);console.log(x.id?'201':'FAIL:'+(x.error&&x.error.code||'UNKNOWN'))}catch{console.log('PARSE_ERROR')}})")"
+  [ "$QCODE" = 201 ] && QUOTA_OK=$((QUOTA_OK + 1)) || log "quota_fill_$i=$QCODE"
+done
+[ "$QUOTA_OK" = 8 ] && pass "quota fill to limit (8 more profiles)" || fail "quota fill to limit"
+OVER="$(create_profile "$A_COOKIE" "$A_CSRF" smoke-a-over)"
+if printf '%s' "$OVER" | grep -q PROFILE_QUOTA_EXCEEDED && printf '%s' "$OVER" | grep -q '"used":10' && printf '%s' "$OVER" | grep -q '"limit":10'; then
+  pass "11th profile rejected with PROFILE_QUOTA_EXCEEDED used/limit"
+else
+  fail "quota rejection"
+  printf 'quota_over_response: %s\n' "$OVER" | tee -a "$REPORT"
+fi
+ULIST="$(curl -s --max-time 30 -H "Cookie: webmm_session=$ADMIN_COOKIE" "$API/api/v1/operator/users?limit=50")"
+if printf '%s' "$ULIST" | grep -q smoke-a && ! printf '%s' "$ULIST" | grep -qi 'password_hash'; then
+  pass "operator user list without secrets"
+else
+  fail "operator user list"
+fi
 
 log "SMOKE RESULT: $([ "$FAIL" = 0 ] && printf PASS || printf FAIL) ($PASS passes, $FAIL failures)"
 [ "$FAIL" = 0 ]

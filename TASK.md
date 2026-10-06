@@ -368,3 +368,273 @@ dev-БД (политика мин. 12 символов обойдена; сле�
 - Legacy `/api/settings|/logs|/schedules/*` vs control-plane слайс —
   продуктовый пробел (Settings save так и даёт 404).
 - Продакшн — только через TLS-terminating reverse proxy (без изменений).
+
+---
+
+# TASK — WMM-20261006-01: Admin-панель пользователей/квот + host-root storage (bind)
+
+| Field | Value |
+|---|---|
+| Status | IMPLEMENTED — ready for review, evidence in §15 below (uncommitted tree) |
+| Scope | Админка пользователей (список/создание/имя/пароль/disable/квота), `max_profiles` с enforcement, переезд всего persistent state на единый host-root с bind-mounts |
+| Baseline | `59ff224` on current branch |
+| Architecture | Топология без изменений (control plane + per-user runtime через restricted provisioner). Меняется только storage driver (named volumes → binds под одним корнем) + новая policy-колонка. Привилегии/границы не расширяются |
+| Persistent Goal | §14 ниже, активировать до реализации |
+
+## 1. Context and goal
+
+Согласовано с владельцем (2026-10-05/06): нужна веб-админка — заведение
+пользователей (у каждого свой контейнер), лимит профилей, глобальный список
+проектов для всех, правка имени/пароля; пути скриптов задает только админ;
+все данные/БД/конфиги лежат в хост-директориях и только монтируются в докеры.
+
+Цель среза: единый `WEBMM_HOST_ROOT` + binds, `cp_users.max_profiles`
+(default 10, админ безлимитный) с enforcement `409 PROFILE_QUOTA_EXCEEDED`,
+расширенный operator API и минимальная Admin Users UI. Начинаем с чистых
+данных, миграция старых volumes не требуется (не пре-альфа).
+
+## 2. Scope
+
+In scope:
+
+- `WEBMM_HOST_ROOT` (absolute, required, fail-closed); layout:
+  `<ROOT>/control-plane/control-plane.db`,
+  `<ROOT>/control-plane/policy/enabled-projects.txt`,
+  `<ROOT>/automation/` (shared source, ro),
+  `<ROOT>/users/<suffix>/data/{db,profiles,extensions,runtime}`,
+  `<ROOT>/users/<suffix>/logs/...`,
+  `<ROOT>/users/<suffix>/config/` (per-user config, ro в рантайм);
+- provisioner: binds вместо named volumes, `mkdir -p + chown 10001:10001`,
+  containment-check, удаление container+network без удаления хост-директорий;
+- `compose.yaml`/`compose.dev.yaml`: binds на подпути нового корня;
+  `WEBMM_CP_DB_PATH`, `WEBMM_CP_POLICY_PATH`, `WEBMM_CATALOGUE_ROOT`,
+  `WEBMM_AUTOMATION_ROOT` указывают внутрь корня;
+- DB: `cp_users.max_profiles INTEGER NULL`, backfill `10`, `NULL` = безлимит
+  (только admin); `CHECK (max_profiles IS NULL OR max_profiles BETWEEN 1 AND 1000)`;
+- operator API: `GET /operator/users` (admin, pagination),
+  расширение `POST /operator/users` (`create` принимает `maxProfiles`,
+  новый `enable`), `PATCH /operator/users/:userId`
+  (`loginDisplay|password|maxProfiles`), self-service `PATCH /api/v1/auth/me`
+  (свои display/password); смена пароля = revoke чужих сессий;
+- quota enforcement на создании профиля: подсчет в рантайме юзера,
+  превышение → `409 { code: PROFILE_QUOTA_EXCEEDED, details: { used, limit } }`;
+- Admin Users UI `/admin/users` (meta admin): таблица
+  (login/role/used/limit/runtime state/created/disabled), create/edit,
+  enable/disable, runtime ensure/stop/remove (статус, без удаления данных),
+  read-only блок каталога (без абсолютных host-путей в API);
+- docs: `DEPLOY.md` (новый layout), `API.md`, `DATABASE.md`, `CHANGELOG.md`.
+
+Out of scope:
+
+- удаление пользователя с данными; смена `login_norm`; загрузка проектов
+  через UI; смена automation root из UI (только просмотр/валидация);
+  дисковые FS-квоты; миграция старых named volumes; scheduler/executor/UI
+  сверх админки; `login_norm`-rename отдельным endpoint — только по новой задаче.
+
+## 3. Confirmed current state (code references)
+
+- `src/control-plane/users.js:115-155` — только `createUser/disableUser`,
+  нет list/rename/set-password/quota; `MIN_PASSWORD_LEN=12`.
+- `src/control-plane/db.js:40-48` — `cp_users` без `max_profiles`;
+  CP DB отдельно от runtime DB, в контейнер не монтируется.
+- `src/control-plane/routes.js:1532-1563` — `POST /operator/users`
+  только `create|disable`, нет list/patch/enable.
+- `src/control-plane/catalogue-policy.js` — глобальный
+  `enabled-projects.txt`, уже общий для всех (UI `OperatorProjects.vue` есть).
+- `src/provisioner/service.js:210-288` — `buildContainerConfig` с
+  `${names.dataVolume}:/data`, `${names.logsVolume}:/logs`, `ensureVolume`
+  с label-ownership; `resolveAutomationRoot` требует абсолютный
+  `WEBMM_AUTOMATION_ROOT`.
+- `compose.yaml:57-80` — named volumes `control-plane-data`,
+  `control-plane-policy` + bind `/automation`; runtime volumes создаются
+  provisioner, не compose.
+- GUI: `router.js:28` — `/operator/projects` (admin); users-админки нет.
+
+## 4. Required design
+
+### 4.1 Storage
+
+- Один env `WEBMM_HOST_ROOT` (абсолютный, required; относительный/пустой —
+  fail-closed на старте CP и provisioner). Все сабдиры выводятся сервером:
+  per-user суффикс из `deriveResourceNames(userId).suffix`, клиентский путь
+  никогда не принимается (traversal невозможен по построению) + resolved
+  containment-check `isPathInside(ROOT, candidate)`.
+- Provisioner `mkdir -p {data,logs,config}` с `0700` для data, `chown -R
+  10001:10001` через существующий volume-init паттерн (helper с `CHOWN`);
+  binds: `<user>/data:/data`, `<user>/logs:/logs`,
+  `<user>/config:/config:ro` (если существует, иначе omit),
+  `<ROOT>/automation:/automation:ro`.
+- Label-ownership для volumes уходит; вместо него — canonical-path proof:
+  путь собран только из ROOT+suffix, перед mount/remove проверка
+  `realpath` внутри ROOT. `removeRuntime` удаляет только container+network,
+  хост-директории не трогает никогда.
+- Control-plane DB/policy/automation переезжают дефолтами внутрь ROOT;
+  явные абсолютные overrides остаются, но обязаны лежать внутри ROOT
+  (иначе fail-closed).
+
+### 4.2 Quota
+
+- `max_profiles`: `NULL` только у `role='admin'` (безлимит); у `user` всегда
+  число, default 10, backfill 10. Изменение — только admin.
+- Enforcement в control plane на `POST /api/v1/profiles` до проксирования в
+  runtime: `used = countProfilesInRuntime(userId)`, `used >= limit` → 409.
+  Ответ включает `used/limit` для UI `использовано/лимит`. Ответы API
+  никогда не содержат host-путей, суффиксов, container/network имен.
+
+### 4.3 API/UI
+
+- Все operator routes: admin session + CSRF + audit (actor/action/resource/
+  result, без секретов) + pagination для list (TS §18).
+- `login_norm` неизменяем; правится только `login_display` (trim, 1..64)
+  и пароль (те же 12..256 правила). Password в ответах нет никогда.
+- UI: новый `AdminUsers.vue` + store, пункт меню только для admin
+  (навигация прячется, API все равно authorizes). Storage-блок — только
+  derived_naming/labels без абсолютных путей.
+
+## 5. Functional / non-functional requirements
+
+- Создание юзера сразу доступно для ensureRuntime по первому запросу;
+  disable = revoke сессий + tickets + close streams, runtime остается до
+  явного remove (данные целы).
+- Concurrent create профиля при исчерпанной квоте не создает лишний профиль
+  (проверка+создание под per-user сериализацией control plane).
+- `docker restart` рантайма/СР не теряет `/data|/logs` (bind persists);
+  fresh recreate подхватывает те же binds.
+- Non-root, read-only rootfs, `cap_drop ALL`, seccomp — без изменений.
+
+## 6. Migration and rollback
+
+- Fresh root required: если `<ROOT>/users/*` существует и не пуст — provisioner
+  fail-closed без затирания. Старой миграции нет.
+- Rollback: остановить, вернуть compose/provisioner на предыдущий образ+конфиг;
+  новые binds просто перестают использоваться, старые volumes не удаляются
+  задачей. Откат DB — restore файла `control-plane.db` (аддитивная колонка,
+  downgrade = ignore column).
+
+## 7. Implementation plan
+
+1. CP DB: `max_profiles` + backfill + тесты (`db.js`, migration helper).
+2. `users.js`: `listUsers/setDisplay/setPassword/setQuota/enableUser`,
+   валидация (display 1..64, quota 1..1000|NULL-admin-only).
+3. `routes.js`: `GET /operator/users`, расширение `POST`, новый `PATCH`,
+   `PATCH /auth/me`, quota preflight на create-profile, error mapping
+   (`PROFILE_QUOTA_EXCEEDED` 409, `LOGIN_CONFLICT` 409, `USER_NOT_FOUND` 404).
+4. Provisioner: `resolveHostRoot`, `ensureUserDirs+chown`, binds в
+   `buildContainerConfig`, удаление volume-логики, path-proof, тесты пинов.
+5. `compose.yaml` + `compose.dev.yaml` + `deploy/` env templates под новый корень.
+6. GUI: `AdminUsers.vue` + store + router `meta admin` + меню; used/limit.
+7. Docs: `DEPLOY.md` layout/env table, `API.md` endpoints+errors,
+   `DATABASE.md` schema, `CHANGELOG.md` Unreleased.
+8. Проверки §8; `ToDo.md` только после acceptance.
+
+## 8. Verification
+
+```bash
+npx vitest run tests/unit tests/integration/control-plane-provisioner.test.js
+npm run lint
+npm run build --prefix gui
+bash -n scripts/automation-v1-docker-smoke.sh
+```
+
+На approved Linux Docker host (fresh `WEBMM_HOST_ROOT`):
+
+```bash
+bash scripts/automation-v1-docker-smoke.sh
+# + ручной сценарий: admin login → create user (limit 10) → 10 профилей OK →
+# 11-й 409 PROFILE_QUOTA_EXCEEDED → disable → данные на хосте целы →
+# restart CP/runtime → данные на месте
+```
+
+## 9. Acceptance criteria
+
+1. Fresh стенд поднимается только с абсолютным `WEBMM_HOST_ROOT`; все
+   state-файлы лежат внутри него по layout §2.
+2. `GET /operator/users` + create/enable/disable/patch работают только у
+   admin; юзер правит только себя (`/auth/me`); пароли нигде не возвращаются.
+3. 10 профилей создаются, 11-й — `409 PROFILE_QUOTA_EXCEEDED` с
+   `used/limit`; админ с `NULL` создает без лимита.
+4. Disable сохраняет хост-директории; restart/recreate не теряет данные.
+5. API не отдает host-путей/container-имен/портов; audit без секретов.
+6. Unit/integration suites PASS, lint 0 errors, GUI build PASS, Linux Docker
+   smoke green (полный + ручной quota-сценарий).
+
+## 10. Risks and stop conditions
+
+- Bind-пермишены/SELinux на хосте капризнее volumes — при `EACCES` внутри
+  рантайма стоп с санитизированным evidence, без `chmod 777`/privileged.
+- Гонка quota при параллельных create — гасится per-user сериализацией;
+  если счетчик рантайма недоступен — fail-closed 503, не пропуск.
+- Занятый/непустой ROOT — не затирать, fail-closed и вопрос владельцу.
+
+## 11. Documentation requirements
+
+`DEPLOY.md` (layout+env), `API.md` (users/quota errors), `DATABASE.md`
+(`max_profiles`), `CHANGELOG.md`. Никаких capacity SLO; ROOT — host-specific policy.
+
+## 12. Definition of Done
+
+Все критерии §9 с evidence на финальном коммите. Storage-контракт,
+quota-логика, API, UI и доки согласованы. Посторонних изменений нет.
+
+## 13. Follow-ups (не входят)
+
+Переименование `login_norm`, удаление с данными, загрузка проектов через UI,
+FS-квоты, remote workers/multi-host (§32.1 — отдельным обсуждением).
+
+## 14. Persistent Goal
+
+Довести WMM-20261006-01 до green: host-root binds + quota + admin API/UI с
+доказательствами (suites, lint, build, fresh Linux Docker smoke + ручной
+quota/recreate-сценарий). После любого failure — следующий конкретный
+безопасный шаг (диагностика/фикс/проверка), не статус-отчет. Стоп только при
+недоступной Linux/Docker-среде, доказанном вендор-блокере или требующем
+решения расширении scope.
+
+## 15. Evidence (developer, 2026-10-06, uncommitted tree)
+
+Acceptance §9 — по пунктам:
+
+1. ✅ Fresh стенд требует абсолютный `WEBMM_HOST_ROOT` (provisioner
+   preflight + `resolveHostRoot` fail-closed); state查询 по layout §2
+   (smoke `hostroot_users=2`, binds `:ro` + user dirs в инспекте).
+2. ✅ `GET /operator/users` + create/enable/disable/patch только admin
+   (403 иначе); self-service `PATCH /auth/me`; пароли нигде не
+   возвращаются (smoke `operator user list without secrets`, unit 6/6).
+3. ✅ Quota: 10 профилей OK, 11-й — `409 PROFILE_QUOTA_EXCEEDED` с
+   `used:10/limit:10` (smoke PASS); admin `NULL` безлимитный (unit).
+4. ✅ Disable сохраняет хост-директории (`removeRuntime` больше не удаляет
+   volumes — их нет; binds untouched); restart/recreate не теряет данные
+   (smoke `runtime restart reconciles`, профили пережили recreate в
+   multi/lease-conflict/quota стадиях).
+5. ✅ API без host-путей/container-имён/портов (сериализаторы не менялись,
+   `userStateDirs` не экспонируется); audit без секретов.
+6. ✅ Suites: unit 1065 passed + 5 предсущих win-path `profile-path`
+   (файлы не тронуты); provisioner suites 22/22; gateway/runtime/sessions
+   30/30; lint 0 errors (78 warnings = baseline); GUI build PASS;
+   fresh-image Linux Docker smoke **29/0**
+   (`.smoke-reports/automation-v1-automation-v1-20261005-165030-2764208.log`),
+   включая lease-conflict и quota-срез.
+
+По пути (доказанные находки, все в коде/доках/харнесе):
+
+- Fake-Docker в тестах не имел `/wait` и считал helper-chown телом
+  рантайма → 10/16 красных на чистом дереве тоже. Добавлены `/wait → 200
+  {StatusCode:0}` и фильтр `volume-init` из `containerBodies`; call-asserts
+  считают только runtime-контейнеры.
+- Bind-пермишены: helper с `CapDrop ALL` — root без `DAC_OVERRIDE`,
+  `opendir(0700)` падает (`chown exit 1`, поймано живьём). Добавлен
+  точечный `DAC_READ_SEARCH` в helper (без `DAC_OVERRIDE`, networkless,
+  read-only rootfs, удаляется сразу). Named volumes маскировали это
+  правами от демона.
+- CP bind обязан существовать и быть writable 10001 (bind не наследует
+  ownership образа): харнесы делают `chmod 777` на throwaway dir,
+  production — `chown 10001` (DEPLOY.md).
+- Прочие харнесы переведены на host-root механически (cold-start,
+  fast-cycle, catch-stack, cookie-v1, webmm-dev.sh); объемный
+  `control-plane-provisioning-smoke.sh` пинит удалённый volume-контракт —
+  помечен гардом под отдельный срез, не запускать.
+
+Непроверено: ручной redraw Admin Users UI в браузере (dev-стенд снесён
+для smoke); компоненты покрыты build + store-контрактом API. Миграция
+старых volumes не делалась сознательно (fresh root). Коммита нет —
+по прямому указанию.

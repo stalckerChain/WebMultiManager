@@ -111,6 +111,16 @@ Backup/restore policy — копирование файла вместе с cont
 при остановленном writer; после restore выполняются те же проверки
 чтения (fail-closed пустой список при отсутствии/повреждении).
 
+## User profile quota (WMM-20261006-01)
+
+Аддитивная колонка `cp_users.max_profiles INTEGER NULL
+CHECK(max_profiles IS NULL OR (max_profiles BETWEEN 1 AND 1000))`:
+создаётся в `CREATE TABLE` для новых БД и `ALTER TABLE` + backfill `10`
+для существующих (`migrateControlPlaneTables`, вызывается из
+`initControlPlaneDb`). `NULL` = безлимит, разрешён только `role='admin'`;
+у `user` всегда число, дефолт 10. Downgrade = ignore column; backup/restore —
+файл `control-plane.db` при остановленном writer.
+
 ## Legacy schema
 
 Старая desktop schema сохранена в

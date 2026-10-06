@@ -10,7 +10,8 @@
     "automation": "Автоматизация",
     "scheduler": "Расписание",
     "projects": "Проекты",
-    "operatorProjects": "Политика каталога"
+    "operatorProjects": "Политика каталога",
+    "adminUsers": "Пользователи"
   },
   "auth": {
     "loginTitle": "Вход",
@@ -410,5 +411,23 @@
     "runStarted": "Запущен: {value}",
     "runFinished": "Завершён: {value}",
     "runFailure": "Ошибка: {code}"
+  },
+  "adminUsers": {
+    "title": "Пользователи",
+    "login": "Логин",
+    "password": "Пароль",
+    "newPassword": "Новый пароль (необязательно)",
+    "leaveBlank": "Оставьте пустым чтобы не менять",
+    "role": "Роль",
+    "quota": "Лимит профилей",
+    "unlimited": "Без лимита",
+    "status": "Статус",
+    "active": "Активен",
+    "disabled": "Отключен",
+    "actions": "Действия",
+    "create": "Создать пользователя",
+    "edit": "Редактировать",
+    "enable": "Включить",
+    "disable": "Отключить"
   }
 }

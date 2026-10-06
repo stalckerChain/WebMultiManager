@@ -307,31 +307,33 @@ user runtime на внутренний `userId` через host-side `webmm-prov
   Граница: control-plane v1 API и его SQLite существуют ТОЛЬКО в этом
   deployment — `src/core/app.js` (код внутри каждого user runtime) их
   не монтирует и базу не создаёт.
-- Trusted automation catalogue policy (WMM-20260929-01): единственный
-  операторский source — обязательный абсолютный host-каталог
-  `WEBMM_AUTOMATION_ROOT`.
-  Provisioner bind-mountит ровно его как `/automation:ro` в каждый user
-  runtime (`resolveBinds`), а `compose.yaml` bind-mountит тот же host path
-  как `/automation:ro` в control plane (`WEBMM_CATALOGUE_ROOT=/automation`;
-  отдельного named volume НЕТ — иначе control plane и runtimes читали бы
-  разные источники). `WEBMM_AUTOMATION_ROOT` обязан совпадать у host
-  provisioner-процесса и compose; control plane стартует fail-closed при
-  относительном пути и логирует только counts без путей. Отдельный
-  control-plane-only writable `control-plane-policy:/var/lib/webmm/policy`
-  (`WEBMM_CP_POLICY_PATH=/var/lib/webmm/policy/enabled-projects.txt`;
-  в provisioner/user runtime этот mount НЕ передаётся). Оператор наполняет
-  source вне UI (например, `git pull` approved projects); одно и то же
-  абсолютное значение должно быть записано в Compose environment и
-  `/etc/webmm/provisioner.env`, относительное/отсутствующее значение
-  отклоняется provisioner; Compose передаёт тот же interpolation marker в
-  control plane, который также fail-closed проверяет absolute form до
-  обслуживания catalogue API;
-  `enabled-projects.txt` правится только admin через
-  `PUT /api/v1/operator/projects/enabled` (atomic rename, backup —
-  копия файла рядом с control-plane volume при остановленном writer).
-  Dev override (`compose.dev.yaml`) подменяет source на repo bind
-  `./automation:/automation:ro` и хранит policy в том же
-   `control-plane-data` volume.
+- Trusted automation catalogue policy (WMM-20260929-01, host-root layout
+  WMM-20261006-01): весь persistent state живёт под одним обязательным
+  абсолютным `WEBMM_HOST_ROOT` (например `/srv/webmm`):
+  `<ROOT>/control-plane/control-plane.db`,
+  `<ROOT>/control-plane/policy/enabled-projects.txt`,
+  `<ROOT>/automation/` (shared source, ro),
+  `<ROOT>/users/<suffix>/data|logs|config` (суффикс выводится сервером из
+  `userId`, клиентский путь не принимается). Provisioner bind-mountит
+  `<ROOT>/automation` как `/automation:ro` и per-user dirs как
+  `/data`, `/logs`, `/config:ro` (named volumes удалены; хост-директории
+  provisioner никогда не удаляет). `compose.yaml` bind-mountит
+  `<ROOT>/control-plane` → `/var/lib/webmm` и `<ROOT>/automation` →
+  `/automation:ro`. Явный `WEBMM_AUTOMATION_ROOT`-override разрешён только
+  внутри `WEBMM_HOST_ROOT`, иначе fail-closed. `enabled-projects.txt`
+  правится только admin через `PUT /api/v1/operator/projects/enabled`.
+  Оператор заранее создаёт `<ROOT>/control-plane` и `<ROOT>/automation`
+  (bind source обязан существовать; per-user dirs создаёт provisioner с
+  `chown 10001`). `<ROOT>/control-plane` должен быть записываемым UID 10001
+  (`chown 10001:10001`; bind не наследует ownership образа, как это делали
+  named volumes), `<ROOT>/automation` — читаемым.
+  Control plane стартует fail-closed при относительном пути и логирует
+  только counts без путей. Оператор наполняет source вне UI (например,
+  `git pull` approved projects); одно и то же значение `WEBMM_HOST_ROOT`
+  должно быть записано в Compose environment и `/etc/webmm/provisioner.env`.
+  Backup `enabled-projects.txt` и `control-plane.db` — копии файлов рядом
+  при остановленном writer. Dev override (`compose.dev.yaml`) подменяет
+  source на repo bind `./automation:/automation:ro`.
 - Single-task executor: runtime image задаёт
   `WEBMM_AUTOMATION_PYTHON=/usr/bin/python3`. В production это должен быть
   абсолютный путь к regular executable в image с operator-provided project

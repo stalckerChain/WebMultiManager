@@ -518,3 +518,26 @@ manifest, runtime повторно сверяет его со своим `/autom
 Старый desktop API сохранён в
 [legacy API](legacy/desktop/docs/API.md). Он не является
 поддерживаемым server contract и будет удалён отдельной задачей.
+
+### Admin users and profile quota (WMM-20261006-01, implemented)
+
+Admin-only (`role: admin` + CSRF; остальные получают `403 FORBIDDEN`):
+
+- `GET /api/v1/operator/users?limit=&offset=` → `{ users, total }`.
+  Элемент: `{ userId, login, role, maxProfiles (null = безлимит, только
+  admin), createdAt, disabledAt }`. Пароли и host-пути не возвращаются.
+- `POST /api/v1/operator/users { action: 'create', login, password,
+  role?, maxProfiles? }` → `201 { user }` (`LOGIN_CONFLICT` 409,
+  `INVALID_MAX_PROFILES` 400). Дефолт: user → 10, admin → null.
+- `POST /api/v1/operator/users { action: 'disable'|'enable', userId }` →
+  `{ user }` (`USER_NOT_FOUND` 404). Disable отзывает сессии и stream
+  tickets; хост-данные сохраняются.
+- `PATCH /api/v1/operator/users/:userId { loginDisplay?, password?,
+  maxProfiles? }` → `{ user }`. Смена пароля отзывает все сессии цели.
+- `PATCH /api/v1/auth/me { loginDisplay?, password? }` — пользователь правит
+  себя; смена пароля отзывает все остальные его сессии.
+
+Квота: `POST /api/v1/profiles` и `POST /api/v1/profiles/batch` считают
+профили в собственном runtime до создания; превышение →
+`409 { error: { code: 'PROFILE_QUOTA_EXCEEDED', details: { used, limit } } }`.
+Недоступный runtime → `503 RUNTIME_UNAVAILABLE` (fail-closed, не пропуск).

@@ -51,23 +51,54 @@ function getLogger() {
 }
 
 const RUNTIME_IMAGE = process.env.WEBMM_RUNTIME_IMAGE || 'webmm/user-runtime:wmm-20260919-03';
-// Single shared catalogue source (WMM-20260929-01): the host operator
-// directory bind-mounted as /automation:ro into every user runtime AND into
-// the control plane (compose.yaml bind). It MUST be one explicit absolute
-// host path, identically configured for the host provisioner process
-// (/etc/webmm/provisioner.env) and compose. A CWD-dependent relative path
-// would silently diverge when the two processes start from different
-// working directories, so explicit relative values — and an unset value —
-// fail closed here instead of resolving against an accidental CWD.
+// Single shared catalogue source (WMM-20260929-01, host-root layout WMM-20261006-01):
+// default `<WEBMM_HOST_ROOT>/automation` bind-mounted as /automation:ro into
+// every user runtime AND into the control plane. An explicit
+// WEBMM_AUTOMATION_ROOT override is allowed only inside WEBMM_HOST_ROOT,
+// otherwise fail closed (prevents mounting arbitrary host paths).
+function resolveHostRoot(env = process.env) {
+  const explicit = env.WEBMM_HOST_ROOT;
+  if (explicit === undefined || explicit === '') {
+    throw new Error('WEBMM_HOST_ROOT is required (absolute host path of the WebMM state root), fails closed');
+  }
+  if (!path.isAbsolute(String(explicit))) {
+    throw new Error(`WEBMM_HOST_ROOT must be an absolute path, received: "${explicit}"`);
+  }
+  return path.resolve(String(explicit));
+}
+
+function isPathInsideRoot(root, candidate) {
+  const rel = path.relative(path.resolve(root), path.resolve(candidate));
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
 function resolveAutomationRoot(env = process.env) {
+  const root = resolveHostRoot(env);
   const explicit = env.WEBMM_AUTOMATION_ROOT;
   if (explicit === undefined || explicit === '') {
-    throw new Error('WEBMM_AUTOMATION_ROOT is required (absolute host path of the shared catalogue source), fails closed');
+    return path.join(root, 'automation');
   }
   if (!path.isAbsolute(String(explicit))) {
     throw new Error(`WEBMM_AUTOMATION_ROOT must be an absolute path, received: "${explicit}"`);
   }
-  return path.resolve(String(explicit));
+  const resolved = path.resolve(String(explicit));
+  if (path.resolve(resolved) !== path.resolve(root) && !isPathInsideRoot(root, resolved)) {
+    throw new Error('WEBMM_AUTOMATION_ROOT must be inside WEBMM_HOST_ROOT');
+  }
+  return resolved;
+}
+
+function userStateDirs(root, suffix) {
+  if (!/^[0-9a-f]{12}$/.test(String(suffix))) {
+    throw new Error('Invalid user suffix');
+  }
+  const base = path.join(path.resolve(root), 'users', String(suffix));
+  return {
+    base,
+    dataDir: path.join(base, 'data'),
+    logsDir: path.join(base, 'logs'),
+    configDir: path.join(base, 'config'),
+  };
 }
 const CONFIG_ROOT = process.env.WEBMM_CONFIG_ROOT || null; // optional operator root; null → omit /config
 const UID = '10001';
@@ -156,17 +187,6 @@ function applySocketOwnership(sockPath) {
   return { uid: st.uid, gid: st.gid, mode: (st.mode & 0o777).toString(8) };
 }
 
-/**
- * Expected ownership labels for per-user volumes/networks.
- */
-function expectedVolumeLabels(role, suffix) {
-  return {
-    'webmm.managed-by': 'webmm-provisioner',
-    'webmm.volume-role': role,
-    'webmm.scope': `user-${suffix}`,
-  };
-}
-
 function expectedNetworkLabels(suffix) {
   return {
     'webmm.managed-by': 'webmm-provisioner',
@@ -207,10 +227,10 @@ function ownershipConflict(what) {
  * could hit runtime B (token mismatch → 503). Unique per-user aliases keep
  * simultaneous multi-user routing deterministic.
  */
-function buildContainerConfig({ names, labels, seccompJson, configBind, automationBind, apiToken }) {
+function buildContainerConfig({ names, labels, seccompJson, configBind, automationBind, apiToken, userDirs }) {
   const binds = [
-    `${names.dataVolume}:/data`,
-    `${names.logsVolume}:/logs`,
+    `${userDirs.dataDir}:/data`,
+    `${userDirs.logsDir}:/logs`,
     `${automationBind}:/automation:ro`,
   ];
   if (configBind) binds.push(`${configBind}:/config:ro`);
@@ -269,22 +289,35 @@ function buildContainerConfig({ names, labels, seccompJson, configBind, automati
 }
 
 function resolveBinds(names) {
-  // /automation: shared trusted catalogue, read-only. Must exist on host.
+  // /automation: shared trusted catalogue, read-only. Host-root layout
+  // (WMM-20261006-01): per-user data/logs/config live in
+  // <HOST_ROOT>/users/<suffix>/{data,logs,config} and are bind-mounted.
+  // Host directories are never deleted by the provisioner.
+  const root = resolveHostRoot();
   const automationRoot = resolveAutomationRoot();
   if (!fs.existsSync(automationRoot)) {
     throw new Error(`Automation catalogue root missing: ${automationRoot}`);
   }
+  const userDirs = userStateDirs(root, names.suffix);
+  for (const dir of [userDirs.dataDir, userDirs.logsDir, userDirs.configDir]) {
+    const resolved = path.resolve(dir);
+    if (!isPathInsideRoot(root, resolved)) {
+      throw new Error('User state directory escapes host root');
+    }
+  }
   let configBind = null;
+  if (fs.existsSync(userDirs.configDir)) {
+    configBind = userDirs.configDir;
+  }
   if (CONFIG_ROOT) {
     const candidate = path.resolve(CONFIG_ROOT, names.suffix);
-    // Validate inside operator root (no traversal: suffix is hex-only).
-    const root = path.resolve(CONFIG_ROOT);
-    const rel = path.relative(root, candidate);
+    const cfgRoot = path.resolve(CONFIG_ROOT);
+    const rel = path.relative(cfgRoot, candidate);
     if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && fs.existsSync(candidate)) {
       configBind = candidate;
     }
   }
-  return { automationBind: automationRoot, configBind };
+  return { automationBind: automationRoot, configBind, hostRoot: root, userDirs };
 }
 
 function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerSocket, authToken, seccomp, runtimeAuthKey }) {
@@ -479,14 +512,6 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
     return 'absent';
   }
 
-  async function inspectVolumeLabels(name) {
-    const res = await docker('GET', `/volumes/${encodeURIComponent(name)}`, undefined);
-    if (res.status === 404) return null; // absent → idempotent skip
-    if (res.status !== 200) throw mapDockerError('volume inspect', res);
-    const body = res.body || {};
-    return body.Labels || ((body.Volume || {}).Labels) || {};
-  }
-
   async function inspectNetworkLabels(name) {
     const res = await docker('GET', `/networks/${encodeURIComponent(name)}`, undefined);
     if (res.status === 404) return null; // absent → idempotent skip
@@ -516,30 +541,40 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
     return { created: true };
   }
 
-  async function ensureVolume(name, role, suffix) {
-    const res = await docker('GET', `/volumes/${encodeURIComponent(name)}`, undefined);
-    if (res.status === 200) {
-      const labels = ((res.body && res.body.Volume) || res.body || {}).Labels || (res.body && res.body.Labels) || {};
-      // Existing volume is reused ONLY on exact ownership match; a foreign
-      // or unlabeled same-named volume fails closed instead of being mounted
-      // into the runtime (that would leak another party's data).
-      if (!webmmLabelsMatch(labels, expectedVolumeLabels(role, suffix))) {
-        throw ownershipConflict(`volume ${name}`);
+  function ensureUserDirs(names) {
+    // Host-root layout (WMM-20261006-01): per-user data/logs/config live in
+    // <HOST_ROOT>/users/<suffix>/. Directories are created (0700 for data)
+    // and reused across recreates; they are NEVER deleted by the provisioner
+    // (disable/remove keeps host data). Ownership repair runs in the helper
+    // below (provisioner may lack direct chown rights on some hosts).
+    const root = resolveHostRoot();
+    const userDirs = userStateDirs(root, names.suffix);
+    for (const dir of [userDirs.dataDir, userDirs.logsDir, userDirs.configDir]) {
+      const resolved = path.resolve(dir);
+      if (!isPathInsideRoot(root, resolved)) {
+        throw new Error('User state directory escapes host root');
       }
-      return { created: false };
     }
-    const create = await docker('POST', '/volumes/create', {
-      Name: name,
-      Labels: expectedVolumeLabels(role, suffix),
-    });
-    if (create.status !== 201) throw mapDockerError('volume create', create);
-    return { created: true };
+    for (const [dir, mode] of [[userDirs.dataDir, 0o700], [userDirs.logsDir, 0o755], [userDirs.configDir, 0o755]]) {
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode });
+    }
+    return userDirs;
   }
 
-  async function initializeRuntimeVolumes(names) {
-    // Named volumes are created root-owned by Docker. Prepare them through a
-    // short-lived, networkless provisioner-owned helper so the actual runtime
-    // never starts as root merely to repair its own storage permissions.
+  async function initializeRuntimeVolumes(names, userDirs) {
+    // Host directories are created root-owned by mkdir. Prepare them through
+    // a short-lived, networkless provisioner-owned helper so the actual
+    // runtime never starts as root merely to repair its own storage
+    // permissions.
+    // Caps: CHOWN (take ownership to UID) + DAC_READ_SEARCH (list/traverse
+    // the 0700 host dirs). The helper runs as container-root with ALL
+    // dropped, hence without DAC_OVERRIDE — without DAC_READ_SEARCH even
+    // opendir(0700-epidemic-owned dir) fails (proven live: chown exit 1
+    // "cannot read directory"). Named volumes used to mask this because the
+    // daemon creates their backing dirs traversable. No DAC_OVERRIDE (never
+    // bypasses file permissions for reads/writes), no network, read-only
+    // rootfs, removed immediately after.
+    const dirs = userDirs || ensureUserDirs(names);
     const name = `${names.containerName}-volume-init`;
     const body = {
       Image: RUNTIME_IMAGE,
@@ -550,8 +585,8 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
         NetworkMode: 'none',
         ReadonlyRootfs: true,
         CapDrop: ['ALL'],
-        CapAdd: ['CHOWN'],
-        Binds: [`${names.dataVolume}:/data`, `${names.logsVolume}:/logs`],
+        CapAdd: ['CHOWN', 'DAC_READ_SEARCH'],
+        Binds: [`${dirs.dataDir}:/data`, `${dirs.logsDir}:/logs`],
       },
       Labels: { 'webmm.managed-by': 'webmm-provisioner', 'webmm.role': 'volume-init' },
     };
@@ -578,6 +613,7 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
 
   async function cleanupCreated(names, created) {
     // Best-effort removal of ONLY newly-created labelled resources.
+    // Host state directories are never deleted (disable keeps data).
     try {
       if (created.container) {
         await docker('DELETE', `/containers/${encodeURIComponent(names.containerName)}?force=1`, undefined).catch(() => {});
@@ -588,22 +624,12 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
         await docker('DELETE', `/networks/${encodeURIComponent(names.networkName)}`, undefined).catch(() => {});
       }
     } catch { /* ignore */ }
-    try {
-      if (created.data) {
-        await docker('DELETE', `/volumes/${encodeURIComponent(names.dataVolume)}`, undefined).catch(() => {});
-      }
-    } catch { /* ignore */ }
-    try {
-      if (created.logs) {
-        await docker('DELETE', `/volumes/${encodeURIComponent(names.logsVolume)}`, undefined).catch(() => {});
-      }
-    } catch { /* ignore */ }
   }
 
   async function createV1Container({ names, labels, apiToken }) {
-    const { automationBind, configBind } = resolveBinds(names);
+    const { automationBind, configBind, userDirs } = resolveBinds(names);
     const { name, body } = buildContainerConfig({
-      names, labels, seccompJson: sec.json, configBind, automationBind, apiToken,
+      names, labels, seccompJson: sec.json, configBind, automationBind, apiToken, userDirs,
     });
     const createRes = await docker('POST', `/containers/create?name=${encodeURIComponent(name)}`, body);
     if (createRes.status === 409) throw ownershipConflict(`container ${name}`);
@@ -658,15 +684,12 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
           // recreated here. Only this stopped container is removed; the fresh
           // one comes from the current server-owned buildContainerConfig, so
           // the full hardening contract is preserved.
-          const created = { network: false, data: false, logs: false, container: false };
+          const created = { network: false, container: false };
           try {
             const n = await ensureNetwork(names);
             created.network = n.created;
-            const d = await ensureVolume(names.dataVolume, 'user-data', names.suffix);
-            created.data = d.created;
-            const l = await ensureVolume(names.logsVolume, 'user-logs', names.suffix);
-            created.logs = l.created;
-            await initializeRuntimeVolumes(names);
+            const userDirs = ensureUserDirs(names);
+            await initializeRuntimeVolumes(names, userDirs);
             // No preliminary graceful stop here: the public stopRuntime path
             // already asked for one (30s grace), and a second blocking stop
             // would double the worst case toward the Docker client timeout on
@@ -678,7 +701,7 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
             created.container = true;
             const start = await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/start`, undefined);
             if (start.status !== 204 && start.status !== 304) {
-              await cleanupCreated(names, { ...created, network: false, data: false, logs: false });
+              await cleanupCreated(names, { ...created, network: false });
               throw mapDockerError('container start', start);
             }
             await ensureSingletonConnected(names.networkName);
@@ -692,20 +715,15 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
             throw wrapped;
           }
         }
-        // v0 → safe migration: retain exact data/log volumes + network,
+        // v0 → safe migration: retain host state dirs + network,
         // stop/remove ONLY its container, create v1, attach singleton.
-        // Volumes/network below are re-verified with exact label match;
-        // a foreign same-named volume/network aborts with RUNTIME_CONFLICT
-        // and the v0 container is left untouched.
-        const created = { network: false, data: false, logs: false, container: false };
+        // Host directories are reused as-is and never deleted.
+        const created = { network: false, container: false };
         try {
           const n = await ensureNetwork(names);
           created.network = n.created;
-          const d = await ensureVolume(names.dataVolume, 'user-data', names.suffix);
-          created.data = d.created;
-          const l = await ensureVolume(names.logsVolume, 'user-logs', names.suffix);
-          created.logs = l.created;
-          await initializeRuntimeVolumes(names);
+          const userDirs = ensureUserDirs(names);
+          await initializeRuntimeVolumes(names, userDirs);
           if ((raw.State || {}).Running) {
             await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/stop?t=${STOP_TIMEOUT_SECS}`, undefined).catch(() => {});
           }
@@ -714,7 +732,7 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
           created.container = true;
           const start = await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/start`, undefined);
           if (start.status !== 204 && start.status !== 304) {
-            await cleanupCreated(names, { ...created, network: false, data: false, logs: false });
+            await cleanupCreated(names, { ...created, network: false });
             throw mapDockerError('container start', start);
           }
           await ensureSingletonConnected(names.networkName);
@@ -728,21 +746,18 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
           throw wrapped;
         }
       }
-      // Fresh create: network + volumes first (scoped), then v1 container.
-      const created = { network: false, data: false, logs: false, container: false };
+      // Fresh create: network + host dirs first (scoped), then v1 container.
+      const created = { network: false, container: false };
       try {
         const n = await ensureNetwork(names);
         created.network = n.created;
-        const d = await ensureVolume(names.dataVolume, 'user-data', names.suffix);
-        created.data = d.created;
-        const l = await ensureVolume(names.logsVolume, 'user-logs', names.suffix);
-        created.logs = l.created;
-        await initializeRuntimeVolumes(names);
+        const userDirs = ensureUserDirs(names);
+        await initializeRuntimeVolumes(names, userDirs);
         await createV1Container({ names, labels, apiToken });
         created.container = true;
         const start = await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/start`, undefined);
         if (start.status !== 204 && start.status !== 304) {
-          await cleanupCreated(names, { ...created, network: false, data: false, logs: false });
+          await cleanupCreated(names, { ...created, network: false });
           throw mapDockerError('container start', start);
         }
         await ensureSingletonConnected(names.networkName);
@@ -827,16 +842,11 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
       if (info) {
         await docker('DELETE', `/containers/${encodeURIComponent(names.containerName)}?force=1`, undefined).catch(() => {});
       }
-      // Ownership-scoped deletion: every volume/network is inspected first
-      // and removed ONLY on exact webmm.* label match with this user's
-      // expected labels (which are the registry identity: both derive from
-      // the same canonical userId). A same-named foreign or unlabeled
-      // resource is never touched; the call then fails closed with
-      // RUNTIME_CONFLICT instead of reporting a false success.
+      // Ownership-scoped deletion: only the exact user network is removed on
+      // exact webmm.* label match. Host state directories
+      // (<HOST_ROOT>/users/<suffix>) are NEVER deleted (disable keeps data).
       let skipped = 0;
       const targets = [
-        { kind: 'volume', name: names.dataVolume, expected: expectedVolumeLabels('user-data', names.suffix) },
-        { kind: 'volume', name: names.logsVolume, expected: expectedVolumeLabels('user-logs', names.suffix) },
         { kind: 'network', name: names.networkName, expected: expectedNetworkLabels(names.suffix) },
       ];
       // Disconnect the exact verified singleton from the exact user network
@@ -856,20 +866,14 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
         // Network absent → nothing to disconnect; continue to scoped delete.
       }
       for (const t of targets) {
-        const actual = t.kind === 'volume'
-          ? await inspectVolumeLabels(t.name)
-          : await inspectNetworkLabels(t.name);
+        const actual = await inspectNetworkLabels(t.name);
         if (actual === null) continue; // already absent → idempotent skip
         if (!webmmLabelsMatch(actual, t.expected)) {
           try { logger.warn({ component: 'provisioner', kind: t.kind }, 'Remove skipped foreign resource'); } catch { /* ignore */ }
           skipped += 1;
           continue;
         }
-        if (t.kind === 'volume') {
-          await docker('DELETE', `/volumes/${encodeURIComponent(t.name)}`, undefined).catch(() => {});
-        } else {
-          await docker('DELETE', `/networks/${encodeURIComponent(t.name)}`, undefined).catch(() => {});
-        }
+        await docker('DELETE', `/networks/${encodeURIComponent(t.name)}`, undefined).catch(() => {});
       }
       if (skipped > 0) throw ownershipConflict('stale resource');
       return { runtimeId: names.runtimeId, state: 'absent' };
@@ -1030,4 +1034,4 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
   return { start, handleRequest, ensureRuntime, getRuntimeStatus, stopRuntime, removeRuntime, reconcileRuntimes, buildContainerConfig, verifyControlPlaneSingleton, ensureSingletonConnected, disconnectSingletonFromNetwork };
 }
 
-module.exports = { createProvisioner, buildContainerConfig, webmmLabelsMatch, expectedVolumeLabels, expectedNetworkLabels, resolveSocketGroup, applySocketOwnership, resolveAutomationRoot, RUNTIME_IMAGE, PROTOCOL_VERSION, CONTROL_PLANE_CONTAINER_NAME, CONTROL_PLANE_EXPECTED_LABELS };
+module.exports = { createProvisioner, buildContainerConfig, webmmLabelsMatch, expectedNetworkLabels, resolveSocketGroup, applySocketOwnership, resolveAutomationRoot, resolveHostRoot, userStateDirs, RUNTIME_IMAGE, PROTOCOL_VERSION, CONTROL_PLANE_CONTAINER_NAME, CONTROL_PLANE_EXPECTED_LABELS };

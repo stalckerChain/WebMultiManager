@@ -11,15 +11,16 @@ CP_IMAGE="${WEBMM_CP_IMAGE:?set WEBMM_CP_IMAGE}"
 docker inspect webmm-control-plane >/dev/null 2>&1 && { echo "BLOCKED: singleton exists" >&2; exit 3; }
 NS="fastcycle-$(date -u +%H%M%S)-$$"
 WORK="$(mktemp -d /tmp/webmm-fastcycle-XXXXXX)"; chmod 700 "$WORK"
-CATALOGUE="$WORK/catalogue"; POLICY="$WORK/policy"; SOCKDIR="$WORK/socket"
-mkdir -p "$CATALOGUE/projects" "$POLICY" "$SOCKDIR"
-chmod 755 "$WORK"; chmod 700 "$CATALOGUE" "$POLICY" "$SOCKDIR"
-CP_CTR="webmm-control-plane"; CP_VOL="webmm-$NS-cp-db"; SOCK="$SOCKDIR/provisioner.sock"
+HOST_ROOT="$WORK/hostroot"
+CATALOGUE="$HOST_ROOT/automation"; POLICY="$HOST_ROOT/control-plane/policy"; CP_DATA="$HOST_ROOT/control-plane"; SOCKDIR="$WORK/socket"
+mkdir -p "$CATALOGUE/projects" "$POLICY" "$SOCKDIR" "$CP_DATA"
+chmod 755 "$WORK"; chmod 700 "$CATALOGUE" "$POLICY" "$SOCKDIR" "$CP_DATA"
+chmod 777 "$CP_DATA"
+CP_CTR="webmm-control-plane"; SOCK="$SOCKDIR/provisioner.sock"
 A_CTR=""; PORT=""; PROV_PID=""
 cleanup() {
   [ -n "$PROV_PID" ] && kill "$PROV_PID" 2>/dev/null || true
   docker rm -f "$CP_CTR" ${A_CTR:+"$A_CTR"} >/dev/null 2>&1 || true
-  docker volume rm -f "$CP_VOL" >/dev/null 2>&1 || true
   # Per-user bridge networks are not removed by `docker rm` (see
   # automation-v1-docker-smoke.sh): remove this run's network explicitly.
   case "${A_CTR:-}" in webmm-runtime-*) docker network rm "webmm-net-${A_CTR#webmm-runtime-}" >/dev/null 2>&1 || true;; esac
@@ -33,16 +34,16 @@ AUTH_KEY="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex
 PORT="$(node -e "const s=require('net').createServer();s.listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close()})")"
 export WEBMM_PROVISIONER_SOCKET="$SOCK" WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN"
 export WEBMM_RUNTIME_AUTH_KEY="$AUTH_KEY" WEBMM_RUNTIME_IMAGE="$RT_IMAGE"
-export WEBMM_AUTOMATION_ROOT="$CATALOGUE" WEBMM_DOCKER_SOCKET="${DOCKER_SOCK:-/var/run/docker.sock}"
+export WEBMM_HOST_ROOT="$HOST_ROOT" WEBMM_DOCKER_SOCKET="${DOCKER_SOCK:-/var/run/docker.sock}"
+unset WEBMM_AUTOMATION_ROOT
 node "$REPO/scripts/webmm-provisioner.js" >/dev/null 2>&1 & PROV_PID="$!"
 for _ in $(seq 1 50); do [ -S "$SOCK" ] && break; sleep .2; done
 [ -S "$SOCK" ] || { echo "FAIL: no provisioner socket"; exit 1; }
 chmod 0750 "$SOCKDIR"
 chgrp "$(id -g)" "$SOCKDIR"
-docker volume create "$CP_VOL" >/dev/null
 docker run -d --name "$CP_CTR" --label webmm.component=control-plane --label webmm.managed-by=operator --label webmm.gateway-contract=v1 \
   --read-only --tmpfs /tmp --user 10001:10001 --group-add "$(id -g)" --cap-drop ALL --security-opt no-new-privileges:true \
-  -v "$CP_VOL:/var/lib/webmm" -v "$CATALOGUE:/automation:ro" -v "$POLICY:/var/lib/webmm/policy" -v "$SOCKDIR:/run/webmm" \
+  -v "$CP_DATA:/var/lib/webmm" -v "$CATALOGUE:/automation:ro" -v "$SOCKDIR:/run/webmm" \
   -p "127.0.0.1:$PORT:3101" -e WEBMM_CP_DB_PATH=/var/lib/webmm/control-plane.db -e MULTIMANAGER_DATA_DIR=/tmp/mm-data \
   -e WEBMM_CATALOGUE_ROOT=/automation -e WEBMM_CP_POLICY_PATH=/var/lib/webmm/policy/enabled-projects.txt \
   -e WEBMM_BOOTSTRAP_ADMIN_LOGIN=fc-admin -e WEBMM_BOOTSTRAP_ADMIN_PASSWORD="$ADMIN_PW" \

@@ -9,9 +9,11 @@ CP_IMAGE="${WEBMM_CP_IMAGE:?set WEBMM_CP_IMAGE}"
 docker inspect webmm-control-plane >/dev/null 2>&1 && { echo "BLOCKED: singleton exists" >&2; exit 3; }
 NS="catch-$(date -u +%H%M%S)-$$"
 WORK="$(mktemp -d /tmp/webmm-catch-XXXXXX)"; chmod 700 "$WORK"
-mkdir -p "$WORK/catalogue/projects" "$WORK/policy" "$WORK/socket"
-chmod 755 "$WORK"; chmod 700 "$WORK/catalogue" "$WORK/policy" "$WORK/socket"
-CP_CTR="webmm-control-plane"; CP_VOL="webmm-$NS-cp-db"; SOCK="$WORK/socket/provisioner.sock"
+HOST_ROOT="$WORK/hostroot"
+mkdir -p "$HOST_ROOT/automation/projects" "$HOST_ROOT/control-plane/policy" "$WORK/socket" "$HOST_ROOT/control-plane"
+chmod 755 "$WORK"; chmod 700 "$HOST_ROOT/automation" "$HOST_ROOT/control-plane/policy" "$WORK/socket" "$HOST_ROOT/control-plane"
+chmod 777 "$HOST_ROOT/control-plane"
+CP_CTR="webmm-control-plane"; CP_DATA="$HOST_ROOT/control-plane"; SOCK="$WORK/socket/provisioner.sock"
 # NOTE: no trap-cleanup here on purpose — on FAIL the stack stays alive
 # for forensics. Clean manually: docker rm -f webmm-control-plane webmm-runtime-* ; rm -rf $WORK
 ADMIN_PW="$(node -e "console.log(require('crypto').randomBytes(24).toString('hex'))")"
@@ -21,16 +23,16 @@ AUTH_KEY="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex
 PORT="$(node -e "const s=require('net').createServer();s.listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close()})")"
 export WEBMM_PROVISIONER_SOCKET="$SOCK" WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN"
 export WEBMM_RUNTIME_AUTH_KEY="$AUTH_KEY" WEBMM_RUNTIME_IMAGE="$RT_IMAGE"
-export WEBMM_AUTOMATION_ROOT="$WORK/catalogue" WEBMM_DOCKER_SOCKET="${DOCKER_SOCK:-/var/run/docker.sock}"
+export WEBMM_HOST_ROOT="$HOST_ROOT" WEBMM_DOCKER_SOCKET="${DOCKER_SOCK:-/var/run/docker.sock}"
+unset WEBMM_AUTOMATION_ROOT
 echo "WORK=$WORK"
 node "$REPO/scripts/webmm-provisioner.js" > "$WORK/prov.log" 2>&1 &
 echo $! > "$WORK/prov.pid"
 for _ in $(seq 1 50); do [ -S "$SOCK" ] && break; sleep .2; done
 chmod 0750 "$WORK/socket"; chgrp "$(id -g)" "$WORK/socket"
-docker volume create "$CP_VOL" >/dev/null
 docker run -d --name "$CP_CTR" --label webmm.component=control-plane --label webmm.managed-by=operator --label webmm.gateway-contract=v1 \
   --read-only --tmpfs /tmp --user 10001:10001 --group-add "$(id -g)" --cap-drop ALL --security-opt no-new-privileges:true \
-  -v "$CP_VOL:/var/lib/webmm" -v "$WORK/catalogue:/automation:ro" -v "$WORK/policy:/var/lib/webmm/policy" -v "$WORK/socket:/run/webmm" \
+  -v "$CP_DATA:/var/lib/webmm" -v "$HOST_ROOT/automation:/automation:ro" -v "$WORK/socket:/run/webmm" \
   -p "127.0.0.1:$PORT:3101" -e WEBMM_CP_DB_PATH=/var/lib/webmm/control-plane.db -e MULTIMANAGER_DATA_DIR=/tmp/mm-data \
   -e WEBMM_CATALOGUE_ROOT=/automation -e WEBMM_CP_POLICY_PATH=/var/lib/webmm/policy/enabled-projects.txt \
   -e WEBMM_BOOTSTRAP_ADMIN_LOGIN=ct-admin -e WEBMM_BOOTSTRAP_ADMIN_PASSWORD="$ADMIN_PW" \

@@ -35,14 +35,14 @@ function getControlPlaneDbPath() {
   return path.join(getDataDir(), 'control-plane.db');
 }
 
-function createControlPlaneTables(database) {
-  database.exec(`
+function createControlPlaneTables(database) {  database.exec(`
     CREATE TABLE IF NOT EXISTS cp_users (
       user_id TEXT PRIMARY KEY,
       login_norm TEXT NOT NULL UNIQUE,
       login_display TEXT NOT NULL,
       password_hash TEXT NOT NULL,
       role TEXT NOT NULL CHECK(role IN ('admin','user')),
+      max_profiles INTEGER NULL CHECK(max_profiles IS NULL OR (max_profiles >= 1 AND max_profiles <= 1000)),
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
       disabled_at TEXT
     );
@@ -84,6 +84,17 @@ function createControlPlaneTables(database) {
   `);
 }
 
+function migrateControlPlaneTables(database) {
+  // WMM-20261006-01: additive quota column. Existing DBs gain max_profiles
+  // without a versioned migration step; existing rows backfill to 10.
+  const cols = database.prepare('PRAGMA table_info(cp_users)').all();
+  const has = cols.some((c) => c.name === 'max_profiles');
+  if (!has) {
+    database.exec('ALTER TABLE cp_users ADD COLUMN max_profiles INTEGER NULL CHECK(max_profiles IS NULL OR (max_profiles >= 1 AND max_profiles <= 1000))');
+  }
+  database.prepare("UPDATE cp_users SET max_profiles = 10 WHERE max_profiles IS NULL AND role = 'user'").run();
+}
+
 function initControlPlaneDb(options = {}) {
   if (db) return db;
   const resolved = options.dbPath || getControlPlaneDbPath();
@@ -94,6 +105,7 @@ function initControlPlaneDb(options = {}) {
   instance.pragma('journal_mode = WAL');
   instance.pragma('foreign_keys = ON');
   createControlPlaneTables(instance);
+  migrateControlPlaneTables(instance);
   db = instance;
   return db;
 }
@@ -122,4 +134,5 @@ module.exports = {
   closeControlPlaneDb,
   getControlPlaneDbPathResolved,
   createControlPlaneTables,
+  migrateControlPlaneTables,
 };

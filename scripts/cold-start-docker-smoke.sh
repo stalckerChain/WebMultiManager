@@ -43,17 +43,19 @@ docker inspect webmm-control-plane >/dev/null 2>&1 && blocked "control-plane sin
 NS="cold-start-$(date -u +%Y%m%d-%H%M%S)-$$"
 WORK="$(mktemp -d /tmp/webmm-cold-start-XXXXXX)"
 chmod 700 "$WORK"
-CATALOGUE="$WORK/catalogue"
-POLICY="$WORK/policy"
+HOST_ROOT="$WORK/hostroot"
+CATALOGUE="$HOST_ROOT/automation"
+POLICY="$HOST_ROOT/control-plane/policy"
+CP_DATA="$HOST_ROOT/control-plane"
 SOCKDIR="$WORK/socket"
-mkdir -p "$CATALOGUE/projects" "$POLICY" "$SOCKDIR"
-chmod 755 "$WORK"; chmod 700 "$CATALOGUE" "$POLICY" "$SOCKDIR"
+mkdir -p "$CATALOGUE/projects" "$POLICY" "$SOCKDIR" "$HOST_ROOT/control-plane"
+chmod 755 "$WORK"; chmod 700 "$CATALOGUE" "$POLICY" "$SOCKDIR" "$HOST_ROOT/control-plane"
+chmod 777 "$HOST_ROOT/control-plane"
 REPORT_DIR="$REPO/.smoke-reports"; mkdir -p "$REPORT_DIR"
 REPORT="$REPORT_DIR/cold-start-$NS.log"
 CP_IMAGE="webmm/control-plane:$NS"
 RT_IMAGE="webmm/user-runtime:$NS"
 CP_CTR="webmm-control-plane"
-CP_VOL="webmm-$NS-cp-db"
 SOCK="$SOCKDIR/provisioner.sock"
 CP_PID=""; PROV_PID=""; PORT=""; A_CTR=""
 MEASURE_CTRS=""; MEASURE_NETS=""
@@ -76,7 +78,6 @@ cleanup() {
     docker network disconnect "$CP_CTR" "$_net" >/dev/null 2>&1 || true
     docker network rm "$_net" >/dev/null 2>&1 || true
   done
-  docker volume rm -f "$CP_VOL" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -101,16 +102,16 @@ PROV_TOKEN="$(randhex 24)"; AUTH_KEY="$(randhex 32)"; SOCKET_GID="$(id -g)"
 PORT="$(node -e "const s=require('net').createServer();s.listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close()})")"
 export WEBMM_PROVISIONER_SOCKET="$SOCK" WEBMM_PROVISIONER_TOKEN="$PROV_TOKEN"
 export WEBMM_RUNTIME_AUTH_KEY="$AUTH_KEY" WEBMM_RUNTIME_IMAGE="$RT_IMAGE"
-export WEBMM_AUTOMATION_ROOT="$CATALOGUE" WEBMM_DOCKER_SOCKET="${DOCKER_SOCK:-/var/run/docker.sock}"
+export WEBMM_HOST_ROOT="$HOST_ROOT" WEBMM_DOCKER_SOCKET="${DOCKER_SOCK:-/var/run/docker.sock}"
+unset WEBMM_AUTOMATION_ROOT
 node "$REPO/scripts/webmm-provisioner.js" >> "$REPORT" 2>&1 & PROV_PID="$!"
 for _ in $(seq 1 50); do [ -S "$SOCK" ] && break; sleep .2; done
 [ -S "$SOCK" ] && pass "private provisioner ready" || fail "private provisioner ready"
 chmod 0750 "$SOCKDIR"
 chgrp "$SOCKET_GID" "$SOCKDIR"
-docker volume create "$CP_VOL" >> "$REPORT" 2>&1
 docker run -d --name "$CP_CTR" --label webmm.component=control-plane --label webmm.managed-by=operator --label webmm.gateway-contract=v1 \
   --read-only --tmpfs /tmp --user 10001:10001 --group-add "$SOCKET_GID" --cap-drop ALL --security-opt no-new-privileges:true \
-  -v "$CP_VOL:/var/lib/webmm" -v "$CATALOGUE:/automation:ro" -v "$POLICY:/var/lib/webmm/policy" -v "$SOCKDIR:/run/webmm" \
+  -v "$CP_DATA:/var/lib/webmm" -v "$CATALOGUE:/automation:ro" -v "$SOCKDIR:/run/webmm" \
   -p "127.0.0.1:$PORT:3101" -e WEBMM_CP_DB_PATH=/var/lib/webmm/control-plane.db -e MULTIMANAGER_DATA_DIR=/tmp/mm-data \
   -e WEBMM_CATALOGUE_ROOT=/automation -e WEBMM_CP_POLICY_PATH=/var/lib/webmm/policy/enabled-projects.txt \
   -e WEBMM_BOOTSTRAP_ADMIN_LOGIN=smoke-admin -e WEBMM_BOOTSTRAP_ADMIN_PASSWORD="$ADMIN_PASSWORD" \

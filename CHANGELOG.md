@@ -6,6 +6,18 @@
 
 ## Unreleased
 
+### Added (WMM-20261006-01: admin users/quota + host-root storage)
+
+- Единый `WEBMM_HOST_ROOT`: control-plane DB/policy, shared `/automation` и
+  per-user `data/logs/config` — binds (`<ROOT>/users/<suffix>/...`, суффикс из
+  `userId`); named volumes удалены, хост-директории provisioner не удаляет.
+- `cp_users.max_profiles` (default 10, `NULL`=безлимит только admin) +
+  enforcement `409 PROFILE_QUOTA_EXCEEDED { used, limit }` на создании
+  профилей (fail-closed 503 при недоступном runtime).
+- Operator API: `GET /operator/users`, `enable`, `PATCH
+  /operator/users/:userId`, self-service `PATCH /auth/me`; Admin Users UI
+  `/admin/users` (таблица, create/edit/enable/disable, used/limit).
+
 ### Added (WMM-20261002-01: runtime spawn headroom and start-failure diagnostics)
 
 - `PidsLimit: 1024 → 4096` для user runtime (`src/provisioner/service.js`;

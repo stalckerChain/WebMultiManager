@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # Control-plane provisioning smoke (WMM-20260921-01 §5).
 #
+# NOTE (WMM-20261006-01): this harness still pins the pre-host-root named-volume
+# contract (per-user data/log volumes, volume-label ownership, remove deletes
+# volumes) and NEEDS ITS OWN UPDATE SLICE before use — the product moved to
+# WEBMM_HOST_ROOT binds where host directories are never deleted. Do not run
+# until that slice rewrites the volume assertions below.
+echo "BLOCKED: harness predates the host-root storage layout (WMM-20261006-01 follow-up required)" >&2
+exit 3
 # Runs ONLY on a Linux Docker host; elsewhere exits 3 with
 # `BLOCKED: Linux Docker host required` and no side effects.
 # Unit/fake-Docker tests never replace this script.

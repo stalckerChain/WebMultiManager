@@ -67,7 +67,11 @@ start_fixture() {
   FIXTURE_KEY="$(node -e "process.stdout.write(require('crypto').randomBytes(32).toString('hex'))")"
   FIXTURE_BOOTSTRAP_PASSWORD="$(node -e "process.stdout.write(require('crypto').randomBytes(18).toString('hex'))")"
   FIXTURE_GID="$(id -g)"
-  WEBMM_PROVISIONER_SOCKET="$FIXTURE_DIR/provisioner.sock" WEBMM_PROVISIONER_TOKEN="$FIXTURE_TOKEN" WEBMM_RUNTIME_AUTH_KEY="$FIXTURE_KEY" WEBMM_SOCKET_GID="$FIXTURE_GID" WEBMM_RUNTIME_IMAGE="$RUNTIME_IMAGE" WEBMM_AUTOMATION_ROOT="$REPO/automation" WEBMM_SECCOMP_PROFILE="$REPO/seccomp/webmm-user-runtime-v2.json" node "$REPO/scripts/webmm-provisioner.js" >"$FIXTURE_DIR/provisioner.log" 2>&1 &
+  # Host-root layout (WMM-20261006-01): the repo itself is the dev state root
+  # so the provisioner and the dev control plane read the same ./automation
+  # source (single-source invariant holds in dev too).
+  mkdir -p "$REPO/control-plane"
+  WEBMM_PROVISIONER_SOCKET="$FIXTURE_DIR/provisioner.sock" WEBMM_PROVISIONER_TOKEN="$FIXTURE_TOKEN" WEBMM_RUNTIME_AUTH_KEY="$FIXTURE_KEY" WEBMM_SOCKET_GID="$FIXTURE_GID" WEBMM_RUNTIME_IMAGE="$RUNTIME_IMAGE" WEBMM_HOST_ROOT="$REPO" WEBMM_AUTOMATION_ROOT="$REPO/automation" WEBMM_SECCOMP_PROFILE="$REPO/seccomp/webmm-user-runtime-v2.json" node "$REPO/scripts/webmm-provisioner.js" >"$FIXTURE_DIR/provisioner.log" 2>&1 &
   FIXTURE_PID="$!"
   for _ in $(seq 1 50); do [ -S "$FIXTURE_DIR/provisioner.sock" ] && break; sleep 0.1; done
   if ! [ -S "$FIXTURE_DIR/provisioner.sock" ]; then
@@ -93,7 +97,7 @@ stop_fixture() {
 
 dev_compose() {
   load_fixture
-  WEBMM_AUTOMATION_ROOT="$REPO/automation" WEBMM_CP_PUBLIC_ORIGIN=http://127.0.0.1:5173 WEBMM_PROVISIONER_TOKEN="$FIXTURE_TOKEN" WEBMM_RUNTIME_AUTH_KEY="$FIXTURE_KEY" WEBMM_SOCKET_GID="$FIXTURE_GID" WEBMM_CP_DEV_SOCKET_DIR="$FIXTURE_DIR" WEBMM_BOOTSTRAP_ADMIN_LOGIN=dev-admin WEBMM_BOOTSTRAP_ADMIN_PASSWORD="$FIXTURE_BOOTSTRAP_PASSWORD" "${DEV_COMPOSE[@]}" "$@"
+  WEBMM_HOST_ROOT="$REPO" WEBMM_AUTOMATION_ROOT="$REPO/automation" WEBMM_CP_PUBLIC_ORIGIN=http://127.0.0.1:5173 WEBMM_PROVISIONER_TOKEN="$FIXTURE_TOKEN" WEBMM_RUNTIME_AUTH_KEY="$FIXTURE_KEY" WEBMM_SOCKET_GID="$FIXTURE_GID" WEBMM_CP_DEV_SOCKET_DIR="$FIXTURE_DIR" WEBMM_BOOTSTRAP_ADMIN_LOGIN=dev-admin WEBMM_BOOTSTRAP_ADMIN_PASSWORD="$FIXTURE_BOOTSTRAP_PASSWORD" "${DEV_COMPOSE[@]}" "$@"
 }
 
 case "${1:-}" in

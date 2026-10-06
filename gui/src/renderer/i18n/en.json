@@ -10,7 +10,8 @@
     "automation": "Automation",
     "scheduler": "Scheduler",
     "projects": "Projects",
-    "operatorProjects": "Catalogue policy"
+    "operatorProjects": "Catalogue policy",
+    "adminUsers": "Users"
   },
   "auth": {
     "loginTitle": "Sign in",
@@ -410,5 +411,23 @@
     "runStarted": "Started: {value}",
     "runFinished": "Finished: {value}",
     "runFailure": "Failure: {code}"
+  },
+  "adminUsers": {
+    "title": "Users",
+    "login": "Login",
+    "password": "Password",
+    "newPassword": "New password (optional)",
+    "leaveBlank": "Leave blank to keep",
+    "role": "Role",
+    "quota": "Profile limit",
+    "unlimited": "Unlimited",
+    "status": "Status",
+    "active": "Active",
+    "disabled": "Disabled",
+    "actions": "Actions",
+    "create": "Create user",
+    "edit": "Edit user",
+    "enable": "Enable",
+    "disable": "Disable"
   }
 }
