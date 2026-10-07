@@ -652,7 +652,8 @@ FS-квоты, отдельный срез под `control-plane-provisioning-sm
 
 | Field | Value |
 |---|---|
-| Status | IMPLEMENTED — tiers 1-2 green, tier-3 Docker BLOCKED (no daemon); pending owner acceptance |
+| Status | COMPLETED — accepted by owner in chat 2026-10-07, code SHA `8e440f4` |
+| Completed | 2026-10-07, evidence in §15–§16 below |
 | Scope | Рантайм не стартует сам: due-задачи (пачка аккаунта `profileId` + его tasks) offer-ятся хосту, host-арбитр в control plane раздаёт гранты по FIFO/round-robin с учётом per-user лимитов, глобальных слотов и загрузки хоста; раннер поллит грант (30с sleep если пусто), heartbeat + hold-таймаут 900с |
 | Baseline | `06e8239` on main (после WMM-20261006-01) |
 | Architecture | Scheduler tick остаётся в user runtime (там executor/lease/браузер), но dispatch gated хостом. CP хранит очередь/гранты/heartbeat в своей SQLite, выставляет `max_concurrent_runtimes` (N) и per-user `manual_limit/scheduled_limit` (default 1/1). Runtime→CP — только allowlist offer/heartbeat/poll по HMAC-каналу (как `RUNTIME_AUTOMATION_OPS`); CP→runtime — существующий gateway. Никакого Docker socket в runtime, никакого file-FIFO |
