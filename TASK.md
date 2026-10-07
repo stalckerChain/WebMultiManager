@@ -1142,3 +1142,116 @@ Acceptance §9 — по пунктам:
 (штатное состояние по §10, store-вызовы покрыты контрактом); полный
 create-клик требует рантайм. Legacy `AutomationScheduler.vue` и
 `automation.js` schedule-функции не тронуты. Бэкенд не тронут.
+
+---
+
+# TASK — WMM-20261007-03: Guest-safe shell (login isolation + dead settings cleanup)
+
+| Field | Value |
+|---|---|
+| Status | COMPLETED — accepted by owner 2026-10-07 (finalize in chat) |
+| Completed | 2026-10-07, evidence in §11 below |
+| Scope | Гость не видит URLs/контролов: шапка без меню для незалогиненных; выпил мёртвой automation-карточки Settings (legacy 404) |
+| Baseline | `5581acf` on main (после WMM-20261007-02) |
+| Architecture | Только GUI: `Layout.vue`/`StatusBar` прячут chrome без сессии; `Settings.vue` без automation-карточки. Бэкенд/контракты не меняются |
+| Persistent Goal | §10 ниже, активировать до реализации |
+
+## 1. Context and goal
+
+Два дефекта оболочки: (1) Layout рисует меню (Profiles/Proxies/Extensions/
+Projects/Scheduler), кнопку Settings, WS-статус и футер с портом даже гостю
+на `/login` — URLs и структура светятся до аутентификации; (2) карточка
+Automation в Settings — мёртвый legacy desktop-UI (`PUT
+/api/settings/automation` → 404 в CP-срезе), вводит в заблуждение будто путями
+скриптов/лимитами управляет юзер. Цель: голый экран логина + Settings только
+с рабочими карточками (server/theme/language).
+
+## 2. Scope
+
+In scope:
+
+- `Layout.vue`: `a-menu`, кнопка Settings, WS-индикатор — только при
+  `appStore.user`; `StatusBar` — только при сессии (гостю футер не
+  рендерится вообще);
+- `Settings.vue`: удалить automation-карточку целиком (разметка, состояние,
+  `fetchAutomation/saveAutomationSettings/sync/projects/delete`-функции,
+  ставшие лишними импорты); i18n-ключи не трогать (часть шарится с Matrix);
+- Проверки §6; `ToDo.md` только после acceptance.
+
+Out of scope:
+
+- бэкенд-изменения; удаление legacy `AutomationScheduler.vue`/`automation.js`
+  (отдельный follow-up); редизайн логина; WS-autoconnect поведение
+  (визуал скрыт, транспорт не трогаем).
+
+## 3. Confirmed current state (code references)
+
+- `components/Layout.vue:6-15` — меню безусловно; `:41-43` — Settings;
+  `:28-30` — WS; `:57` — `StatusBar` всегда.
+- `components/StatusBar.vue:5-7` — `Port: {{ appStore.port }}` + статус всем.
+- `views/Settings.vue:29-82` — automation-карточка (`stAuto0Path`,
+  `pythonPath`, `parallelLimit`, projectList, sync/delete);
+  `:124-211` — мёртвые функции на `GET/PUT /api/settings/automation` (404).
+- Роутер уже изолирует: `/login` `meta.public`, остальные требуют `user`
+  (`router.js:46-68`) — чиним только визуал.
+
+## 4. Required design
+
+- Условие — наличие сессии (`appStore.user`), не путь: залогиненный на
+  `/login` редиректится гардом, гость нигде не видит chrome.
+- Админские пункты меню остаются за `role === 'admin'` как были.
+- После logout (`handleLogout` → `/login`) chrome исчезает вместе с `user`.
+
+## 5. Acceptance criteria
+
+1. Гость на `/login`: нет меню, нет Settings, нет WS/футера — только форма.
+2. Залогиненный видит всё как раньше (меню по роли).
+3. Settings без automation-карточки; server/theme/language работают.
+4. Lint 0 errors, GUI build PASS, redraw PASS (2 скриншота: гость-логин,
+   Settings).
+
+## 6. Verification
+
+```bash
+npm run lint
+npm run build --prefix gui
+```
+
+Live redraw (throwaway stand + headless chromium CDP): logged-out
+`#/login` → голый экран; login → Settings без automation-карточки;
+скриншоты в `.smoke-reports/guest-shell-*.png`.
+
+## 7. Documentation requirements
+
+`CHANGELOG.md` Unreleased entry. Больше ничего.
+
+## 8. Definition of Done
+
+Все критерии §5 с evidence. Только GUI-файлы; бэкенд не тронут.
+
+## 9. Follow-ups (не входят)
+
+Редизайн логина, удаление legacy scheduler-экранов, WS-connect доauth.
+
+## 10. Persistent Goal
+
+Довести WMM-20261007-03 до green с доказательствами (lint, build, redraw
+2 скриншота). После failure — следующий шаг, не статус-отчёт.
+
+## 11. Evidence (developer, 2026-10-07, live LAN dev stand)
+
+Acceptance §5 — по пунктам:
+
+1. ✅ Гость на `/login`: только форма (скриншот); меню/Settings/WS/футер
+   скрыты `v-if="appStore.user"`.
+2. ✅ После UI-логина меню возвращается (скриншот Settings с меню).
+3. ✅ Settings: Server/Theme/Language; automation-карточки нет (разметка и
+   мёртвые функции удалены, i18n-ключи оставлены — шарится `syncProjects`
+   с Matrix).
+4. ✅ Lint 0 errors (78 warnings = baseline), GUI build PASS, redraw PASS
+   9/9 (`.smoke-reports/guest-shell-login-20261007.png`,
+   `.smoke-reports/guest-shell-settings-20261007.png`,
+   `.smoke-reports/guest-shell-redraw-20261007.log`).
+
+Проверено на живом LAN-стенде `https://10.0.0.13:5173` (docker CP +
+vite LAN HTTPS). Бэкенд не тронут.
