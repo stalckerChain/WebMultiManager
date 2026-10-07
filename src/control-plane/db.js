@@ -43,6 +43,8 @@ function createControlPlaneTables(database) {  database.exec(`
       password_hash TEXT NOT NULL,
       role TEXT NOT NULL CHECK(role IN ('admin','user')),
       max_profiles INTEGER NULL CHECK(max_profiles IS NULL OR (max_profiles >= 1 AND max_profiles <= 1000)),
+      manual_limit INTEGER NOT NULL DEFAULT 1 CHECK(manual_limit >= 1 AND manual_limit <= 1000),
+      scheduled_limit INTEGER NOT NULL DEFAULT 1 CHECK(scheduled_limit >= 1 AND scheduled_limit <= 1000),
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
       disabled_at TEXT
     );
@@ -81,6 +83,41 @@ function createControlPlaneTables(database) {  database.exec(`
     CREATE INDEX IF NOT EXISTS idx_cp_stream_tickets_expires_at ON cp_stream_tickets(expires_at);
     CREATE INDEX IF NOT EXISTS idx_cp_stream_tickets_session ON cp_stream_tickets(session_hash);
     CREATE INDEX IF NOT EXISTS idx_cp_stream_tickets_instance ON cp_stream_tickets(user_id, browser_instance_id);
+    CREATE TABLE IF NOT EXISTS cp_system_config (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    );
+    CREATE TABLE IF NOT EXISTS cp_schedule_offers (
+      offer_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES cp_users(user_id) ON DELETE CASCADE,
+      run_id TEXT NOT NULL,
+      profile_id TEXT NOT NULL,
+      task_ids_json TEXT NOT NULL,
+      planned_at TEXT NOT NULL,
+      offered_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+      status TEXT NOT NULL DEFAULT 'offered' CHECK(status IN ('offered','granted','cancelled','expired')),
+      UNIQUE(user_id, run_id, profile_id, planned_at)
+    );
+    CREATE INDEX IF NOT EXISTS idx_cp_schedule_offers_status ON cp_schedule_offers(status);
+    CREATE INDEX IF NOT EXISTS idx_cp_schedule_offers_offered_at ON cp_schedule_offers(offered_at);
+    CREATE TABLE IF NOT EXISTS cp_dispatch_grants (
+      grant_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES cp_users(user_id) ON DELETE CASCADE,
+      offer_id TEXT NOT NULL REFERENCES cp_schedule_offers(offer_id) ON DELETE CASCADE,
+      issued_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+      hold_until TEXT NOT NULL,
+      released_at TEXT,
+      state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','released','expired','cancelled'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_cp_dispatch_grants_state ON cp_dispatch_grants(state);
+    CREATE INDEX IF NOT EXISTS idx_cp_dispatch_grants_hold_until ON cp_dispatch_grants(hold_until);
+    CREATE INDEX IF NOT EXISTS idx_cp_dispatch_grants_user ON cp_dispatch_grants(user_id);
+    CREATE TABLE IF NOT EXISTS cp_runner_heartbeat (
+      user_id TEXT PRIMARY KEY REFERENCES cp_users(user_id) ON DELETE CASCADE,
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+      state TEXT NOT NULL DEFAULT 'idle' CHECK(state IN ('idle','waiting','running'))
+    );
   `);
 }
 
@@ -93,6 +130,21 @@ function migrateControlPlaneTables(database) {
     database.exec('ALTER TABLE cp_users ADD COLUMN max_profiles INTEGER NULL CHECK(max_profiles IS NULL OR (max_profiles >= 1 AND max_profiles <= 1000))');
   }
   database.prepare("UPDATE cp_users SET max_profiles = 10 WHERE max_profiles IS NULL AND role = 'user'").run();
+  // WMM-20261007-01: additive manual_limit / scheduled_limit columns.
+  // Existing rows backfill to 1. New DBs get the DEFAULT 1 from CREATE TABLE.
+  const manualExists = cols.some((c) => c.name === 'manual_limit');
+  if (!manualExists) {
+    database.exec('ALTER TABLE cp_users ADD COLUMN manual_limit INTEGER NOT NULL DEFAULT 1 CHECK(manual_limit >= 1 AND manual_limit <= 1000)');
+  }
+  const scheduledExists = cols.some((c) => c.name === 'scheduled_limit');
+  if (!scheduledExists) {
+    database.exec('ALTER TABLE cp_users ADD COLUMN scheduled_limit INTEGER NOT NULL DEFAULT 1 CHECK(scheduled_limit >= 1 AND scheduled_limit <= 1000)');
+  }
+  // WMM-20261007-01: seed default max_concurrent_runtimes into system_config.
+  const scExists = database.prepare("SELECT 1 FROM cp_system_config WHERE key = 'max_concurrent_runtimes'").get();
+  if (!scExists) {
+    database.prepare("INSERT INTO cp_system_config (key, value) VALUES ('max_concurrent_runtimes', '2')").run();
+  }
 }
 
 function initControlPlaneDb(options = {}) {

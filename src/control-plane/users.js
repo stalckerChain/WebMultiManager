@@ -25,6 +25,12 @@ const DEFAULT_MAX_PROFILES = 10;
 const MIN_MAX_PROFILES = 1;
 const MAX_MAX_PROFILES = 1000;
 
+// WMM-20261007-01: host-arbiter dispatch limits. Per-user bounds on
+// concurrent manual and scheduled automation runs. Both default to 1.
+const DEFAULT_RUN_LIMIT = 1;
+const MIN_RUN_LIMIT = 1;
+const MAX_RUN_LIMIT = 1000;
+
 function normalizeLogin(login) {
   if (typeof login !== 'string') return '';
   return login.trim().toLowerCase();
@@ -77,6 +83,17 @@ function validateMaxProfiles(value, role) {
   return value;
 }
 
+// WMM-20261007-01: validate manual_limit / scheduled_limit (1..1000, default 1).
+function validateRunLimit(value) {
+  if (value === undefined || value === null) return DEFAULT_RUN_LIMIT;
+  if (!Number.isInteger(value) || value < MIN_RUN_LIMIT || value > MAX_RUN_LIMIT) {
+    const err = new Error('Invalid run limit');
+    err.code = 'INVALID_RUN_LIMIT';
+    throw err;
+  }
+  return value;
+}
+
 function getLogger() {
   try { return require('../logger').logger; } catch { return console; }
 }
@@ -107,6 +124,8 @@ function publicUser(row) {
     login: row.login_display,
     role: row.role,
     maxProfiles: row.max_profiles === undefined || row.max_profiles === null ? null : row.max_profiles,
+    manualLimit: row.manual_limit !== undefined ? row.manual_limit : DEFAULT_RUN_LIMIT,
+    scheduledLimit: row.scheduled_limit !== undefined ? row.scheduled_limit : DEFAULT_RUN_LIMIT,
     createdAt: row.created_at,
     disabledAt: row.disabled_at || null,
   };
@@ -145,8 +164,10 @@ function ensureBootstrapAdmin(database, env = process.env) {
  * Narrow operator path: admin creates a user. Role is 'admin'|'user'.
  * WMM-20261006-01: accepts optional maxProfiles (int 1..1000); admin+absent
  * means unlimited (NULL), user default is 10.
+ * WMM-20261007-01: accepts optional manualLimit/scheduledLimit (int 1..1000,
+ * default 1 each).
  */
-function createUser(database, { login, password, role = 'user', maxProfiles }) {
+function createUser(database, { login, password, role = 'user', maxProfiles, manualLimit, scheduledLimit }) {
   const loginNorm = validateLogin(login);
   validatePassword(password);
   if (role !== 'admin' && role !== 'user') {
@@ -160,6 +181,8 @@ function createUser(database, { login, password, role = 'user', maxProfiles }) {
     err.code = 'INVALID_MAX_PROFILES';
     throw err;
   }
+  const ml = validateRunLimit(manualLimit);
+  const sl = validateRunLimit(scheduledLimit);
   if (getUserByLoginNorm(database, loginNorm)) {
     const err = new Error('Login already exists');
     err.code = 'LOGIN_CONFLICT';
@@ -168,8 +191,8 @@ function createUser(database, { login, password, role = 'user', maxProfiles }) {
   const userId = generateUserId();
   const passwordHash = hashPassword(password);
   database.prepare(
-    'INSERT INTO cp_users (user_id, login_norm, login_display, password_hash, role, max_profiles) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(userId, loginNorm, String(login).trim(), passwordHash, role, quota);
+    'INSERT INTO cp_users (user_id, login_norm, login_display, password_hash, role, max_profiles, manual_limit, scheduled_limit) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+  ).run(userId, loginNorm, String(login).trim(), passwordHash, role, quota, ml, sl);
   const row = getUserById(database, userId);
   audit('user_created', { userId, result: 'ok' });
   return publicUser(row);
@@ -262,6 +285,26 @@ function setMaxProfiles(database, { userId, maxProfiles }) {
   return publicUser(getUserById(database, userId));
 }
 
+// WMM-20261007-01: admin-only setter for manual_limit / scheduled_limit.
+function setLimits(database, { userId, manualLimit, scheduledLimit }) {
+  const row = getUserById(database, userId);
+  if (!row) {
+    const err = new Error('User not found');
+    err.code = 'USER_NOT_FOUND';
+    throw err;
+  }
+  if (manualLimit === undefined && scheduledLimit === undefined) {
+    const err = new Error('Nothing to update');
+    err.code = 'INVALID_INPUT';
+    throw err;
+  }
+  const ml = manualLimit !== undefined ? validateRunLimit(manualLimit) : row.manual_limit;
+  const sl = scheduledLimit !== undefined ? validateRunLimit(scheduledLimit) : row.scheduled_limit;
+  database.prepare('UPDATE cp_users SET manual_limit = ?, scheduled_limit = ? WHERE user_id = ?').run(ml, sl, userId);
+  audit('user_limits_changed', { userId, result: 'ok' });
+  return publicUser(getUserById(database, userId));
+}
+
 function enableUser(database, { userId }) {
   const row = getUserById(database, userId);
   if (!row) {
@@ -280,6 +323,7 @@ module.exports = {
   validatePassword,
   validateDisplayName,
   validateMaxProfiles,
+  validateRunLimit,
   ensureBootstrapAdmin,
   createUser,
   disableUser,
@@ -288,6 +332,7 @@ module.exports = {
   setDisplayName,
   setPassword,
   setMaxProfiles,
+  setLimits,
   getUserByLoginNorm,
   getUserById,
   publicUser,
@@ -297,4 +342,7 @@ module.exports = {
   DEFAULT_MAX_PROFILES,
   MIN_MAX_PROFILES,
   MAX_MAX_PROFILES,
+  DEFAULT_RUN_LIMIT,
+  MIN_RUN_LIMIT,
+  MAX_RUN_LIMIT,
 };

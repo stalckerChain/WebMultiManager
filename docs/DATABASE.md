@@ -121,15 +121,23 @@ CHECK(max_profiles IS NULL OR (max_profiles BETWEEN 1 AND 1000))`:
 у `user` всегда число, дефолт 10. Downgrade = ignore column; backup/restore —
 файл `control-plane.db` при остановленном writer.
 
-## Host-arbiter scheduler (WMM-20261007-01, DRAFT — не реализовано)
+## Host-arbiter scheduler (WMM-20261007-01, implemented)
 
-Целевые аддитивные объекты CP DB (см. `TASK.md`): `cp_users.manual_limit`,
-`cp_users.scheduled_limit` (default 1/1, backfill 1), `max_concurrent_runtimes`
-(default 2), `cp_schedule_offers` (идемпотентный offer по
-`UNIQUE(user,run,profile,planned_at)`), `cp_dispatch_grants` (hold 900с),
-`cp_runner_heartbeat` (alive при любом `idle|waiting|running`, poll 30с);
-runtime DB: `automation_schedules_v1` + `automation_schedule_occurrences_v1`
-(UTC + IANA TZ, `UNIQUE(schedule,plannedStartAt)`). До реализации кодом не действует.
+Аддитивные объекты CP DB (`migrateControlPlaneTables`, downgrade = ignore):
+`cp_users.manual_limit`, `cp_users.scheduled_limit` (INTEGER 1..1000, default 1,
+backfill 1); `cp_system_config` (`max_concurrent_runtimes` default `'2'`,
+`arbiter_round_robin_cursor` для fairness после рестарта);
+`cp_schedule_offers` (идемпотентный offer по
+`UNIQUE(user_id, run_id, profile_id, planned_at)`, статусы
+`offered|granted|cancelled|expired`); `cp_dispatch_grants` (hold 900с, состояния
+`active|released|expired|cancelled`, reclaim по `hold_until` или stale heartbeat
+>900с); `cp_runner_heartbeat` (alive при любом `idle|waiting|running`, порог
+90с). Ручные runs грант-строк НЕ пишут: гейт считает живьём
+(`GET /api/automation-runtime/runs/active` через scheduler-gateway +
+`countActiveGlobalGrants`); терминал слот не держит.
+Runtime DB: `automation_schedules_v1` + `automation_schedule_occurrences_v1`
+(UTC + IANA TZ, `UNIQUE(schedule_id, planned_start_at)` — повторный tick или
+restart дублей не создаёт).
 
 ## Legacy schema
 

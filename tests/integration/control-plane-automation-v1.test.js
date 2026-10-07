@@ -73,11 +73,18 @@ function runBody(overrides = {}) {
 function buildApp({ profileRequest, automationRequest } = {}) {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
+  const innerAutomation = automationRequest || (async () => { throw unavailable(); });
+  // WMM-20261007-01: the manual gate queries live runs before createRun.
+  // Answer locally with zero live runs; all other ops reach the test stub.
+  const gatedAutomation = async (args) => {
+    if (args && args.op === 'countActiveRuns') return { status: 200, body: { active: 0 } };
+    return innerAutomation(args);
+  };
   app.use('/api/v1', createControlPlaneRouter({
     provisionerCall: async () => ({ runtimeId: 'rt-x', state: 'running' }),
     runtimeAuthKey: MASTER_KEY,
     runtimeRequest: profileRequest || (async () => ({ status: 200, body: {} })),
-    automationRequest: automationRequest || (async () => { throw unavailable(); }),
+    automationRequest: gatedAutomation,
     catalogue: { catalogueRoot, policyPath },
   }));
   return app;

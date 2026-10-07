@@ -428,6 +428,12 @@
     "create": "Create user",
     "edit": "Edit user",
     "enable": "Enable",
-    "disable": "Disable"
+    "disable": "Disable",
+    "manualLimit": "Manual run limit",
+    "scheduledLimit": "Scheduled run limit",
+    "dispatchTitle": "Dispatch (host arbiter)",
+    "maxConcurrentRuntimes": "Max concurrent runtimes (N)",
+    "saveDispatch": "Save dispatch",
+    "dispatchSaved": "Dispatch config saved"
   }
 }

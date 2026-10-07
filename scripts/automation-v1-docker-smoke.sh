@@ -83,7 +83,11 @@ cleanup() {
   for ctr in ${A_CTR:-} ${B_CTR:-}; do
     case "$ctr" in webmm-runtime-*) docker network rm "webmm-net-${ctr#webmm-runtime-}" >/dev/null 2>&1 || true;; esac
   done
-  rm -rf "$WORK"
+  # WMM-20261007-01: host-root binds are chown'ed to 10001:10001 by the
+  # provisioner, so a non-root operator cannot rm them directly (a failing rm
+  # in this EXIT trap would flip a PASS run to FAIL). Best-effort
+  # containerized removal first (local image, no pull), then plain rm.
+  docker run --rm -v "$WORK:/w" alpine rm -rf /w >/dev/null 2>&1 || rm -rf "$WORK" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 

@@ -427,6 +427,12 @@
     "create": "创建用户",
     "edit": "编辑用户",
     "enable": "启用",
-    "disable": "禁用"
+    "disable": "禁用",
+    "manualLimit": "手动运行上限",
+    "scheduledLimit": "计划运行上限",
+    "dispatchTitle": "调度（主机仲裁）",
+    "maxConcurrentRuntimes": "最大并发运行时 (N)",
+    "saveDispatch": "保存调度",
+    "dispatchSaved": "调度配置已保存"
   }
 }

@@ -542,9 +542,35 @@ Admin-only (`role: admin` + CSRF; остальные получают `403 FORBI
 `409 { error: { code: 'PROFILE_QUOTA_EXCEEDED', details: { used, limit } } }`.
 Недоступный runtime → `503 RUNTIME_UNAVAILABLE` (fail-closed, не пропуск).
 
-### Host-arbiter scheduler (WMM-20261007-01, DRAFT — не реализовано)
+### Host-arbiter scheduler (WMM-20261007-01, implemented)
 
-Целевой контракт (см. `TASK.md`, `TS.md §16.6`): рантайм offer-ит due-ids хосту,
-хост выдаёт гранты (FIFO + round-robin, слоты N, per-user `manual/scheduled` лимиты
-default 1/1, load-gate, hold 900с, poll/sleep 30с). Public v1 schedules/dispatch и
-operator лимиты появятся этим срезом; до реализации кодом контракт не действует.
+Рантайм offer-ит due-ids хосту, хост выдаёт гранты (FIFO + round-robin, слоты
+N, per-user `manual/scheduled` лимиты default 1/1, load-gate, hold 900с,
+poll/sleep 30с). Ручной `POST /api/v1/runs` требует грант (`manual_limit`),
+считается ЖИВЬЁМ — активные scheduled-гранты + live manual runs во всех
+running-рантаймах (терминал ничего не держит, сиквенс не сериализуется):
+нет слота → `409 MANUAL_QUOTA_EXCEEDED { used, limit }`; все слоты заняты →
+`429 DISPATCH_BUSY`; хост перегружен → `503 DISPATCH_PAUSED_OVERLOAD`
+(текущие runs не убиваются).
+
+- `POST /api/v1/schedules { projectName, profileId, timeOfDay, daysOfWeek, timezone?, isActive?, missedPolicy? }` → `201` schedule
+  (`missedPolicy: skip|run_once`, default `skip`; одна bounded компенсация).
+- `GET /api/v1/schedules` → `{ items[] }`; `GET /api/v1/schedules/:id`,
+  `PATCH /api/v1/schedules/:id { timeOfDay?, daysOfWeek?, timezone?, isActive? }`,
+  `DELETE /api/v1/schedules/:id` → `{ status: 'deleted' }`.
+- `GET /api/v1/schedules/:id/occurrences` → `{ items[] }` (статусы
+  `pending→offered→granted→executing→completed|failed|cancelled`).
+- `POST /api/v1/schedules/:id/run-now` → `201` occurrence (идемпотентность
+  `UNIQUE(schedule, plannedStartAt)` → `409 SCHEDULE_CONFLICT` при дубле).
+- `POST /api/v1/occurrences/:id/cancel` → cancelled (только `pending|offered`).
+- Ошибки: `400 INVALID_SCHEDULE_INPUT`, `404 SCHEDULE_NOT_FOUND`,
+  `409 SCHEDULE_CONFLICT`.
+- Operator: `PATCH /operator/users/:id { manualLimit?, scheduledLimit? }`
+  (1..1000, только admin; видно и в `GET /operator/users`, `POST create`,
+  `/auth/me`); `GET|PUT /operator/dispatch { maxConcurrentRuntimes }`
+  (1..1000, default 2, только admin).
+- Внутренний runtime→CP канал (HMAC, fixed ops, без host/path input):
+  `POST /internal/scheduler/offer|heartbeat|release`,
+  `GET /internal/scheduler/poll?offer_id=`.
+- Scheduler CRUD UI не входит (только API+dispatch); Admin Users UI показывает
+  лимиты и блок dispatch N.

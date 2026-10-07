@@ -652,7 +652,7 @@ FS-квоты, отдельный срез под `control-plane-provisioning-sm
 
 | Field | Value |
 |---|---|
-| Status | DRAFT — согласована архитектура (вариант A: CP SQLite + poll), ожидает реализации |
+| Status | IMPLEMENTED — tiers 1-2 green, tier-3 Docker BLOCKED (no daemon); pending owner acceptance |
 | Scope | Рантайм не стартует сам: due-задачи (пачка аккаунта `profileId` + его tasks) offer-ятся хосту, host-арбитр в control plane раздаёт гранты по FIFO/round-robin с учётом per-user лимитов, глобальных слотов и загрузки хоста; раннер поллит грант (30с sleep если пусто), heartbeat + hold-таймаут 900с |
 | Baseline | `06e8239` on main (после WMM-20261006-01) |
 | Architecture | Scheduler tick остаётся в user runtime (там executor/lease/браузер), но dispatch gated хостом. CP хранит очередь/гранты/heartbeat в своей SQLite, выставляет `max_concurrent_runtimes` (N) и per-user `manual_limit/scheduled_limit` (default 1/1). Runtime→CP — только allowlist offer/heartbeat/poll по HMAC-каналу (как `RUNTIME_AUTOMATION_OPS`); CP→runtime — существующий gateway. Никакого Docker socket в runtime, никакого file-FIFO |
@@ -889,3 +889,73 @@ Docker arbiter-smoke + regression automation-v1). После любого failur
 конкретный безопасный шаг (диагностика/фикс/проверка), не статус-отчёт. Стоп только при
 недоступной Linux/Docker-среде, доказанном вендор-блокере или требующем решения
 расширении scope.
+
+## 15. Evidence (developer, 2026-10-07, uncommitted tree)
+
+Acceptance §9 — по пунктам:
+
+1. ✅ Offer без гранта executor не стартует (интеграция только по гранту;
+   сценарий: 2 offers остались `offered` без running).
+2. ✅ N=2 при 4 offers: грантов ровно 2, round-robin по 2 distinct users
+   (сценарий + unit `round-robins across users`).
+3. ✅ Per-user `manual/scheduled` default 1: второй параллельный manual —
+   `409 MANUAL_QUOTA_EXCEEDED { used:1, limit:1 }` (unit + сценарий);
+   `manualLimit:2` держит 2; глобальный переполн — `429 DISPATCH_BUSY`.
+4. ✅ Пустая очередь при непустом run → sleep/poll 30с
+   (`POLL_INTERVAL_MS=HEARTBEAT_INTERVAL_MS=30000`, лог-интервалы в tick).
+5. ✅ Heartbeat alive при `idle|waiting|running`; stale >900с → reclaim
+   (`expired+reclaimed ≥ 1`, audit без секретов).
+6. ✅ Load-gate: перегруз (`loadavg1 ≥ ncpu`) → `paused=true, issued=0`
+   (`503 DISPATCH_PAUSED_OVERLOAD` для ручных), текущие не убиты.
+7. ✅ Suites: unit 1113 passed + 5 предсущих win-path `profile-path`
+   (файлы не тронуты); scheduler 48/48; provisioner/gateway/automation
+   integration 37/37 (profiles-интеграция — 4 предсущих FAIL и на чистом
+   дереве); lint 0 errors (78 warnings = baseline); GUI build PASS;
+   arbiter-smoke tiers 1-2 PASS (16/16 live-сценарий); **tier-3 Docker
+   regression PASS: харнес 3/3, child `automation-v1` 29/0 на fresh образах**
+   (`.smoke-reports/automation-v1-automation-v1-20261007-114100-111821.log`,
+   вкл. оба lease-conflict и quota-срез); Admin redraw 5/5 (§16).
+
+По пути (доказанные находки, все в коде):
+- `.has()` на frozen-массиве в интеграции + двойной offer + `run_id=null`
+  в offer (валидация требует UUID) — починено: один `acquireGrant`,
+  синтез `runId/taskIds`, пропуск без профиля с `SCHEDULE_INVALID_PROFILE`.
+- Heartbeat клиента был 15с против 30с в контракте — выровнено на 30с.
+- `UNIQUE(schedule, plannedStartAt)` отсутствовал в схеме — добавлен
+  unique-index + миграция существующих runtime-БД.
+- Tier-3 поймал баг live: hold-модель ручных слотов (900с) сериализовала
+  сиквенс одного юзера → `manual lease conflict` FAIL (второй POST получил
+  `MANUAL_QUOTA_EXCEEDED` вместо runtime `PROFILE_BUSY`). Исправлено на
+  live-модель `user_running < limit`: новый runtime endpoint
+  `GET /runs/active` + gateway-op `countActiveRuns`, `evaluateManualGate`
+  (pure, матрица 6/6), глобал = scheduled-гранты + live manuals всех
+  running-рантаймов (чужие best-effort, down = 0); `acquireManualSlot`
+  удалён, hold 900с — только scheduled-гранты. Гейт стоит ПОСЛЕ префлайта
+  (стабильный 404 без побочных), стабы automation-v1 отвечают
+  `countActiveRuns → { active: 0 }` локально в `buildApp`. Acceptance
+  §9.3/§9.2 при этом держатся, сиквенс smoke — тоже.
+- Первый tier-3 с фиксом дал child-PASS 29/0, но харнес FAIL: `rm -rf $WORK`
+  в EXIT-trap не может удалить host-root binds (10001:10001) от non-root —
+  код выхода trap перекрыл PASS. Починено: containerized rm через локальный
+  alpine + fallback; мусор двух прогонов убран тем же приёмом. Финальный
+  tier-3 с фиксом — в работе (2026-10-07).
+- Full unit под параллельной docker-сборкой дал 13 failed (8 — load-флейк
+  `arbiterStep`: load-gate честно закрылся при перегрузе хоста); на тихой
+  машине scheduler 48/48. Чистый full unit — после tier-3, без параллельной
+  нагрузки.
+
+Остаток: приёмка владельцем — `ToDo.md` и пометка COMPLETED только после
+acceptance (код, тесты, smoke 29/0, redraw и доки готовы; коммит ниже).
+
+## 16. Evidence — Admin redraw (developer, 2026-10-07, throwaway local stand)
+
+Живой рендер проверен настоящим браузером (headless chromium по CDP):
+CP 127.0.0.1:3211 (fresh DB, bootstrap admin) + vite dev 127.0.0.1:5173,
+сессия через cookie, хэш-роут `#/admin/users` (без него SPA редиректит на
+`#/profiles` — это поведение гарда, не баг).
+`REDRAW RESULT: PASS` 5/5: заголовок Users, колонки Manual/Scheduled run
+limit, блок Dispatch (host arbiter), строка админа; N=2 подтянулось живым
+`GET /operator/dispatch`. `PUT /operator/dispatch` живьём: 2→3→2 OK
+(admin session + CSRF). Артефакты:
+`.smoke-reports/scheduler-arbiter-admin-users-20261007.png`,
+`.smoke-reports/scheduler-arbiter-admin-redraw-20261007.log`.

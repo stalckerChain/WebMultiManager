@@ -22,6 +22,9 @@ export default [
         setImmediate: "readonly",
         clearImmediate: "readonly",
         URL: "readonly",
+        URLSearchParams: "readonly",
+        fetch: "readonly",
+        AbortSignal: "readonly",
       },
     },
     rules: {

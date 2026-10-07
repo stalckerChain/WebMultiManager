@@ -211,11 +211,19 @@ host-loopback порт DNAT'ится на eth0 контейнера, котор�
 host-запуска не изменилось), `API_TOKEN` (disposable операторский токен),
 остальные `MM_*` — дефолты `LocalXvfbRuntime`.
 
-### Host-arbiter dispatch (WMM-20261007-01, DRAFT — не реализовано)
+### Host-arbiter dispatch (WMM-20261007-01, implemented)
 
-Целевые host-specific policy (см. `TASK.md`, `TS.md §16.6`): `max_concurrent_runtimes`
-default 2 (админка), per-user `manual_limit/scheduled_limit` default 1/1, poll/sleep
-рантайма 30с, hold гранта 900с, load-gate по `loadavg/mem`. До реализации кодом не действует.
+Host-specific policy (см. `TASK.md`, `TS.md §16.6`): `max_concurrent_runtimes`
+default 2 (только admin, `PUT /operator/dispatch`); per-user
+`manual_limit/scheduled_limit` default 1/1 (только admin); poll/sleep рантайма
+30с (`POLL_INTERVAL_MS`/`HEARTBEAT_INTERVAL_MS`), tick вычисления due 15с,
+hold scheduled-гранта 900с (долгие задачи не убиваются; слот освобождается по
+`release|cancel|hold_until|stale-heartbeat`; ручные runs считаются живьём и
+hold не пишут); load-gate
+(`loadavg1 < cpu_count`, mem free ≥ 10%, иначе `503 DISPATCH_PAUSED_OVERLOAD`,
+текущие не убиваются); arbiter loop 5с. Capacity SLO не заявляется — N
+зависит от хоста; smoke: `scripts/scheduler-arbiter-docker-smoke.sh`
+(tiers 1-2 везде, tier-3 regression только на Linux Docker-хосте).
 
 ### Custom seccomp profile, option C (статус: принят и доказан smoke 19/19)
 

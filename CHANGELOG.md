@@ -6,6 +6,32 @@
 
 ## Unreleased
 
+### Added (WMM-20261007-01: host-arbiter scheduler)
+
+- Per-user `manual_limit/scheduled_limit` (default 1/1, admin-only) + глобальные
+  слоты `max_concurrent_runtimes` (default 2, `PUT /operator/dispatch`);
+  Admin Users UI: колонки/формы лимитов + блок dispatch N.
+- Offer/grant/heartbeat диспетчеризация: runtime tick вычисляет due и offer-ит
+  только ids, CP-арбитр раздаёт гранты FIFO + round-robin с load-gate
+  (poll/sleep 30с, heartbeat 30с, hold/reclaim 900с); offer без гранта executor
+  не стартует. Ручной `POST /api/v1/runs` требует грант живьём (`409
+  MANUAL_QUOTA_EXCEEDED { used, limit }`, `429 DISPATCH_BUSY`, `503
+  DISPATCH_PAUSED_OVERLOAD`).
+- Public v1 schedules API через scheduler-gateway (`GET/POST/PATCH/DELETE
+  /api/v1/schedules*`, occurrences, `run-now`, `occurrences/:id/cancel`;
+  `missed: skip|run_once`, `UNIQUE(schedule, plannedStartAt)`, ошибки
+  `SCHEDULE_*`); runtime endpoints + `RUNTIME_SCHEDULER_OPS` allowlist (HMAC,
+  fixed ops, без host/path input). Ручной гейт считает живьём (hold 900с —
+  только scheduled-гранты): первый tier-3 поймал сериализацию сиквенса
+  hold-моделью (`manual lease conflict` FAIL), исправлено на live-подсчёт
+  через `GET /runs/active`.
+- Проверки: scheduler suites 48/48 (arbiter 13, v1 13, schema 9, manual-gate 6,
+  runtime-api 7), live-сценарий 16/16 (4 юзера+N=2→гранты 2, round-robin, 409,
+  heartbeat, reclaim, load-gate pause, restart без дублей),
+  `scripts/scheduler-arbiter-docker-smoke.sh` PASS 3/3 (tiers 1-2 + regression
+  `automation-v1` 29/0 на fresh образах, вкл. lease-conflict и quota),
+  Admin Users redraw 5/5 в живом браузере (headless chromium, CDP).
+
 ### Added (WMM-20261006-01: admin users/quota + host-root storage)
 
 - Единый `WEBMM_HOST_ROOT`: control-plane DB/policy, shared `/automation` и

@@ -417,6 +417,16 @@ function migrateAutomationV1Statuses(db, runColumns, _taskColumns) {
   mig();
   db.exec('PRAGMA foreign_keys = ON');
 
+  // WMM-20261007-01: runtime scheduler v1 (host-arbiter dispatch).
+  // Tables live in the per-user runtime SQLite volume alongside automation_v1.
+  const { SCHEDULER_V1_TABLES_SQL } = require('../scheduler/scheduler-v1');
+  if (db.pragma('table_info(automation_schedules_v1)').length === 0
+    || db.pragma('table_info(automation_schedule_occurrences_v1)').length === 0) {
+    db.exec(SCHEDULER_V1_TABLES_SQL);
+  }
+  // Idempotency: UNIQUE(schedule, plannedStartAt) for pre-existing v1 tables.
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS uq_occurrences_v1_schedule_planned ON automation_schedule_occurrences_v1(schedule_id, planned_start_at)');
+
   const integrity = db.prepare('PRAGMA integrity_check').pluck().get();
   if (integrity !== 'ok' || db.prepare('PRAGMA foreign_key_check').all().length > 0) {
     throw new Error('Automation v1 widening migration integrity check failed');
@@ -806,4 +816,4 @@ function ensureGlobalParallelLimitDefault(db) {
   } catch (_e) { /* ignore */ }
 }
 
-module.exports = { createTables, migrateTables, migrateAutomationV1Statuses, ensureSchedulerSchema, createSchedulerBackupSync, checkBackupIntegrity, BROWSER_LIFECYCLE_TABLES_SQL, AUTOMATION_V1_TABLES_SQL };
+module.exports = { createTables, migrateTables, migrateAutomationV1Statuses, ensureSchedulerSchema, createSchedulerBackupSync, checkBackupIntegrity, BROWSER_LIFECYCLE_TABLES_SQL, AUTOMATION_V1_TABLES_SQL, SCHEDULER_V1_TABLES_SQL: require('../scheduler/scheduler-v1').SCHEDULER_V1_TABLES_SQL };

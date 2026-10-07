@@ -126,9 +126,25 @@ const RUNTIME_COOKIE_OPS = Object.freeze({
 // runtime proxy. Run IDs are opaque UUIDs selected by the runtime on create.
 const RUNTIME_AUTOMATION_OPS = Object.freeze({
   createRun: Object.freeze({ method: 'POST', path: '/api/automation-runtime/runs' }),
+  countActiveRuns: Object.freeze({ method: 'GET', path: '/api/automation-runtime/runs/active' }),
   getRun: Object.freeze({ method: 'GET', path: '/api/automation-runtime/runs/:runId' }),
   cancelRun: Object.freeze({ method: 'POST', path: '/api/automation-runtime/runs/:runId/cancel' }),
   getRunLog: Object.freeze({ method: 'GET', path: '/api/automation-runtime/runs/:runId/log', text: true }),
+});
+
+// WMM-20261007-01: scheduler v1 read/write proxy over the same private
+// channel. Fixed ops only; schedule/occurrence ids are validated UUIDs
+// substituted server-side; bodies are bounded JSON (no paths/hosts/ports).
+const RUNTIME_SCHEDULER_MAX_BODY_BYTES = 8 * 1024;
+const RUNTIME_SCHEDULER_OPS = Object.freeze({
+  listSchedules: Object.freeze({ method: 'GET', path: '/api/automation-runtime/schedules' }),
+  createSchedule: Object.freeze({ method: 'POST', path: '/api/automation-runtime/schedules' }),
+  getSchedule: Object.freeze({ method: 'GET', path: '/api/automation-runtime/schedules/:scheduleId' }),
+  patchSchedule: Object.freeze({ method: 'PATCH', path: '/api/automation-runtime/schedules/:scheduleId' }),
+  deleteSchedule: Object.freeze({ method: 'DELETE', path: '/api/automation-runtime/schedules/:scheduleId' }),
+  listOccurrences: Object.freeze({ method: 'GET', path: '/api/automation-runtime/schedules/:scheduleId/occurrences' }),
+  runNow: Object.freeze({ method: 'POST', path: '/api/automation-runtime/schedules/:scheduleId/run-now' }),
+  cancelOccurrence: Object.freeze({ method: 'POST', path: '/api/automation-runtime/occurrences/:occurrenceId/cancel' }),
 });
 
 const RUN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -182,7 +198,11 @@ function isCanonicalGatewayProxyId(value) {
 
 function isAllowedRuntimePath(path) {
   if (/^\/api\/automation-runtime\/runs\/[0-9a-f-]{36}(?:\/cancel|\/log)?$/i.test(path)
-    || path === '/api/automation-runtime/runs') return true;
+    || path === '/api/automation-runtime/runs'
+    || path === '/api/automation-runtime/runs/active') return true;
+  if (path === '/api/automation-runtime/schedules') return true;
+  if (/^\/api\/automation-runtime\/schedules\/[0-9a-f-]{36}(\/occurrences|\/run-now)?$/i.test(path)) return true;
+  if (/^\/api\/automation-runtime\/occurrences\/[0-9a-f-]{36}\/cancel$/i.test(path)) return true;
   if (path === '/api/profiles' || path === '/api/profiles/batch'
     || path === '/api/proxies' || path === '/api/extensions') {
     return true;
@@ -210,6 +230,12 @@ function isAllowedRuntimeMethod(method, path) {
   if (/^\/api\/automation-runtime\/runs\/[0-9a-f-]{36}$/i.test(path)) return m === 'GET';
   if (/^\/api\/automation-runtime\/runs\/[0-9a-f-]{36}\/cancel$/i.test(path)) return m === 'POST';
   if (/^\/api\/automation-runtime\/runs\/[0-9a-f-]{36}\/log$/i.test(path)) return m === 'GET';
+  if (path === '/api/automation-runtime/schedules') return m === 'GET' || m === 'POST';
+  if (path === '/api/automation-runtime/runs/active') return m === 'GET';
+  if (/^\/api\/automation-runtime\/schedules\/[0-9a-f-]{36}$/i.test(path)) return m === 'GET' || m === 'PATCH' || m === 'DELETE';
+  if (/^\/api\/automation-runtime\/schedules\/[0-9a-f-]{36}\/occurrences$/i.test(path)) return m === 'GET';
+  if (/^\/api\/automation-runtime\/schedules\/[0-9a-f-]{36}\/run-now$/i.test(path)) return m === 'POST';
+  if (/^\/api\/automation-runtime\/occurrences\/[0-9a-f-]{36}\/cancel$/i.test(path)) return m === 'POST';
   if (/^\/api\/extensions\/[^/]+$/.test(String(path || ''))) return m === 'PATCH' || m === 'DELETE';
   if (/^\/api\/proxies\/[^/]+$/.test(String(path || ''))) {
     return m === 'GET' || m === 'PUT' || m === 'DELETE';
@@ -324,6 +350,8 @@ function requestRuntime({
   proxyId,
   extensionId,
   runId,
+  scheduleId,
+  occurrenceId,
   body,
   timeoutMs = RUNTIME_PROFILE_TIMEOUT_MS,
   responseLimit = RUNTIME_PROFILE_MAX_RESPONSE_BYTES,
@@ -337,7 +365,7 @@ function requestRuntime({
   } catch {
     return Promise.reject(gatewayUnavailable('invalid target'));
   }
-  const def = RUNTIME_PROFILE_OPS[op] || RUNTIME_AUTOMATION_OPS[op];
+  const def = RUNTIME_PROFILE_OPS[op] || RUNTIME_AUTOMATION_OPS[op] || RUNTIME_SCHEDULER_OPS[op];
   if (!def) return Promise.reject(gatewayUnavailable('unknown operation'));
   let path = def.path;
   if (path.includes(':profileId')) {
@@ -366,6 +394,18 @@ function requestRuntime({
     if (typeof runId !== 'string' || !RUN_ID_RE.test(runId)) return Promise.reject(gatewayUnavailable('invalid run id'));
     path = path.replace(':runId', encodeURIComponent(runId.toLowerCase()));
   } else if (runId !== undefined) return Promise.reject(gatewayUnavailable('unexpected run id'));
+  if (path.includes(':scheduleId')) {
+    if (typeof scheduleId !== 'string' || !SCHED_UUID_RE.test(scheduleId)) {
+      return Promise.reject(gatewayUnavailable('invalid schedule id'));
+    }
+    path = path.replace(':scheduleId', encodeURIComponent(scheduleId.toLowerCase()));
+  } else if (scheduleId !== undefined) return Promise.reject(gatewayUnavailable('unexpected schedule id'));
+  if (path.includes(':occurrenceId')) {
+    if (typeof occurrenceId !== 'string' || !SCHED_UUID_RE.test(occurrenceId)) {
+      return Promise.reject(gatewayUnavailable('invalid occurrence id'));
+    }
+    path = path.replace(':occurrenceId', encodeURIComponent(occurrenceId.toLowerCase()));
+  } else if (occurrenceId !== undefined) return Promise.reject(gatewayUnavailable('unexpected occurrence id'));
   if (!isAllowedRuntimePath(path) || !isAllowedRuntimeMethod(def.method, path)) {
     return Promise.reject(gatewayUnavailable('forbidden target'));
   }
@@ -478,6 +518,76 @@ function requestRuntime({
 
 function requestAutomationRuntime(options = {}) {
   return requestRuntime({ ...options, timeoutMs: options.timeoutMs || 45000, responseLimit: options.responseLimit || 256 * 1024 });
+}
+
+const SCHED_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/**
+ * Typed runtime request for the scheduler v1 slice (WMM-20261007-01).
+ * Op is selected from RUNTIME_SCHEDULER_OPS; schedule/occurrence ids are
+ * validated UUIDs substituted server-side; bodies are bounded JSON objects
+ * (no host/port/path/credential fields — the runtime validates keys).
+ */
+function requestSchedulerRuntime({
+  bearerToken,
+  host,
+  op,
+  scheduleId,
+  occurrenceId,
+  body,
+  timeoutMs = RUNTIME_PROFILE_TIMEOUT_MS,
+  responseLimit = RUNTIME_PROFILE_MAX_RESPONSE_BYTES,
+  requestFn,
+} = {}) {
+  if (!bearerToken || typeof bearerToken !== 'string') {
+    return Promise.reject(gatewayUnavailable('missing credential'));
+  }
+  try {
+    assertValidRuntimeAlias(host);
+  } catch {
+    return Promise.reject(gatewayUnavailable('invalid target'));
+  }
+  const def = RUNTIME_SCHEDULER_OPS[op];
+  if (!def) return Promise.reject(gatewayUnavailable('unknown operation'));
+  let path = def.path;
+  if (path.includes(':scheduleId')) {
+    if (typeof scheduleId !== 'string' || !SCHED_UUID_RE.test(scheduleId)) {
+      return Promise.reject(gatewayUnavailable('invalid schedule id'));
+    }
+    path = path.replace(':scheduleId', encodeURIComponent(scheduleId.toLowerCase()));
+  }
+  if (path.includes(':occurrenceId')) {
+    if (typeof occurrenceId !== 'string' || !SCHED_UUID_RE.test(occurrenceId)) {
+      return Promise.reject(gatewayUnavailable('invalid occurrence id'));
+    }
+    path = path.replace(':occurrenceId', encodeURIComponent(occurrenceId.toLowerCase()));
+  }
+  if (!isAllowedRuntimePath(path) || !isAllowedRuntimeMethod(def.method, path)) {
+    return Promise.reject(gatewayUnavailable('forbidden target'));
+  }
+  let payload = null;
+  if (body !== undefined && body !== null) {
+    if (typeof body !== 'object' || Array.isArray(body)) {
+      return Promise.reject(gatewayUnavailable('invalid body'));
+    }
+    try {
+      payload = JSON.stringify(body);
+    } catch {
+      return Promise.reject(gatewayUnavailable('unserializable body'));
+    }
+    if (Buffer.byteLength(payload, 'utf8') > RUNTIME_SCHEDULER_MAX_BODY_BYTES) {
+      return Promise.reject(gatewayUnavailable('body too large'));
+    }
+  } else if (def.method === 'POST' || def.method === 'PATCH') {
+    payload = JSON.stringify({});
+  }
+  if (typeof requestFn === 'function') {
+    return requestFn({ bearerToken, host, op, method: def.method, path, body: payload ? JSON.parse(payload) : undefined }).then(
+      (res) => normalizeUpstreamResult(res, responseLimit),
+      () => { throw gatewayUnavailable('upstream failed'); },
+    );
+  }
+  return requestRuntime({ bearerToken, host, op, scheduleId, occurrenceId, body: payload ? JSON.parse(payload) : undefined, timeoutMs, responseLimit, requestFn });
 }
 
 /**
@@ -865,4 +975,7 @@ module.exports = {
   cookieTimeoutForOp,
   requestCookieRuntime,
   RUNTIME_AUTOMATION_OPS,
+  RUNTIME_SCHEDULER_MAX_BODY_BYTES,
+  RUNTIME_SCHEDULER_OPS,
+  requestSchedulerRuntime,
 };

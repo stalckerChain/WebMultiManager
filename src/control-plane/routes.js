@@ -171,7 +171,7 @@ function createControlPlaneRouter(options = {}) {
     const cookieSecure = process.env.WEBMM_CP_DEV_MODE !== 'true';
     res.setHeader('Set-Cookie', sessionCookieHeader(session.rawId, { secure: cookieSecure }));
     return res.json({
-      user: { userId: row.user_id, login: row.login_display, role: row.role, maxProfiles: row.max_profiles === null || row.max_profiles === undefined ? null : row.max_profiles },
+      user: { userId: row.user_id, login: row.login_display, role: row.role, maxProfiles: row.max_profiles === null || row.max_profiles === undefined ? null : row.max_profiles, manualLimit: row.manual_limit !== undefined ? row.manual_limit : 1, scheduledLimit: row.scheduled_limit !== undefined ? row.scheduled_limit : 1 },
       csrfToken: session.csrfToken,
     });
   });
@@ -209,7 +209,7 @@ function createControlPlaneRouter(options = {}) {
     if (!csrfToken) {
       return res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Invalid or expired session' } });
     }
-    return res.json({ user: { userId: u.user_id, login: u.login_display, role: u.role, maxProfiles: u.max_profiles === null || u.max_profiles === undefined ? null : u.max_profiles }, csrfToken });
+    return res.json({ user: { userId: u.user_id, login: u.login_display, role: u.role, maxProfiles: u.max_profiles === null || u.max_profiles === undefined ? null : u.max_profiles, manualLimit: u.manual_limit !== undefined ? u.manual_limit : 1, scheduledLimit: u.scheduled_limit !== undefined ? u.scheduled_limit : 1 }, csrfToken });
   });
 
   // Self-service profile (WMM-20261006-01): user edits own display name and/or
@@ -1370,6 +1370,18 @@ function createControlPlaneRouter(options = {}) {
 
   function sendRunError(res, err) {
     const code = err && err.code;
+    if (code === 'MANUAL_QUOTA_EXCEEDED') {
+      return res.status(409).json({ error: { code, message: 'Manual run quota exceeded', ...(err.details ? { details: err.details } : {}) } });
+    }
+    if (code === 'SCHEDULED_QUOTA_EXCEEDED') {
+      return res.status(409).json({ error: { code, message: 'Scheduled run quota exceeded', ...(err.details ? { details: err.details } : {}) } });
+    }
+    if (code === 'DISPATCH_BUSY') {
+      return res.status(429).json({ error: { code, message: 'No free dispatch slots', ...(err.details ? { details: err.details } : {}) } });
+    }
+    if (code === 'DISPATCH_PAUSED_OVERLOAD') {
+      return res.status(503).json({ error: { code, message: 'Dispatch paused: host overloaded' } });
+    }
     const map = {
       INVALID_RUN_INPUT: [400, 'Invalid run input'], PROJECT_NOT_FOUND: [404, 'Project not found'],
       PROJECT_NOT_ENABLED: [409, 'Project is not enabled'],
@@ -1387,6 +1399,41 @@ function createControlPlaneRouter(options = {}) {
   function runContext(req, res) {
     const ctx = profileContext(req, res);
     return ctx;
+  }
+
+  // WMM-20261007-01 §4.1: live manual-run accounting for the host-arbiter
+  // gate. Own live runs come from the session runtime (fail-closed when the
+  // runtime is unreachable — preflight/proxy need it anyway). Other users'
+  // live runs are summed best-effort over running runtimes; a down runtime
+  // contributes 0 (its executor holds nothing while down).
+  async function liveManualRuns(target) {
+    const upstream = await automationRequest({ ...target, op: 'countActiveRuns' });
+    if (!upstream.body || typeof upstream.body.active !== 'number') {
+      throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+    }
+    return upstream.body.active;
+  }
+  async function otherUsersLiveManuals(database, exceptUserId) {
+    if (!runtimeAuthKey) return 0;
+    const { deriveRuntimeApiToken } = require('../runtime-auth');
+    const { runtimeAliasForUser } = require('./user-ids');
+    let entries = [];
+    try {
+      entries = require('./registry').listEntries(database);
+    } catch { return 0; }
+    let sum = 0;
+    for (const e of entries) {
+      if (!e || e.user_id === exceptUserId || e.state !== 'running') continue;
+      try {
+        const upstream = await automationRequest({
+          bearerToken: deriveRuntimeApiToken(e.user_id, runtimeAuthKey),
+          host: runtimeAliasForUser(e.user_id),
+          op: 'countActiveRuns',
+        });
+        if (upstream.body && typeof upstream.body.active === 'number') sum += upstream.body.active;
+      } catch { /* down runtime contributes 0 */ }
+    }
+    return sum;
   }
 
   router.post('/runs', requireSession, requireCsrf, async (req, res) => {
@@ -1435,6 +1482,29 @@ function createControlPlaneRouter(options = {}) {
       // WMM-20260930-04: preflight every profile — stable 404 for absent, no run record.
       for (const pid of runProfiles) {
         await profileRequest({ ...ctx.target, op: 'getProfile', profileId: pid });
+      }
+      // WMM-20261007-01 §4.1: manual runs require a host-arbiter grant
+      // (manual_limit default 1), counted LIVE — active scheduled grants +
+      // live manual runs. Terminal runs hold nothing, so sequential runs by
+      // one user are never serialized by the gate. No grant => no executor
+      // submission.
+      try {
+        const arbiter = require('./scheduler-arbiter');
+        const database = db();
+        const limits = arbiter.getUserLimits(database, ctx.userId) || { manualLimit: 1, scheduledLimit: 1 };
+        const ownActive = await liveManualRuns(ctx.target);
+        const globalActive = arbiter.countActiveGlobalGrants(database)
+          + ownActive
+          + await otherUsersLiveManuals(database, ctx.userId);
+        arbiter.evaluateManualGate({
+          ownActive,
+          globalActive,
+          manualLimit: limits.manualLimit || 1,
+          maxConcurrent: arbiter.getMaxConcurrentRuntimes(database),
+          loadOpen: arbiter.isHostLoadGateOpen(),
+        });
+      } catch (gateErr) {
+        return sendRunError(res, gateErr);
       }
       const body = isMulti
         ? { snapshot: snapshotResult, profileIds: runProfiles, maxParallel: clampedParallel }
@@ -1490,6 +1560,142 @@ function createControlPlaneRouter(options = {}) {
   router.get('/runs/:runId', requireSession, (req, res) => proxyRun(req, res, 'getRun'));
   router.post('/runs/:runId/cancel', requireSession, requireCsrf, (req, res) => proxyRun(req, res, 'cancelRun'));
   router.get('/runs/:runId/log', requireSession, (req, res) => proxyRun(req, res, 'getRunLog', true));
+
+  // --- Scheduler v1 public API (WMM-20261007-01 §4.2) ----------------------
+  // Session-owner runtime only, via the fixed scheduler gateway ops. Safe
+  // DTOs only (ids/names/times/statuses); never paths/ports/argv/CDP.
+  // Missed-policy is skip|run_once (one bounded compensation); retry is
+  // transient-only at the runtime layer. Idempotency: UNIQUE(schedule,
+  // plannedStartAt) enforced in the runtime DB.
+  const SCHED_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  function safeScheduleDto(body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+    const keys = ['id', 'projectName', 'profileId', 'timeOfDay', 'daysOfWeek', 'timezone', 'isActive', 'nextFireAt', 'lastFireAt', 'createdAt', 'updatedAt'];
+    if (Object.keys(body).some((k) => !keys.includes(k))) return null;
+    if (typeof body.id !== 'string' || !SCHED_UUID_RE.test(body.id)) return null;
+    if (typeof body.projectName !== 'string' || !body.projectName) return null;
+    if (body.profileId !== null && body.profileId !== undefined && (typeof body.profileId !== 'string' || !SCHED_UUID_RE.test(body.profileId))) return null;
+    return {
+      id: body.id, projectName: body.projectName, profileId: body.profileId || null,
+      timeOfDay: body.timeOfDay, daysOfWeek: body.daysOfWeek, timezone: body.timezone || 'UTC',
+      isActive: !!body.isActive, nextFireAt: body.nextFireAt || null, lastFireAt: body.lastFireAt || null,
+      createdAt: body.createdAt || null, updatedAt: body.updatedAt || null,
+    };
+  }
+  function safeOccurrenceDto(body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+    const keys = ['id', 'scheduleId', 'projectName', 'profileId', 'status', 'plannedStartAt', 'scheduledFor', 'grantId', 'grantedAt', 'runId', 'attemptCount', 'errorCode', 'createdAt', 'updatedAt'];
+    if (Object.keys(body).some((k) => !keys.includes(k))) return null;
+    if (typeof body.id !== 'string' || !SCHED_UUID_RE.test(body.id)) return null;
+    if (!['pending', 'offered', 'granted', 'executing', 'completed', 'failed', 'cancelled'].includes(body.status)) return null;
+    return { ...body };
+  }
+  function sendScheduleError(res, err) {
+    const code = err && err.code;
+    if (err && err.code === 'RUNTIME_UPSTREAM') {
+      const nested = err.upstreamBody;
+      const upstreamCode = (nested && (nested.code || (nested.error && nested.error.code))) || null;
+      if (err.upstreamStatus === 400) return res.status(400).json({ error: { code: 'INVALID_SCHEDULE_INPUT', message: 'Invalid schedule input' } });
+      if (err.upstreamStatus === 404) return res.status(404).json({ error: { code: 'SCHEDULE_NOT_FOUND', message: 'Schedule not found' } });
+      if (err.upstreamStatus === 409) {
+        if (upstreamCode === 'SCHEDULE_CONFLICT') return res.status(409).json({ error: { code: 'SCHEDULE_CONFLICT', message: 'Schedule conflict' } });
+        return res.status(409).json({ error: { code: 'SCHEDULE_CONFLICT', message: 'Schedule conflict' } });
+      }
+    }
+    if (code === 'INVALID_SCHEDULE_INPUT') return res.status(400).json({ error: { code, message: 'Invalid schedule input' } });
+    if (code === 'SCHEDULE_NOT_FOUND') return res.status(404).json({ error: { code, message: 'Schedule not found' } });
+    if (code === 'SCHEDULE_CONFLICT') return res.status(409).json({ error: { code, message: 'Schedule conflict' } });
+    const result = sendRunError(res, err);
+    return result;
+  }
+  async function proxySchedule(req, res, op) {
+    const ctx = runContext(req, res); if (!ctx) return;
+    try {
+      if (req.query && Object.keys(req.query).length) throw Object.assign(new Error('query'), { code: 'INVALID_SCHEDULE_INPUT' });
+      const { requestSchedulerRuntime } = require('./runtime-gateway');
+      const invoke = (options.schedulerRequest || requestSchedulerRuntime).bind(null);
+      let upstream;
+      if (op === 'listSchedules') {
+        upstream = await invoke({ ...ctx.target, op });
+        if (!upstream.body || !Array.isArray(upstream.body.items)) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+        const items = upstream.body.items.map(safeScheduleDto).filter(Boolean);
+        if (items.length !== upstream.body.items.length) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+        return res.json({ items });
+      }
+      if (op === 'createSchedule') {
+        const b = req.body || {};
+        const allowed = ['projectName', 'profileId', 'timeOfDay', 'daysOfWeek', 'timezone', 'isActive', 'missedPolicy'];
+        if (typeof b !== 'object' || Array.isArray(b) || Object.keys(b).some((k) => !allowed.includes(k))) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+        if (typeof b.projectName !== 'string' || !b.projectName.trim() || b.projectName.length > 128) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+        if (typeof b.profileId !== 'string' || !SCHED_UUID_RE.test(b.profileId)) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+        if (typeof b.timeOfDay !== 'string' || !/^([01]\d|2[0-3]):([0-5]\d)$/.test(b.timeOfDay)) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+        if (!Array.isArray(b.daysOfWeek) || !b.daysOfWeek.length) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+        if (b.missedPolicy !== undefined && b.missedPolicy !== 'skip' && b.missedPolicy !== 'run_once') throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+        upstream = await invoke({ ...ctx.target, op, body: b });
+        const dto = safeScheduleDto(upstream.body); if (!dto) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+        audit('schedule_create', { userId: ctx.userId, correlation: ctx.correlation, result: 'accepted' });
+        return res.status(201).json(dto);
+      }
+      const scheduleId = String(req.params.scheduleId || req.params.id || '');
+      if (!SCHED_UUID_RE.test(scheduleId)) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+      if (op === 'getSchedule') {
+        upstream = await invoke({ ...ctx.target, op, scheduleId });
+        const dto = safeScheduleDto(upstream.body); if (!dto) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+        return res.json(dto);
+      }
+      if (op === 'patchSchedule') {
+        const b = req.body || {};
+        const allowed = ['timeOfDay', 'daysOfWeek', 'timezone', 'isActive'];
+        if (typeof b !== 'object' || Array.isArray(b) || !Object.keys(b).length || Object.keys(b).some((k) => !allowed.includes(k))) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+        upstream = await invoke({ ...ctx.target, op, scheduleId, body: b });
+        const dto = safeScheduleDto(upstream.body); if (!dto) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+        return res.json(dto);
+      }
+      if (op === 'deleteSchedule') {
+        await invoke({ ...ctx.target, op, scheduleId });
+        return res.json({ status: 'deleted' });
+      }
+      if (op === 'listOccurrences') {
+        upstream = await invoke({ ...ctx.target, op, scheduleId });
+        if (!upstream.body || !Array.isArray(upstream.body.items)) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+        const items = upstream.body.items.map(safeOccurrenceDto).filter(Boolean);
+        if (items.length !== upstream.body.items.length) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+        return res.json({ items });
+      }
+      if (op === 'runNow') {
+        if (req.body && (typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length)) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+        upstream = await invoke({ ...ctx.target, op, scheduleId, body: {} });
+        const dto = safeOccurrenceDto(upstream.body); if (!dto) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+        return res.status(201).json(dto);
+      }
+      throw Object.assign(new Error('unknown'), { code: 'INVALID_SCHEDULE_INPUT' });
+    } catch (err) {
+      return sendScheduleError(res, err);
+    }
+  }
+  router.get('/schedules', requireSession, (req, res) => proxySchedule(req, res, 'listSchedules'));
+  router.post('/schedules', requireSession, requireCsrf, (req, res) => proxySchedule(req, res, 'createSchedule'));
+  router.get('/schedules/:scheduleId', requireSession, (req, res) => proxySchedule(req, res, 'getSchedule'));
+  router.patch('/schedules/:scheduleId', requireSession, requireCsrf, (req, res) => proxySchedule(req, res, 'patchSchedule'));
+  router.delete('/schedules/:scheduleId', requireSession, requireCsrf, (req, res) => proxySchedule(req, res, 'deleteSchedule'));
+  router.get('/schedules/:scheduleId/occurrences', requireSession, (req, res) => proxySchedule(req, res, 'listOccurrences'));
+  router.post('/schedules/:scheduleId/run-now', requireSession, requireCsrf, (req, res) => proxySchedule(req, res, 'runNow'));
+  router.post('/occurrences/:occurrenceId/cancel', requireSession, requireCsrf, async (req, res) => {
+    const ctx = runContext(req, res); if (!ctx) return;
+    try {
+      if (req.query && Object.keys(req.query).length) throw Object.assign(new Error('query'), { code: 'INVALID_SCHEDULE_INPUT' });
+      const occurrenceId = String(req.params.occurrenceId || '');
+      if (!SCHED_UUID_RE.test(occurrenceId)) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+      if (req.body && (typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length)) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+      const { requestSchedulerRuntime } = require('./runtime-gateway');
+      const invoke = (options.schedulerRequest || requestSchedulerRuntime).bind(null);
+      const upstream = await invoke({ ...ctx.target, op: 'cancelOccurrence', occurrenceId, body: {} });
+      const dto = safeOccurrenceDto(upstream.body); if (!dto) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      return res.json(dto);
+    } catch (err) {
+      return sendScheduleError(res, err);
+    }
+  });
 
   // --- Trusted automation catalogue policy (WMM-20260929-01 §4.3) --------
   // Three literal control-plane operations. No runtime/provisioner contact,
@@ -1658,7 +1864,7 @@ function createControlPlaneRouter(options = {}) {
   router.post('/operator/users', requireSession, requireCsrf, (req, res) => {    if (req.cpUser.role !== 'admin') {
       return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Administrator access required' } });
     }
-    const { action, login, password, role, maxProfiles, userId } = req.body || {};
+    const { action, login, password, role, maxProfiles, manualLimit, scheduledLimit, userId } = req.body || {};
     let database;
     try { database = db(); } catch {
       return res.status(503).json({ error: { code: 'CONTROL_PLANE_UNAVAILABLE', message: 'Control plane is not initialized' } });
@@ -1666,7 +1872,7 @@ function createControlPlaneRouter(options = {}) {
     try {
       const users = require('./users');
       if (action === 'create') {
-        const created = users.createUser(database, { login, password, role: role || 'user', maxProfiles });
+        const created = users.createUser(database, { login, password, role: role || 'user', maxProfiles, manualLimit, scheduledLimit });
         return res.status(201).json({ user: created });
       }
       if (action === 'disable') {
@@ -1704,8 +1910,8 @@ function createControlPlaneRouter(options = {}) {
       return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Administrator access required' } });
     }
     const targetId = String(req.params.userId || '');
-    const { loginDisplay, password, maxProfiles } = req.body || {};
-    if (loginDisplay === undefined && password === undefined && maxProfiles === undefined) {
+    const { loginDisplay, password, maxProfiles, manualLimit, scheduledLimit } = req.body || {};
+    if (loginDisplay === undefined && password === undefined && maxProfiles === undefined && manualLimit === undefined && scheduledLimit === undefined) {
       return res.status(400).json({ error: { code: 'INVALID_INPUT', message: 'Nothing to update' } });
     }
     let database;
@@ -1718,6 +1924,7 @@ function createControlPlaneRouter(options = {}) {
       if (!updated) return res.status(404).json({ error: { code: 'USER_NOT_FOUND', message: 'User not found' } });
       if (loginDisplay !== undefined) updated = users.setDisplayName(database, { userId: targetId, loginDisplay });
       if (maxProfiles !== undefined) updated = users.setMaxProfiles(database, { userId: targetId, maxProfiles });
+      if (manualLimit !== undefined || scheduledLimit !== undefined) updated = users.setLimits(database, { userId: targetId, manualLimit, scheduledLimit });
       if (password !== undefined) {
         updated = users.setPassword(database, { userId: targetId, password });
         const { revokeAllUserSessions } = require('./sessions');
@@ -1731,10 +1938,52 @@ function createControlPlaneRouter(options = {}) {
       return res.json({ user: updated });
     } catch (err) {
       if (err.code === 'USER_NOT_FOUND') return res.status(404).json({ error: { code: 'USER_NOT_FOUND', message: 'User not found' } });
-      if (err.code === 'INVALID_DISPLAY_NAME' || err.code === 'UNSAFE_PASSWORD' || err.code === 'INVALID_MAX_PROFILES') {
+      if (err.code === 'INVALID_DISPLAY_NAME' || err.code === 'UNSAFE_PASSWORD' || err.code === 'INVALID_MAX_PROFILES' || err.code === 'INVALID_RUN_LIMIT' || err.code === 'INVALID_INPUT') {
         return res.status(400).json({ error: { code: err.code, message: err.message } });
       }
       return res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Operator action failed' } });
+    }
+  });
+
+  // WMM-20261007-01: operator dispatch configuration (max concurrent runtimes).
+  // Only admin. System-level, not per-user.
+  router.put('/operator/dispatch', requireSession, requireCsrf, (req, res) => {
+    if (req.cpUser.role !== 'admin') {
+      return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Administrator access required' } });
+    }
+    const { maxConcurrentRuntimes } = req.body || {};
+    if (typeof maxConcurrentRuntimes !== 'number' || !Number.isInteger(maxConcurrentRuntimes) || maxConcurrentRuntimes < 1 || maxConcurrentRuntimes > 1000) {
+      return res.status(400).json({ error: { code: 'INVALID_MAX_CONCURRENT_RUNTIMES', message: 'maxConcurrentRuntimes must be an integer between 1 and 1000' } });
+    }
+    let database;
+    try { database = db(); } catch {
+      return res.status(503).json({ error: { code: 'CONTROL_PLANE_UNAVAILABLE', message: 'Control plane is not initialized' } });
+    }
+    try {
+      const config = require('./scheduler-arbiter');
+      config.setDispatchConfig(database, { maxConcurrentRuntimes });
+      audit('dispatch_config_updated', { userId: req.cpUser.user_id, correlation: correlationId(), result: 'ok' });
+      return res.json({ maxConcurrentRuntimes });
+    } catch {
+      return res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to update dispatch config' } });
+    }
+  });
+
+  router.get('/operator/dispatch', requireSession, (req, res) => {
+    if (req.cpUser.role !== 'admin') {
+      return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Administrator access required' } });
+    }
+    let database;
+    try { database = db(); } catch {
+      return res.status(503).json({ error: { code: 'CONTROL_PLANE_UNAVAILABLE', message: 'Control plane is not initialized' } });
+    }
+    try {
+      const config = require('./scheduler-arbiter');
+      const dispatchConfig = config.getDispatchConfig(database);
+      audit('dispatch_config_read', { userId: req.cpUser.user_id, result: 'ok' });
+      return res.json(dispatchConfig);
+    } catch {
+      return res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to read dispatch config' } });
     }
   });
 

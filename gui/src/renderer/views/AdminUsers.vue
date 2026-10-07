@@ -17,6 +17,12 @@
       <a-table-column key="quota" :title="t('adminUsers.quota')">
         <template #default="{ record }">{{ record.maxProfiles === null ? t('adminUsers.unlimited') : record.maxProfiles }}</template>
       </a-table-column>
+      <a-table-column key="manualLimit" :title="t('adminUsers.manualLimit')">
+        <template #default="{ record }">{{ record.manualLimit ?? 1 }}</template>
+      </a-table-column>
+      <a-table-column key="scheduledLimit" :title="t('adminUsers.scheduledLimit')">
+        <template #default="{ record }">{{ record.scheduledLimit ?? 1 }}</template>
+      </a-table-column>
       <a-table-column key="status" :title="t('adminUsers.status')">
         <template #default="{ record }">
           <a-tag :color="record.disabledAt ? 'red' : 'green'">{{ record.disabledAt ? t('adminUsers.disabled') : t('adminUsers.active') }}</a-tag>
@@ -45,6 +51,8 @@
           <a-input-number v-model:value="form.maxProfiles" :min="1" :max="1000" :disabled="form.unlimited" />
           <a-checkbox v-model:checked="form.unlimited" :disabled="form.role !== 'admin'">{{ t('adminUsers.unlimited') }}</a-checkbox>
         </a-form-item>
+        <a-form-item :label="t('adminUsers.manualLimit')"><a-input-number v-model:value="form.manualLimit" :min="1" :max="1000" /></a-form-item>
+        <a-form-item :label="t('adminUsers.scheduledLimit')"><a-input-number v-model:value="form.scheduledLimit" :min="1" :max="1000" /></a-form-item>
       </a-form>
     </a-modal>
 
@@ -56,8 +64,17 @@
           <a-input-number v-model:value="editForm.maxProfiles" :min="1" :max="1000" :disabled="editForm.unlimited" />
           <a-checkbox v-model:checked="editForm.unlimited" :disabled="editing.role !== 'admin'">{{ t('adminUsers.unlimited') }}</a-checkbox>
         </a-form-item>
+        <a-form-item :label="t('adminUsers.manualLimit')"><a-input-number v-model:value="editForm.manualLimit" :min="1" :max="1000" /></a-form-item>
+        <a-form-item :label="t('adminUsers.scheduledLimit')"><a-input-number v-model:value="editForm.scheduledLimit" :min="1" :max="1000" /></a-form-item>
       </a-form>
     </a-modal>
+
+    <a-card :title="t('adminUsers.dispatchTitle')" size="small" class="mt-4">
+      <div class="flex items-center gap-2">
+        <a-input-number v-model:value="dispatchN" :min="1" :max="1000" />
+        <a-button type="primary" @click="doSaveDispatch" :loading="dispatchSaving">{{ t('adminUsers.saveDispatch') }}</a-button>
+      </div>
+    </a-card>
   </div>
 </template>
 <script setup>
@@ -72,12 +89,16 @@ const showCreate = ref(false);
 const showEdit = ref(false);
 const saving = ref(false);
 const editing = ref(null);
-const form = reactive({ login: '', password: '', role: 'user', maxProfiles: 10, unlimited: false });
-const editForm = reactive({ loginDisplay: '', password: '', maxProfiles: 10, unlimited: false });
+const form = reactive({ login: '', password: '', role: 'user', maxProfiles: 10, unlimited: false, manualLimit: 1, scheduledLimit: 1 });
+const editForm = reactive({ loginDisplay: '', password: '', maxProfiles: 10, unlimited: false, manualLimit: 1, scheduledLimit: 1 });
+const dispatchN = ref(2);
+const dispatchSaving = ref(false);
 
 async function load() {
   try {
     await store.fetchUsers();
+    const dispatch = await store.fetchDispatch();
+    if (dispatch && typeof dispatch.maxConcurrentRuntimes === 'number') dispatchN.value = dispatch.maxConcurrentRuntimes;
   } catch (e) {
     message.error(e.message);
   }
@@ -90,7 +111,21 @@ function openEdit(record) {
   editForm.password = '';
   editForm.unlimited = record.maxProfiles === null;
   editForm.maxProfiles = record.maxProfiles === null ? 10 : record.maxProfiles;
+  editForm.manualLimit = record.manualLimit ?? 1;
+  editForm.scheduledLimit = record.scheduledLimit ?? 1;
   showEdit.value = true;
+}
+
+async function doSaveDispatch() {
+  dispatchSaving.value = true;
+  try {
+    await store.saveDispatch(dispatchN.value);
+    message.success(t('adminUsers.dispatchSaved'));
+  } catch (e) {
+    message.error(`[${e.code || 'ERR'}] ${e.message}`);
+  } finally {
+    dispatchSaving.value = false;
+  }
 }
 
 async function doCreate() {
@@ -101,6 +136,8 @@ async function doCreate() {
       password: form.password,
       role: form.role,
       maxProfiles: form.unlimited ? null : form.maxProfiles,
+      manualLimit: form.manualLimit,
+      scheduledLimit: form.scheduledLimit,
     });
     showCreate.value = false;
     form.login = '';
@@ -117,7 +154,7 @@ async function doSave() {
   if (!editing.value) return;
   saving.value = true;
   try {
-    const patch = { loginDisplay: editForm.loginDisplay, maxProfiles: editForm.unlimited ? null : editForm.maxProfiles };
+    const patch = { loginDisplay: editForm.loginDisplay, maxProfiles: editForm.unlimited ? null : editForm.maxProfiles, manualLimit: editForm.manualLimit, scheduledLimit: editForm.scheduledLimit };
     if (editForm.password) patch.password = editForm.password;
     await store.patchUser(editing.value.userId, patch);
     showEdit.value = false;

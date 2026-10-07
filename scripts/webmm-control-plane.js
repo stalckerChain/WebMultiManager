@@ -31,6 +31,8 @@ const { callProvisioner, provisionerConfigFromEnv } = require('../src/control-pl
 const { requireRuntimeAuthKey } = require('../src/runtime-auth');
 const { cleanupStreamTickets } = require('../src/control-plane/stream-tickets');
 const { createStreamRegistry, attachStreamGateway } = require('../src/control-plane/stream-gateway');
+const { createInternalSchedulerRouter } = require('../src/control-plane/internal-scheduler-routes');
+const arbiter = require('../src/control-plane/scheduler-arbiter');
 
 function getLogger() {
   try { return require('../src/logger').logger; } catch { return console; }
@@ -106,6 +108,16 @@ async function main() {
   app.use(express.json({ limit: '1mb' }));
   app.get('/health', (req, res) => res.json({ status: 'ok', component: 'control-plane' }));
   app.use('/api/v1', createControlPlaneRouter({ provisioner: provisionerConfig, runtimeAuthKey, streamRegistry }));
+  // WMM-20261007-01: internal runtime -> control-plane scheduler endpoints.
+  // Authenticated by per-runtime HMAC token, not sessions. No user-facing API.
+  app.use('/internal/scheduler', createInternalSchedulerRouter({ runtimeAuthKey }));
+  // WMM-20261007-01: start the host-arbiter loop now that the DB is initialized
+  // and the HTTP server is about to listen.
+  const arbiterHandle = arbiter.startArbiterLoop(database, ({ grantsIssued, paused }) => {
+    if (grantsIssued > 0 || paused) {
+      logger.info({ component: 'arbiter', grantsIssued, paused }, 'Arbiter step complete');
+    }
+  });
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => {
     logger.error({ component: 'control-plane', err: err.message, method: req.method, url: req.url, contentType: req.get('content-type'), contentLength: req.get('content-length') }, 'Unhandled control-plane error');
@@ -118,6 +130,7 @@ async function main() {
   await new Promise((resolve) => server.listen(port, host, resolve));
   logger.info(`control-plane listening on http://${host}:${port}`);
   const shutdown = () => {
+    arbiterHandle.stop();
     try { streamRegistry.closeAll(); } catch { /* ignore */ }
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 5000).unref();

@@ -22,9 +22,11 @@ export const useAdminUsersStore = defineStore('admin-users', () => {
     }
   }
 
-  async function createUser({ login, password, role = 'user', maxProfiles }) {
+  async function createUser({ login, password, role = 'user', maxProfiles, manualLimit, scheduledLimit }) {
     const body = { action: 'create', login, password, role };
     if (maxProfiles !== undefined) body.maxProfiles = maxProfiles;
+    if (manualLimit !== undefined) body.manualLimit = manualLimit;
+    if (scheduledLimit !== undefined) body.scheduledLimit = scheduledLimit;
     const { data } = await client.post('/api/v1/operator/users', body);
     return data.user;
   }
@@ -48,5 +50,16 @@ export const useAdminUsersStore = defineStore('admin-users', () => {
     return data.user;
   }
 
-  return { users, total, loading, fetchUsers, createUser, setEnabled, patchUser };
+  // WMM-20261007-01: host-arbiter dispatch config (admin only, no host paths).
+  async function fetchDispatch() {
+    const { data } = await client.get('/api/v1/operator/dispatch');
+    return data;
+  }
+
+  async function saveDispatch(maxConcurrentRuntimes) {
+    const { data } = await client.put('/api/v1/operator/dispatch', { maxConcurrentRuntimes });
+    return data;
+  }
+
+  return { users, total, loading, fetchUsers, createUser, setEnabled, patchUser, fetchDispatch, saveDispatch };
 });
