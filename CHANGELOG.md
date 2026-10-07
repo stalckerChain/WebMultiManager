@@ -6,6 +6,13 @@
 
 ## Unreleased
 
+### Fixed (WMM-20261007-03: guest-safe shell)
+
+- Гость на `/login` видит только форму: меню, Settings, WS-статус и футер
+  скрыты без сессии. Из Settings удалена мёртвая automation-карточка
+  (legacy `PUT /api/settings/automation` → 404). Проверки: lint 0 errors,
+  GUI build PASS, живой redraw 9/9 со скриншотами.
+
 ### Added (WMM-20261007-02: Scheduler CRUD UI)
 
 - Экран расписаний на public v1 API: `Schedules.vue` (таблица, create/edit

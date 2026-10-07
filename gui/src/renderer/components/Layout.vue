@@ -3,7 +3,7 @@
     <header class="h-12 border-b border-slate-700 flex items-center px-4 justify-between drag-region">
       <div class="flex items-center gap-3 no-drag">
         <span class="font-bold text-blue-400">MultiManager</span>
-        <a-menu mode="horizontal" :selected-keys="selectedKeys" theme="dark" class="border-none bg-transparent"
+        <a-menu v-if="appStore.user" mode="horizontal" :selected-keys="selectedKeys" theme="dark" class="border-none bg-transparent"
           @click="handleMenuClick">
           <a-menu-item key="profiles">{{ t('nav.profiles') }}</a-menu-item>
           <a-menu-item key="proxies">{{ t('nav.proxies') }}</a-menu-item>
@@ -25,7 +25,7 @@
             </a-menu>
           </template>
         </a-dropdown>
-        <span :class="connected ? 'text-green-400' : 'text-red-400'" class="text-xs">
+        <span v-if="appStore.user" :class="connected ? 'text-green-400' : 'text-red-400'" class="text-xs">
           {{ connected ? '● WS' : '○ WS' }}
         </span>
         <a-dropdown>
@@ -38,7 +38,7 @@
             </a-menu>
           </template>
         </a-dropdown>
-        <a-button size="small" @click="$router.push('/settings')">
+        <a-button v-if="appStore.user" size="small" @click="$router.push('/settings')">
           {{ t('nav.settings') }}
         </a-button>
         <template v-if="appStore.user">
@@ -54,7 +54,7 @@
       <slot />
     </main>
 
-    <StatusBar />
+    <StatusBar v-if="appStore.user" />
   </div>
 </template>
 

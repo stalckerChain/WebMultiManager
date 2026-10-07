@@ -25,93 +25,19 @@
         <a-radio-button value="zh">中文</a-radio-button>
       </a-radio-group>
     </a-card>
-
-    <a-card :title="t('settings.automation')" class="mb-4 max-w-lg">
-      <a-form layout="vertical">
-        <a-form-item :label="t('settings.stAuto0Path')">
-          <div class="flex gap-2">
-            <a-input v-model:value="automation.stAuto0Path" :placeholder="t('settings.stAuto0PathPlaceholder')" class="flex-1" />
-          </div>
-        </a-form-item>
-        <a-form-item :label="t('settings.pythonPath')">
-          <div class="flex gap-2">
-            <a-input v-model:value="automation.pythonPath" :placeholder="t('settings.pythonPathPlaceholder')" class="flex-1" />
-          </div>
-        </a-form-item>
-        <a-form-item :label="t('settings.parallelLimit')" :help="t('settings.parallelLimitHelp')">
-          <a-input-number v-model:value="automation.parallelLimit" :min="1" :max="20" class="w-full" />
-        </a-form-item>
-        <a-form-item v-if="automation.availableProjects && automation.availableProjects.length > 0" :label="t('settings.availableProjects')">
-          <div class="flex flex-wrap gap-1 mb-2">
-            <a-tag v-for="proj in automation.availableProjects" :key="proj">{{ proj }}</a-tag>
-          </div>
-        </a-form-item>
-        <a-form-item v-if="projectList.length > 0" :label="t('settings.projectList')">
-          <div class="border rounded max-h-64 overflow-y-auto">
-            <div
-              v-for="proj in projectList"
-              :key="proj.name"
-              class="flex items-center justify-between px-3 py-2 border-b last:border-b-0 hover:bg-gray-50 dark:hover:bg-gray-800"
-            >
-              <div class="flex items-center gap-2">
-                <a-checkbox :checked="proj.is_active === 1" @change="toggleProjectActive(proj)">
-                  {{ proj.display_name || proj.name }}
-                </a-checkbox>
-                <a-tag v-if="proj.is_active === 1" color="green" size="small">active</a-tag>
-                <a-tag v-else color="default" size="small">inactive</a-tag>
-              </div>
-              <a-button type="text" danger size="small" @click="confirmDeleteProject(proj)">
-                <DeleteOutlined />
-              </a-button>
-            </div>
-          </div>
-        </a-form-item>
-        <div class="flex gap-2">
-          <a-button type="primary" :loading="savingAutomation" @click="saveAutomationSettings">
-            {{ t('settings.saveAutomation') }}
-          </a-button>
-          <a-button :loading="syncingProjects" @click="handleSyncProjects">
-            {{ t('settings.syncProjects') }}
-          </a-button>
-        </div>
-      </a-form>
-    </a-card>
-
-    <a-modal v-model:open="deleteProjectOpen" :title="t('settings.deleteProjectConfirmTitle')"
-      :message="t('confirmDelete.warning')" :loading="deleteProjectLoading"
-      @confirm="handleConfirmDeleteProject" />
   </div>
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue';
-import { DeleteOutlined } from '@ant-design/icons-vue';
+import { ref } from 'vue';
 import { useTranslation } from 'i18next-vue';
 import { useAppStore } from '../stores/app.js';
-import { useAutomationStore } from '../stores/automation.js';
-import client from '../api/client.js';
-import { message } from 'ant-design-vue';
-import ConfirmDeleteModal from '../components/ConfirmDeleteModal.vue';
 
 const { t } = useTranslation();
 const appStore = useAppStore();
 
 const theme = ref(appStore.theme);
 const language = ref(appStore.language);
-
-const automation = ref({
-  stAuto0Path: '',
-  pythonPath: '',
-  parallelLimit: 2,
-  availableProjects: [],
-});
-const savingAutomation = ref(false);
-const syncingProjects = ref(false);
-const projectList = ref([]);
-
-const deleteProjectOpen = ref(false);
-const pendingDeleteProject = ref(null);
-const deleteProjectLoading = ref(false);
 
 function handleThemeChange() {
   appStore.setTheme(theme.value);
@@ -120,93 +46,4 @@ function handleThemeChange() {
 function handleLanguageChange() {
   appStore.setLanguage(language.value);
 }
-
-async function fetchAutomation() {
-  try {
-    const { data } = await client.get('/api/settings/automation');
-    automation.value = data;
-  } catch {
-  }
-}
-
-async function saveAutomationSettings() {
-  savingAutomation.value = true;
-  try {
-    await client.put('/api/settings/automation', {
-      stAuto0Path: automation.value.stAuto0Path,
-      pythonPath: automation.value.pythonPath,
-      parallelLimit: automation.value.parallelLimit,
-    });
-    message.success(t('settings.automationSaved'));
-  } catch (err) {
-    message.error(err.message);
-  } finally {
-    savingAutomation.value = false;
-  }
-}
-
-async function handleSyncProjects() {
-  syncingProjects.value = true;
-  try {
-    const autoStore = useAutomationStore();
-    const result = await autoStore.syncProjects();
-    message.success(t('settings.syncProjectsResult', { added: result.added || 0, removed: result.removed || 0 }));
-    await fetchAutomation();
-    await fetchProjectList();
-  } catch (err) {
-    message.error(err.message || t('common.error'));
-  } finally {
-    syncingProjects.value = false;
-  }
-}
-
-async function fetchProjectList() {
-  try {
-    const autoStore = useAutomationStore();
-    projectList.value = await autoStore.fetchProjects();
-  } catch {
-    projectList.value = [];
-  }
-}
-
-async function toggleProjectActive(proj) {
-  try {
-    const autoStore = useAutomationStore();
-    const newActive = proj.is_active === 1 ? 0 : 1;
-    await autoStore.updateProject(proj.name, { is_active: newActive });
-    proj.is_active = newActive;
-    message.success(t('settings.projectUpdated'));
-  } catch (err) {
-    message.error(err.message || t('common.error'));
-  }
-}
-
-function confirmDeleteProject(proj) {
-  pendingDeleteProject.value = proj;
-  deleteProjectOpen.value = true;
-}
-
-async function handleConfirmDeleteProject() {
-  const target = pendingDeleteProject.value;
-  if (!target) return;
-  deleteProjectLoading.value = true;
-  try {
-    const autoStore = useAutomationStore();
-    await autoStore.deleteProject(target.name);
-    await fetchProjectList();
-    deleteProjectOpen.value = false;
-    message.success(t('settings.projectDeleted'));
-  } catch (err) {
-    message.error(err.message || t('common.error'));
-    deleteProjectOpen.value = false;
-  } finally {
-    deleteProjectLoading.value = false;
-    pendingDeleteProject.value = null;
-  }
-}
-
-onMounted(() => {
-  fetchAutomation();
-  fetchProjectList();
-});
 </script>
