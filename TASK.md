@@ -967,7 +967,8 @@ limit, блок Dispatch (host arbiter), строка админа; N=2 подт
 
 | Field | Value |
 |---|---|
-| Status | IMPLEMENTED — green, pending owner acceptance 2026-10-07 |
+| Status | COMPLETED — accepted by owner 2026-10-07, code SHA `5581acf` |
+| Completed | 2026-10-07, evidence in §15 below, re-verified on HEAD `c8797e0` (store 5/5, lint 0 errors, build PASS, redraw 6/6) |
 | Scope | Экран расписаний на готовом public v1 API: список/создание/правка/удаление, occurrences с run-now/cancel; меню, роутер, store, i18n |
 | Baseline | `6c844d5` on main (после WMM-20261007-01) |
 | Architecture | Только GUI-слой: новый `schedules.js` store + `Schedules.vue` поверх `/api/v1/schedules*` (WMM-20261007-01, gateway, safe DTO). Бэкенд/контракты не меняются; legacy `automation.js` schedule-функции и `AutomationScheduler.vue` не трогаются (legacy `/api/schedules*` мёртв в CP-срезе) |

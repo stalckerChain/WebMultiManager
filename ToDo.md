@@ -8,11 +8,12 @@
 
 ## Ближайшие кандидаты после текущей задачи
 
-Текущая согласованная задача закрыта: **WMM-20261007-03 guest-safe shell**
-COMPLETED 2026-10-07 (голый логин для гостей, чистые Settings, redraw 9/9).
-Открыта приёмка **WMM-20261007-02 Scheduler CRUD UI** (IMPLEMENTED, evidence
-готово). Кандидаты на следующие срезы: кнопка ensure-рантайма в Profiles,
-`RUNTIME_IMAGE`-дефолт для dev-стенда, полный cron UI, grant-индикаторы.
+Закрыты: **WMM-20261007-03 guest-safe shell** COMPLETED 2026-10-07
+(голый логин для гостей, чистые Settings, redraw 9/9) и **WMM-20261007-02
+Scheduler CRUD UI** COMPLETED 2026-10-07 (store 5/5, lint 0 errors, build
+PASS, redraw 6/6; re-verified на HEAD `c8797e0`). Кандидаты на следующие
+срезы: кнопка ensure-рантайма в Profiles, `RUNTIME_IMAGE`-дефолт для
+dev-стенда, полный cron UI, grant-индикаторы.
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))
