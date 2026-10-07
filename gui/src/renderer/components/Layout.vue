@@ -9,6 +9,7 @@
           <a-menu-item key="proxies">{{ t('nav.proxies') }}</a-menu-item>
           <a-menu-item key="extensions">{{ t('nav.extensions') }}</a-menu-item>
           <a-menu-item key="projects">{{ t('nav.projects') }}</a-menu-item>
+          <a-menu-item key="automation/scheduler">{{ t('nav.scheduler') }}</a-menu-item>
           <a-menu-item v-if="appStore.user && appStore.user.role === 'admin'" key="operator/projects">{{ t('nav.operatorProjects') }}</a-menu-item>
           <a-menu-item v-if="appStore.user && appStore.user.role === 'admin'" key="admin/users">{{ t('nav.adminUsers') }}</a-menu-item>
         </a-menu>

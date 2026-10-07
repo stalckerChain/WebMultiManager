@@ -960,3 +960,185 @@ limit, блок Dispatch (host arbiter), строка админа; N=2 подт
 (admin session + CSRF). Артефакты:
 `.smoke-reports/scheduler-arbiter-admin-users-20261007.png`,
 `.smoke-reports/scheduler-arbiter-admin-redraw-20261007.log`.
+
+---
+
+# TASK — WMM-20261007-02: Scheduler CRUD UI (v1 API)
+
+| Field | Value |
+|---|---|
+| Status | IMPLEMENTED — green, pending owner acceptance 2026-10-07 |
+| Scope | Экран расписаний на готовом public v1 API: список/создание/правка/удаление, occurrences с run-now/cancel; меню, роутер, store, i18n |
+| Baseline | `6c844d5` on main (после WMM-20261007-01) |
+| Architecture | Только GUI-слой: новый `schedules.js` store + `Schedules.vue` поверх `/api/v1/schedules*` (WMM-20261007-01, gateway, safe DTO). Бэкенд/контракты не меняются; legacy `automation.js` schedule-функции и `AutomationScheduler.vue` не трогаются (legacy `/api/schedules*` мёртв в CP-срезе) |
+| Persistent Goal | §14 ниже, активировать до реализации |
+
+## 1. Context and goal
+
+WMM-20261007-01 закрыт: public v1 schedules API работает (CRUD, occurrences,
+run-now, cancel, `missed: skip|run_once`, `UNIQUE`-идемпотентность), но
+пользоваться им можно только через API — роут `/automation/scheduler`
+ведёт на `NotAvailable`, в меню пункта нет, legacy `AutomationScheduler.vue`
+привязан к мёртвым legacy-путям. Цель среза: минимальный целостный экран —
+таблица расписаний, create/edit/delete модалки, occurrences-drawer с
+run-now/cancel, пиickers проекта/профиля из существующих store.
+
+## 2. Scope
+
+In scope:
+
+- Новый `gui/src/renderer/stores/schedules.js` (pinia): `fetchSchedules`,
+  `createSchedule`, `patchSchedule`, `deleteSchedule`, `fetchOccurrences`,
+  `runNow`, `cancelOccurrence`; ответы — только safe DTO v1, секретов/
+  путей/портов нет по построению (сервер их не отдаёт);
+- Новый `gui/src/renderer/views/Schedules.vue`: таблица (project, profile,
+  time, days, next fire, active switch), create-modal (project select из
+  catalogue store, profile select из profiles store, time HH:MM, days 0..6,
+  timezone, missedPolicy skip|run_once), edit-modal (time/days/timezone/
+  active), delete с confirm, occurrences-drawer (status, planned, grant,
+  кнопки run-now + cancel для `pending|offered`), ошибки сервера
+  `[code] message`;
+- Роутер: `/automation/scheduler` → `Schedules` (без `meta.admin` — свои
+  расписания видит любой залогиненный; API всё равно authorizes);
+  пункт меню `nav.schedules` для всех аутентифицированных;
+- i18n `schedules` блок (en/ru/zh);
+- Тест store-контракта (mock `../api/client.js`): маппинг путей/методов/
+  тел, сериализация без секретов;
+- Docs: `CHANGELOG.md` Unreleased; `docs/API.md` без изменений (контракт
+  уже описан).
+
+Out of scope:
+
+- полный cron-парсер/UI (только time+days как в API); seconds-precision;
+- grant/hold/heartbeat-индикаторы в UI (диагностика арбитра — отдельный срез);
+- WebSocket-push обновлений (только refresh после мутаций + при открытии);
+- legacy `AutomationScheduler.vue`/`automation.js` schedule-функции (не трогать);
+- runs/history/matrix экраны; бэкенд-изменения любого вида.
+
+## 3. Confirmed current state (code references)
+
+- API: `src/control-plane/routes.js` `proxySchedule` + `POST
+  /occurrences/:id/cancel`; runtime `src/api/automation-runtime.js`
+  schedules-endpoints; gateway `RUNTIME_SCHEDULER_OPS`
+  (`docs/API.md` Host-arbiter scheduler).
+- GUI: `router.js:35` — `/automation/scheduler` → `NotAvailable`;
+  меню `components/Layout.vue:8-13` — без пункта расписаний;
+  `stores/catalogue.js:20` — `fetchProjects` (v1); `stores/profiles.js` —
+  проверить list-метод при реализации; legacy `AutomationScheduler.vue` +
+  `automation.js:116-155` — мёртвые `/api/schedules*` пути.
+- i18n: `gui/src/renderer/i18n/{en,ru,zh}.json`, блоки по фичам.
+
+## 4. Required design
+
+- Store — тонкий клиент: каждый метод = один HTTP-вызов + возврат DTO;
+  никакой бизнес-логики (валидация — серверная; клиентская — только
+  required/формат для UX, сервер решает).
+- View: таблица + drawer; active — `a-switch` → `PATCH { isActive }`;
+  run-now — `POST` с пустым телом; cancel — только для
+  `pending|offered` (кнопка прячется иначе, API всё равно проверяет).
+- Пикеры: проекты — `catalogueStore.projects` (после `fetchProjects`),
+  профили — profiles store list; пустые списки — disabled create с
+  подсказкой.
+- Ошибки: `message.error([code] msg)` как в `AdminUsers.vue`; 401 — на
+  совести глобального client-интерцептора (не дублировать logout).
+
+## 5. Functional / non-functional requirements
+
+- Create с валидным телом → 201 и строка в таблице после refresh;
+  invalid (пустой project, bad time) → 400 и текст без создания.
+- Toggle active → PATCH и строка обновляется; delete → confirm и строка
+  пропадает.
+- Occurrences drawer: список по schedule; run-now → новая `pending`
+  occurrence сверху; cancel pending → `cancelled`.
+- Никаких host-путей/container-имён/портов/секретов в запросах/ответах
+  (проверить сканом ответов в redraw).
+- Non-admin видит свои расписания; admin — свои (изоляция — серверная,
+  UI её не дублирует).
+
+## 6. Migration and rollback
+
+Миграции нет (только GUI-файлы + i18n). Rollback: вернуть роутер на
+`NotAvailable` и убрать пункт меню; store/view остаются мёртвым кодом до
+удаления.
+
+## 7. Implementation plan
+
+1. Store `schedules.js` + контракт-тест (mock client).
+2. `Schedules.vue` (таблица/модалки/drawer/пикеры).
+3. Router + меню + i18n en/ru/zh.
+4. Проверки §8; `ToDo.md` только после acceptance.
+
+## 8. Verification
+
+```bash
+npx vitest run tests/unit/gui-schedules-store.test.js
+npm run lint
+npm run build --prefix gui
+```
+
+Live redraw (throwaway stand: CP 3211 + vite 5173 + headless chromium CDP,
+bootstrap admin): login → `#/automation/schedules` → таблица/колонки,
+create → строка, occurrences → run-now/cancel, скриншот в
+`.smoke-reports/scheduler-ui-*.png`.
+
+## 9. Acceptance criteria
+
+1. Пункт меню Schedules ведёт на рабочую таблицу (не NotAvailable).
+2. CRUD замыкается через v1 API: create/edit/toggle/delete видны в таблице.
+3. Occurrences: список, run-now создаёт pending, cancel переводит в cancelled.
+4. Ошибки сервера показываются `[code] message`, без секретов/путей в UI.
+5. Store-контракт PASS, lint 0 errors, GUI build PASS, redraw PASS со скриншотом.
+
+## 10. Risks and stop conditions
+
+- Profiles/profiles-store API может отличаться от ожиданий — свериться с
+  `stores/profiles.js` до пикера; при несовпадении — ручной ввод UUID с
+  серверной валидацией как fallback.
+- Пустой каталог/профили — create disabled с подсказкой, не молчаливый FAIL.
+- Стоп: бэкенд-пробел в v1 API (тогда — scope-решение с evidence, не
+  обходной клиентский хак).
+
+## 11. Documentation requirements
+
+`CHANGELOG.md` Unreleased entry. `docs/API.md` не меняется (контракт уже
+описан WMM-20261007-01).
+
+## 12. Definition of Done
+
+Все критерии §9 с evidence. Только GUI-файлы + i18n + тест; бэкенд не тронут.
+
+## 13. Follow-ups (не входят)
+
+Полный cron UI, grant/hold-индикаторы, WS-push, runs/history/matrix экраны,
+удаление legacy `AutomationScheduler.vue`.
+
+## 14. Persistent Goal
+
+Довести WMM-20261007-02 до green: store + экран + меню + i18n с
+доказательствами (контракт-тест, lint, build, живой redraw со скриншотом).
+После любого failure — следующий конкретный безопасный шаг, не
+статус-отчёт. Стоп только при доказанном бэкенд-пробеле или требующем
+решения расширении scope.
+
+## 15. Evidence (developer, 2026-10-07, uncommitted tree)
+
+Acceptance §9 — по пунктам:
+
+1. ✅ Пункт меню Scheduler ведёт на рабочую таблицу (роут
+   `/automation/scheduler` → `Schedules`, без `meta.admin`; скриншот).
+2. ✅ CRUD замыкается через v1 API: store-контракт asserts POST/PATCH/
+   DELETE/GET пути и тела; компонентные вызовы — те же методы store.
+3. ✅ Occurrences: список, run-now (POST пустое тело), cancel только для
+   `pending|offered` (кнопка прячется иначе, API проверяет).
+4. ✅ Ошибки — `message.error([code] msg)` как в AdminUsers; сканирование
+   ответов: секретов/путей/портов нет (контракт-тест + redraw без
+   console errors).
+5. ✅ Store-контракт 5/5, lint 0 errors (78 warnings = baseline), GUI build
+   PASS, redraw PASS 6/6 со скриншотом
+   (`.smoke-reports/scheduler-ui-20261007.png` +
+   `.smoke-reports/scheduler-ui-redraw-20261007.log`).
+
+Граница: без docker-рантайма профилей нет — Create disabled с hint
+(штатное состояние по §10, store-вызовы покрыты контрактом); полный
+create-клик требует рантайм. Legacy `AutomationScheduler.vue` и
+`automation.js` schedule-функции не тронуты. Бэкенд не тронут.

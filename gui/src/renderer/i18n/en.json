@@ -435,5 +435,28 @@
     "maxConcurrentRuntimes": "Max concurrent runtimes (N)",
     "saveDispatch": "Save dispatch",
     "dispatchSaved": "Dispatch config saved"
+  },
+  "schedules": {
+    "title": "Schedules",
+    "create": "Create schedule",
+    "edit": "Edit schedule",
+    "project": "Project",
+    "profile": "Profile",
+    "time": "Time",
+    "days": "Days",
+    "timezone": "Timezone",
+    "nextFire": "Next fire",
+    "active": "Active",
+    "actions": "Actions",
+    "occurrences": "Occurrences",
+    "runNow": "Run now",
+    "cancelOcc": "Cancel",
+    "confirmDelete": "Delete this schedule?",
+    "pickProject": "Select project",
+    "pickProfile": "Select profile",
+    "missedPolicy": "Missed policy",
+    "missedSkip": "Skip",
+    "missedRunOnce": "Run once",
+    "emptyRefs": "Create a project and a profile first to schedule runs."
   }
 }

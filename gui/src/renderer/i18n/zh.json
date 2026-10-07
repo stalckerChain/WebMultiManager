@@ -434,5 +434,28 @@
     "maxConcurrentRuntimes": "最大并发运行时 (N)",
     "saveDispatch": "保存调度",
     "dispatchSaved": "调度配置已保存"
+  },
+  "schedules": {
+    "title": "计划任务",
+    "create": "创建计划",
+    "edit": "编辑",
+    "project": "项目",
+    "profile": "配置文件",
+    "time": "时间",
+    "days": "星期",
+    "timezone": "时区",
+    "nextFire": "下次执行",
+    "active": "启用",
+    "actions": "操作",
+    "occurrences": "执行记录",
+    "runNow": "立即执行",
+    "cancelOcc": "取消",
+    "confirmDelete": "删除此计划？",
+    "pickProject": "选择项目",
+    "pickProfile": "选择配置文件",
+    "missedPolicy": "遗漏策略",
+    "missedSkip": "跳过",
+    "missedRunOnce": "执行一次",
+    "emptyRefs": "请先创建项目和配置文件。"
   }
 }

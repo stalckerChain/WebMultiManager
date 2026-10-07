@@ -6,6 +6,14 @@
 
 ## Unreleased
 
+### Added (WMM-20261007-02: Scheduler CRUD UI)
+
+- Экран расписаний на public v1 API: `Schedules.vue` (таблица, create/edit
+  модалки, occurrences-drawer с run-now/cancel, пикеры проекта/профиля),
+  `schedules.js` store, роут `/automation/scheduler`, пункт меню Scheduler,
+  i18n en/ru/zh. Проверки: store-контракт 5/5, lint 0 errors, GUI build
+  PASS, живой redraw 6/6 со скриншотом.
+
 ### Added (WMM-20261007-01: host-arbiter scheduler)
 
 - Per-user `manual_limit/scheduled_limit` (default 1/1, admin-only) + глобальные

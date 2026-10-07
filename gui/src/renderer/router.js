@@ -9,6 +9,7 @@ import Extensions from './views/Extensions.vue';
 import Projects from './views/Projects.vue';
 import OperatorProjects from './views/OperatorProjects.vue';
 import AdminUsers from './views/AdminUsers.vue';
+import Schedules from './views/Schedules.vue';
 import { useAppStore } from './stores/app.js';
 
 // Deferred screens: extension catalogue management and automation are
@@ -32,7 +33,9 @@ const routes = [
   { path: '/automation/matrix', name: 'automation-matrix', component: NotAvailable, meta: { unavailable: true } },
   { path: '/automation/runs', name: 'automation-runs', component: NotAvailable, meta: { unavailable: true } },
   { path: '/automation/history', name: 'automation-history', component: NotAvailable, meta: { unavailable: true } },
-  { path: '/automation/scheduler', name: 'automation-scheduler', component: NotAvailable, meta: { unavailable: true } },
+  // WMM-20261007-02: scheduler CRUD UI on the public v1 API. Own schedules
+  // for any authenticated user (API authorizes per-user); no admin meta.
+  { path: '/automation/scheduler', name: 'automation-scheduler', component: Schedules },
 ];
 
 const router = createRouter({
