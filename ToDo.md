@@ -11,11 +11,15 @@
 Закрыты: **WMM-20261007-03 guest-safe shell** COMPLETED 2026-10-07
 (голый логин для гостей, чистые Settings, redraw 9/9),
 **WMM-20261007-02 Scheduler CRUD UI** COMPLETED 2026-10-07 (store 5/5,
-lint 0 errors, build PASS, redraw 6/6) и **WMM-20261007-04 ensure-рантайм
+lint 0 errors, build PASS, redraw 6/6), **WMM-20261007-04 ensure-рантайм
 в Profiles** COMPLETED 2026-10-08 (контракт 6/6, lint 0 errors, build
-PASS, живой redraw PASS — баннер ушёл на t+15с). Кандидаты на следующие
-срезы: `RUNTIME_IMAGE`-дефолт для dev-стенда, полный cron UI,
-grant-индикаторы.
+PASS, живой redraw PASS — баннер ушёл на t+15с),
+**WMM-20261008-01 единый RUNTIME_IMAGE-дефолт** COMPLETED 2026-10-08/09
+(pin 4/4, lint 0 errors, build PASS, dev-стенд без override PASS) и
+**WMM-20261009-01 grant-индикаторы в Scheduler UI** COMPLETED 2026-10-09
+(матрица 6/6, store 7/7, recent-50 API-фикс, redraw 5/5). Кандидаты на
+следующие срезы: полный cron UI, `hold_until`/heartbeat API-срез,
+валидация `projectName` по каталогу, унификация control-plane тегов.
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))

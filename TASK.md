@@ -2,7 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | DRAFT — согласовано с владельцем 2026-10-09 (выбор «Grant-индикаторы»), к реализации |
+| Status | COMPLETED — принято владельцем 2026-10-09 (поручена самоприёмка), final SHA `2084781` |
+| Completed | 2026-10-09, evidence in §15 below |
 | Scope | Occurrences drawer показывает dispatch-стадии арбитра из уже существующего `occDto`: бейдж статуса, блок гранта, run, attempts, error; строка расписания — счётчики очереди. Только GUI |
 | Baseline | `b3ce534` on main (после WMM-20261008-01) |
 | Architecture | GUI-слой поверх public v1 API + один approved backend-однострочник (см. §2): `hold_until` живёт только в CP `cp_dispatch_grants`, heartbeat — только в CP `cp_runner_heartbeat`, публичного API для них нет — поэтому hold-timer и heartbeat-панель в этот срез НЕ входят (отдельный API-срез, см. §13) |
