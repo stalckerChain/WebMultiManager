@@ -462,6 +462,18 @@
     "missedPolicy": "Политика пропусков",
     "missedSkip": "Пропустить",
     "missedRunOnce": "Запустить раз",
-    "emptyRefs": "Сначала создайте проект и профиль."
+    "emptyRefs": "Сначала создайте проект и профиль.",
+    "stPending": "Ожидает",
+    "stOffered": "Предложена",
+    "stGranted": "Грант выдан",
+    "stExecuting": "Выполняется",
+    "stCompleted": "Завершена",
+    "stFailed": "Ошибка",
+    "stCancelled": "Отменена",
+    "stUnknown": "Неизвестно",
+    "grant": "Грант",
+    "run": "Запуск",
+    "attempts": "Попытки",
+    "queue": "Очередь"
   }
 }

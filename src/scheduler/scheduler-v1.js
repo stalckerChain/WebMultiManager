@@ -315,6 +315,16 @@ function createSchedulerV1Queries(db) {
     ORDER BY planned_start_at ASC
   `);
 
+  // WMM-20261009-01: drawer/history view. Unlike the pending-only helpers
+  // above (tick/run-now internals), the UI must see dispatch stages
+  // (offered/granted/executing/terminal) — bounded, newest first.
+  const getRecentBySchedule = db.prepare(`
+    SELECT * FROM automation_schedule_occurrences_v1
+    WHERE schedule_id = ?
+    ORDER BY updated_at DESC, planned_start_at DESC
+    LIMIT 50
+  `);
+
   const updateOccurrenceStatus = db.prepare(`
     UPDATE automation_schedule_occurrences_v1
     SET status = ?, updated_at = ?, granted_at = ?, grant_id = ?,
@@ -359,6 +369,7 @@ function createSchedulerV1Queries(db) {
     getOccurrence: (id) => getOccurrence.get(id) || null,
     getDueOccurrences: (nowIso, limit) => getDueOccurrences.all(nowIso, limit),
     getPendingBySchedule: (scheduleId) => getPendingBySchedule.all(scheduleId),
+    getRecentBySchedule: (scheduleId) => getRecentBySchedule.all(scheduleId),
     updateStatus: (id, status, opts = {}) => {
       assertOccurrenceState(status);
       updateOccurrenceStatus.run(

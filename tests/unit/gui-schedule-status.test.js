@@ -1,0 +1,61 @@
+import { describe, it, expect } from 'vitest';
+import { OCC_STATUSES, occStatusMeta, shortId, emptyOccCounts } from '../../gui/src/renderer/utils/schedule-status.js';
+
+// Grant-indicator presentation matrix (WMM-20261009-01): every arbiter stage
+// from occDto must map to a distinct badge; unknown values degrade gracefully.
+describe('schedule-status matrix (WMM-20261009-01)', () => {
+  it('covers all 7 arbiter statuses with distinct colors', async () => {
+    expect(OCC_STATUSES).toEqual(['pending', 'offered', 'granted', 'executing', 'completed', 'failed', 'cancelled']);
+    const colors = new Set();
+    for (const s of OCC_STATUSES) {
+      const meta = occStatusMeta(s);
+      expect(meta.label).toMatch(/^schedules\.st[A-Z]/);
+      colors.add(meta.color);
+    }
+    expect(colors.size).toBe(OCC_STATUSES.length);
+  });
+
+  it('maps each status to its label key', async () => {
+    expect(occStatusMeta('pending')).toEqual({ color: 'default', label: 'schedules.stPending' });
+    expect(occStatusMeta('offered')).toEqual({ color: 'blue', label: 'schedules.stOffered' });
+    expect(occStatusMeta('granted')).toEqual({ color: 'cyan', label: 'schedules.stGranted' });
+    expect(occStatusMeta('executing')).toEqual({ color: 'processing', label: 'schedules.stExecuting' });
+    expect(occStatusMeta('completed')).toEqual({ color: 'success', label: 'schedules.stCompleted' });
+    expect(occStatusMeta('failed')).toEqual({ color: 'error', label: 'schedules.stFailed' });
+    expect(occStatusMeta('cancelled')).toEqual({ color: 'warning', label: 'schedules.stCancelled' });
+  });
+
+  it('falls back for unknown/empty statuses', async () => {
+    for (const bad of [undefined, null, '', 'bogus', 'GRANTED']) {
+      expect(occStatusMeta(bad)).toEqual({ color: 'default', label: 'schedules.stUnknown' });
+    }
+  });
+
+  it('shortId truncates long ids and dashes empties', async () => {
+    expect(shortId('abbb9b12-337f-4224-9651-ad909eb3d2eb')).toBe('abbb9b12…');
+    expect(shortId('short')).toBe('short');
+    expect(shortId('12345678')).toBe('12345678');
+    for (const bad of [undefined, null, '', 42]) {
+      expect(shortId(bad)).toBe('—');
+    }
+  });
+
+  it('emptyOccCounts starts all seven stages at zero', async () => {
+    expect(emptyOccCounts()).toEqual({
+      pending: 0, offered: 0, granted: 0, executing: 0, completed: 0, failed: 0, cancelled: 0,
+    });
+  });
+
+  it('grant-indicator DTO sample carries no secrets, paths, ports or argv', async () => {
+    const sample = {
+      id: 'occ-1', scheduleId: 'sched-1', projectName: 'projA',
+      profileId: '22222222-2222-4222-8222-222222222222', status: 'granted',
+      plannedStartAt: '2026-10-09T00:00:00.000Z', scheduledFor: '2026-10-09 00:00 UTC',
+      grantId: 'grant-9f8e7d6c', grantedAt: '2026-10-09T00:01:00.000Z',
+      runId: 'run-1234', attemptCount: 1, errorCode: null,
+    };
+    const text = JSON.stringify(sample);
+    expect(text).not.toMatch(/password|secret|token|argv|cdp|ws:\/\/|\/home\/|\/data\/|:\d{4,5}/i);
+    expect(occStatusMeta(sample.status).label).toBe('schedules.stGranted');
+  });
+});

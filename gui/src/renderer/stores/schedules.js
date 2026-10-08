@@ -1,13 +1,17 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
 import client from '../api/client.js';
+import { emptyOccCounts } from '../utils/schedule-status.js';
 
 // Scheduler CRUD over the public v1 API (WMM-20261007-02). Thin client:
 // one HTTP call per method, server owns validation. Responses are safe
 // DTOs only (ids/names/times/statuses) — never secrets, paths, ports or argv.
+// WMM-20261009-01: per-schedule dispatch-stage counters (occCounts) built
+// from the existing listOccurrences DTOs; one failing schedule never fails load.
 export const useSchedulesStore = defineStore('schedules', () => {
   const schedules = ref([]);
   const occurrences = ref([]);
+  const occCounts = ref({});
   const loading = ref(false);
 
   async function fetchSchedules() {
@@ -48,6 +52,24 @@ export const useSchedulesStore = defineStore('schedules', () => {
     return occurrences.value;
   }
 
+  async function fetchOccCounts() {
+    const out = {};
+    await Promise.all((schedules.value || []).map(async (s) => {
+      try {
+        const { data } = await client.get(`/api/v1/schedules/${encodeURIComponent(s.id)}/occurrences`);
+        const counts = emptyOccCounts();
+        for (const o of data.items || []) {
+          if (o && Object.prototype.hasOwnProperty.call(counts, o.status)) counts[o.status] += 1;
+        }
+        out[s.id] = counts;
+      } catch {
+        // One failing schedule (e.g. RUNTIME_NOT_READY) leaves its cell as '—'.
+      }
+    }));
+    occCounts.value = out;
+    return occCounts.value;
+  }
+
   async function runNow(scheduleId) {
     const { data } = await client.post(`/api/v1/schedules/${encodeURIComponent(scheduleId)}/run-now`, {});
     await fetchOccurrences(scheduleId);
@@ -60,8 +82,8 @@ export const useSchedulesStore = defineStore('schedules', () => {
   }
 
   return {
-    schedules, occurrences, loading,
+    schedules, occurrences, occCounts, loading,
     fetchSchedules, createSchedule, patchSchedule, deleteSchedule,
-    fetchOccurrences, runNow, cancelOccurrence,
+    fetchOccurrences, fetchOccCounts, runNow, cancelOccurrence,
   };
 });

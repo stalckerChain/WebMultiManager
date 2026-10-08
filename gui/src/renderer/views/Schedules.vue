@@ -24,6 +24,9 @@
       <a-table-column key="next" :title="t('schedules.nextFire')">
         <template #default="{ record }">{{ record.nextFireAt || '—' }}</template>
       </a-table-column>
+      <a-table-column key="queue" :title="t('schedules.queue')">
+        <template #default="{ record }">{{ queueText(record.id) }}</template>
+      </a-table-column>
       <a-table-column key="active" :title="t('schedules.active')">
         <template #default="{ record }">
           <a-switch :checked="record.isActive" @change="(v) => toggleActive(record, v)" />
@@ -88,7 +91,17 @@
       <a-list :data-source="store.occurrences" bordered>
         <template #renderItem="{ item }">
           <a-list-item>
-            <a-list-item-meta :title="item.status" :description="item.scheduledFor" />
+            <a-list-item-meta :description="item.scheduledFor">
+              <template #title>
+                <a-tag :color="occStatusMeta(item.status).color">{{ t(occStatusMeta(item.status).label) }}</a-tag>
+              </template>
+            </a-list-item-meta>
+            <div class="text-xs text-gray-500">
+              {{ t('schedules.grant') }}: {{ item.grantId ? shortId(item.grantId) : '—' }} ·
+              {{ item.grantedAt || '—' }} · {{ t('schedules.run') }}: {{ item.runId ? shortId(item.runId) : '—' }} ·
+              {{ t('schedules.attempts') }}: {{ item.attemptCount || 0 }}
+              <a-tag v-if="item.errorCode" color="error" class="ml-1">{{ item.errorCode }}</a-tag>
+            </div>
             <template #actions>
               <a-button v-if="item.status === 'pending' || item.status === 'offered'" size="small" @click="doCancelOcc(item)">
                 {{ t('schedules.cancelOcc') }}
@@ -105,6 +118,7 @@ import { ref, reactive, computed } from 'vue';
 import { message } from 'ant-design-vue';
 import { useTranslation } from 'i18next-vue';
 import { useSchedulesStore } from '../stores/schedules.js';
+import { occStatusMeta, shortId } from '../utils/schedule-status.js';
 import { useCatalogueStore } from '../stores/catalogue.js';
 import { useProfilesStore } from '../stores/profiles.js';
 
@@ -141,9 +155,16 @@ function profileLabel(id) {
   return (p && p.name) || id;
 }
 
+function queueText(scheduleId) {
+  const c = store.occCounts && store.occCounts[scheduleId];
+  if (!c) return '—';
+  return `${t('schedules.stPending')}: ${c.pending || 0} · ${t('schedules.stOffered')}: ${c.offered || 0} · ${t('schedules.stGranted')}/${t('schedules.stExecuting')}: ${(c.granted || 0) + (c.executing || 0)}`;
+}
+
 async function load() {
   try {
     await Promise.all([store.fetchSchedules(), catalogue.fetchPublic(), profilesStore.fetchAll()]);
+    await store.fetchOccCounts().catch(() => {});
   } catch (e) {
     message.error(errText(e));
   }

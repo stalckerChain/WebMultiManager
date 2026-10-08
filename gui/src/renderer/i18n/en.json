@@ -462,6 +462,18 @@
     "missedPolicy": "Missed policy",
     "missedSkip": "Skip",
     "missedRunOnce": "Run once",
-    "emptyRefs": "Create a project and a profile first to schedule runs."
+    "emptyRefs": "Create a project and a profile first to schedule runs.",
+    "stPending": "Pending",
+    "stOffered": "Offered",
+    "stGranted": "Granted",
+    "stExecuting": "Executing",
+    "stCompleted": "Completed",
+    "stFailed": "Failed",
+    "stCancelled": "Cancelled",
+    "stUnknown": "Unknown",
+    "grant": "Grant",
+    "run": "Run",
+    "attempts": "Attempts",
+    "queue": "Queue"
   }
 }

@@ -335,7 +335,10 @@ function createAutomationRuntimeRouter(deps = {}) {
     if (!SCHED_ID_RE.test(req.params.id)) throw stable(400, 'INVALID_SCHEDULE_INPUT', 'Invalid schedule id');
     const sq = schedQueries();
     if (!sq.getSchedule(req.params.id)) throw stable(404, 'SCHEDULE_NOT_FOUND', 'Schedule not found');
-    res.json({ items: sq.getPendingBySchedule(req.params.id).map(occDto).filter(Boolean) });
+    // WMM-20261009-01 (owner-approved scope deviation): recent-50 across all
+    // dispatch stages, not pending-only — otherwise the UI can never render
+    // offered/granted/executing/terminal indicators from occDto.
+    res.json({ items: sq.getRecentBySchedule(req.params.id).map(occDto).filter(Boolean) });
   }));
   router.post('/schedules/:id/run-now', asyncHandler(async (req, res) => {
     rejectQuery(req);

@@ -6,6 +6,24 @@
 
 ## Unreleased
 
+### Added (WMM-20261009-01: grant-индикаторы в Scheduler UI)
+
+- Occurrences drawer показывает dispatch-стадии арбитра из имеющегося `occDto`:
+  бейдж статуса (7 значений + fallback через чистую `occStatusMeta()`),
+  блок гранта (`grantId`/`grantedAt`), `runId`, `attempts`, `errorCode`;
+  в таблице — колонка `queue` со счётчиками (`store.occCounts`, best-effort
+  добор, один упавший schedule не роняет load). Только GUI + i18n
+  (12 ключей en/ru/zh); бэкенд не тронут.
+
+### Fixed (WMM-20261009-01: scope-решение владельца — occurrences recent-50)
+
+- `GET /schedules/:id/occurrences` отдавал только `pending` (`getPendingBySchedule`),
+  и drawer физически не мог показать offered/granted/terminal стадии:
+  добавлен `getRecentBySchedule` (последние 50 по `updated_at`, без фильтра
+  статуса, тот же `occDto`). Тик/run-now/cancel и схема без изменений.
+  Образ `wmm-20261008-01` пересобран под этот фикс (тот же локальный тег):
+  digest `sha256:18a5d749d79f2e313b7db2465e133bda9e83531f28ed1542f37ff493c6587547`.
+
 ### Fixed (WMM-20261008-01: единый RUNTIME_IMAGE-дефолт)
 
 - Один дефолтный тег `webmm/user-runtime:wmm-20261008-01` (собран из HEAD,

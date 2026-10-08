@@ -100,4 +100,40 @@ describe('Schedules store contract (WMM-20261007-02)', () => {
     const text = JSON.stringify(store.schedules);
     expect(text).not.toMatch(/password|secret|token|argv|cdp|ws:\/\//i);
   });
+
+  it('fetchOccCounts aggregates per-schedule dispatch stages (WMM-20261009-01)', async () => {
+    const schedB = { ...SCHED, id: '33333333-3333-4333-8333-333333333333' };
+    client.get.mockImplementation((url) => {
+      if (url === '/api/v1/schedules') return Promise.resolve({ data: { items: [SCHED, schedB] } });
+      if (url === `/api/v1/schedules/${SCHED.id}/occurrences`) {
+        return Promise.resolve({ data: { items: [
+          { id: 'o1', status: 'pending' },
+          { id: 'o2', status: 'offered' },
+          { id: 'o3', status: 'granted', grantId: 'g1', grantedAt: '2026-10-09T00:01:00.000Z' },
+          { id: 'o4', status: 'bogus' },
+        ] } });
+      }
+      return Promise.resolve({ data: { items: [{ id: 'o5', status: 'completed', runId: 'r1' }] } });
+    });
+    const store = useSchedulesStore();
+    await store.fetchSchedules();
+    const counts = await store.fetchOccCounts();
+    expect(counts[SCHED.id]).toEqual({
+      pending: 1, offered: 1, granted: 1, executing: 0, completed: 0, failed: 0, cancelled: 0,
+    });
+    expect(counts[schedB.id].completed).toBe(1);
+  });
+
+  it('fetchOccCounts tolerates one failing schedule (WMM-20261009-01)', async () => {
+    const err = new Error('runtime not ready');
+    err.code = 'RUNTIME_NOT_READY';
+    client.get.mockImplementation((url) => {
+      if (url === '/api/v1/schedules') return Promise.resolve({ data: { items: [SCHED] } });
+      return Promise.reject(err);
+    });
+    const store = useSchedulesStore();
+    await store.fetchSchedules();
+    const counts = await store.fetchOccCounts();
+    expect(counts).toEqual({});
+  });
 });

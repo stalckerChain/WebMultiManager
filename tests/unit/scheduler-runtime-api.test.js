@@ -92,6 +92,21 @@ describe('runtime scheduler v1 endpoints (WMM-20261007-01)', () => {
     expect(cancelled.body.status).toBe('cancelled');
   });
 
+  it('GET occurrences returns recent stages incl. terminal, newest first (WMM-20261009-01)', async () => {
+    const app = buildApp();
+    const created = await request(app).post('/api/automation-runtime/schedules').send(schedBody()).expect(201);
+    const id = created.body.id;
+    const occ = await request(app).post(`/api/automation-runtime/schedules/${id}/run-now`).send({}).expect(201);
+    await request(app).post(`/api/automation-runtime/occurrences/${occ.body.id}/cancel`).send({}).expect(200);
+
+    const listed = await request(app).get(`/api/automation-runtime/schedules/${id}/occurrences`).expect(200);
+    const row = listed.body.items.find((o) => o.id === occ.body.id);
+    expect(row).toBeTruthy();
+    expect(row.status).toBe('cancelled');
+    expect(Array.isArray(listed.body.items)).toBe(true);
+    expect(listed.body.items.length).toBeLessThanOrEqual(50);
+  });
+
   it('DELETE removes the schedule (404 after)', async () => {
     const app = buildApp();
     const created = await request(app).post('/api/automation-runtime/schedules').send(schedBody()).expect(201);
