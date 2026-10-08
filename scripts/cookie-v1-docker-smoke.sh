@@ -26,7 +26,7 @@ docker info >/dev/null 2>&1 || { echo "BLOCKED: Linux Docker host required" >&2;
 command -v node >/dev/null 2>&1 || { echo "BLOCKED: Linux Docker host required" >&2; exit "$BLOCKED"; }
 command -v curl >/dev/null 2>&1 || { echo "BLOCKED: Linux Docker host required" >&2; exit "$BLOCKED"; }
 
-IMAGE_REF="${WEBMM_RUNTIME_IMAGE:-webmm/user-runtime:wmm-20260928-02}"
+IMAGE_REF="${WEBMM_RUNTIME_IMAGE:-webmm/user-runtime:wmm-20261008-01}"
 CP_IMAGE="${WEBMM_CP_IMAGE:-webmm/control-plane:wmm-20260928-02}"
 
 NS="ck-smoke-$(date +%Y%m%d-%H%M%S)-$$"

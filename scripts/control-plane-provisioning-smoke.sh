@@ -75,7 +75,7 @@ GW_PASSWORD_A=""
 GW_PASSWORD_B=""
 SINGLETON_CTR=""
 SINGLETON_API=""
-IMAGE_REF="${WEBMM_RUNTIME_IMAGE:-webmm/user-runtime:wmm-20260922-03}"
+IMAGE_REF="${WEBMM_RUNTIME_IMAGE:-webmm/user-runtime:wmm-20261008-01}"
 CP_IMAGE="webmm/control-plane:${WEBMM_CP_IMAGE_TAG:-wmm-20260922-01}"
 
 randhex() { node -e "console.log(require('crypto').randomBytes($1).toString('hex'))"; }

@@ -470,7 +470,7 @@ runtime-<suffix>:3000` (derived HMAC Bearer, `agent: false`; Start до 45s,
 Stop до 20s, Status 5s; тела Start/Stop — только `{}` до 4 KiB, ответы до
 256 KiB). Runtime-образ для этого среза собирается из актуального `src`
 тем же `Dockerfile` без смены топологии
-(`webmm/user-runtime:wmm-20260922-03`; smoke по умолчанию использует его
+(`webmm/user-runtime:wmm-20261008-01`; smoke по умолчанию использует его
 через `WEBMM_RUNTIME_IMAGE`-override). Новых публичных runtime-портов,
 секретов и Docker-возможностей нет: `ReadonlyRootfs`, `CapDrop ALL`,
 seccomp v2, user namespace, приватные сети и запрет host-портов сохранены;

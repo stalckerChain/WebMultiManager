@@ -1587,6 +1587,317 @@ Acceptance §9 — по пунктам:
 Файлы: `gui/src/renderer/stores/profiles.js`
  (`ensureRuntime/getRuntimeState/waitForRuntimeRunning` + экспорт),
  `gui/src/renderer/views/Profiles.vue` (баннер-кнопка + handler),
- `gui/src/renderer/i18n/{en,ru,zh}.json` (5 ключей), новый
- `tests/unit/gui-profiles-ensure.test.js`, `CHANGELOG.md` Unreleased.
- Бэкенд не тронут.
+  `gui/src/renderer/i18n/{en,ru,zh}.json` (5 ключей), новый
+  `tests/unit/gui-profiles-ensure.test.js`, `CHANGELOG.md` Unreleased.
+  Бэкенд не тронут.
+
+---
+
+# TASK — WMM-20261008-01: единый RUNTIME_IMAGE-дефолт для dev-стенда
+
+| Field | Value |
+|---|---|
+| Status | DRAFT — согласовано с владельцем 2026-10-08 (выбор «RUNTIME_IMAGE-дефолт»), к реализации |
+| Scope | Устранить расхождение захардкоженных runtime-образов: provisioner, dev-стенд, примеры env, compose и доки указывают на один свежесобранный тег |
+| Baseline | `f912b64` on main (после WMM-20261007-04) |
+| Architecture | Топология/привилегии/envelope без изменений. Меняется только server-owned дефолтный тег образа + его дубли в скриптах/доках. Runtime-образ печёт `src/` внутрь (`Dockerfile:109` `COPY src`), поэтому старый тег = старый runtime-код (без host-root binds, Pids 4096, scheduler-арбитра) при свежем control plane с live-биндами `./src` |
+| Persistent Goal | §14 ниже, активировать до реализации |
+
+## 1. Context and goal
+
+Dev-стенд (`scripts/webmm-dev.sh up`) и provisioner расходятся в дефолтах, и оба
+отстали от кода на недели:
+
+- `src/provisioner/service.js:53` — `webmm/user-runtime:wmm-20260919-03`;
+- `scripts/webmm-dev.sh:11` — `webmm/user-runtime:wmm-20260926-02r3ui`;
+- `.env.example:15,61` — `WEBMM_IMAGE_TAG` / `WEBMM_RUNTIME_IMAGE` = `wmm-20260919-03`;
+- `docker-compose.user-runtime.yml:28` — `${WEBMM_IMAGE_TAG:-wmm-20260919-03}`;
+- `docs/DEV.md:15-16` — `wmm-20260926-02r3ui`;
+- `docs/DEPLOY.md:473` — `wmm-20260922-03`;
+- статичные смоки пинят своё: `scripts/cookie-v1-docker-smoke.sh:29`
+  (`wmm-20260928-02`), `scripts/control-plane-provisioning-smoke.sh:78-79`
+  (`wmm-20260922-03` + CP `wmm-20260922-01`).
+
+Самый свежий `wmm-*` тег локально — `wmm-20260928-02`, но после него в `src/`
+вошли: Pids 4096 + tmpfs uid/gid (WMM-20261002-01), host-root binds
+(WMM-20261006-01), host-arbiter scheduler (WMM-20261007-01). Любой старый
+`wmm-*` образ несёт дооктябрьский runtime-код: scheduler offer/grant/heartbeat,
+`GET /runs/active`, свежие executor-пути в нём отсутствуют, а control plane
+при этом свежий. Итог — версионный перекос именно в dev-пути, который чинился
+вручную через `WEBMM_RUNTIME_IMAGE`-override при каждом смоке.
+
+Цель среза: собрать один свежий образ из HEAD (`wmm-20261008-01`), прописать
+его как единственный дефолт во всех статичных местах и доказать, что dev-стенд
+поднимается из чистого checkout без override, а runtime ensure + browser
+start/stop зелёные.
+
+## 2. Scope
+
+In scope:
+
+- однократная сборка `docker build -f Dockerfile -t webmm/user-runtime:wmm-20261008-01 .`
+  из HEAD (обычная сборка с кэшем; `--no-cache` — только если кэш даст
+  неактуальный `src/` — фиксировать в evidence);
+- замена дефолтного литерала на `webmm/user-runtime:wmm-20261008-01` ровно в:
+  1. `src/provisioner/service.js:53`;
+  2. `scripts/webmm-dev.sh:11`;
+  3. `.env.example:15` (`WEBMM_IMAGE_TAG`) и `:61` (`WEBMM_RUNTIME_IMAGE`);
+  4. `docker-compose.user-runtime.yml:28`;
+  5. `docs/DEV.md:15-16`;
+  6. `docs/DEPLOY.md:473` (тот же литерал вместо `wmm-20260922-03`);
+  7. `scripts/cookie-v1-docker-smoke.sh:29` (дефолт → новый тег);
+  8. `scripts/control-plane-provisioning-smoke.sh:78-79` (дефолт runtime-тега →
+     новый тег; CP-тег не трогать; сам скрипт остаётся гардированным/незапускаемым
+     по WMM-20261006-01 §15 — только механическое обновление пина, без оживления);
+- pin-тест против молчаливого расхождения (расширить существующий
+  provisioner-контракт или новый unit-тест): `RUNTIME_IMAGE` из
+  `src/provisioner/service.js` равен новому тегу; при желании — вторая
+  проверка, что `webmm-dev.sh` и `.env.example` содержат тот же литерал
+  (через чтение файлов, без запуска Docker);
+- docs: `docs/DEV.md` (процедура + тег), `docs/DEPLOY.md` (литерал),
+  `CHANGELOG.md` Unreleased entry.
+
+Out of scope:
+
+- смена Docker envelope (CPU/mem/PID/shm/seccomp/capabilities), provisioner-топологии,
+  сетей, seccomp-профиля;
+- унификация control-plane тегов (`compose.yaml:47` `wmm-20260922-01` и др.) —
+  отдельный срез;
+- изменение per-run смоков, собирающих образ под NS-тегом
+  (`automation-v1`, `cold-start`, `fast-cycle`, `catch-stack` — строят fresh
+  `webmm/user-runtime:$NS` через `docker build -f Dockerfile` и
+  `Dockerfile.control-plane`, их логику не трогать);
+- оживление/переписывание `control-plane-provisioning-smoke.sh` под host-root
+  (его собственный срез из follow-ups WMM-20261006-01);
+- scheduler/executor/UI/cron/grant-индикаторы, WebSocket, API/DB-контракты;
+- live-монтирование `src/` в user runtime (ломает prod-паритет — запрещено).
+
+## 3. Confirmed current state (code references)
+
+- `src/provisioner/service.js:53` — `const RUNTIME_IMAGE = process.env.WEBMM_RUNTIME_IMAGE
+  || 'webmm/user-runtime:wmm-20260919-03'`; используется в `buildContainerConfig`
+  (`:240`) и volume-init helper (`:580`); экспортируется в `:1037`.
+- `scripts/webmm-dev.sh:11` — `RUNTIME_IMAGE="${WEBMM_RUNTIME_IMAGE:-webmm/user-runtime:wmm-20260926-02r3ui}"`;
+  `:34,39` — `docker image inspect` fail-closed; `:74` — прокидывает его в
+  fixture-provisioner как `WEBMM_RUNTIME_IMAGE`.
+- `.env.example:15` — `WEBMM_IMAGE_TAG=wmm-20260919-03`; `:61` —
+  `WEBMM_RUNTIME_IMAGE=webmm/user-runtime:wmm-20260919-03`.
+- `docker-compose.user-runtime.yml:28` — `image: webmm/user-runtime:${WEBMM_IMAGE_TAG:-wmm-20260919-03}`.
+- `docs/DEV.md:15-16` — требует `wmm-20260926-02r3ui` либо override.
+- `docs/DEPLOY.md:473` — упоминает `wmm-20260922-03`.
+- `scripts/cookie-v1-docker-smoke.sh:29` — `IMAGE_REF="${WEBMM_RUNTIME_IMAGE:-webmm/user-runtime:wmm-20260928-02}"`.
+- `scripts/control-plane-provisioning-smoke.sh:78-79` — `IMAGE_REF=...wmm-20260922-03`,
+  `CP_IMAGE=...wmm-20260922-01`; гардирован после host-root среза, не запускать.
+- `Dockerfile:107-110` — `COPY src ./src` (образ печёт backend); `:119-121` —
+  CloakBrowser ставится на сборке (сеть может флапать, в Dockerfile уже есть
+  retry ×3 + sleep 15).
+- Сборка per-run смоков: `scripts/automation-v1-docker-smoke.sh:117-118`
+  (`docker build $BUILD_FLAGS -f Dockerfile/Dockerfile.control-plane`),
+  `cold-start:94-95` (`--no-cache`), `catalogue-policy:89`,
+  `control-plane-provisioning:198` — образец команд для нового тега.
+- `grep RUNTIME_IMAGE tests/` — пусто: контракт-тест образ не пинит (поэтому
+  расхождение прожило месяц). Envelope-пин живёт в
+  `tests/integration/control-plane-provisioner.test.js` (образец для нового пина).
+- Локально свежий `wmm-*` — только `wmm-20260928-02` (проверено
+  `docker images | grep user-runtime:wmm-`); всё новее — лишь per-run NS-теги
+  смоков. Значит, нового готового тега нет — его надо собрать.
+
+## 4. Required design
+
+### 4.1 Один тег, один литерал
+
+Новый тег: `webmm/user-runtime:wmm-20261008-01`. Имя — по дате среза, как
+предыдущие `wmm-*`. Во всех 8 местах §2 — один и тот же литерал строкой, без
+конкатенаций и вычислений, чтобы `grep 'wmm-20261008-01'` показывал полное
+покрытие, а `grep 'wmm-202609'` после среза — только исторические
+`docs/*_RESULT.md` и `CHANGELOG.md` (их не трогать).
+
+Явный override `WEBMM_RUNTIME_IMAGE` / `WEBMM_IMAGE_TAG` продолжает работать
+везде как раньше (env имеет приоритет над дефолтом) — меняется только значение
+по умолчанию. Поведение без env: раньше падало (`image inspect` fail-closed)
+или ехало на старом коде; теперь едет на свежем.
+
+### 4.2 Что НЕ унифицировать
+
+- Per-run смоки (`automation-v1`, `cold-start`, `fast-cycle`, `catch-stack`,
+  `catalogue-policy`, `scheduler-arbiter`): их `RT_IMAGE=...:$NS` + сборка из
+  текущего `src/` — это фича (доказательство свежего кода), не баг. Не трогать.
+- Control-plane теги: `compose.yaml:47`, смок `:79`, `.env`-отсутствия — живут
+  по своим правилам; смешивание двух унификаций в один срез запрещено (§2).
+- `docs/*_RESULT.md`, `CHANGELOG.md` старых срезов: исторические evidence,
+  не дефолты. Не переписывать.
+
+### 4.3 Альтернативы (отклонены)
+
+- **A (выбрано): собрать один тег + заменить литералы.** Плюс: детерминизм,
+  `image inspect` ловит отсутствие, правило DEV.md «образ собирается один раз»
+  соблюдено. Минус: через месяц тег снова устареет — но тогда pin-тест упадет
+  вовремя, а не промолчит.
+- **B: собирать образ в `webmm-dev.sh up` при отсутствии.** Отклонено: каждая
+  `up` тянет минуты + 206MB CloakBrowser-загрузку; dev-цикл станет непредсказуемым.
+- **C: биндить live `./src` в user runtime как в control plane.** Отклонено:
+  ломает prod-паритет (прод едет на запечённом `src/`), маскирует рассинхрон
+  вместо лечения.
+
+## 5. Functional / non-functional requirements
+
+- `grep -rn 'wmm-20260919-03\|wmm-20260922-03\|wmm-20260926-02r3ui\|wmm-20260928-02'`
+  по коду/скриптам/compose/env-примерам/docs DEV+DEPLOY (исключая
+  `docs/*_RESULT.md`, `CHANGELOG.md`, историю `TASK.md`/`ToDo.md`) — пусто;
+  `grep -rn 'wmm-20261008-01'` — ровно 8 мест §2 + pin-тест + CHANGELOG.
+- Dev-стенд из чистого checkout без `WEBMM_RUNTIME_IMAGE` в env: `scripts/webmm-dev.sh up`
+  проходит `image inspect` с новым тегом, control plane отвечает, `POST /api/v1/runtime/ensure`
+  доводит runtime до `running`, browser start → `running` → stop — зелёные.
+- Явный override не сломан: `WEBMM_RUNTIME_IMAGE=<другой>` по-прежнему имеет
+  приоритет (достаточно кода ревью + pin-тест на `process.env`-приоритет, если
+  тест это покрывает; новый Docker-прогон под override не требуется).
+- Non-root / RO-rootfs / `cap_drop ALL` / seccomp / no-Docker-socket — без изменений
+  (образ собирается тем же `Dockerfile`, envelope provisioner не трогается).
+- Никаких секретов в тегах, логах сборки, отчётах: только тег, digest, PASS/FAIL.
+
+## 6. Migration and rollback
+
+Миграции данных нет (тег — не схема). Rollback: вернуть 8 литералов на прежние
+значения + pin-тест; собранный образ `wmm-20261008-01` остаётся локально как
+мусор и ни на что не влияет (per-run смоки его не используют). Старые образы
+не удалять задачей (чужие теги могут быть нужны другим стендам; правило DEV.md
+про запрет prune).
+
+## 7. Implementation plan (пошагово, порядок обязателен)
+
+1. **Сборка.** `docker build -f Dockerfile -t webmm/user-runtime:wmm-20261008-01 .`
+   из HEAD. Зафиксировать digest (`docker image inspect --format '{{.Id}}'`).
+   При сетевом флапе CloakBrowser-загрузки — ретрай (в Dockerfile уже ×3);
+   `--no-cache` — только при доказанном устаревшем кэше слоёв, с записью в evidence.
+2. **Литералы.** Заменить дефолт в 8 местах §2 (provisioner, `webmm-dev.sh`,
+   `.env.example` ×2, `docker-compose.user-runtime.yml`, DEV.md, DEPLOY.md,
+   2 статичных смока). Ничего больше не менять в этих файлах.
+3. **Pin-тест.** Расширить provisioner-контракт или создать
+   `tests/unit/provisioner-runtime-image.test.js`: `RUNTIME_IMAGE` по умолчанию
+   равен новому тегу; `process.env.WEBMM_RUNTIME_IMAGE` имеет приоритет.
+   Прогнать `npx vitest run <файл>`.
+4. **Проверки §8** (автомат), затем живой dev-стенд: `up` без override →
+   ensure → browser start/stop → `down`. Артефакты — в `.smoke-reports/`
+   (`runtime-image-*.log`, digest + grep-вывод).
+5. **Доки.** `docs/DEV.md`, `docs/DEPLOY.md`, `CHANGELOG.md` Unreleased.
+   `ToDo.md` — только после acceptance.
+
+## 8. Verification
+
+Автомат:
+
+```bash
+npx vitest run tests/unit tests/integration/control-plane-provisioner.test.js
+npm run lint
+npm run build --prefix gui
+bash -n scripts/webmm-dev.sh scripts/cookie-v1-docker-smoke.sh scripts/control-plane-provisioning-smoke.sh
+grep -rn 'wmm-20261008-01' src scripts docker-compose.user-runtime.yml .env.example docs/DEV.md docs/DEPLOY.md
+```
+
+Ожидание: suites PASS (кроме 5 предсущих win-path `profile-path`, файлы не тронуты),
+lint 0 errors (warnings = baseline 78 — сверить со stash при споре), build PASS,
+`bash -n` чистый, grep — 8 мест + тест.
+
+Живой dev-стенд (approved Linux Docker host, без `WEBMM_RUNTIME_IMAGE` в env):
+
+```bash
+scripts/webmm-dev.sh up
+# login → POST /api/v1/runtime/ensure → running → browser start/stop профилей → scripts/webmm-dev.sh down
+```
+
+Evidence: digest образа, `image inspect` PASS без override, ensure/start/stop PASS,
+`down` без мусора (`docker ps -a | grep webmm`, сети `webmm-net-*` убраны).
+
+## 9. Acceptance criteria
+
+1. Один тег `wmm-20261008-01` во всех 8 местах §2; старых дефолтных литералов
+   в коде/скриптах/compose/env-примере/DEV/DEPLOY нет (исторические RESULT/доки не в счёт).
+2. Pin-тест PASS: дефолт равен тегу, env-override приоритетен.
+3. Dev-стенд поднимается без override и доводит runtime до `running` + browser
+   start/stop зелёные; `down` чистый.
+4. Suites PASS, lint 0 errors, GUI build PASS, `bash -n` трёх скриптов чистый.
+5. Никаких изменений envelope, топологии, API/DB, scheduler/executor, UI, control-plane
+   тегов, per-run смоков.
+
+## 10. Risks and stop conditions
+
+- Сборка тянет ~206MB CloakBrowser + компиляцию better-sqlite3: на слабом хосте
+  долго; это стенд-стоимость, не продукт. При демон-флапе — ретрай, при
+  исчерпании пулов IPAM — точечная чистка своих `webmm-net-*` по DEV.md (чужие не трогать).
+- Если свежий образ не стартует браузер (регрессия в `src/` после 28-09) — стоп
+  с санитизированным evidence (state/error-code + digest), без отката к старому
+  тегу молча: старый тег — заведомо больной код. Вопрос владельцу с логом.
+- Занятый Docker daemon — harness-env, не продукт; различать по daemon timings.
+- Стоп без реализации: недоступный Linux/Docker, доказанный вендор-блокер
+  (CloakBrowser download 404 на пине `0.5.10`), требующее решения расширение scope.
+
+## 11. Documentation requirements
+
+`docs/DEV.md` (тег + «образ собирается один раз» процедура), `docs/DEPLOY.md`
+(литерал), `CHANGELOG.md` Unreleased entry. Никаких capacity SLO; тег —
+host-local policy, не релизный артефакт.
+
+## 12. Definition of Done
+
+Все критерии §9 с evidence на финальном коммите. Тег, код, скрипты, compose,
+env-пример и доки согласованы. Посторонних изменений нет.
+
+## 13. Follow-ups (не входят)
+
+Унификация control-plane тегов; оживление `control-plane-provisioning-smoke.sh`
+под host-root; полный cron UI; grant/hold-индикаторы; WS-push; runs/history/matrix.
+
+## 14. Persistent Goal
+
+Довести WMM-20261008-01 до green: один свежесобранный `wmm-20261008-01` во всех
+8 дефолтах + pin-тест + живой dev-стенд без override (ensure + browser
+start/stop PASS) с доказательствами (suites, lint, build, digest, grep-покрытие,
+dev-стенд лог). После любого failure — следующий конкретный безопасный шаг
+(диагностика/фикс/проверка), не статус-отчёт. Стоп только при недоступной
+Linux/Docker-среде, доказанном вендор-блокере или требующем решения расширении scope.
+
+## 15. Evidence (developer, 2026-10-09, uncommitted tree)
+
+Acceptance §9 — по пунктам:
+
+1. ✅ Один тег `wmm-20261008-01` в 8 местах §2; `NO_STALE_DEFAULTS` по
+   `user-runtime:`-рефам (исторические `docs/*_RESULT.md`/`CHANGELOG.md`/история
+   TASK не тронуты). CP-теги не тронуты сознательно.
+2. ✅ Pin-тест `tests/unit/provisioner-runtime-image.test.js` **4/4**
+   (дефолт, env-приоритет, покрытие 7 файлов, отсутствие stale).
+   По пути пойманы и исправлены две strictness-ошибки самого теста (compose
+   несёт только tag-часть `${WEBMM_IMAGE_TAG:-...}`, CP-реф cookie-смока —
+   чужой scope) — код продукта не менялся под тест.
+3. ✅ Живой dev-стенд без override — GREEN (после одобренного сноса старого
+   LAN-стенда): `scripts/webmm-dev.sh up` без `WEBMM_RUNTIME_IMAGE` в env →
+   `runtime:absent` → `POST ensure` 200 `starting` → poll `running`;
+   provisioner создал **`webmm/user-runtime:wmm-20261008-01`** (дефолт
+   разрешился в новый тег, ключевое доказательство); профиль 201 (первая
+   попытка сразу после ensure — транзиентный 503 `RUNTIME_UNAVAILABLE`, backend
+   свежего рантайма ещё поднимался; ретрай +20с зелёный — не дефект среза);
+   browser start 200 `running` (instance `abbb9b12`), status 200 `running`,
+   stop 200 `stopped`, delete 204. Лог:
+   `.smoke-reports/runtime-image-dev-stand-20261009-003118.log`.
+   Уборка: `down` rc=0, тестовый рантайм/сеть/бинды удалены, бинды владельца
+   (`users/6a6e86f96dcd`) и `:5173` не тронуты. По пути: `down` старого стенда
+   висел на `wait` пережитого provisioner (Oct 07) — снят TERM + ручная чистка
+   state/fixture; свежий `down` чистый.
+4. ✅ Suites: full `tests/unit` — **1128 passed**, 5 failed — только предсущие
+   win-path `profile-path.test.js`; `scheduler-arbiter` 8 failed — load-flake
+   при `loadavg 11.55/8` (load-gate честно закрылся), доказан и на чистом дереве
+   (`git stash -u` → те же 8 failed → `stash pop`, дерево восстановлено);
+   provisioner-integration **16/16**; `npm run lint` — **0 errors**
+   (78 warnings = baseline); `npm run build --prefix gui` — **PASS** (10.31s);
+   `bash -n` трёх скриптов — чистый.
+5. ✅ Envelope/топология/API/DB/scheduler/executor/UI/CP-теги/per-run смоки —
+   не тронуты (`git status`: 9 M + новый тест; чужой мусор `~/.multi-manager/`
+   `config/` не тронут).
+
+Образ: `webmm/user-runtime:wmm-20261008-01`
+`sha256:4d6766766128bd219bc880a9bb32ae1dd164632c704f15642a886a51d423e1eb`
+(вторая сборка — первая взяла кэш до правки `service.js` и запекла старый
+литерал, поймано проверкой внутри образа, пересобрано; внутри — новый литерал,
+arbiter-файлы, CloakBrowser chromium-146.0.7680.177.5).
+
+BLOCKER для §9.3: снят владельцем (ответ «сноси и гони proof»). `ToDo.md` —
+  только после acceptance.

@@ -50,7 +50,7 @@ function getLogger() {
   try { return require('../logger').logger; } catch { return console; }
 }
 
-const RUNTIME_IMAGE = process.env.WEBMM_RUNTIME_IMAGE || 'webmm/user-runtime:wmm-20260919-03';
+const RUNTIME_IMAGE = process.env.WEBMM_RUNTIME_IMAGE || 'webmm/user-runtime:wmm-20261008-01';
 // Single shared catalogue source (WMM-20260929-01, host-root layout WMM-20261006-01):
 // default `<WEBMM_HOST_ROOT>/automation` bind-mounted as /automation:ro into
 // every user runtime AND into the control plane. An explicit

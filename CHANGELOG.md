@@ -6,6 +6,25 @@
 
 ## Unreleased
 
+### Fixed (WMM-20261008-01: единый RUNTIME_IMAGE-дефолт)
+
+- Один дефолтный тег `webmm/user-runtime:wmm-20261008-01` (собран из HEAD,
+  digest `sha256:4d6766766128bd219bc880a9bb32ae1dd164632c704f15642a886a51d423e1eb`,
+  внутри запечён свежий `src/` с host-root binds, Pids 4096 и scheduler-арбитром)
+  вместо пяти рассинхронных (`wmm-20260919-03` в provisioner, `wmm-20260926-02r3ui`
+  в dev-стенде и др.): `src/provisioner/service.js`, `scripts/webmm-dev.sh`,
+  `.env.example` (×2), `docker-compose.user-runtime.yml`, `docs/DEV.md`,
+  `docs/DEPLOY.md`, статичные смоки `cookie-v1` и `control-plane-provisioning`
+  (последний остаётся гардированным). Env-override `WEBMM_RUNTIME_IMAGE` /
+  `WEBMM_IMAGE_TAG` сохраняет приоритет. Добавлен pin-тест
+  `tests/unit/provisioner-runtime-image.test.js` (4/4) против молчаливого
+  расхождения. Проверки: unit 1128 passed + 5 предсущих win-path `profile-path`
+  (scheduler-arbiter load-flake при loadavg ~10 — доказан и на чистом дереве),
+  provisioner-integration 16/16, lint 0 errors, GUI build PASS,   `bash -n` чистый.
+  Живой dev-стенд без override: PASS — ensure → running на
+  `wmm-20261008-01`, browser start/status/stop/delete зелёные
+  (`.smoke-reports/runtime-image-dev-stand-20261009-003118.log`).
+
 ### Added (WMM-20261007-04: ensure-рантайм в Profiles)
 
 - Self-service кнопка «Запустить рантайм» в баннере Profiles при
