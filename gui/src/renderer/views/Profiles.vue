@@ -24,7 +24,13 @@
         message="Runtime is not running"
         description="Start the runtime, then reload the list."
         class="mb-3"
-      />
+      >
+        <template #action>
+          <a-button size="small" type="primary" :loading="ensuring" @click="handleEnsureRuntime">
+            {{ ensuring ? t('profiles.ensuringRuntime') : t('profiles.ensureRuntime') }}
+          </a-button>
+        </template>
+      </a-alert>
 
       <div class="mb-3 flex items-center gap-2">
         <a-space>
@@ -208,6 +214,37 @@ async function refreshBrowserStates() {
   // here (the table keeps the profile projection) and surface on action.
   const list = profilesStore.profiles || [];
   await Promise.allSettled(list.slice(0, 100).map((p) => browserStore.getStatus(p.id).catch(() => null)));
+}
+
+// WMM-20261007-04: self-service runtime ensure from the not-ready banner.
+// The backend never auto-ensures inside browser/start — this explicit button
+// is the only UI path that calls POST /api/v1/runtime/ensure.
+const ensuring = ref(false);
+
+async function handleEnsureRuntime() {
+  if (ensuring.value) return;
+  ensuring.value = true;
+  try {
+    await profilesStore.ensureRuntime();
+    // Ensure usually returns 'starting' (async container start); the banner
+    // clears only after GET /api/v1/runtime syncs the registry to 'running'.
+    const synced = await profilesStore.waitForRuntimeRunning().catch(() => null);
+    if (synced && synced.state === 'running') {
+      message.success(t('profiles.runtimeReady'));
+    } else {
+      message.error(`[TIMEOUT] ` + t('profiles.ensureFailed'));
+    }
+    await profilesStore.fetchAll().catch(() => {});
+  } catch (err) {
+    const code = err && err.code ? err.code : 'ERR_UNKNOWN';
+    if (code === 'USER_DISABLED') {
+      message.error(`[${code}] ` + t('profiles.ensureDisabled'));
+    } else {
+      message.error(`[${code}] ` + (err.message || t('profiles.ensureFailed')));
+    }
+  } finally {
+    ensuring.value = false;
+  }
 }
 
 async function handleBrowserStart(record) {

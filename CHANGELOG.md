@@ -6,6 +6,18 @@
 
 ## Unreleased
 
+### Added (WMM-20261007-04: ensure-рантайм в Profiles)
+
+- Self-service кнопка «Запустить рантайм» в баннере Profiles при
+  `RUNTIME_NOT_READY`: `profiles.js ensureRuntime()` →
+  `POST /api/v1/runtime/ensure` (timeout 70с) + опрос
+  `GET /api/v1/runtime` до `running` (`waitForRuntimeRunning` 36×5с —
+  ensure обычно отвечает `starting`, registry синхронизируется только
+  опросом), `ensuring`-флаг, после успеха `fetchAll()`, ошибки
+  `[code] message`. Проверки: контракт 6/6, lint 0 errors, build PASS,
+  живой redraw PASS (баннер ушёл на t+15с, скриншоты до/после).
+  Бэкенд не тронут.
+
 ### Fixed (WMM-20261007-03: guest-safe shell)
 
 - Гость на `/login` видит только форму: меню, Settings, WS-статус и футер

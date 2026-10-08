@@ -122,7 +122,12 @@
     "browserStartFailed": "Browser failed to start",
     "openBrowser": "Open browser",
     "browserStopFailed": "Browser failed to stop",
-    "runtimeNotReady": "Runtime is not running"
+    "runtimeNotReady": "Runtime is not running",
+    "ensureRuntime": "Start runtime",
+    "ensuringRuntime": "Starting runtime...",
+    "runtimeReady": "Runtime is running",
+    "ensureFailed": "Failed to start runtime",
+    "ensureDisabled": "User is disabled, contact admin"
   },
   "stream": {
     "title": "Interactive browser",

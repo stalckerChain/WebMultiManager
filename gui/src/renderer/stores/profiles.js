@@ -135,6 +135,38 @@ export const useProfilesStore = defineStore('profiles', () => {
     return extensionRefs.value;
   }
 
+  async function ensureRuntime() {
+    // WMM-20261007-04: self-service POST /api/v1/runtime/ensure.
+    // Session-scoped (userId from session), empty body. Server ensure takes
+    // up to 45s (provisioner TIMEOUT_MS) — override the 30s client default.
+    // The outcome is often 'starting' (async container start), so the flag
+    // is cleared only once GET /api/v1/runtime reports 'running' (see below).
+    const { data } = await client.post('/api/v1/runtime/ensure', {}, { timeout: 70000 });
+    if (data && data.state === 'running') runtimeNotReady.value = false;
+    return data;
+  }
+
+  async function getRuntimeState() {
+    const { data } = await client.get('/api/v1/runtime');
+    if (data && data.state === 'running') runtimeNotReady.value = false;
+    return data;
+  }
+
+  // Bounded poll after ensure: resolves once the registry reports running
+  // (GET /api/v1/runtime syncs it from the provisioner), or returns the last
+  // state when the budget is exhausted. Mirrors browser.waitForSettled.
+  async function waitForRuntimeRunning({ attempts = 36, intervalMs = 5000 } = {}) {
+    let last = null;
+    for (let i = 0; i < attempts; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      last = await getRuntimeState().catch(() => null);
+      if (last && last.state === 'running') return last;
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((r) => { setTimeout(r, intervalMs); });
+    }
+    return last;
+  }
+
   function updateStatus(id, status) {
     const profile = profiles.value.find(p => p.id === id);
     if (profile) {
@@ -158,6 +190,9 @@ export const useProfilesStore = defineStore('profiles', () => {
     assignEmail,
     fetchProxies,
     fetchExtensions,
+    ensureRuntime,
+    getRuntimeState,
+    waitForRuntimeRunning,
     updateStatus,
   };
 });

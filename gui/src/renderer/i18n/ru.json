@@ -122,7 +122,12 @@
     "browserStartFailed": "Не удалось запустить браузер",
     "openBrowser": "Открыть браузер",
     "browserStopFailed": "Не удалось остановить браузер",
-    "runtimeNotReady": "Рантайм не запущен"
+    "runtimeNotReady": "Рантайм не запущен",
+    "ensureRuntime": "Запустить рантайм",
+    "ensuringRuntime": "Запуск рантайма...",
+    "runtimeReady": "Рантайм запущен",
+    "ensureFailed": "Не удалось запустить рантайм",
+    "ensureDisabled": "Пользователь отключён, обратитесь к админу"
   },
   "stream": {
     "title": "Интерактивный браузер",

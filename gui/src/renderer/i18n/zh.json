@@ -122,7 +122,12 @@
     "browserStartFailed": "浏览器启动失败",
     "openBrowser": "打开浏览器",
     "browserStopFailed": "浏览器停止失败",
-    "runtimeNotReady": "运行时未运行"
+    "runtimeNotReady": "运行时未运行",
+    "ensureRuntime": "启动运行时",
+    "ensuringRuntime": "正在启动运行时...",
+    "runtimeReady": "运行时已运行",
+    "ensureFailed": "启动运行时失败",
+    "ensureDisabled": "用户已禁用，请联系管理员"
   },
   "stream": {
     "title": "交互式浏览器",

@@ -1256,3 +1256,337 @@ Acceptance §5 — по пунктам:
 
 Проверено на живом LAN-стенде `https://10.0.0.13:5173` (docker CP +
 vite LAN HTTPS). Бэкенд не тронут.
+
+---
+
+# TASK — WMM-20261007-04: Ensure-рантайм в Profiles (self-service start)
+
+| Field | Value |
+|---|---|
+| Status | COMPLETED — accepted by owner 2026-10-08, live redraw PASS |
+| Scope | Кнопка self-service `POST /api/v1/runtime/ensure` прямо из Profiles: юзер сам поднимает свой рантайм при `409 RUNTIME_NOT_READY`, без curl/админа |
+| Baseline | `af696ef` on main (после закрытия WMM-20261007-02) |
+| Architecture | Только GUI: новый `ensureRuntime` в существующем store + кнопка в баннере `Profiles.vue`. Бэкенд не меняется — `POST /api/v1/runtime/ensure` уже существует, session-scoped, per-user сериализован, идемпотентен. Неявного ensure в browser-start нет и не будет (`routes.js:964` запрет сохраняется) |
+| Persistent Goal | §10 ниже, активировать до реализации |
+
+## 1. Context and goal
+
+Разрыв доказан (исследование 2026-10-07): `profileContext` требует `registry=running`, иначе `409 RUNTIME_NOT_READY`; `browser/start` не делает неявный ensure по дизайну. Легальный селф-сервис `POST /api/v1/runtime/ensure` (сессия → свой `userId`, `provisionerCall('ensureRuntime')`, идемпотентен, `starting→running/failed`) существует, но GUI его не вызывает нигде — юзер из Profiles видит только warning `runtimeNotReady` + пустой список.
+
+Цель: кнопка «Запустить рантайм» в баннере Profiles при `runtimeNotReady`: клик → ensure → reload списка. Админка/провижионер/топология не меняются.
+
+## 2. Scope
+
+In scope:
+
+- `gui/src/renderer/stores/profiles.js` (или `browser.js` — фиксировать при реализации, один из них): `ensureRuntime()` → `POST /api/v1/runtime/ensure`, возврат DTO `{state}`, проброс `{code,status}` как в `browser.start`;
+- `gui/src/renderer/views/Profiles.vue`: в существующем `warning`-баннере (`:20-27`) кнопка `Start runtime` только при `runtimeNotReady`; `loading` на время ensure (до 60с), после успеха — `fetchAll()`; ошибки — `message.error([code] msg)` как в `handleBrowserStart`;
+- i18n `runtime.ensure/start/ensuring/ensureFailed` в `en/ru/zh` (ключи рядом с существующим `runtimeNotReady`);
+- store-контракт тест `tests/unit/gui-profiles-ensure.test.js` (mock `../api/client.js`): путь/метод, успех reload не в store, проброс ошибок;
+- `CHANGELOG.md` Unreleased entry.
+
+Out of scope:
+
+- бэкенд-изменения любого вида (`routes.js`, gateway, provisioner, envelope);
+- неявный ensure в `browser/start` (запрет `routes.js:964` сохраняется);
+- operator `ensure/stop/remove` чужого рантайма из UI; polling/health-индикаторы; авто-retry стартов;
+- редизайн Profiles; WebSocket-push статуса рантайма (только ручной reload после ensure).
+
+## 3. Confirmed current state (code references)
+
+- `src/control-plane/routes.js:520-543,962-966` — `profileContext/browserContext`, `409 RUNTIME_NOT_READY`, `Never implicit ensureRuntime`;
+- `src/control-plane/routes.js:276-307,249-274` — `POST /api/v1/runtime/ensure` (session+CSRF, свой userId) + `GET /api/v1/runtime`;
+- `src/provisioner/service.js:652-776` — `ensureRuntime(userId)` идемпотентен, per-user lock, `TIMEOUT_MS=45000`;
+- `gui/src/renderer/stores/profiles.js:38-44` — `noteRuntimeNotReady`, `fetchAll` чистит список;
+- `gui/src/renderer/stores/browser.js:17-24` — `start` без ensure;
+- `gui/src/renderer/views/Profiles.vue:20-27,213-237` — баннер-текст без кнопки, `RUNTIME_NOT_READY → warning`;
+- `gui/src/renderer/components/Layout.vue:12`, `router.js:38` — Schedules закрыт 02, меню цело.
+
+## 4. Required design (подробно: что и как править)
+
+### 4.1 Store — `gui/src/renderer/stores/profiles.js`
+
+Почему именно сюда: флаг `runtimeNotReady` живёт здесь (`:34,38-44`), `fetchAll` им управляет. Отдельный `runtime.js` не заводить — лишний стор ради одного POST.
+
+Что добавить (после `fetchExtensions`, до `updateStatus`):
+
+```js
+async function ensureRuntime() {
+  // POST /api/v1/runtime/ensure — session-scoped, тело пустое.
+  // Серверный ensure до 45с (provisioner TIMEOUT_MS), клиентский
+  // дефолт 30с (api/client.js:21) недостаточен — переопределить на 70с.
+  // Исход часто 'starting' (асинхронный старт контейнера), поэтому флаг
+  // снимается здесь только при 'running'; иначе — в getRuntimeState.
+  const { data } = await client.post('/api/v1/runtime/ensure', {}, { timeout: 70000 });
+  if (data && data.state === 'running') runtimeNotReady.value = false;
+  return data; // { state: 'running'|'starting'|... }
+}
+
+async function getRuntimeState() {
+  // GET /api/v1/runtime заодно синхронизирует registry CP с провижионером
+  // (routes.js:257-262): без этого опроса registry остаётся 'starting'
+  // и баннер не уходит — доказано живым redraw (§12).
+  const { data } = await client.get('/api/v1/runtime');
+  if (data && data.state === 'running') runtimeNotReady.value = false;
+  return data;
+}
+
+// Bounded poll после ensure (36 × 5с = 180с): контейнер с нуля стартует
+// десятки секунд (volume-init chown + create + start). Образец —
+// browser.waitForSettled. Таймаут — не FAIL забезпечення, а
+// fetchAll + error-тост (см. handler).
+async function waitForRuntimeRunning({ attempts = 36, intervalMs = 5000 } = {}) {
+  let last = null;
+  for (let i = 0; i < attempts; i += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    last = await getRuntimeState().catch(() => null);
+    if (last && last.state === 'running') return last;
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise((r) => { setTimeout(r, intervalMs); });
+  }
+  return last;
+}
+```
+
+Экспорт: добавить `ensureRuntime` в `return { ... }` (`:145-162`).
+Ошибки НЕ глотать — пробрасывать как есть (`err.code/err.status` уже
+ обогащены интерцептором `api/client.js:37-60`). `noteRuntimeNotReady`
+ здесь не вызывать (флаг снимается только успехом; FAIL оставляет баннер).
+
+### 4.2 View — `gui/src/renderer/views/Profiles.vue`
+
+Шаблон — существующий баннер `:20-27` расширить action-слотом:
+
+```vue
+<a-alert
+  v-if="profilesStore.runtimeNotReady"
+  type="warning"
+  show-icon
+  message="Runtime is not running"
+  description="Start the runtime, then reload the list."
+  class="mb-3"
+>
+  <template #action>
+    <a-button size="small" type="primary" :loading="ensuring" @click="handleEnsureRuntime">
+      {{ ensuring ? t('profiles.ensuringRuntime') : t('profiles.ensureRuntime') }}
+    </a-button>
+  </template>
+</a-alert>
+```
+
+Если `#action` в текущей версии ant-design-vue не рендерится (проверить
+ при сборке живьём) — fallback: кнопка отдельным `<div class="mb-3">`
+ сразу под `<a-alert>`, с тем же `v-if` + `:loading/disabled`.
+
+Скрипт (`<script setup>`, рядом с `handleBrowserStart:213-237`):
+
+```js
+const ensuring = ref(false); // ref уже импортирован :165
+async function handleEnsureRuntime() {
+  if (ensuring.value) return; // двойной клик — no-op
+  ensuring.value = true;
+  try {
+    await profilesStore.ensureRuntime();
+    // Ensure обычно отвечает 'starting': ждём 'running' опросом
+    // (иначе fetchAll снова получит 409 и баннер останется).
+    const synced = await profilesStore.waitForRuntimeRunning().catch(() => null);
+    if (synced && synced.state === 'running') {
+      message.success(t('profiles.runtimeReady'));
+    } else {
+      message.error(`[TIMEOUT] ` + t('profiles.ensureFailed'));
+    }
+    await profilesStore.fetchAll().catch(() => {});
+  } catch (err) {
+    const code = err && err.code ? err.code : 'ERR_UNKNOWN';
+    if (code === 'USER_DISABLED') {
+      message.error(`[${code}] ` + t('profiles.ensureDisabled'));
+    } else {
+      message.error(`[${code}] ` + (err.message || t('profiles.ensureFailed')));
+    }
+    // список НЕ затирать: fetchAll не вызываем на FAIL, баннер остаётся
+  } finally {
+    ensuring.value = false;
+  }
+}
+```
+
+`handleBrowserStart` НЕ менять (ветка `RUNTIME_NOT_READY → warning`
+ остаётся как подсказка; кнопка — отдельный путь, неявного ensure в
+ старте нет).
+
+### 4.3 i18n — `gui/src/renderer/i18n/{en,ru,zh}.json`
+
+Ключи — рядом с `profiles.runtimeNotReady` (`:125` во всех трёх):
+
+```json
+"ensureRuntime": "Start runtime",
+"ensuringRuntime": "Starting runtime...",
+"runtimeReady": "Runtime is running",
+"ensureFailed": "Failed to start runtime",
+"ensureDisabled": "User is disabled, contact admin"
+```
+
+```json
+"ensureRuntime": "Запустить рантайм",
+"ensuringRuntime": "Запуск рантайма...",
+"runtimeReady": "Рантайм запущен",
+"ensureFailed": "Не удалось запустить рантайм",
+"ensureDisabled": "Пользователь отключён, обратитесь к админу"
+```
+
+```json
+"ensureRuntime": "启动运行时",
+"ensuringRuntime": "正在启动运行时...",
+"runtimeReady": "运行时已运行",
+"ensureFailed": "启动运行时失败",
+"ensureDisabled": "用户已禁用，请联系管理员"
+```
+
+Шаблон `Profiles.vue:24-25` пока хардкод `message/description` на
+ английском — не трогать в этом срезе (чинится отдельным i18n-срезом);
+ новые строки кнопки/тостов — только через `t()`.
+
+### 4.4 Прочее
+
+- `api/client.js` НЕ менять (дефолт 30с остаётся; 70с — только
+  per-request опцией в `ensureRuntime`).
+- `routes.js`, gateway, provisioner, envelope — НЕ трогать.
+- Legacy `AutomationScheduler.vue`/`automation.js` — НЕ трогать.
+- Ответы сервера сканить на отсутствие host-путей/container-имён
+  (сервер их не отдаёт; проверка — строкой в redraw-логе + assert в
+  тесте по образцу `gui-schedules-store.test.js:96-102`).
+
+## 5. Functional / non-functional requirements
+
+- Рантайм down → Profiles показывает баннер + кнопку; клик → `running` → список профилей грузится без ручного reload страницы;
+- Рантайм уже running → кнопки нет (флаг снят после `fetchAll` успеха);
+- Гость на `/login` кнопки не видит (роут требует `user` — поведение 03 сохраняется);
+- Двойной клик не шлёт два ensure (флаг `ensuring`).
+
+## 6. Migration and rollback
+
+Миграции нет (GUI-файлы + i18n + тест). Rollback: убрать кнопку из баннера; store-метод остаётся мёртвым кодом до удаления.
+
+## 7. Implementation plan (пошагово, порядок обязателен)
+
+1. **Store.** В `gui/src/renderer/stores/profiles.js` добавить
+   `ensureRuntime` (§4.1) + экспорт. Ничего больше в сторе не менять.
+2. **Тест.** Создать `tests/unit/gui-profiles-ensure.test.js` по образцу
+   `tests/unit/gui-schedules-store.test.js` (mock
+   `../../gui/src/renderer/api/client.js` с `{ get/post/put/patch/delete }`),
+   6 тестов:
+   - `ensureRuntime POSTs /api/v1/runtime/ensure с пустым телом и timeout 70000`,
+     `running` снимает флаг;
+   - `starting` держит флаг до `GET /api/v1/runtime` (`getRuntimeState`
+     путь/метод);
+   - `waitForRuntimeRunning` опрашивает GET до `running` (mock
+     `starting → running`, 2 вызова, флаг снят);
+   - `FAIL не снимает флаг` (`RUNTIME_CONFLICT` → reject, флаг `true`);
+   - `USER_DISABLED пробрасывается с code/status`;
+   - `ответ без секретов/путей` (regex по образцу schedules-теста).
+   Прогнать: `npx vitest run tests/unit/gui-profiles-ensure.test.js` → 6/6.
+3. **View.** В `gui/src/renderer/views/Profiles.vue` добавить `ensuring` +
+   `handleEnsureRuntime` (§4.2) и кнопку в баннер. Проверить: `ensuring`
+   объявлён один раз, `t()`-ключи совпадают с i18n, двойного `fetchAll`
+   на FAIL нет.
+4. **i18n.** Добавить 5 ключей в `en/ru/zh.json` (§4.3). Проверить JSON
+   валиден (`node -e "JSON.parse(...)"` или сборка).
+5. **CHANGELOG.** В `CHANGELOG.md` в `Unreleased` добавить строку среза
+   (GUI only, без бэкенда).
+6. **Проверки §8** (тест + lint + build), затем живой redraw. `ToDo.md`
+   только после acceptance.
+
+## 8. Verification (команды + живой redraw)
+
+Автомат:
+
+```bash
+npx vitest run tests/unit/gui-profiles-ensure.test.js
+npm run lint
+npm run build --prefix gui
+```
+
+Ожидание: тест 4/4, lint 0 errors (78 warnings = baseline — сверить
+ с `git stash` при споре), build PASS.
+
+Живой redraw (throwaway stand, по образцу
+ `.smoke-reports/scheduler-ui-redraw-20261007.log`):
+
+```bash
+# 1. CP fresh DB + vite dev (пример портов прошлого redraw):
+#    CP 127.0.0.1:3211 (bootstrap admin) + vite 127.0.0.1:5173
+# 2. Залогиниться, открыть #/profiles — список грузится (running).
+# 3. Остановить свой рантайм (сессионным запросом, userId из сессии):
+curl -b cookies.txt -c cookies.txt -X POST http://127.0.0.1:3211/api/v1/runtime/stop \
+  -H 'X-CSRF-Token: <из login-ответа>'  # → { state: 'stopping'|'absent' }
+# 4. Переоткрыть #/profiles → баннер + кнопка (скриншот 1
+#    `.smoke-reports/profiles-ensure-before-*.png`).
+# 5. Клик по кнопке → ждать ≤70с → success-тост + список вернулся
+#    (скриншот 2 `.smoke-reports/profiles-ensure-after-*.png`).
+# 6. В `.smoke-reports/profiles-ensure-redraw-*.log` записать: 6 строк
+#    (баннер есть/кнопка есть/двойной клик no-op/успех+reload/ошибка
+#    [code]/ноль console errors + скан ответов без путей).
+```
+
+Headless-вариант — как в прошлых срезах: headless chromium по CDP,
+ cookie-сессия, хэш-роут `#/profiles` (без него SPA редиректит — это
+ гард, не баг). Артефакты именовать `profiles-ensure-*.png/log`.
+
+## 9. Acceptance criteria
+
+1. При `RUNTIME_NOT_READY` в Profiles есть кнопка запуска рантайма (не только текст).
+2. Клик доводит рантайм до `running` и перезагружает список без F5.
+3. Ошибки показываются `[code] message`, без секретов/путей; список не затирается при FAIL.
+4. Гость кнопки не видит; залогиненный при running кнопки не видит.
+5. Контракт-тест PASS, lint 0 errors, build PASS, redraw PASS со скриншотами до/после.
+
+## 10. Persistent Goal
+
+Довести WMM-20261007-04 до green: store + кнопка + i18n с доказательствами (контракт-тест, lint, build, живой redraw со скриншотами). После любого failure — следующий конкретный безопасный шаг, не статус-отчёт. Стоп только при доказанном бэкенд-пробеле или требующем решения расширении scope.
+
+## 11. Follow-ups (не входят)
+
+Polling `GET /api/v1/runtime` статуса, авто-retry `browser/start` после ensure, operator stop/remove чужого рантайма из UI, WS-push статуса рантайма.
+
+## 12. Evidence (developer, 2026-10-08, throwaway live stand)
+
+Acceptance §9 — по пунктам:
+
+1. ✅ При `RUNTIME_NOT_READY` в Profiles баннер + кнопка `Start runtime`
+   (`Profiles.vue:20-37` `#action`, `ensuring`-флаг, дабл-клик no-op);
+   скриншот `.smoke-reports/profiles-ensure-before-20261008.png`.
+2. ✅ Клик доводит рантайм до `running` и перезагружает список без F5:
+   redraw-клик → баннер ушёл на t+15с, таблица на месте, скриншот
+   `.smoke-reports/profiles-ensure-after-20261008.png`.
+3. ✅ Ошибки `message.error([code] msg)`, `USER_DISABLED` с hint к админу,
+   `[TIMEOUT]` при исчерпании опроса; на FAIL список не затирается.
+   Живьём доказан и error-путь: первый клик получил `PROVISIONING_FAILED`
+   (стенд-конфиг, не продукт) — баннер остался, тост с кодом.
+4. ✅ Гость не видит (роут требует `user`, поведение 03 нетронуто);
+   при running баннера/кнопки нет (флаг снимается опросом/`fetchAll`).
+5. ✅ Контракт-тест **6/6**, со schedules **11/11**;
+   full `tests/unit` — **1124 passed**, 5 failed — только предсущие
+   win-path `profile-path.test.js` (arbiter 48/48 на тихой машине;
+   под нагрузкой стенда — известный load-flake load-gate, см. 07-01 §15);
+   `npm run lint` — **0 errors** (78 warnings = baseline);
+   `npm run build --prefix gui` — **PASS**;
+   живой redraw **PASS** (`REDRAW RESULT: PASS`, ноль console/page errors,
+   `.smoke-reports/profiles-ensure-redraw-20261008.log`).
+
+Живой стенд: throwaway provisioner + fresh CP 3211 (bootstrap admin) +
+ vite 5273 + headless chromium CDP; реальный контейнер
+ `webmm-runtime-2e9ce304db0c` поднят кликом и убран после (rm + net rm);
+ старый LAN-стенд (3101/5173) не тронут — health ok. По пути пойманы и
+ исправлены две стенд/дизайн-находки (все в коде/доках):
+ - CDP `Network.setCookie` не persists в этом chromium headless —
+   redraw логинится через реальную UI-форму (заодно покрывает login-flow);
+ - `ensure → starting` без опроса не гасит баннер (`GET /api/v1/runtime`
+   синхронизирует registry) — добавлен `waitForRuntimeRunning 36×5с`
+   по образцу `browser.waitForSettled`; без него срез был бы красным.
+
+Файлы: `gui/src/renderer/stores/profiles.js`
+ (`ensureRuntime/getRuntimeState/waitForRuntimeRunning` + экспорт),
+ `gui/src/renderer/views/Profiles.vue` (баннер-кнопка + handler),
+ `gui/src/renderer/i18n/{en,ru,zh}.json` (5 ключей), новый
+ `tests/unit/gui-profiles-ensure.test.js`, `CHANGELOG.md` Unreleased.
+ Бэкенд не тронут.
