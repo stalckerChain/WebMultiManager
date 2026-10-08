@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { OCC_STATUSES, occStatusMeta, shortId, emptyOccCounts } from '../../gui/src/renderer/utils/schedule-status.js';
+import { OCC_STATUSES, occStatusMeta, shortId, emptyOccCounts, formatHold } from '../../gui/src/renderer/utils/schedule-status.js';
 
 // Grant-indicator presentation matrix (WMM-20261009-01): every arbiter stage
 // from occDto must map to a distinct badge; unknown values degrade gracefully.
@@ -44,6 +44,15 @@ describe('schedule-status matrix (WMM-20261009-01)', () => {
     expect(emptyOccCounts()).toEqual({
       pending: 0, offered: 0, granted: 0, executing: 0, completed: 0, failed: 0, cancelled: 0,
     });
+  });
+
+  it('formatHold counts down a future hold and flags a passed one (WMM-20261009-02)', async () => {
+    const now = Date.parse('2026-10-09T00:00:00.000Z');
+    expect(formatHold('2026-10-09T00:12:28.000Z', now)).toEqual({ ok: true, passed: false, mm: '12', ss: '28', left: 748 });
+    expect(formatHold('2026-10-09T00:00:00.000Z', now)).toEqual({ ok: true, passed: false, mm: '00', ss: '00', left: 0 });
+    expect(formatHold('2026-10-08T23:59:00.000Z', now).passed).toBe(true);
+    expect(formatHold('bogus', now)).toEqual({ ok: false, passed: false, mm: '—', ss: '—', left: 0 });
+    expect(formatHold(undefined, now).ok).toBe(false);
   });
 
   it('grant-indicator DTO sample carries no secrets, paths, ports or argv', async () => {

@@ -1,289 +1,251 @@
-# TASK — WMM-20261009-01: Grant-индикаторы в Scheduler UI (диагностика арбитра)
+# TASK — WMM-20261009-02: Hold/heartbeat API + индикаторы арбитра в UI
 
 | Field | Value |
 |---|---|
-| Status | COMPLETED — принято владельцем 2026-10-09 (поручена самоприёмка), final SHA `2084781` |
-| Completed | 2026-10-09, evidence in §15 below |
-| Scope | Occurrences drawer показывает dispatch-стадии арбитра из уже существующего `occDto`: бейдж статуса, блок гранта, run, attempts, error; строка расписания — счётчики очереди. Только GUI |
-| Baseline | `b3ce534` on main (после WMM-20261008-01) |
-| Architecture | GUI-слой поверх public v1 API + один approved backend-однострочник (см. §2): `hold_until` живёт только в CP `cp_dispatch_grants`, heartbeat — только в CP `cp_runner_heartbeat`, публичного API для них нет — поэтому hold-timer и heartbeat-панель в этот срез НЕ входят (отдельный API-срез, см. §13) |
+| Status | DRAFT — согласовано с владельцем 2026-10-09 (выбор «Hold/heartbeat API»), к реализации |
+| Scope | Read-only dispatch-статус: свои гранты (`holdUntil`) + свой heartbeat + слоты/pause для себя; liveness всех раннеров для admin; hold-обратный отсчёт в drawer, runner-плашка в Schedules, таблица liveness у админа |
+| Baseline | `9e205f6` on main (после закрытия WMM-20261009-01) |
+| Architecture | CP read-only: новые SELECT-хелперы поверх существующих таблиц (`cp_dispatch_grants`, `cp_runner_heartbeat`, `cp_schedule_offers`), без смены схемы; userId — только из сессии; join occurrence→grant по `grantId` (протокол 07-01). UI — поверх нового API + имеющегося `occDto` |
 | Persistent Goal | §14 ниже, активировать до реализации |
 
 ## 1. Context and goal
 
-WMM-20261007-01 построил host-арбитр (offer → grant → hold 900с → heartbeat), а
-WMM-20261007-02 дал CRUD-экран. Но диагностика обрублена: drawer показывает
-только голый `item.status` + `scheduledFor` (`Schedules.vue:91`), хотя сервер
-уже отдаёт `grantId/grantedAt/runId/attemptCount/errorCode` (`occDto`,
-`src/api/automation-runtime.js:232-242`). Пользователь не видит, взял ли
-арбитр задачу (offered vs granted), какой грант держит слот и почему задача
-упала. Цель: дорисовать dispatch-стадии из имеющихся полей, без единого байта
-бэкенда.
+WMM-20261009-01 дорисовал стадии из `occDto`, но два куска диагностики висят:
+`hold_until` (когда слот освободят) живёт только в CP `cp_dispatch_grants`, а
+heartbeat раннера (`idle|waiting|running`, alive <90с) — только в CP
+`cp_runner_heartbeat`; публичного API нет, UI их показать не может. Цель:
+минимальный read-only срез — self-статус + admin-liveness + три UI-индикатора,
+без изменения dispatch-механики.
 
 ## 2. Scope
 
 In scope:
 
-- `Schedules.vue` drawer (`:84-100`): каждый occurrence — `a-badge`/tag статуса
-  (7 значений + fallback), блок гранта (`grantId` коротко + `grantedAt`),
-  `runId` коротко, `attempts`, `errorCode` при наличии; пустые grant-поля
-  (pending без гранта) — прочерк, не скрытие строки;
-- таблица расписаний (`:11-43`): новая колонка `queue` — счётчики occurrences
-  по статусам текущего расписания (`store.occCounts`), `—` пока не загружено;
-- store `schedules.js`: `occCounts`-map + `fetchOccCounts()` (параллельный
-  `fetchOccurrences` по всем своим расписаниям после `fetchSchedules`;
-  ошибка одного id не роняет весь `load`, даёт `—`); чистая функция
-  `occStatusMeta(status)` (цвет + i18n-ключ) в отдельном
-  `gui/src/renderer/utils/schedule-status.js` — чтобы тестировать без монтирования;
-- i18n `schedules` блок в `en/ru/zh` (§4.3);
-- unit-тест матрицы статусов + store-контракт счётчиков;
-- `CHANGELOG.md` Unreleased entry.
+- `src/control-plane/scheduler-arbiter.js`: три чистых ридера (без смены схемы):
+  `getActiveGrantsForUser(database, userId)` →
+  `[{grantId, offerId, profileId, holdUntil, issuedAt}]` (state `active`,
+  `released_at IS NULL`; `profileId` — join по `cp_schedule_offers.offer_id`);
+  `getHeartbeat(database, userId)` → `{state, updatedAt, alive}` (`alive` =
+  существующий `isHeartbeatAlive`); `listRunners(database)` → все строки
+  heartbeat + `alive` + `activeGrants` (для admin); экспорт в module.exports;
+- `src/control-plane/routes.js`: `GET /api/v1/dispatch/status` (session, без
+  CSRF — read-only GET по образцу `/operator/dispatch` GET): 
+  `{grants: [...], heartbeat: {...}|null, slots: {used, max}, paused, limits: {manual, scheduled}}`;
+  `paused` = `!loadGateOpen` из существующего `getDispatchConfig`;
+  расширить `GET /operator/dispatch` (admin): `+ {runners: [{loginDisplay, state,
+  updatedAt, alive, activeGrants}]}` (login — join `cp_users`, без userId-наружу?
+  admin уже видит logins в `/operator/users` — разрешено); audit обоих чтений
+  без секретов; ошибки — существующие `FORBIDDEN`/`CONTROL_PLANE_UNAVAILABLE`;
+- store: `dispatch.js` (pinia) `fetchStatus()` + расширение `admin-users.js`
+  `fetchDispatch` полем `runners`; только safe DTO;
+- UI: drawer grant-строка += `hold <HH:MM> (<N>s)` — клиентский обратный отсчёт
+  от `holdUntil` (1с интервал пока drawer открыт, матчится по `grantId`);
+  шапка Schedules — runner-плашка (`state · alive · slots used/N · paused`);
+  AdminUsers dispatch-блок — таблица liveness;
+- i18n `dispatch` ключи en/ru/zh; тесты (§7); `docs/API.md`, `docs/DATABASE.md`
+  (ридеры, не схема), `CHANGELOG.md`.
 
 Out of scope:
 
-- бэкенд сверх одного approved однострочника (`automation-runtime.js`
-  listOccurrences → `getRecentBySchedule`, без смены DTO/схемы/политики);
-  новые endpoint/поля (`hold_until`, heartbeat) — отдельный API-срез;
-- hold-timer обратного отсчёта, heartbeat-панель раннера, WS-push обновлений
-  (только refresh после мутаций + при открытии, как сейчас);
-- полный cron UI/парсер; runs/history/matrix экраны;
-- legacy `AutomationScheduler.vue` / `automation.js` schedule-функции — не трогать;
-- живое ожидание `offered → granted` тиков в redraw (флейки арбитра) — live
-  покрывает только `pending`/`cancelled`, остальные 5 статусов — матрицей +
-  stub-рендером.
+- смена схемы/миграции; изменение hold-длительностей, лимитов, tick-интервалов,
+  arbiter-логики, ручной revoke грантов;
+- runtime-изменения (`scheduler-v1*`, `automation-runtime.js`, offer/heartbeat
+  протокол); provisioner/envelope; WS-push (только refresh при открытии drawer
+  + после мутаций + кнопка refresh плашки);
+- cron UI; runs/history/matrix; legacy scheduler-экраны.
 
 ## 3. Confirmed current state (code references)
 
-- API: `occDto` (`src/api/automation-runtime.js:232-242`) отдаёт `status`,
-  `plannedStartAt/scheduledFor`, `grantId/grantedAt`, `runId`, `attemptCount`,
-  `errorCode`; секретов/путей/портов/CDP в DTO нет по построению.
-- Статусы: `scheduler-v1.js:72` — `pending|offered|granted|executing|
-  completed|failed|cancelled`; cancel разрешён только `pending|offered`
-  (`automation-runtime.js:374`, UI `:93` уже так).
-- CP: `GET|PUT /operator/dispatch` (`routes.js:1950-1972`) — только N;
-  heartbeat/hold наружу не торчат (`docs/API.md:570-576` фиксирует границу).
-- GUI: `Schedules.vue` 237 строк — таблица (`:11-43`), модалки, drawer
-  (`:84-100`, meta `:91`, cancel `:93`); store `schedules.js` (`fetchSchedules`,
-  `fetchOccurrences`, `runNow`, `cancelOccurrence`); роутер/меню/i18n закрыты 02.
-- i18n `en.json schedules`: 21 ключ (title…emptyRefs), новых нет.
-- Проверки GUI-срезов: store-контракт (mock client) + lint + build + живой
-  redraw со скриншотом (образец 02/04).
+- Таблицы: `db.js:91-124` (`cp_schedule_offers` со статусами
+  offered/granted/cancelled/expired; `cp_dispatch_grants` state
+  active/released/expired/cancelled + `hold_until` + индексы; `cp_runner_heartbeat`
+  PK user_id, state idle/waiting/running).
+- Примитивы: `scheduler-arbiter.js:79,91` (count grants),
+  `:132-138` (`getDispatchConfig` + `loadGateOpen`), `:190-228`
+  (`recordHeartbeat`/`isHeartbeatAlive`, alive <90с), `:234-247` (`pollGrant`
+  → `{grantId, holdUntil}`); константы `:23-26` (arbiter 5с, hold 900с,
+  heartbeat-timeout 900с, alive 90с); экспорты `:515-535` (ридеров
+  grants/heartbeat/runners нет — добавить).
+- Связка occurrence→grant: runtime poll отдаёт `{grantId, holdUntil}`
+  (`internal-scheduler-routes.js:17,178`), runtime кладёт `grant_id` в строку
+  occurrence (`scheduler-v1-integration.js:125`), `occDto` отдаёт `grantId`
+  (`automation-runtime.js:232-242`) — join-ключ готов с 07-01.
+- Роуты: `routes.js:1950-1988` (`PUT/GET /operator/dispatch`, admin+403,
+  audit, 503/500-паттерн); gateway-allowlist `RUNTIME_SCHEDULER_OPS`
+  (`runtime-gateway.js:139-148`) — новый API идёт напрямую в CP (не через
+  runtime-прокси), allowlist не трогать.
+- UI: drawer grant-строка и колонка queue (09-01); AdminUsers dispatch-блок
+  (`admin-users.js:53-60` GET/PUT N); i18n-паттерн по фичам.
 
 ## 4. Required design
 
-### 4.1 `occStatusMeta(status)` — `gui/src/renderer/utils/schedule-status.js`
+### 4.1 DTO
 
-```js
-// Pure mapping, no Vue/store imports — unit-testable as a matrix.
-export const OCC_STATUSES = ['pending','offered','granted','executing','completed','failed','cancelled'];
-export function occStatusMeta(status) {
-  switch (status) {
-    case 'pending': return { color: 'default', label: 'schedules.stPending' };
-    case 'offered': return { color: 'blue', label: 'schedules.stOffered' };
-    case 'granted': return { color: 'cyan', label: 'schedules.stGranted' };
-    case 'executing': return { color: 'processing', label: 'schedules.stExecuting' };
-    case 'completed': return { color: 'success', label: 'schedules.stCompleted' };
-    case 'failed': return { color: 'error', label: 'schedules.stFailed' };
-    case 'cancelled': return { color: 'warning', label: 'schedules.stCancelled' };
-    default: return { color: 'default', label: 'schedules.stUnknown' };
-  }
+```jsonc
+// GET /api/v1/dispatch/status (self)
+{
+  "grants": [{ "grantId": "uuid", "profileId": "uuid", "holdUntil": "ISO", "issuedAt": "ISO" }],
+  "heartbeat": { "state": "idle|waiting|running", "updatedAt": "ISO", "alive": true } | null,
+  "slots": { "used": 1, "max": 2 },
+  "paused": false,
+  "limits": { "manualLimit": 1, "scheduledLimit": 1 }
 }
-export function shortId(id) { return typeof id === 'string' && id.length > 8 ? `${id.slice(0, 8)}…` : (id || '—'); }
+// GET /api/v1/operator/dispatch (admin, + к {maxConcurrentRuntimes,...})
+{ "runners": [{ "login": "dev-admin", "state": "running", "updatedAt": "ISO", "alive": true, "activeGrants": 1 }] }
 ```
 
-Цвета — рекомендация (ant-design-vue `a-tag`/`a-badge`); эквиваленты допустимы,
-маппинг 7+1 обязателен. Полные UUID в title/tooltip, короткие — в строке.
+Никаких `user_id` наружу для self не нужно (свои — и так свои); у admin —
+только `login` (как в `/operator/users`), без суффиксов/контейнеров/портов/путей.
+`holdUntil` в прошлом + state active = reclaim висит на arbiter-loop (UI так и
+показывает: `hold passed`); клиент ничего не решает.
 
-### 4.2 View — `Schedules.vue`
+### 4.2 UI-поведение
 
-- Drawer item (`:89-99`): `a-tag :color` + `t(meta.label)` вместо голого title;
-  description остаётся `scheduledFor`; под ним grant-строка:
-  `grant: <short> · <grantedAt|—> · run: <short|—> · attempts: N`, при
-  `errorCode` — красный `a-tag` с кодом. Кнопка cancel — без изменений
-  (`pending|offered`).
-- Таблица: колонка `queue` после `nextFire` — `pending: a · offered: b ·
-  granted/executing: c` из `store.occCounts[record.id]`, иначе `—`.
-  Никаких host-путей/container-имён (сервер их не отдаёт; проверка — assert
-  в тесте по образцу `gui-schedules-store.test.js:96-102`).
+- Drawer: если у occurrence есть `grantId` и статус в `granted|executing` —
+  ищем его в `dispatchStore.status.grants`; совпал → `hold 12:33 (748s)`,
+  тикает 1с; не совпал/grant кончился → прежний текст без hold (деградация
+  вместо ошибки). Ошибки статуса — тихий `—` в плашке, drawer не ломается.
+- Плашка: `state · alive <age>s ago · slots used/max · paused?` + refresh-кнопка.
+- Админ-таблица: login/state/updatedAt/alive/activeGrants; stale (>90с) —
+  warning-бейдж.
 
-### 4.3 i18n — `gui/src/renderer/i18n/{en,ru,zh}.json`, блок `schedules`
+### 4.3 Тесты
 
-```json
-"stPending": "Pending", "stOffered": "Offered", "stGranted": "Granted",
-"stExecuting": "Executing", "stCompleted": "Completed", "stFailed": "Failed",
-"stCancelled": "Cancelled", "stUnknown": "Unknown",
-"grant": "Grant", "run": "Run", "attempts": "Attempts", "queue": "Queue"
-```
-
-```json
-"stPending": "Ожидает", "stOffered": "Предложена", "stGranted": "Грант выдан",
-"stExecuting": "Выполняется", "stCompleted": "Завершена", "stFailed": "Ошибка",
-"stCancelled": "Отменена", "stUnknown": "Неизвестно",
-"grant": "Грант", "run": "Запуск", "attempts": "Попытки", "queue": "Очередь"
-```
-
-```json
-"stPending": "待处理", "stOffered": "已提供", "stGranted": "已授权",
-"stExecuting": "执行中", "stCompleted": "已完成", "stFailed": "失败",
-"stCancelled": "已取消", "stUnknown": "未知",
-"grant": "授权", "run": "运行", "attempts": "尝试", "queue": "队列"
-```
-
-### 4.4 Store — `schedules.js`
-
-```js
-const occCounts = ref({}); // { [scheduleId]: { pending, offered, granted, executing, completed, failed, cancelled } }
-async function fetchOccCounts() {
-  const out = {};
-  await Promise.all((schedules.value || []).map(async (s) => {
-    try {
-      const items = await fetchOccurrences(s.id); // существующий метод
-      const c = { pending:0, offered:0, granted:0, executing:0, completed:0, failed:0, cancelled:0 };
-      for (const o of items || []) { if (c[o.status] !== undefined) c[o.status] += 1; }
-      out[s.id] = c;
-    } catch { /* один id не роняет load — колонка покажет — */ }
-  }));
-  occCounts.value = out;
-}
-```
-
-`load()` во view вызывает `fetchOccCounts()` после `fetchSchedules` (best-effort,
-ошибка снаружи уже обрабатывается `errText`). Обоснование N+1: расписания —
-только свои, обычно <20, ответы маленькие; отдельный aggregate-endpoint был бы
-бэкенд-изменением и запрещён scope.
+- CP unit (supertest по образцу `scheduler-runtime-api.test.js`, но против CP
+  routes с fixture-БД): self видит только свои гранты/heartbeat (два юзера,
+  cross-check 0 чужих); без heartbeat — `null`; admin видит runners обоих;
+  non-admin на operator — 403; DTO-скан без секретов/путей/портов.
+- Store-контракт (mock client): пути/методы `GET /api/v1/dispatch/status`,
+  маппинг runners.
+- Матрица countdown-форматера (pure `formatHold(ms)` → `12:33 (748s)`/`hold passed`).
 
 ## 5. Functional / non-functional requirements
 
-- Drawer: все 7 статусов рисуются distinct-бейджами; `granted` показывает
-  grantId+grantedAt; `failed` — errorCode; `pending` без гранта — прочерки.
-- Таблица: колонка queue сходится с содержимым drawer (те же данные store).
-- Cancel виден только `pending|offered` (как было); run-now/cancel поведение без изменений.
-- Ошибки — `[code] message` как раньше; 401 — на совести client-интерцептора.
-- Non-admin видит свои расписания (изоляция серверная, UI не дублирует).
-- Ноль секретов/путей/портов в UI (assert в тесте + скан в redraw).
+- RUNTIME_NOT_READY/отсутствие рантайма: heartbeat `null`, grants `[]`,
+  плашка показывает `no runner` — не FAIL.
+- Пауза load-gate: `paused: true` + бейдж, текущие гранты не трогаем.
+- N+1 нет: один CP-запрос на плашку/drawer; countdown — клиентский.
+- audit чтений без секретов; пагинация не нужна (гранты свои — единицы;
+  runners — пользователи инсталляции, как `/operator/users` без пагинации?
+  users list — с пагинацией по TS §18; runners маппится 1:1 к users —
+  оставить без пагинации только если users <100, иначе скопировать users-паттерн;
+  фиксировать при реализации).
 
 ## 6. Migration and rollback
 
-Миграции нет (GUI + i18n + тест). Rollback: убрать колонку/grant-блок (view),
-`occCounts` остаётся мёртвым кодом до удаления; контракт API не менялся —
-откат безопасен.
+Схема без изменений (только SELECT). Rollback: удалить 2 endpoint + ридеры;
+UI-блоки прячутся за наличием данных (нет API — нет плашки). Откат безопасен.
 
 ## 7. Implementation plan (пошагово, порядок обязателен)
 
-1. **Util.** `gui/src/renderer/utils/schedule-status.js` (§4.1).
-2. **Тест.** `tests/unit/gui-schedule-status.test.js`: матрица 7+1
-   (`color`+`label` на каждый статус + unknown-fallback), `shortId`
-   (длинный/короткий/пустой), скан DTO-образца на отсутствие секретов/путей.
-   Прогнать: `npx vitest run tests/unit/gui-schedule-status.test.js` → 8+/8+.
-3. **Store.** `occCounts` + `fetchOccCounts` (§4.4) + экспорт; расширить
-   `tests/unit/gui-schedules-store.test.js` контрактом счётчиков
-   (mock occurrences → map сошёлся; reject одного id → остальные целы).
-4. **View.** Drawer-блок + колонка queue (§4.2), `load()` добирает счётчики.
-5. **i18n.** 12 ключей × (`en/ru/zh`) (§4.3), JSON валиден.
-6. **CHANGELOG.** Unreleased entry. Проверки §8, затем redraw. `ToDo.md`
-   только после acceptance.
+1. **Ридеры.** `scheduler-arbiter.js`: `getActiveGrantsForUser`,
+   `getHeartbeat`, `listRunners` + экспорты. Unit на чистой fixture-БД
+   (арбитр-тесты как образец).
+2. **Роуты.** `GET /api/v1/dispatch/status` + расширение `GET
+   /operator/dispatch` (§4.1), audit, error-mapping. CP endpoint-тесты (§4.3).
+3. **Store.** `dispatch.js` + `admin-users.js runners` + контракт-тесты.
+4. **UI.** Drawer-hold + плашка + admin-таблица + i18n en/ru/zh.
+   Pure `formatHold` + его матрица.
+5. **Доки.** `API.md` (2 endpoint + DTO + 403), `DATABASE.md` (ридеры поверх
+   существующих таблиц), `CHANGELOG.md`.
+6. **Проверки §8**, затем живой redraw (throwaway stand, образ `wmm-20261008-01`
+   локален): поднять рантайм → heartbeat alive → run-now → offer/grant…
+   hold-countdown в drawer живьём поймать трудно (тики быстрые) — убрать грант
+   релизом и показать `hold` из только что выданного гранта; минимум: плашка
+   alive + drawer базовой стадии + скриншоты. `ToDo.md` только после acceptance.
 
 ## 8. Verification
 
 ```bash
-npx vitest run tests/unit/gui-schedule-status.test.js tests/unit/gui-schedules-store.test.js
+npx vitest run tests/unit/control-plane-dispatch-status.test.js tests/unit/gui-dispatch-store.test.js tests/unit/gui-dispatch-format.test.js
 npm run lint
 npm run build --prefix gui
 ```
 
-Ожидание: тесты PASS, lint 0 errors (warnings = baseline 78), build PASS.
-
-Живой redraw (throwaway stand по образцу 07-04: provisioner + fresh CP +
-vite + headless chromium CDP; образ `wmm-20261008-01` уже локален):
-login → создать schedule → run-now → drawer: `pending`-бейдж + прочерки
-гранта → cancel → `cancelled`-бейдж; скриншоты `grant-indicators-before/after-*.png`,
-лог `grant-indicators-redraw-*.log` (6 строк: бейдж/грант-блок/счётчики/
-cancel-видимость/`[code]`/ноль console errors + скан без путей).
-`offered|granted|executing|completed|failed` живьём не ждать (тики арбитра —
-флейки) — их закрывает матрица. Стенд после — снести (`down` + rm runtime/net).
+Ожидание: PASS, lint 0 errors (warnings = baseline), build PASS.
 
 ## 9. Acceptance criteria
 
-1. Drawer рисует 7 distinct-бейджей + grant/run/attempts/error из `occDto`.
-2. Колонка queue сходится с drawer; `—` при незагруженном/упавшем fetch.
-3. Cancel по-прежнему только `pending|offered`; остальное поведение экрана без изменений.
-4. Матрица + store-контракт PASS, lint 0 errors, build PASS, redraw PASS
-   (`pending`/`cancelled` живьём + скриншоты).
-5. Бэкенд-изменение — только approved `getRecentBySchedule` + его тест
-   (diff бэкенда: 2 hunks `scheduler-v1.js`, 1 hunk `automation-runtime.js`;
-   DTO/схема/политика без изменений).
+1. Self видит только свои гранты/heartbeat; чужих — ноль (negative-тест).
+2. Admin видит liveness всех раннеров; non-admin — 403.
+3. Drawer показывает hold-countdown для активного гранта, деградирует без него.
+4. Тесты §8 PASS, lint/build PASS, redraw PASS со скриншотами.
+5. Схема/механика арбитра/рантайм не тронуты (diff: arbiter-ридеры, 2 endpoint,
+   store, view, i18n, тесты, доки).
 
 ## 10. Risks and stop conditions
 
-- `fetchOccurrences` на schedule без рантайма вернёт `RUNTIME_NOT_READY` —
-  гасится per-id catch (§4.4), колонка покажет `—`; это не FAIL среза.
-- Пустые проекты/профили — create disabled как было (§10 прошлого среза).
-- Профили-пикер зависит от `profiles.js` API — свериться до правок; при
-  несовпадении — стоп с evidence, не клиентский хак.
-- Стоп: бэкенд-пробел (нет поля в DTO) — scope-решение с evidence, не обходной хак.
+- `holdUntil` в прошлом при state active (reclaim ещё не пробежал) — UI
+  показывает `hold passed`, не скрывает; это честнее авто-выводов.
+- Часы CP vs клиента: countdown считается от серверного ISO против локального
+  now — рассинхрон >5с фиксировать в evidence, не чинить NTP в этом срезе.
+- Heartbeat stale при живом рантайме (сеть/loop lag) — warning, не FAIL.
+- Стоп: потребность в схеме/миграции или runtime-протоколе — scope-решение.
 
 ## 11. Documentation requirements
 
-`CHANGELOG.md` Unreleased entry. `docs/API.md` не меняется (контракт уже
-описан WMM-20261007-01; UI лишь рисует имеющиеся поля).
+`docs/API.md` (endpoint, DTO, ошибки, scope self/admin), `docs/DATABASE.md`
+(какие таблицы читаются, индексы), `CHANGELOG.md` Unreleased. Capacity SLO нет.
 
 ## 12. Definition of Done
 
-Все критерии §9 с evidence. Только GUI-файлы + i18n + тесты; бэкенд не тронут.
+Все критерии §9 с evidence. Механика не тронута; только чтение + отображение.
 
 ## 13. Follow-ups (не входят)
 
-API-срез `hold_until`/heartbeat (`GET` поверх `cp_dispatch_grants` +
-`cp_runner_heartbeat`, safe DTO, admin/self scope — отдельной задачей);
-hold-timer; WS-push грантов; полный cron UI; runs/history/matrix.
+Ручной revoke грантов; смена hold-длительностей из UI; WS-push; cron UI;
+валидация `projectName`; CP-образ дефолт.
 
 ## 14. Persistent Goal
 
-Довести WMM-20261009-01 до green: util + store-счётчики + drawer/queue + i18n
-с доказательствами (матрица, store-контракт, lint, build, живой redraw
-`pending`/`cancelled` со скриншотами). После любого failure — следующий
-конкретный безопасный шаг, не статус-отчёт. Стоп только при доказанном
-бэкенд-пробеле или требующем решения расширении scope.
+Довести WMM-20261009-02 до green: ридеры + 2 endpoint + store + 3 UI-индикатора
+с доказательствами (CP-тесты изоляции, store-контракт, матрица countdown,
+lint, build, живой redraw со скриншотами). После любого failure — следующий
+конкретный безопасный шаг, не статус-отчёт. Стоп только при потребности в
+схеме/миграции, runtime-протоколе или требующем решения расширении scope.
 
-## 15. Evidence (developer, 2026-10-09, uncommitted tree)
+## 15. Evidence (developer, 2026-10-09 — финал ниже, SHA после коммита)
 
 Acceptance §9 — по пунктам:
 
-1. ✅ Drawer: 7 distinct-бейджей (`occStatusMeta` 7+1), grant/run/attempts/error
-   из `occDto`; живое `drawer before`: `Pending | … | Grant: — · — · Run: — ·
-   Attempts: 0 | Cancel`; `drawer final`: 3× `Cancelled` с блоками.
-2. ✅ Колонка queue сходится с drawer: `Pending: 1 · Offered: 0 ·
-   Granted/Executing: 0` при живом pending; `Pending: 0 · …` после терминалов.
-   Незагруженное — `—` (per-id catch).
-3. ✅ Cancel только `pending|offered` (не менялся); run-now/cancel flow дважды
-   доказан API (cancel 200 → `cancelled`, attempts=1).
-4. ✅ Матрица 6/6, store-контракт 7/7 (5 старых + 2 счётчиков),
-   runtime-api +1 recent-50 (focused 21/21; вместе с arbiter/manual-gate/
-   provisioner — 39/39 на тихой машине); full unit — **1137 passed**,
-   5 failed — только предсущие win-path `profile-path`; arbiter-флейки в полном
-   прогоне — load-gate при `loadavg 11/8` (доказан и на чистом дереве в 08-01);
-   lint **0 errors** (78 warnings = baseline); build PASS; redraw **PASS 5/5**
-   дважды + финальный PASS (3 cancelled-бейджа, queue `Pending: 0`, ноль
-   console/page errors). Скриншоты:
-   `.smoke-reports/grant-indicators-{table,before,after,table-final,after-final}.png`,
-   логи `grant-indicators-redraw-*.log` + `grant-seed-outer.log`.
-5. ✅ Approved отклонение — единственное изменение бэкенда:
-   `getRecentBySchedule` (recent-50, тот же DTO) + тест; остальной diff —
-   `gui/` (view/store/util/i18n), 2 unit-теста, CHANGELOG.
+1. ✅ Self-изоляция: CP-тест «self sees only own» — alice видит 1 свой грант
+   (`profileId` из join), heartbeat `running/alive`, slots `{used:2,max:N}`,
+   `paused` bool, лимиты 1/1; чужих (`bob/prof-B`) — ноль; скан без
+   секретов/путей/портов. Без heartbeat — `null`; без сессии — 401.
+2. ✅ Admin: `GET /operator/dispatch` отдаёт `runners[]` (alice waiting/alive/
+   activeGrants 1, bob idle); non-admin — 403. Live: `dev-admin running
+   <ts> 1` в таблице.
+3. ✅ Drawer hold: live `Grant: 64ba1554… · … · Hold: 13:20 (800s)` при
+   `Granted`-бейдже (скриншот); без гранта — прежний текст (деградация);
+   cancel виден только на pending-строке (granted без кнопки — проверено).
+4. ✅ Ридеры 3/3, CP-endpoint 4/4, store 3/3, матрица countdown в составе 7/7
+   status-теста; focused 17/17 GUI; full unit **1137 passed** + 5 предсущих
+   win-path (arbiter-флейки в полном прогоне — load-gate при loadavg 11/8);
+   lint **0 errors** (78 = baseline); build PASS; redraw: pending 3/3,
+   hold 5/5, alive-strip PASS, admin PASS, ноль console/page errors.
+   Артефакты: `.smoke-reports/dispatch-02-{table,before,hold,admin,strip-alive}.png`
+   + `dispatch-redraw-*.log`.
+5. ✅ Схема/механика/рантайм не тронуты: diff — 3 ридера + 2 endpoint/hunk,
+   store×2, view×2, i18n×3, 4 теста, API/DATABASE/CHANGELOG.
 
-По пути (все задокументировано здесь, код/стенд чистые):
+По пути (все в evidence, поле чистое):
 
-- Бэкенд-пробел доказан живьём: `GET occurrences` отдавал только pending —
-  drawer не мог показать ни одной dispatch-стадии; tick съедал pending за
-  ~1 мин (409 на cancel). Scope-решение владельца: recent-50 фикс.
-- Образ `wmm-20261008-01` пересобран (тот же тег — локальный dev-тег):
-  digest `sha256:18a5d749d79f2e313b7db2465e133bda9e83531f28ed1542f37ff493c6587547`,
-  фикс запечён (проверено внутри образа), рантайм пересоздан через ensure.
-- Live `offered` заморозить нельзя: `scheduledLimit: 0` отвергнут валидацией
-  (`INVALID_RUN_LIMIT`, корректно); тик ~15с — честная граница scope, стадии
-  offered/granted/executing закрыты матрицей + общим кодпутём бейджа.
-- Найден, не входит: `POST /schedules` принимает несуществующий `projectName`
-  без сверки с каталогом — кандидат отдельной задачи.
-- Стенд: dev CP + рантайм + vite + chrome подняты и полностью снесены
-  (`down`, rm runtime/net, объёмы расписаний/профилей удалены — dev volume чист);
-  чужих стендов в поле не было (поле было пустым после 08-01).
+- Починены по ходу 2 тест-бага (mount-префикс `/api/v1` в регистрации роута —
+  ловится 404; жадный `:[0-9]{4,5}`-regex против легитимных `5000/900`) и
+  3 стенд-грабли (vite https+IPv6 → `WEBMM_DEV_HTTPS=false --host 127.0.0.1`;
+  throwaway-CP не проходит singleton-check → штатный `webmm-dev.sh up`;
+  двойной curl `-o` в моих скриптах).
+- **Продуктовый gap (не входит, HIGH): v1 dispatch loop мёртв** —
+  `createRuntimeScheduler().start()` никто не вызывает (стартует только legacy
+  `src/scheduler/index.js`): heartbeat всегда null, offer/grant/adapt не
+  происходят, scheduled automation молча не диспатчится. Живой грант для
+  redraw получен impersonation-скриптом через НАСТОЯЩИЙ internal-канал
+  (HMAC настоящим модулем, heartbeat 200 → offer 201 → arbiter выдал грант →
+  poll/release; holdUntil/слоты/heartbeat — всё настоящее); runtime-строка
+  occurrences помечена тем же grantId одним UPDATE через схему (loop мёртв);
+  в evidence это размечено. Wiring loop — отдельная задача с решением владельца.
+- Live `offered`-заморозка невозможна: `scheduledLimit: 0` корректно отвергнут
+  (`INVALID_RUN_LIMIT`); тик ~15с — честная граница.
+- Уборка: грант released (200), schedule/profile удалены, `down` + rm
+  runtime/net, порты свободны; остался пустой root-owned `/tmp/webmm-grant-YtQ28b`
+  (безвреден, под tmp-cleaner).

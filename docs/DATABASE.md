@@ -139,6 +139,13 @@ Runtime DB: `automation_schedules_v1` + `automation_schedule_occurrences_v1`
 (UTC + IANA TZ, `UNIQUE(schedule_id, planned_start_at)` — повторный tick или
 restart дублей не создаёт).
 
+## Dispatch-status readers (WMM-20261009-02, схемы без изменений)
+
+Только SELECT поверх существующих таблиц/индексов
+(`scheduler-arbiter.js`: `getActiveGrantsForUser` — свои active-гранты с
+`profileId` из join `cp_schedule_offers`; `getHeartbeat` — строка + `alive`;
+`listRunners` — все heartbeat + `activeGrants`, наружу только `login`).
+
 ## Legacy schema
 
 Старая desktop schema сохранена в

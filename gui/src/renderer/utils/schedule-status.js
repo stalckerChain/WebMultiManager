@@ -27,3 +27,20 @@ export function shortId(id) {
   if (typeof id !== 'string' || !id) return '—';
   return id.length > 8 ? `${id.slice(0, 8)}…` : id;
 }
+
+// Hold-window countdown (WMM-20261009-02). Pure: server ISO holdUntil
+// against client now. Past hold = reclaim pending on the arbiter loop
+// (UI reports via t('dispatch.holdPassed'), never decides).
+export function formatHold(holdUntilIso, nowMs = Date.now()) {
+  const end = Date.parse(holdUntilIso);
+  if (!Number.isFinite(end)) return { ok: false, passed: false, mm: '—', ss: '—', left: 0 };
+  const left = Math.floor((end - nowMs) / 1000);
+  if (left < 0) return { ok: true, passed: true, mm: '00', ss: '00', left: 0 };
+  return {
+    ok: true,
+    passed: false,
+    mm: String(Math.floor(left / 60)).padStart(2, '0'),
+    ss: String(left % 60).padStart(2, '0'),
+    left,
+  };
+}

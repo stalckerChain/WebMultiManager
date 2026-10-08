@@ -569,6 +569,14 @@ running-рантаймах (терминал ничего не держит, с�
   (1..1000, только admin; видно и в `GET /operator/users`, `POST create`,
   `/auth/me`); `GET|PUT /operator/dispatch { maxConcurrentRuntimes }`
   (1..1000, default 2, только admin).
+- Dispatch status (WMM-20261009-02, read-only, схемы без изменений):
+  `GET /api/v1/dispatch/status` (своя сессия) →
+  `{ grants[] {grantId, offerId, profileId, holdUntil, issuedAt}, heartbeat
+  {state, updatedAt, alive}|null, slots {used, max}, paused, limits }`;
+  `GET /api/v1/operator/dispatch` (admin) дополнительно отдаёт
+  `runners[] {login, state, updatedAt, alive, activeGrants}`.
+  Ошибки: `401` без сессии, `403 FORBIDDEN` на operator для non-admin.
+  DTO без userId наружу у self, без суффиксов/контейнеров/портов/путей/секретов.
 - Внутренний runtime→CP канал (HMAC, fixed ops, без host/path input):
   `POST /internal/scheduler/offer|heartbeat|release`,
   `GET /internal/scheduler/poll?offer_id=`.

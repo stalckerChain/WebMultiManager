@@ -9,6 +9,7 @@ export const useAdminUsersStore = defineStore('admin-users', () => {
   const users = ref([]);
   const total = ref(0);
   const loading = ref(false);
+  const dispatch = ref(null);
 
   async function fetchUsers({ limit = 50, offset = 0 } = {}) {
     loading.value = true;
@@ -51,8 +52,10 @@ export const useAdminUsersStore = defineStore('admin-users', () => {
   }
 
   // WMM-20261007-01: host-arbiter dispatch config (admin only, no host paths).
+  // WMM-20261009-02: fetchDispatch also carries runners liveness (server-side).
   async function fetchDispatch() {
     const { data } = await client.get('/api/v1/operator/dispatch');
+    dispatch.value = data;
     return data;
   }
 
@@ -61,5 +64,5 @@ export const useAdminUsersStore = defineStore('admin-users', () => {
     return data;
   }
 
-  return { users, total, loading, fetchUsers, createUser, setEnabled, patchUser, fetchDispatch, saveDispatch };
+  return { users, total, loading, dispatch, fetchUsers, createUser, setEnabled, patchUser, fetchDispatch, saveDispatch };
 });

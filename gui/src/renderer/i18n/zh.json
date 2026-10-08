@@ -474,5 +474,17 @@
     "run": "运行",
     "attempts": "尝试",
     "queue": "队列"
+  },
+  "dispatch": {
+    "hold": "保持",
+    "holdPassed": "保持已过期",
+    "runner": "运行器",
+    "slots": "槽位",
+    "paused": "调度已暂停（主机过载）",
+    "alive": "存活",
+    "stale": "过期",
+    "noRunner": "暂无运行器心跳",
+    "lastSeen": "上次信号",
+    "activeGrants": "活动授权"
   }
 }

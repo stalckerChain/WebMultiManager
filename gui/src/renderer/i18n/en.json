@@ -475,5 +475,17 @@
     "run": "Run",
     "attempts": "Attempts",
     "queue": "Queue"
+  },
+  "dispatch": {
+    "hold": "Hold",
+    "holdPassed": "hold passed",
+    "runner": "Runner",
+    "slots": "Slots",
+    "paused": "dispatch paused (host overload)",
+    "alive": "alive",
+    "stale": "stale",
+    "noRunner": "no runner heartbeat yet",
+    "lastSeen": "Last seen",
+    "activeGrants": "Active grants"
   }
 }

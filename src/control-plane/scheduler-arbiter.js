@@ -263,6 +263,67 @@ function releaseGrant(database, userId, grantId) {
 }
 
 /**
+ * Read-only status readers (WMM-20261009-02). No schema change, no dispatch
+ * decisions — pure SELECTs for the self/admin status API. Never expose
+ * container names, ports, paths or secrets (rows carry none).
+ */
+
+/**
+ * Active grants of one user with hold windows. profileId comes from the
+ * parent offer (join key shared with the runtime occurrence grantId).
+ * @returns {Array<{grantId: string, offerId: string, profileId: string, holdUntil: string, issuedAt: string}>}
+ */
+function getActiveGrantsForUser(database, userId) {
+  const rows = database.prepare(
+    'SELECT g.grant_id, g.offer_id, g.hold_until, g.issued_at, o.profile_id ' +
+    'FROM cp_dispatch_grants g LEFT JOIN cp_schedule_offers o ON o.offer_id = g.offer_id ' +
+    "WHERE g.user_id = ? AND g.state = 'active' AND g.released_at IS NULL " +
+    'ORDER BY g.issued_at ASC'
+  ).all(userId);
+  return rows.map((r) => ({
+    grantId: r.grant_id,
+    offerId: r.offer_id,
+    profileId: r.profile_id || null,
+    holdUntil: r.hold_until,
+    issuedAt: r.issued_at,
+  }));
+}
+
+/**
+ * One runner heartbeat row with liveness. Null when the runtime never beat.
+ * @returns {{state: string, updatedAt: string, alive: boolean} | null}
+ */
+function getHeartbeat(database, userId) {
+  const row = database.prepare(
+    'SELECT state, updated_at FROM cp_runner_heartbeat WHERE user_id = ?'
+  ).get(userId);
+  if (!row) return null;
+  return { state: row.state, updatedAt: row.updated_at, alive: isHeartbeatAlive(database, userId) };
+}
+
+/**
+ * Liveness of all runners (admin view). loginDisplay joined for display;
+ * userIds never leave the server (keyed map instead).
+ * @returns {Array<{login: string, state: string, updatedAt: string, alive: boolean, activeGrants: number}>}
+ */
+function listRunners(database) {
+  const rows = database.prepare(
+    'SELECT h.user_id, h.state, h.updated_at, u.login_display, ' +
+    '(SELECT COUNT(*) FROM cp_dispatch_grants g ' +
+    "WHERE g.user_id = h.user_id AND g.state = 'active' AND g.released_at IS NULL) AS active_grants " +
+    'FROM cp_runner_heartbeat h LEFT JOIN cp_users u ON u.user_id = h.user_id ' +
+    'ORDER BY h.updated_at DESC'
+  ).all();
+  return rows.map((r) => ({
+    login: r.login_display || '—',
+    state: r.state,
+    updatedAt: r.updated_at,
+    alive: isHeartbeatAlive(database, r.user_id),
+    activeGrants: r.active_grants || 0,
+  }));
+}
+
+/**
  * The core arbiter step: issue grants to offers in FIFO order, respecting:
  * - global limit N (active_grants < N)
  * - per-user limits (manual_limit / scheduled_limit)
@@ -532,6 +593,11 @@ module.exports = {
   isHeartbeatAlive,
   pollGrant,
   releaseGrant,
+
+  // Read-only status (WMM-20261009-02)
+  getActiveGrantsForUser,
+  getHeartbeat,
+  listRunners,
 
   // Arbiter
   arbiterStep,

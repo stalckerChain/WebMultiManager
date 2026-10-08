@@ -74,6 +74,30 @@
         <a-input-number v-model:value="dispatchN" :min="1" :max="1000" />
         <a-button type="primary" @click="doSaveDispatch" :loading="dispatchSaving">{{ t('adminUsers.saveDispatch') }}</a-button>
       </div>
+      <a-table
+        v-if="store.dispatch && store.dispatch.runners && store.dispatch.runners.length"
+        :data-source="store.dispatch.runners"
+        :pagination="false"
+        row-key="login"
+        bordered
+        size="small"
+        class="mt-3"
+      >
+        <a-table-column key="login" :title="t('adminUsers.login')">
+          <template #default="{ record }">{{ record.login }}</template>
+        </a-table-column>
+        <a-table-column key="state" :title="t('dispatch.runner')">
+          <template #default="{ record }">
+            <a-tag :color="record.alive ? 'success' : 'warning'">{{ record.state }}</a-tag>
+          </template>
+        </a-table-column>
+        <a-table-column key="updated" :title="t('dispatch.lastSeen')">
+          <template #default="{ record }">{{ record.updatedAt || '—' }}</template>
+        </a-table-column>
+        <a-table-column key="grants" :title="t('dispatch.activeGrants')">
+          <template #default="{ record }">{{ record.activeGrants }}</template>
+        </a-table-column>
+      </a-table>
     </a-card>
   </div>
 </template>

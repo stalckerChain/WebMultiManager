@@ -8,6 +8,13 @@
       </div>
     </div>
     <a-alert v-if="!canCreate" type="info" show-icon :message="t('schedules.emptyRefs')" class="mb-4" />
+    <a-alert
+      v-if="runnerText"
+      :type="dispatchPaused ? 'warning' : 'info'"
+      show-icon
+      :message="runnerText"
+      class="mb-4"
+    />
     <a-table :data-source="store.schedules" :loading="store.loading" :pagination="false" row-key="id" bordered size="small">
       <a-table-column key="project" :title="t('schedules.project')">
         <template #default="{ record }">{{ projectLabel(record.projectName) }}</template>
@@ -84,7 +91,7 @@
       </a-form>
     </a-modal>
 
-    <a-drawer v-model:open="showOcc" :title="t('schedules.occurrences')" width="520" @close="occSchedule = null">
+    <a-drawer v-model:open="showOcc" :title="t('schedules.occurrences')" width="520" @close="closeOccurrences">
       <div class="flex justify-end mb-2">
         <a-button size="small" type="primary" @click="doRunNow" :loading="occSaving">{{ t('schedules.runNow') }}</a-button>
       </div>
@@ -100,6 +107,7 @@
               {{ t('schedules.grant') }}: {{ item.grantId ? shortId(item.grantId) : '—' }} ·
               {{ item.grantedAt || '—' }} · {{ t('schedules.run') }}: {{ item.runId ? shortId(item.runId) : '—' }} ·
               {{ t('schedules.attempts') }}: {{ item.attemptCount || 0 }}
+              <span v-if="holdText(item)"> · {{ t('dispatch.hold') }}: {{ holdText(item) }}</span>
               <a-tag v-if="item.errorCode" color="error" class="ml-1">{{ item.errorCode }}</a-tag>
             </div>
             <template #actions>
@@ -114,16 +122,18 @@
   </div>
 </template>
 <script setup>
-import { ref, reactive, computed } from 'vue';
+import { ref, reactive, computed, onUnmounted } from 'vue';
 import { message } from 'ant-design-vue';
 import { useTranslation } from 'i18next-vue';
 import { useSchedulesStore } from '../stores/schedules.js';
-import { occStatusMeta, shortId } from '../utils/schedule-status.js';
+import { useDispatchStore } from '../stores/dispatch.js';
+import { occStatusMeta, shortId, formatHold } from '../utils/schedule-status.js';
 import { useCatalogueStore } from '../stores/catalogue.js';
 import { useProfilesStore } from '../stores/profiles.js';
 
 const { t } = useTranslation();
 const store = useSchedulesStore();
+const dispatchStore = useDispatchStore();
 const catalogue = useCatalogueStore();
 const profilesStore = useProfilesStore();
 
@@ -140,6 +150,47 @@ const editForm = reactive({ timeOfDay: '', daysOfWeek: [], timezone: 'UTC', isAc
 const daysOptions = [0, 1, 2, 3, 4, 5, 6].map((d) => ({ label: String(d), value: d }));
 
 const canCreate = computed(() => catalogue.projects.length > 0 && profilesStore.profiles.length > 0);
+
+// Runner strip (WMM-20261009-02): own heartbeat + global slots from the
+// read-only dispatch status. Missing data degrades to hidden strip.
+const nowTick = ref(0);
+let tickTimer = null;
+const dispatchPaused = computed(() => !!(dispatchStore.status && dispatchStore.status.paused));
+const runnerText = computed(() => {
+  const st = dispatchStore.status;
+  if (!st) return '';
+  const hb = st.heartbeat;
+  const hbText = hb
+    ? `${hb.state} · ${hb.alive ? t('dispatch.alive') : t('dispatch.stale')}`
+    : t('dispatch.noRunner');
+  const slots = st.slots ? `${st.slots.used}/${st.slots.max}` : '—';
+  return `${t('dispatch.runner')}: ${hbText} · ${t('dispatch.slots')}: ${slots}` +
+    (st.paused ? ` · ${t('dispatch.paused')}` : '');
+});
+
+// Hold countdown for a drawer row, matched by grantId (09-02). Empty when
+// the status has no live grant — the base grant line stays as-is.
+function holdText(item) {
+  if (!item || !item.grantId) return '';
+  if (item.status !== 'granted' && item.status !== 'executing') return '';
+  const g = dispatchStore.grantFor(item.grantId);
+  if (!g || !g.holdUntil) return '';
+  void nowTick.value;
+  const h = formatHold(g.holdUntil);
+  if (!h.ok) return '';
+  return h.passed ? t('dispatch.holdPassed') : `${h.mm}:${h.ss} (${h.left}s)`;
+}
+
+function startTick() {
+  if (tickTimer) return;
+  tickTimer = setInterval(() => { nowTick.value += 1; }, 1000);
+}
+
+function stopTick() {
+  if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+}
+
+onUnmounted(stopTick);
 
 function errText(e) {
   return `[${e.code || e.error?.code || 'ERR'}] ${e.message || e.error?.message || String(e)}`;
@@ -165,6 +216,7 @@ async function load() {
   try {
     await Promise.all([store.fetchSchedules(), catalogue.fetchPublic(), profilesStore.fetchAll()]);
     await store.fetchOccCounts().catch(() => {});
+    await dispatchStore.fetchStatus().catch(() => {});
   } catch (e) {
     message.error(errText(e));
   }
@@ -228,11 +280,18 @@ async function doDelete(record) {
 async function openOccurrences(record) {
   occSchedule.value = record;
   showOcc.value = true;
+  startTick();
   try {
     await store.fetchOccurrences(record.id);
+    await dispatchStore.fetchStatus().catch(() => {});
   } catch (e) {
     message.error(errText(e));
   }
+}
+
+function closeOccurrences() {
+  occSchedule.value = null;
+  stopTick();
 }
 
 async function doRunNow() {
@@ -240,6 +299,7 @@ async function doRunNow() {
   occSaving.value = true;
   try {
     await store.runNow(occSchedule.value.id);
+    await dispatchStore.fetchStatus().catch(() => {});
   } catch (e) {
     message.error(errText(e));
   } finally {
@@ -251,6 +311,7 @@ async function doCancelOcc(item) {
   try {
     await store.cancelOccurrence(item.id);
     if (occSchedule.value) await store.fetchOccurrences(occSchedule.value.id);
+    await dispatchStore.fetchStatus().catch(() => {});
   } catch (e) {
     message.error(errText(e));
   }

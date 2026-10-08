@@ -1947,6 +1947,33 @@ function createControlPlaneRouter(options = {}) {
 
   // WMM-20261007-01: operator dispatch configuration (max concurrent runtimes).
   // Only admin. System-level, not per-user.
+  // WMM-20261009-02: self dispatch status (own grants/heartbeat/slots).
+  // Read-only GET, userId derived from the session only.
+  router.get('/dispatch/status', requireSession, (req, res) => {
+    let database;
+    try { database = db(); } catch {
+      return res.status(503).json({ error: { code: 'CONTROL_PLANE_UNAVAILABLE', message: 'Control plane is not initialized' } });
+    }
+    try {
+      const arbiter = require('./scheduler-arbiter');
+      const userId = req.cpUser.user_id;
+      const grants = arbiter.getActiveGrantsForUser(database, userId);
+      const heartbeat = arbiter.getHeartbeat(database, userId);
+      const cfg = arbiter.getDispatchConfig(database);
+      const limits = arbiter.getUserLimits(database, userId) || { manualLimit: 1, scheduledLimit: 1 };
+      audit('dispatch_status_read', { userId, correlation: correlationId(), result: 'ok' });
+      return res.json({
+        grants,
+        heartbeat,
+        slots: { used: arbiter.countActiveGlobalGrants(database), max: cfg.maxConcurrentRuntimes },
+        paused: !cfg.loadGateOpen,
+        limits: { manualLimit: limits.manualLimit, scheduledLimit: limits.scheduledLimit },
+      });
+    } catch {
+      return res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to read dispatch status' } });
+    }
+  });
+
   router.put('/operator/dispatch', requireSession, requireCsrf, (req, res) => {
     if (req.cpUser.role !== 'admin') {
       return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Administrator access required' } });
@@ -1980,6 +2007,8 @@ function createControlPlaneRouter(options = {}) {
     try {
       const config = require('./scheduler-arbiter');
       const dispatchConfig = config.getDispatchConfig(database);
+      // WMM-20261009-02: admin runner liveness alongside N (read-only).
+      dispatchConfig.runners = config.listRunners(database);
       audit('dispatch_config_read', { userId: req.cpUser.user_id, result: 'ok' });
       return res.json(dispatchConfig);
     } catch {

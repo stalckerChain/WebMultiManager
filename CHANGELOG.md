@@ -6,6 +6,15 @@
 
 ## Unreleased
 
+### Added (WMM-20261009-02: hold/heartbeat API + индикаторы арбитра)
+
+- Read-only dispatch-статус без смены схемы: `GET /api/v1/dispatch/status`
+  (свои active-гранты с `holdUntil`/`profileId`, свой heartbeat+alive, слоты
+  used/max, paused, лимиты) и `runners[]` в `GET /api/v1/operator/dispatch`
+  (admin). UI: hold-обратный отсчёт в drawer occurrences (матч по `grantId`,
+  1с тик, деградация без гранта), runner-плашка в Schedules, таблица liveness
+  у админа; i18n-блок `dispatch` en/ru/zh.
+
 ### Added (WMM-20261009-01: grant-индикаторы в Scheduler UI)
 
 - Occurrences drawer показывает dispatch-стадии арбитра из имеющегося `occDto`:
