@@ -2,7 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | GREEN — весь §7 выполнен, все §9 критерии MET с evidence (unit/integration/lint/build + живой Docker-proof 15/15 на изолированном стенде). Unified default-образ забumped на wmm-20261009-03 (8 мест + pin-тест). Known issue (out-of-scope): launchRun(run_id=null) для run-now |
+| Status | COMPLETED — принято владельцем 2026-10-09 по варианту А (поручена самоприёмка), final SHA `feccef8` |
+| Completed | 2026-10-09. Loop wiring доказан (unit/integration/lint/build + живой Docker-proof 15/15); исполнение (создание run при handoff) — следующий срез, см. ToDo. |
 | Scope | Runtime реально диспатчит v1-расписания: provisioner инжектит identity-env, bootstrap стартует v1-цикл рядом с legacy, тик бьёт heartbeat, клиент ходит по готовому API_TOKEN; kill-switch + stop на shutdown |
 | Baseline | `b5cdb56` on main (после закрытия WMM-20261009-02) |
 | Architecture | Поведенческое включение принятой (07-01) механики, не новая механика: offer/grant/poll/executor/arbiter не меняются. Legacy scheduler продолжает вести legacy-таблицы (не пересекаются с v1). Мастер-ключ в рантайм НЕ едет — клиент пользуется готовым derived API_TOKEN |

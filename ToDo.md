@@ -20,9 +20,12 @@ PASS, живой redraw PASS — баннер ушёл на t+15с),
 (матрица 6/6, store 7/7, recent-50 API-фикс, redraw 5/5) и
 **WMM-20261009-02 hold/heartbeat API + индикаторы арбитра** COMPLETED
 2026-10-09 (ридеры 3/3, CP-изоляция 4/4, store 3/3, живой hold-countdown
-`13:20`, strip alive, admin liveness). Кандидаты на следующие срезы:
-wiring мёртвого v1 dispatch loop (HIGH — scheduled automation молча не
-диспатчится), полный cron UI, валидация `projectName` по каталогу,
+`13:20`, strip alive, admin liveness) и **WMM-20261009-03 wiring v1
+dispatch loop** COMPLETED 2026-10-09 по варианту А (loop доказан: unit
+1179, lint 0, Docker smoke 15/15, heartbeat alive, грант released;
+исполнение pending — run при handoff не создаётся). Кандидаты на
+следующие срезы: создание run при v1-handoff (HIGH — без него диспатч
+кончается failed), полный cron UI, валидация `projectName` по каталогу,
 унификация control-plane тегов.
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
