@@ -23,10 +23,12 @@ PASS, живой redraw PASS — баннер ушёл на t+15с),
 `13:20`, strip alive, admin liveness) и **WMM-20261009-03 wiring v1
 dispatch loop** COMPLETED 2026-10-09 по варианту А (loop доказан: unit
 1179, lint 0, Docker smoke 15/15, heartbeat alive, грант released;
-исполнение pending — run при handoff не создаётся). Кандидаты на
-следующие срезы: создание run при v1-handoff (HIGH — без него диспатч
-кончается failed), полный cron UI, валидация `projectName` по каталогу,
-унификация control-plane тегов.
+исполнение pending — run при handoff не создаётся) и **WMM-20261009-04
+handoff v1-тика на v1-executor** COMPLETED 2026-10-10 (первый autonomous
+`completed`: snapshot pins, legacy 0/0/0, грант released, heartbeat alive;
+review re-proof лично). Кандидаты на следующие срезы: полный cron UI,
+валидация `projectName` по каталогу, унификация control-plane тегов,
+legacy-вывод из эксплуатации.
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))

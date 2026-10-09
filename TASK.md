@@ -2,7 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | DRAFT — согласовано с владельцем 2026-10-09 (обсуждение: план Б, legacy не трогать), к реализации |
+| Status | COMPLETED — принято владельцем 2026-10-10 (поручена самоприёмка; review re-proof пройден лично), final SHA `eed73f5` |
+| Completed | 2026-10-10. Первый autonomous `completed` доказан дважды: разрабом (docker-proof) и ревьюером (re-proof ниже). |
 | Scope | Тик v1 после гранта создаёт run через локальный AutomationV1Executor (snapshot из `/automation`), ждёт terminal, маппит в occurrence, пишет `run_id`, освобождает грант. Legacy launcher/таблицы не используются и не меняются |
 | Baseline | `9d73f7e` on main (после закрытия WMM-20261009-03) |
 | Architecture | Переиспользование боевого движка (доказан automation-v1 smoke 29/0) вместо шиммов legacy: snapshot fidelity по TS §15, без stub-строк (у v1-таблиц нет FK на legacy projects), без stAuto0-конфигов. Wiring 09-03 (env/heartbeat/start/stop) сохраняется; меняется только источник submit в тике |
@@ -237,3 +238,16 @@ mapping с доказательствами (unit/integration, legacy-пусто
 следующий конкретный безопасный шаг, не статус-отчёт. Стоп только при
 недоступной среде, вендор-блокере, потребности в схеме/протоколе или
 требующем решения расширении scope.
+
+## 15. Evidence — review re-proof (2026-10-10, лично ревьюером)
+
+Review-повтор на живом dev-стенде (рантайм `wmm-20261009-04`, фикстура с
+override): run-now → БЕЗ касаний `completed` c `run_id`
+(`a97d5bc5-aa54-4fa1-bc16-9e0b8f47b927`), run `completed` в
+`automation_runs_v1`, snapshot sha = `/automation`, legacy `runs`/
+`run_tasks`/`projects` = 0, гранты `[]` (released), heartbeat `idle/alive`,
+слоты `0/2`. Лог:
+`.smoke-reports/scheduler-handoff-review-reproof-20261010-*.log`.
+Тестовые schedule/profile удалены (volume чист); стенд оставлен поднятым
+(был поднят до ревью). Финальные проверки на HEAD: focused 50/50, lint 0
+errors / 78 warnings baseline.
