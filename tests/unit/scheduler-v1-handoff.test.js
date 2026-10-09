@@ -349,6 +349,23 @@ describe('tick submitRun terminal mapping (WMM-20261009-04 §4.2)', () => {
     }
   });
 
+  it('no catalogue env/root (WMM-20261009-04 docker-proof bug) -> failed PROJECT_NOT_FOUND, grant released', async () => {
+    const { occId } = insertOccurrence();
+    // Reproduce the live docker failure: the runtime container has no
+    // WEBMM_CATALOGUE_ROOT env, so the tick resolves its catalogueRoot to
+    // undefined and buildSnapshot falls back to <cwd>/automation (/app/
+    // automation, absent) -> scan empty -> PROJECT_NOT_FOUND. The occurrence
+    // must degrade to failed, not hang, and the grant must be released.
+    const executor = { submitRun: vi.fn(), queries: { getRun: vi.fn() } };
+    const { tick, restore } = tickWithExecutor(executor, { catalogueRoot: undefined });
+    await tick();
+    restore();
+    const row = db.prepare('SELECT status, error_code FROM automation_schedule_occurrences_v1 WHERE id = ?').get(occId);
+    expect(row.status).toBe('failed');
+    expect(row.error_code).toBe('PROJECT_NOT_FOUND');
+    expect(executor.submitRun).not.toHaveBeenCalled();
+  });
+
   it('legacy runs/run_tasks tables stay empty after dispatch', async () => {
     insertOccurrence();
     const executor = runStatusExecutor('completed');

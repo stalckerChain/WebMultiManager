@@ -248,6 +248,14 @@ function buildContainerConfig({ names, labels, seccompJson, configBind, automati
         `API_TOKEN=${apiToken}`,
         `WEBMM_USER_ID=${userId}`,
         `WEBMM_CP_INTERNAL_URL=${cpInternalUrl}`,
+        // WMM-20261009-04: fixed container-side catalogue mount point. The
+        // scheduler tick resolves its snapshot source from this env; without
+        // it the tick falls back to <cwd>/automation (/app/automation, absent)
+        // and every scheduled occurrence fails PROJECT_NOT_FOUND even though
+        // /automation is bind-mounted. Not a secret, no host path — the mount
+        // point is the contract. CATALOGUE (not AUTOMATION_ROOT: that is the
+        // host source dir; this is the in-container mount).
+        'WEBMM_CATALOGUE_ROOT=/automation',
       ],
       Entrypoint: ['/app/scripts/container-entrypoint.sh'],
       Labels: labels,

@@ -305,6 +305,11 @@ describe('provisioner service (fake Docker Engine)', () => {
     expect(userIdEntry.slice('WEBMM_USER_ID='.length)).toBe(USER_A);
     const cpUrlEntry = body.Env.find((e) => String(e).startsWith('WEBMM_CP_INTERNAL_URL='));
     expect(cpUrlEntry).toBe('WEBMM_CP_INTERNAL_URL=http://webmm-control-plane:3101');
+    // WMM-20261009-04: fixed container-side catalogue mount point. The v1
+    // scheduler tick resolves its snapshot source from this env; without it
+    // every scheduled occurrence fails PROJECT_NOT_FOUND (tick falls back to
+    // /app/automation, absent). Not a secret — covered by the SECRET scan.
+    expect(body.Env).toContain('WEBMM_CATALOGUE_ROOT=/automation');
     // Unique per-user DNS alias (never the shared bare `runtime`).
     const { runtimeAliasForUser } = require('../../src/control-plane/user-ids.js');
     const { deriveResourceNames: deriveNames } = require('../../src/control-plane/user-ids.js');

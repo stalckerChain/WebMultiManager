@@ -39,6 +39,15 @@
   Обновлён `scripts/scheduler-runtime-loop-smoke-scenario.js` (03) под
   executor-контракт (9/9 PASS). Handoff-тесты: teardown дожидается idle
   executor перед закрытием БД (0 unhandled rejections).
+- **Docker-proof (WMM-20261009-04 wiring-fix)**: provisioner
+  `buildContainerConfig` инжектит `WEBMM_CATALOGUE_ROOT=/automation` (без него
+  тик фолбэчился на `/app/automation`, отсутствующий → `PROJECT_NOT_FOUND` на
+  каждом scheduled occurrence). Env-пин в `control-plane-provisioner.test.js`
+  + unit-кейс «нет env → failed PROJECT_NOT_FOUND». Живой dev-стенд
+  (`WEBMM_RUNTIME_IMAGE=wmm-20261009-04`, образ пересобран со свежим тиком):
+  автономный `pending→offered→executing→completed`, run_id backfill, snapshot
+  hash-pins = `/automation`, legacy `runs`/`run_tasks`/`projects` = 0, грант
+  released, heartbeat alive. Лог: `.smoke-reports/scheduler-handoff-docker-proof-*`.
 - Доки: `docs/API.md` (пометка), `docs/DATABASE.md` (v1 run-таблицы для
   scheduled). Схема без изменений; rollback `WEBMM_SCHEDULER_V1_ENABLED=0`.
 

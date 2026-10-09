@@ -36,3 +36,8 @@ services:
       WEBMM_CP_PUBLIC_ORIGIN: ${WEBMM_CP_PUBLIC_ORIGIN:-http://127.0.0.1:5173}
       WEBMM_CATALOGUE_ROOT: /automation
       WEBMM_CP_POLICY_PATH: /var/lib/webmm/policy/enabled-projects.txt
+      # WMM-20261009-04: dev-стенд провиженит рантаймы на этом образе.
+      # Provisioner дефолтит на зашитый -03; без этой проброски dev-рантайм
+      # всегда на старом образе (код тика запечён в образ — host src в
+      # рантайм не монтируется). Override для локального теста свежего кода.
+      WEBMM_RUNTIME_IMAGE: ${WEBMM_RUNTIME_IMAGE:-webmm/user-runtime:wmm-20261009-04}
