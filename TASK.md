@@ -1,252 +1,213 @@
-# TASK — WMM-20261009-02: Hold/heartbeat API + индикаторы арбитра в UI
+# TASK — WMM-20261009-03: Wiring мёртвого v1 dispatch loop (старт в bootstrap)
 
 | Field | Value |
 |---|---|
-| Status | COMPLETED — принято владельцем 2026-10-09 (поручена самоприёмка), final SHA `860c41f` |
-| Completed | 2026-10-09, evidence in §15 below |
-| Scope | Read-only dispatch-статус: свои гранты (`holdUntil`) + свой heartbeat + слоты/pause для себя; liveness всех раннеров для admin; hold-обратный отсчёт в drawer, runner-плашка в Schedules, таблица liveness у админа |
-| Baseline | `9e205f6` on main (после закрытия WMM-20261009-01) |
-| Architecture | CP read-only: новые SELECT-хелперы поверх существующих таблиц (`cp_dispatch_grants`, `cp_runner_heartbeat`, `cp_schedule_offers`), без смены схемы; userId — только из сессии; join occurrence→grant по `grantId` (протокол 07-01). UI — поверх нового API + имеющегося `occDto` |
+| Status | DRAFT — согласовано с владельцем 2026-10-09 (выбор «Wiring v1 loop», дефолт ON), к реализации |
+| Scope | Runtime реально диспатчит v1-расписания: provisioner инжектит identity-env, bootstrap стартует v1-цикл рядом с legacy, тик бьёт heartbeat, клиент ходит по готовому API_TOKEN; kill-switch + stop на shutdown |
+| Baseline | `b5cdb56` on main (после закрытия WMM-20261009-02) |
+| Architecture | Поведенческое включение принятой (07-01) механики, не новая механика: offer/grant/poll/executor/arbiter не меняются. Legacy scheduler продолжает вести legacy-таблицы (не пересекаются с v1). Мастер-ключ в рантайм НЕ едет — клиент пользуется готовым derived API_TOKEN |
 | Persistent Goal | §14 ниже, активировать до реализации |
 
 ## 1. Context and goal
 
-WMM-20261009-01 дорисовал стадии из `occDto`, но два куска диагностики висят:
-`hold_until` (когда слот освободят) живёт только в CP `cp_dispatch_grants`, а
-heartbeat раннера (`idle|waiting|running`, alive <90с) — только в CP
-`cp_runner_heartbeat`; публичного API нет, UI их показать не может. Цель:
-минимальный read-only срез — self-статус + admin-liveness + три UI-индикатора,
-без изменения dispatch-механики.
+Доказано живьём (09-02 §15): `createRuntimeScheduler().start()` из
+`scheduler-v1-integration.js` никто не вызывает — стартует только legacy
+`src/scheduler/index.js` (`bootstrap.js:167-169`). Следствия: heartbeat всегда
+null, offer/grant не происходят, scheduled automation молча не диспатчится, а
+hold-индикаторы не могут сработать без ручной имитации. Для старта не хватает
+только wiring: рантайм не знает свой `userId` (provisioner не инжектит) и CP
+не стартует цикл. Цель: включить принятый 07-01 dispatch end-to-end дефолтом
+ON, с kill-switch и чистой остановкой.
 
 ## 2. Scope
 
 In scope:
 
-- `src/control-plane/scheduler-arbiter.js`: три чистых ридера (без смены схемы):
-  `getActiveGrantsForUser(database, userId)` →
-  `[{grantId, offerId, profileId, holdUntil, issuedAt}]` (state `active`,
-  `released_at IS NULL`; `profileId` — join по `cp_schedule_offers.offer_id`);
-  `getHeartbeat(database, userId)` → `{state, updatedAt, alive}` (`alive` =
-  существующий `isHeartbeatAlive`); `listRunners(database)` → все строки
-  heartbeat + `alive` + `activeGrants` (для admin); экспорт в module.exports;
-- `src/control-plane/routes.js`: `GET /api/v1/dispatch/status` (session, без
-  CSRF — read-only GET по образцу `/operator/dispatch` GET): 
-  `{grants: [...], heartbeat: {...}|null, slots: {used, max}, paused, limits: {manual, scheduled}}`;
-  `paused` = `!loadGateOpen` из существующего `getDispatchConfig`;
-  расширить `GET /operator/dispatch` (admin): `+ {runners: [{loginDisplay, state,
-  updatedAt, alive, activeGrants}]}` (login — join `cp_users`, без userId-наружу?
-  admin уже видит logins в `/operator/users` — разрешено); audit обоих чтений
-  без секретов; ошибки — существующие `FORBIDDEN`/`CONTROL_PLANE_UNAVAILABLE`;
-- store: `dispatch.js` (pinia) `fetchStatus()` + расширение `admin-users.js`
-  `fetchDispatch` полем `runners`; только safe DTO;
-- UI: drawer grant-строка += `hold <HH:MM> (<N>s)` — клиентский обратный отсчёт
-  от `holdUntil` (1с интервал пока drawer открыт, матчится по `grantId`);
-  шапка Schedules — runner-плашка (`state · alive · slots used/N · paused`);
-  AdminUsers dispatch-блок — таблица liveness;
-- i18n `dispatch` ключи en/ru/zh; тесты (§7); `docs/API.md`, `docs/DATABASE.md`
-  (ридеры, не схема), `CHANGELOG.md`.
+- `src/provisioner/service.js` Env (`buildContainerConfig ~:242`): `+
+  WEBMM_USER_ID=<userId>` (свой identity, формат `assertValidUserId`) и
+  `+ WEBMM_CP_INTERNAL_URL` (default `http://webmm-control-plane:3101` —
+  имя контейнера резолвится на per-user net, CP слушает `0.0.0.0:3101`
+  по `Dockerfile.control-plane:42`/`compose.yaml:100`); явный
+  `WEBMM_CP_INTERNAL_URL` в env provisioner имеет приоритет (host-процесс
+  dev-CP для отладки). Мастер-ключ НЕ инжектить;
+- `src/control-plane/scheduler-arbiter-client.js`: `createSchedulerArbiterClient`
+  принимает `runtimeToken` (готовый Bearer; приоритет над деривацией из
+  мастер-ключа, которой в рантайме больше нет); `authHeaders` без изменений
+  для остальных потребителей;
+- `src/scheduler/scheduler-v1-integration.js`: тик бьёт heartbeat каждый цикл
+  (`running` — если в тике был submit, `waiting` — если видел due-pending,
+  иначе `idle`; best-effort `catch` — провал heartbeat никогда не валит тик);
+- `src/bootstrap.js`: после старта legacy — старт v1
+  (`createRuntimeScheduler({ controlPlaneBaseUrl: process.env.WEBMM_CP_INTERNAL_URL
+  || 'http://webmm-control-plane:3101', runtimeToken: process.env.API_TOKEN,
+  userId: process.env.WEBMM_USER_ID, runtimeId: process.env.HOSTNAME || 'runtime',
+  launchRun: (runId, opts) => require('./executor/launcher').launchRun(runId, opts) })`
+  + `.start()`), только если заданы `WEBMM_USER_ID` + `API_TOKEN`
+  (вне runtime-контейнера их нет — v1 молча не стартует, legacy как было);
+  kill-switch `WEBMM_SCHEDULER_V1_ENABLED` (`'0'/'false'` выключает; default ON)
+  + существующий `deps.skipScheduler` гасит оба; handle v1 останавливать в
+  shutdown рядом с legacy (`getScheduler`-паттерн);
+- provisioner-контракт: обновить Env-пины (`API_TOKEN` ровно 1 + `WEBMM_USER_ID`
+  валиден + `WEBMM_CP_INTERNAL_URL` дефолт/override + `SECRET|PASSWORD`-скан);
+- unit/integration: wiring включается только при env (negative без env),
+  heartbeat-каденс тика (mock client), клиент с `runtimeToken` (без мастера),
+  bootstrap start/stop v1 (mock scheduler);
+- `docs/DEPLOY.md` (2 env + URL-конвенция + first-boot поведение),
+  `docs/DATABASE.md` (без изменений — пометка, что цикл оживляет существующие
+  таблицы), `CHANGELOG.md`.
 
 Out of scope:
 
-- смена схемы/миграции; изменение hold-длительностей, лимитов, tick-интервалов,
-  arbiter-логики, ручной revoke грантов;
-- runtime-изменения (`scheduler-v1*`, `automation-runtime.js`, offer/heartbeat
-  протокол); provisioner/envelope; WS-push (только refresh при открытии drawer
-  + после мутаций + кнопка refresh плашки);
-- cron UI; runs/history/matrix; legacy scheduler-экраны.
+- смена offer/grant/poll/executor/arbiter-механики, hold/лимитов/интервалов;
+  фикс `launchRun(run_id=null)` для run-now (отдельный баг-репорт, см. §10);
+  legacy scheduler (не трогать, таблицы disjoint);
+- WebSocket-push, cron UI, revoke из UI, projectName-валидация, CP-образ дефолт;
+- generic proxy и новые секреты в env (только identity + URL).
 
 ## 3. Confirmed current state (code references)
 
-- Таблицы: `db.js:91-124` (`cp_schedule_offers` со статусами
-  offered/granted/cancelled/expired; `cp_dispatch_grants` state
-  active/released/expired/cancelled + `hold_until` + индексы; `cp_runner_heartbeat`
-  PK user_id, state idle/waiting/running).
-- Примитивы: `scheduler-arbiter.js:79,91` (count grants),
-  `:132-138` (`getDispatchConfig` + `loadGateOpen`), `:190-228`
-  (`recordHeartbeat`/`isHeartbeatAlive`, alive <90с), `:234-247` (`pollGrant`
-  → `{grantId, holdUntil}`); константы `:23-26` (arbiter 5с, hold 900с,
-  heartbeat-timeout 900с, alive 90с); экспорты `:515-535` (ридеров
-  grants/heartbeat/runners нет — добавить).
-- Связка occurrence→grant: runtime poll отдаёт `{grantId, holdUntil}`
-  (`internal-scheduler-routes.js:17,178`), runtime кладёт `grant_id` в строку
-  occurrence (`scheduler-v1-integration.js:125`), `occDto` отдаёт `grantId`
-  (`automation-runtime.js:232-242`) — join-ключ готов с 07-01.
-- Роуты: `routes.js:1950-1988` (`PUT/GET /operator/dispatch`, admin+403,
-  audit, 503/500-паттерн); gateway-allowlist `RUNTIME_SCHEDULER_OPS`
-  (`runtime-gateway.js:139-148`) — новый API идёт напрямую в CP (не через
-  runtime-прокси), allowlist не трогать.
-- UI: drawer grant-строка и колонка queue (09-01); AdminUsers dispatch-блок
-  (`admin-users.js:53-60` GET/PUT N); i18n-паттерн по фичам.
+- Мёртвый старт: `bootstrap.js:47` (legacy require), `:167-169` (старт legacy,
+  `skipScheduler`), shutdown `:225+` (`scheduler.stop()`); вызовов
+  `createRuntimeScheduler` в `src/` нет (grep пуст); лог рантайма показывает
+  только `Scheduler started` (legacy `:259`), `Runtime scheduler v1 started`
+  — никогда.
+- Фабрика: `scheduler-v1-integration.js:29-49` (нужны baseUrl/key/runtimeId/
+  userId/launchRun), `:51+` tick (due→offer→acquireGrant 30с→submit→release),
+  `:152-174` submit→`launchRun(occurrence.run_id)`→release в `finally`,
+  `:177-206` start/stop (тик 15с, initial tick); heartbeat НЕ бьётся нигде
+  в тике (только post-grant таймер клиента `:178-186`).
+- Identity: `service.js:656` `apiToken = deriveRuntimeApiToken(userId, key)`,
+  Env `:242-250` (без userId/URL); клиент деривирует из мастера
+  (`scheduler-arbiter-client.js:29-44`, контекст с `\0`); internal-канал
+  проверяет только HMAC(userId) (`internal-scheduler-routes.js:55-72`).
+- CP: `0.0.0.0:3101` (`Dockerfile.control-plane:42`, `compose.yaml:100`),
+  имя `webmm-control-plane` резолвится на per-user net (singleton attach
+  `:433+`); arbiter-loop в CP уже стартует (`webmm-control-plane.js`).
+- Env-пины: `control-plane-provisioner.test.js:292-296` (ровно 1 API_TOKEN +
+  `SECRET|PASSWORD`-скан) — расширить, не ослаблять.
 
 ## 4. Required design
 
-### 4.1 DTO
+### 4.1 Безопасность wiring
 
-```jsonc
-// GET /api/v1/dispatch/status (self)
-{
-  "grants": [{ "grantId": "uuid", "profileId": "uuid", "holdUntil": "ISO", "issuedAt": "ISO" }],
-  "heartbeat": { "state": "idle|waiting|running", "updatedAt": "ISO", "alive": true } | null,
-  "slots": { "used": 1, "max": 2 },
-  "paused": false,
-  "limits": { "manualLimit": 1, "scheduledLimit": 1 }
-}
-// GET /api/v1/operator/dispatch (admin, + к {maxConcurrentRuntimes,...})
-{ "runners": [{ "login": "dev-admin", "state": "running", "updatedAt": "ISO", "alive": true, "activeGrants": 1 }] }
-```
+- Новое в Env — только identity (`WEBMM_USER_ID`, валидируется `assertValidUserId`
+  в bootstrap до старта; невалиден → v1 не стартует + warn, legacy/HTTP как были)
+  и URL (http loopback-именованный, без credentials). Мастер-ключ границу
+  контейнера не пересекает: клиент шлёт готовый `API_TOKEN` как Bearer
+  (сервер сверяет тем же `timingSafeEqual` — значение идентично деривации).
+- Fail-closed: нет env → нет v1 (dev host-процессы, тесты, smoke-харнесы без
+  env не меняют поведения). `WEBMM_SCHEDULER_V1_ENABLED=0/false` → нет v1.
+- Внутренний URL из env клиента не принимается (константа + provisioner-env).
 
-Никаких `user_id` наружу для self не нужно (свои — и так свои); у admin —
-только `login` (как в `/operator/users`), без суффиксов/контейнеров/портов/путей.
-`holdUntil` в прошлом + state active = reclaim висит на arbiter-loop (UI так и
-показывает: `hold passed`); клиент ничего не решает.
+### 4.2 Поведение first boot
 
-### 4.2 UI-поведение
+Накопленные due occurrences (созданные пока цикл был мёртв) ограничены:
+тик берёт ≤50 (`getDueOccurrences` LIMIT), executor — своими caps
+(`GLOBAL_MAX_PARALLEL` и др.), missed-policy `skip|run_once` — по одному
+компенсирующему. Массового шторма нет по построению; smoke §8 доказывает
+bounded-старт (очередь тает тиками, слоты/лимиты держат).
 
-- Drawer: если у occurrence есть `grantId` и статус в `granted|executing` —
-  ищем его в `dispatchStore.status.grants`; совпал → `hold 12:33 (748s)`,
-  тикает 1с; не совпал/grant кончился → прежний текст без hold (деградация
-  вместо ошибки). Ошибки статуса — тихий `—` в плашке, drawer не ломается.
-- Плашка: `state · alive <age>s ago · slots used/max · paused?` + refresh-кнопка.
-- Админ-таблица: login/state/updatedAt/alive/activeGrants; stale (>90с) —
-  warning-бейдж.
+### 4.3 Heartbeat-каденс
 
-### 4.3 Тесты
-
-- CP unit (supertest по образцу `scheduler-runtime-api.test.js`, но против CP
-  routes с fixture-БД): self видит только свои гранты/heartbeat (два юзера,
-  cross-check 0 чужих); без heartbeat — `null`; admin видит runners обоих;
-  non-admin на operator — 403; DTO-скан без секретов/путей/портов.
-- Store-контракт (mock client): пути/методы `GET /api/v1/dispatch/status`,
-  маппинг runners.
-- Матрица countdown-форматера (pure `formatHold(ms)` → `12:33 (748s)`/`hold passed`).
+Тик после обработки (в `finally` рядом с `processing = false`, до release?
+после — фиксировать: beat в конце tick по итогу: submit был → `running`,
+иначе видел due → `waiting`, иначе `idle`), `await client.heartbeat(state)
+.catch(...)` — молча. Порог alive 90с при тике 15с = 6 пропусков запаса.
 
 ## 5. Functional / non-functional requirements
 
-- RUNTIME_NOT_READY/отсутствие рантайма: heartbeat `null`, grants `[]`,
-  плашка показывает `no runner` — не FAIL.
-- Пауза load-gate: `paused: true` + бейдж, текущие гранты не трогаем.
-- N+1 нет: один CP-запрос на плашку/drawer; countdown — клиентский.
-- audit чтений без секретов; пагинация не нужна (гранты свои — единицы;
-  runners — пользователи инсталляции, как `/operator/users` без пагинации?
-  users list — с пагинацией по TS §18; runners маппится 1:1 к users —
-  оставить без пагинации только если users <100, иначе скопировать users-паттерн;
-  фиксировать при реализации).
+- С env: `Runtime scheduler v1 started` в логах рантайма; run-now occurrence
+  уходит `pending→offered→granted→executing→completed|failed` без ручных
+  касаний; heartbeat alive; грант released (`released_at` проставлен).
+- Без env / `ENABLED=0` / `skipScheduler`: v1 не стартует (лог-guard), legacy
+  и HTTP без изменений.
+- Shutdown: v1 `stop()` вызывается (лог `Runtime scheduler v1 stopped`),
+  тик не переживает останов.
+- Гранты/лимиты/load-gate соблюдаются (механика не менялась — регрессия
+  scheduler-arbiter suites).
 
 ## 6. Migration and rollback
 
-Схема без изменений (только SELECT). Rollback: удалить 2 endpoint + ридеры;
-UI-блоки прячутся за наличием данных (нет API — нет плашки). Откат безопасен.
+Схема/данные без изменений (цикл оживляет существующие таблицы). Rollback:
+`WEBMM_SCHEDULER_V1_ENABLED=0` (без пересборки — env provisioner? Env печётся
+в контейнер при ensure... смена требует recreate рантайма через ensure; иначе
+— откат образа+конфига). В Dönem: due-очередь просто ждёт (pending), ничего
+не теряется и не дублируется (`UNIQUE` + claim).
 
 ## 7. Implementation plan (пошагово, порядок обязателен)
 
-1. **Ридеры.** `scheduler-arbiter.js`: `getActiveGrantsForUser`,
-   `getHeartbeat`, `listRunners` + экспорты. Unit на чистой fixture-БД
-   (арбитр-тесты как образец).
-2. **Роуты.** `GET /api/v1/dispatch/status` + расширение `GET
-   /operator/dispatch` (§4.1), audit, error-mapping. CP endpoint-тесты (§4.3).
-3. **Store.** `dispatch.js` + `admin-users.js runners` + контракт-тесты.
-4. **UI.** Drawer-hold + плашка + admin-таблица + i18n en/ru/zh.
-   Pure `formatHold` + его матрица.
-5. **Доки.** `API.md` (2 endpoint + DTO + 403), `DATABASE.md` (ридеры поверх
-   существующих таблиц), `CHANGELOG.md`.
-6. **Проверки §8**, затем живой redraw (throwaway stand, образ `wmm-20261008-01`
-   локален): поднять рантайм → heartbeat alive → run-now → offer/grant…
-   hold-countdown в drawer живьём поймать трудно (тики быстрые) — убрать грант
-   релизом и показать `hold` из только что выданного гранта; минимум: плашка
-   alive + drawer базовой стадии + скриншоты. `ToDo.md` только после acceptance.
+1. **Provisioner.** Env +2 (`service.js:242`), приоритет явного
+   `WEBMM_CP_INTERNAL_URL`; обновить Env-пины контракта.
+2. **Клиент.** `runtimeToken`-opt в `createSchedulerArbiterClient`
+   (+ unit: Bearer = token, мастер не требуется).
+3. **Интеграция.** Heartbeat в конце tick (§4.3) + unit (каденс/состояния/
+   best-effort).
+4. **Bootstrap.** Старт v1 по §2 (env-guard, kill-switch, launchRun) + stop
+   в shutdown; unit (старт/не-старт матрица, stop вызван).
+5. **Проверки §8** (unit/integration suites, lint, build), затем живой smoke:
+   dev-стенд → schedule + run-now → долететь до terminal БЕЗ ручных offer
+   (poll API + occurrences DTO), heartbeat alive, грант released; артефакты
+   в `.smoke-reports/`. `ToDo.md` только после acceptance.
 
 ## 8. Verification
 
 ```bash
-npx vitest run tests/unit/control-plane-dispatch-status.test.js tests/unit/gui-dispatch-store.test.js tests/unit/gui-dispatch-format.test.js
+npx vitest run tests/unit tests/integration/control-plane-provisioner.test.js tests/integration/control-plane-scheduler-arbiter.test.js
 npm run lint
 npm run build --prefix gui
+bash -n scripts/*smoke*.sh scripts/webmm-dev.sh
 ```
 
-Ожидание: PASS, lint 0 errors (warnings = baseline), build PASS.
+На approved Linux Docker host (dev-стенд, образ `wmm-20261008-01` + пересборка
+при изменении provisioner/bootstrap — образ печёт `src/`):
+
+```bash
+# schedule → run-now → ждать terminal БЕЗ ручных касаний:
+# occurrences: pending → offered → granted → executing → completed,
+# /api/v1/dispatch/status: heartbeat alive, грант released_at set
+```
 
 ## 9. Acceptance criteria
 
-1. Self видит только свои гранты/heartbeat; чужих — ноль (negative-тест).
-2. Admin видит liveness всех раннеров; non-admin — 403.
-3. Drawer показывает hold-countdown для активного гранта, деградирует без него.
-4. Тесты §8 PASS, lint/build PASS, redraw PASS со скриншотами.
-5. Схема/механика арбитра/рантайм не тронуты (diff: arbiter-ридеры, 2 endpoint,
-   store, view, i18n, тесты, доки).
+1. С env рантайм стартует v1 (лог) и сам доводит occurrence до terminal;
+   heartbeat alive; грант released.
+2. Без env / `ENABLED=0` / `skipScheduler` — v1 молчит, остальное как было.
+3. Shutdown останавливает v1 (лог).
+4. Suites PASS, lint 0 errors, build PASS, живой smoke PASS.
+5. Новых секретов в Env нет (pin), мастер-ключ в рантайм не добавлен.
 
 ## 10. Risks and stop conditions
 
-- `holdUntil` в прошлом при state active (reclaim ещё не пробежал) — UI
-  показывает `hold passed`, не скрывает; это честнее авто-выводов.
-- Часы CP vs клиента: countdown считается от серверного ISO против локального
-  now — рассинхрон >5с фиксировать в evidence, не чинить NTP в этом срезе.
-- Heartbeat stale при живом рантайме (сеть/loop lag) — warning, не FAIL.
-- Стоп: потребность в схеме/миграции или runtime-протоколе — scope-решение.
+- First-boot burst накопленных due — гасится LIMIT 50 + caps + missed-policy;
+  при шторме сверх — стоп с evidence, решать владельцу (не давить caps молча).
+- `launchRun(run_id=null)` для run-now: submit передаёт `occurrence.run_id`,
+  у run-now он NULL — поведение унаследовано от 07-01; если live покажет
+  падение — отдельный баг-репорт, не чинить в этом срезе молча.
+- Legacy и v1 исполнители делят ресурсы хоста: caps на месте; при contention —
+  evidence, не новые лимиты.
+- Занятый daemon — harness-env. Стоп: недоступная среда, вендор-блокер,
+  потребность в схеме/протоколе.
 
 ## 11. Documentation requirements
 
-`docs/API.md` (endpoint, DTO, ошибки, scope self/admin), `docs/DATABASE.md`
-(какие таблицы читаются, индексы), `CHANGELOG.md` Unreleased. Capacity SLO нет.
+`docs/DEPLOY.md` (identity-env, URL-конвенция, first-boot, kill-switch),
+`docs/DATABASE.md` (пометка «цикл оживлён», схема та же), `CHANGELOG.md`.
+SLO нет.
 
 ## 12. Definition of Done
 
-Все критерии §9 с evidence. Механика не тронута; только чтение + отображение.
+Все критерии §9 с evidence. Механика не менялась; только wiring + heartbeat
+каденс + kill-switch.
 
 ## 13. Follow-ups (не входят)
 
-Ручной revoke грантов; смена hold-длительностей из UI; WS-push; cron UI;
-валидация `projectName`; CP-образ дефолт.
+`launchRun(run_id=null)` баг-репорт; legacy-вывод из эксплуатации; cron UI;
+projectName-валидация; CP-образ дефолт; WS-push.
 
 ## 14. Persistent Goal
 
-Довести WMM-20261009-02 до green: ридеры + 2 endpoint + store + 3 UI-индикатора
-с доказательствами (CP-тесты изоляции, store-контракт, матрица countdown,
-lint, build, живой redraw со скриншотами). После любого failure — следующий
-конкретный безопасный шаг, не статус-отчёт. Стоп только при потребности в
-схеме/миграции, runtime-протоколе или требующем решения расширении scope.
-
-## 15. Evidence (developer, 2026-10-09, final SHA `860c41f`)
-
-Acceptance §9 — по пунктам:
-
-1. ✅ Self-изоляция: CP-тест «self sees only own» — alice видит 1 свой грант
-   (`profileId` из join), heartbeat `running/alive`, slots `{used:2,max:N}`,
-   `paused` bool, лимиты 1/1; чужих (`bob/prof-B`) — ноль; скан без
-   секретов/путей/портов. Без heartbeat — `null`; без сессии — 401.
-2. ✅ Admin: `GET /operator/dispatch` отдаёт `runners[]` (alice waiting/alive/
-   activeGrants 1, bob idle); non-admin — 403. Live: `dev-admin running
-   <ts> 1` в таблице.
-3. ✅ Drawer hold: live `Grant: 64ba1554… · … · Hold: 13:20 (800s)` при
-   `Granted`-бейдже (скриншот); без гранта — прежний текст (деградация);
-   cancel виден только на pending-строке (granted без кнопки — проверено).
-4. ✅ Ридеры 3/3, CP-endpoint 4/4, store 3/3, матрица countdown в составе 7/7
-   status-теста; focused 17/17 GUI; full unit **1137 passed** + 5 предсущих
-   win-path (arbiter-флейки в полном прогоне — load-gate при loadavg 11/8);
-   lint **0 errors** (78 = baseline); build PASS; redraw: pending 3/3,
-   hold 5/5, alive-strip PASS, admin PASS, ноль console/page errors.
-   Артефакты: `.smoke-reports/dispatch-02-{table,before,hold,admin,strip-alive}.png`
-   + `dispatch-redraw-*.log`.
-5. ✅ Схема/механика/рантайм не тронуты: diff — 3 ридера + 2 endpoint/hunk,
-   store×2, view×2, i18n×3, 4 теста, API/DATABASE/CHANGELOG.
-
-По пути (все в evidence, поле чистое):
-
-- Починены по ходу 2 тест-бага (mount-префикс `/api/v1` в регистрации роута —
-  ловится 404; жадный `:[0-9]{4,5}`-regex против легитимных `5000/900`) и
-  3 стенд-грабли (vite https+IPv6 → `WEBMM_DEV_HTTPS=false --host 127.0.0.1`;
-  throwaway-CP не проходит singleton-check → штатный `webmm-dev.sh up`;
-  двойной curl `-o` в моих скриптах).
-- **Продуктовый gap (не входит, HIGH): v1 dispatch loop мёртв** —
-  `createRuntimeScheduler().start()` никто не вызывает (стартует только legacy
-  `src/scheduler/index.js`): heartbeat всегда null, offer/grant/adapt не
-  происходят, scheduled automation молча не диспатчится. Живой грант для
-  redraw получен impersonation-скриптом через НАСТОЯЩИЙ internal-канал
-  (HMAC настоящим модулем, heartbeat 200 → offer 201 → arbiter выдал грант →
-  poll/release; holdUntil/слоты/heartbeat — всё настоящее); runtime-строка
-  occurrences помечена тем же grantId одним UPDATE через схему (loop мёртв);
-  в evidence это размечено. Wiring loop — отдельная задача с решением владельца.
-- Live `offered`-заморозка невозможна: `scheduledLimit: 0` корректно отвергнут
-  (`INVALID_RUN_LIMIT`); тик ~15с — честная граница.
-- Уборка: грант released (200), schedule/profile удалены, `down` + rm
-  runtime/net, порты свободны; остался пустой root-owned `/tmp/webmm-grant-YtQ28b`
-  (безвреден, под tmp-cleaner).
+Довести WMM-20261009-03 до green: wiring + heartbeat-каденс + kill-switch с
+доказательствами (unit/integration, lint, build, живой autonomous-диспатч до
+terminal + heartbeat alive + грант released). После любого failure — следующий
+конкретный безопасный шаг, не статус-отчёт. Стоп только при недоступной среде,
+вендор-блокере, потребности в схеме/протоколе или требующем решения расширении scope.
