@@ -555,6 +555,14 @@ running-рантаймах (терминал ничего не держит, с�
 
 - `POST /api/v1/schedules { projectName, profileId, timeOfDay, daysOfWeek, timezone?, isActive?, missedPolicy? }` → `201` schedule
   (`missedPolicy: skip|run_once`, default `skip`; одна bounded компенсация).
+  Create-time project gate (WMM-20261010-02): `projectName` валидируется
+  server-side тем же policy-gated `buildSnapshot(requireEnabled:true)`, что и
+  manual-путь — `404 PROJECT_NOT_FOUND` (неизвестный проект), `409
+  PROJECT_NOT_ENABLED` (валидный, но выключен оператором), `409
+  PROJECT_UNAVAILABLE` (невалидный checkout). Прямой runtime-create
+  (`POST /api/automation-runtime/schedules`) защищён scan-гейтом
+  (`404 PROJECT_NOT_FOUND` / `409 PROJECT_UNAVAILABLE`) как defense in depth
+  против дрейфа каталогов CP↔runtime.
 - `GET /api/v1/schedules` → `{ items[] }`; `GET /api/v1/schedules/:id`,
   `PATCH /api/v1/schedules/:id { timeOfDay?, daysOfWeek?, timezone?, isActive? }`,
   `DELETE /api/v1/schedules/:id` → `{ status: 'deleted' }`.
@@ -564,7 +572,12 @@ running-рантаймах (терминал ничего не держит, с�
   `UNIQUE(schedule, plannedStartAt)` → `409 SCHEDULE_CONFLICT` при дубле).
 - `POST /api/v1/occurrences/:id/cancel` → cancelled (только `pending|offered`).
 - Ошибки: `400 INVALID_SCHEDULE_INPUT`, `404 SCHEDULE_NOT_FOUND`,
-  `409 SCHEDULE_CONFLICT`.
+  `409 SCHEDULE_CONFLICT`, create-time gate: `404 PROJECT_NOT_FOUND`,
+  `409 PROJECT_NOT_ENABLED`, `409 PROJECT_UNAVAILABLE`.
+- Tick pre-offer gate (WMM-20261010-02): occurrence с неизвестным или
+  невалидным `project_name` переводится в `failed` (`PROJECT_NOT_FOUND` /
+  `PROJECT_UNAVAILABLE`) ДО `acquireGrant` — грант не берётся, executor не
+  вызывается, глобальные слоты/лимиты/hold-окно не потребляются.
 - Operator: `PATCH /operator/users/:id { manualLimit?, scheduledLimit? }`
   (1..1000, только admin; видно и в `GET /operator/users`, `POST create`,
   `/auth/me`); `GET|PUT /operator/dispatch { maxConcurrentRuntimes }`

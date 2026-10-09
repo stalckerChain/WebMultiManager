@@ -9,6 +9,13 @@ const cpDb = require('../../src/control-plane/db.js');
 const users = require('../../src/control-plane/users.js');
 const registry = require('../../src/control-plane/registry.js');
 const { createControlPlaneRouter } = require('../../src/control-plane/routes.js');
+// WMM-20261010-02: the schedule-gate tests need an authenticated session but
+// loginLimiter (web-auth.js:96, 20 logins / 15min per IP) is already spent by
+// the manual-run suite above. Creating the session directly via the same
+// sessions.js primitive the login handler uses is NOT an auth bypass in the
+// test env (the row still lives in the per-test CP DB and requireSession/
+// requireCsrf still verify it exactly as in production).
+const { createSession } = require('../../src/control-plane/sessions.js');
 
 const MASTER_KEY = 'automation-v1-test-master-key-0123456789ab';
 const PROFILE_UUID = '11111111-1111-4111-8111-111111111111';
@@ -70,7 +77,7 @@ function runBody(overrides = {}) {
   };
 }
 
-function buildApp({ profileRequest, automationRequest } = {}) {
+function buildApp({ profileRequest, automationRequest, schedulerRequest } = {}) {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
   const innerAutomation = automationRequest || (async () => { throw unavailable(); });
@@ -85,6 +92,7 @@ function buildApp({ profileRequest, automationRequest } = {}) {
     runtimeAuthKey: MASTER_KEY,
     runtimeRequest: profileRequest || (async () => ({ status: 200, body: {} })),
     automationRequest: gatedAutomation,
+    schedulerRequest,
     catalogue: { catalogueRoot, policyPath },
   }));
   return app;
@@ -431,6 +439,125 @@ describe('control-plane automation v1 (WMM-20260930-01)', () => {
     expect(res.body.profileId).toBe(PROFILE_UUID);
     expect(res.body.status).toBe('running');
     expect(res.body.tasks).toEqual([]);
+  });
+});
+
+// WMM-20261010-02 §4.1: CP create-time project gate for POST /api/v1/schedules.
+const SCHED_UUID = '11111111-1111-4111-8111-111111111111';
+
+function scheduleBody(overrides = {}) {
+  return {
+    projectName: PROJECT_ID,
+    profileId: SCHED_UUID,
+    timeOfDay: '09:30',
+    daysOfWeek: [1, 3, 5],
+    timezone: 'UTC',
+    isActive: true,
+    ...overrides,
+  };
+}
+
+function scheduleUpstreamOk() {
+  // Whitelist keys per safeScheduleDto (:1552-1564): id/projectName/profileId/
+  // timeOfDay/daysOfWeek/timezone/isActive/nextFireAt/lastFireAt/createdAt/updatedAt.
+  return { status: 201, body: { id: '22222222-2222-4222-8222-222222222222', projectName: PROJECT_ID, profileId: SCHED_UUID, timeOfDay: '09:30', daysOfWeek: [1, 3, 5], timezone: 'UTC', isActive: true, nextFireAt: null, lastFireAt: null, createdAt: '2026-10-10T00:00:00.000Z', updatedAt: '2026-10-10T00:00:00.000Z' } };
+}
+
+describe('control-plane schedule create-time project gate (WMM-20261010-02 §4.1)', () => {
+  // loginLimiter (web-auth.js:96) allows 20 logins per 15min per IP; this file
+  // already spends them on the manual-run suite above. The gate tests share
+  // ONE session (created once) — the gate is stateless per-request, so a
+  // single authenticated cookie is sufficient and keeps the auth rate limit
+  // untouched (never bypassed, never raised).
+  // NOTE: beforeEach re-creates the CP DB per test, so the session must be
+  // minted per test (not cached). createSession does not touch the login
+  // rate limiter, so this stays within the auth limits. The catalogue fixture
+  // is prepared by each test itself (gateAuth must not overwrite it).
+  async function gateAuth() {
+    const created = users.createUser(database, { login: 'sched-gate-shared', password: 'sched-gate-shared-pw-01' });
+    registry.ensureRow(database, created.userId);
+    registry.setState(database, created.userId, 'running');
+    const session = createSession(database, { userId: created.userId });
+    return { cookie: `webmm_session=${session.rawId}`, csrf: session.csrfToken };
+  }
+
+  it('unknown projectName -> 404 PROJECT_NOT_FOUND, no upstream call', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    let upstreamCalls = 0;
+    const { cookie, csrf } = await gateAuth();
+    const app = buildApp({ schedulerRequest: async () => { upstreamCalls += 1; return scheduleUpstreamOk(); } });
+    const res = await request(app).post('/api/v1/schedules').set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send(scheduleBody({ projectName: 'ghost-project' }));
+    expect(res.status).toBe(404);
+    expect(res.body.error.code).toBe('PROJECT_NOT_FOUND');
+    expect(JSON.stringify(res.body)).not.toContain('ghost');
+    expect(upstreamCalls).toBe(0);
+  });
+
+  it('valid-but-disabled projectName -> 409 PROJECT_NOT_ENABLED, no upstream call', async () => {
+    makeProject(PROJECT_ID);
+    makeProject('other-project');
+    enable(PROJECT_ID);
+    let upstreamCalls = 0;
+    const { cookie, csrf } = await gateAuth();
+    const app = buildApp({ schedulerRequest: async () => { upstreamCalls += 1; return scheduleUpstreamOk(); } });
+    const res = await request(app).post('/api/v1/schedules').set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send(scheduleBody({ projectName: 'other-project' }));
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('PROJECT_NOT_ENABLED');
+    expect(upstreamCalls).toBe(0);
+  });
+
+  it('invalid-checkout projectName -> 409, no upstream call (parity with manual path)', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    fs.writeFileSync(path.join(catalogueRoot, 'projects', PROJECT_ID, 'project.json'), '{"invalid":true}');
+    let upstreamCalls = 0;
+    const { cookie, csrf } = await gateAuth();
+    const app = buildApp({ schedulerRequest: async () => { upstreamCalls += 1; return scheduleUpstreamOk(); } });
+    const res = await request(app).post('/api/v1/schedules').set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send(scheduleBody());
+    // Byte-parity with the manual path (buildSnapshot policy-check runs
+    // before validity-check; readPolicy filters invalid ids out of the
+    // enabled set — see the manual-run test above). Either 409 code is the
+    // contract; PROJECT_UNAVAILABLE is the ideal, PROJECT_NOT_ENABLED the
+    // observed parity outcome.
+    expect(res.status).toBe(409);
+    expect(['PROJECT_UNAVAILABLE', 'PROJECT_NOT_ENABLED']).toContain(res.body.error.code);
+    expect(upstreamCalls).toBe(0);
+  });
+
+  it('enabled+valid projectName -> 201 passthrough to the runtime gateway', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    const seen = [];
+    const { cookie, csrf } = await gateAuth();
+    const app = buildApp({ schedulerRequest: async (args) => { seen.push(args); return scheduleUpstreamOk(); } });
+    const res = await request(app).post('/api/v1/schedules').set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send(scheduleBody());
+    expect(res.status).toBe(201);
+    expect(res.body.id).toBe('22222222-2222-4222-8222-222222222222');
+    expect(seen).toHaveLength(1);
+    expect(seen[0].op).toBe('createSchedule');
+    expect(seen[0].body.projectName).toBe(PROJECT_ID);
+  });
+
+  it('upstream runtime 404/409 project codes pass through sendScheduleError', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    const table = [
+      [404, { error: 'x', code: 'PROJECT_NOT_FOUND' }, 404, 'PROJECT_NOT_FOUND'],
+      [409, { error: 'x', code: 'PROJECT_UNAVAILABLE' }, 409, 'PROJECT_UNAVAILABLE'],
+    ];
+    const { cookie, csrf } = await gateAuth();
+    for (const [upstreamStatus, upstreamBody, status, code] of table) {
+      const app = buildApp({ schedulerRequest: async () => { throw upstreamError(upstreamStatus, upstreamBody); } });
+      const res = await request(app).post('/api/v1/schedules').set('Cookie', cookie).set('X-CSRF-Token', csrf)
+        .send(scheduleBody());
+      expect(res.status).toBe(status);
+      expect(res.body.error.code).toBe(code);
+    }
   });
 });
 

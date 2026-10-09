@@ -12,10 +12,35 @@ const { v4: uuidv4 } = require('uuid');
 
 const dbIndex = require('../../src/db/index.js');
 const { createAutomationRuntimeRouter } = require('../../src/api/automation-runtime.js');
+const { getCatalogueRoot } = require('../../src/control-plane/catalogue-policy');
 
 const PID = '11111111-1111-4111-8111-111111111111';
 
 let tmpDir;
+let catalogueTmpDir;
+
+// WMM-20261010-02: the runtime create-gate now validates projectName against
+// the catalogue (WEBMM_CATALOGUE_ROOT). The fixture project must exist as a
+// valid manifest, else the gate (correctly) returns 404/409. projectId is
+// lowercase-only (PROJECT_ID_RE) — 'projA' would not scan at all.
+const FIXTURE_PROJECT = 'proj-a';
+
+function makeCatalogueProject() {
+  catalogueTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-test-sched-rt-cat-'));
+  const dir = path.join(catalogueTmpDir, 'projects', FIXTURE_PROJECT);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'main.py'), '# entry\n', 'utf8');
+  fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({
+    manifestFormat: 'webmm-automation-project',
+    manifestVersion: 1,
+    projectId: FIXTURE_PROJECT,
+    displayName: 'Proj A',
+    version: '1.0.0',
+    entrypoint: 'main.py',
+    timeoutSeconds: 120,
+  }), 'utf8');
+  process.env.WEBMM_CATALOGUE_ROOT = catalogueTmpDir;
+}
 
 function buildApp() {
   const app = express();
@@ -32,6 +57,7 @@ function buildApp() {
 beforeEach(() => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-test-sched-rt-'));
   process.env.WEBMM_DATA_DIR = tmpDir;
+  makeCatalogueProject();
   try { dbIndex.closeDatabase(); } catch { /* ignore */ }
   dbIndex.initDatabase();
 });
@@ -39,12 +65,14 @@ beforeEach(() => {
 afterEach(() => {
   try { dbIndex.closeDatabase(); } catch { /* ignore */ }
   delete process.env.WEBMM_DATA_DIR;
+  delete process.env.WEBMM_CATALOGUE_ROOT;
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  try { fs.rmSync(catalogueTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
 });
 
 function schedBody(overrides = {}) {
   return {
-    projectName: 'projA',
+    projectName: FIXTURE_PROJECT,
     profileId: PID,
     timeOfDay: '09:30',
     daysOfWeek: [1, 3, 5],
@@ -59,7 +87,7 @@ describe('runtime scheduler v1 endpoints (WMM-20261007-01)', () => {
     const app = buildApp();
     const created = await request(app).post('/api/automation-runtime/schedules').send(schedBody()).expect(201);
     expect(created.body.id).toBeTruthy();
-    expect(created.body.projectName).toBe('projA');
+    expect(created.body.projectName).toBe(FIXTURE_PROJECT);
 
     const listed = await request(app).get('/api/automation-runtime/schedules').expect(200);
     expect(listed.body.items).toHaveLength(1);
@@ -72,6 +100,29 @@ describe('runtime scheduler v1 endpoints (WMM-20261007-01)', () => {
     const app = buildApp();
     await request(app).post('/api/automation-runtime/schedules').send({ projectName: '', profileId: 'x' }).expect(400);
     await request(app).post('/api/automation-runtime/schedules').send(schedBody({ timeOfDay: '99:99' })).expect(400);
+  });
+
+  // WMM-20261010-02 §4.2: scan-level gate — unknown -> 404, invalid checkout -> 409.
+  // NOTE: tests share one per-run data dir (isolation helper), so assert on
+  // the rejected projectName being absent, not on total list length.
+  it('unknown projectName -> stable 404 PROJECT_NOT_FOUND, no schedule created', async () => {
+    const app = buildApp();
+    const res = await request(app).post('/api/automation-runtime/schedules').send(schedBody({ projectName: 'ghost-project' })).expect(404);
+    expect(res.body.code).toBe('PROJECT_NOT_FOUND');
+    expect(JSON.stringify(res.body)).not.toMatch(/\/tmp|catalogue|projects/i);
+    const listed = await request(app).get('/api/automation-runtime/schedules').expect(200);
+    expect(listed.body.items.some((s) => s.projectName === 'ghost-project')).toBe(false);
+  });
+
+  it('invalid-checkout projectName -> stable 409 PROJECT_UNAVAILABLE, no schedule created', async () => {
+    const broken = path.join(catalogueTmpDir, 'projects', 'proj-broken');
+    fs.mkdirSync(broken, { recursive: true });
+    fs.writeFileSync(path.join(broken, 'project.json'), '{ broken json', 'utf8');
+    const app = buildApp();
+    const res = await request(app).post('/api/automation-runtime/schedules').send(schedBody({ projectName: 'proj-broken' })).expect(409);
+    expect(res.body.code).toBe('PROJECT_UNAVAILABLE');
+    const listed = await request(app).get('/api/automation-runtime/schedules').expect(200);
+    expect(listed.body.items.some((s) => s.projectName === 'proj-broken')).toBe(false);
   });
 
   it('PATCH toggles isActive, run-now creates a pending occurrence, cancel terminates it', async () => {

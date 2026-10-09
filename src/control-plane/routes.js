@@ -1577,8 +1577,17 @@ function createControlPlaneRouter(options = {}) {
       const nested = err.upstreamBody;
       const upstreamCode = (nested && (nested.code || (nested.error && nested.error.code))) || null;
       if (err.upstreamStatus === 400) return res.status(400).json({ error: { code: 'INVALID_SCHEDULE_INPUT', message: 'Invalid schedule input' } });
-      if (err.upstreamStatus === 404) return res.status(404).json({ error: { code: 'SCHEDULE_NOT_FOUND', message: 'Schedule not found' } });
+      if (err.upstreamStatus === 404) {
+        // WMM-20261010-02: upstream runtime scan-gate refused an unknown
+        // project (defense in depth — CP validation ran first).
+        if (upstreamCode === 'PROJECT_NOT_FOUND') return res.status(404).json({ error: { code: 'PROJECT_NOT_FOUND', message: 'Project not found' } });
+        return res.status(404).json({ error: { code: 'SCHEDULE_NOT_FOUND', message: 'Schedule not found' } });
+      }
       if (err.upstreamStatus === 409) {
+        // WMM-20261010-02: passthrough of the new create-time project codes
+        // from the runtime scan-gate (defense in depth — CP validation ran
+        // first; this catches catalogue drift between CP and runtime).
+        if (upstreamCode === 'PROJECT_UNAVAILABLE') return res.status(409).json({ error: { code: 'PROJECT_UNAVAILABLE', message: 'Automation source is unavailable' } });
         if (upstreamCode === 'SCHEDULE_CONFLICT') return res.status(409).json({ error: { code: 'SCHEDULE_CONFLICT', message: 'Schedule conflict' } });
         return res.status(409).json({ error: { code: 'SCHEDULE_CONFLICT', message: 'Schedule conflict' } });
       }
@@ -1612,6 +1621,16 @@ function createControlPlaneRouter(options = {}) {
         if (typeof b.timeOfDay !== 'string' || !/^([01]\d|2[0-3]):([0-5]\d)$/.test(b.timeOfDay)) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
         if (!Array.isArray(b.daysOfWeek) || !b.daysOfWeek.length) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
         if (b.missedPolicy !== undefined && b.missedPolicy !== 'skip' && b.missedPolicy !== 'run_once') throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+        // WMM-20261010-02: create-time project gate — same policy-gated
+        // snapshot resolution as the manual path (:1458-1462), so the
+        // scheduled path gets byte-identical codes (PROJECT_NOT_FOUND 404,
+        // PROJECT_NOT_ENABLED 409, PROJECT_UNAVAILABLE 409). The snapshot is
+        // discarded: validation only, execution remains the tick's concern.
+        buildSnapshot(b.projectName, {
+          catalogueRoot: catalogueConfig().catalogueRoot,
+          policyPath: catalogueConfig().policyPath,
+          requireEnabled: true,
+        });
         upstream = await invoke({ ...ctx.target, op, body: b });
         const dto = safeScheduleDto(upstream.body); if (!dto) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
         audit('schedule_create', { userId: ctx.userId, correlation: ctx.correlation, result: 'accepted' });

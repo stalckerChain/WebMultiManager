@@ -174,6 +174,15 @@ poll-timeout→`EXECUTION_TIMEOUT` (run НЕ убивается — executor ж�
 (assert в smoke). Rollback: `WEBMM_SCHEDULER_V1_ENABLED=0`; созданные
 v1-runs остаются историей (downgrade = ignore).
 
+Валидация `project_name` (WMM-20261010-02, схемы без изменений): проверка
+`projectName` на существование/валидность/policy делается **кодом** в трёх
+точках (CP create-time `buildSnapshot(requireEnabled:true)`, runtime-create
+scan-гейт, tick pre-offer scan-гейт до `acquireGrant`). Схема не менялась:
+`automation_schedules_v1.project_name TEXT NOT NULL` без FK, как было —
+валидация только кодом, миграций нет. Битые occurrence зачищаются
+естественным тиком (gate переводит в `failed`, `error_code` пишется в уже
+существующую колонку).
+
 ## Dispatch-status readers (WMM-20261009-02, схемы без изменений)
 
 Только SELECT поверх существующих таблиц/индексов

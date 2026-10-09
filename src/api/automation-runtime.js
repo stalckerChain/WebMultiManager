@@ -271,6 +271,14 @@ function createAutomationRuntimeRouter(deps = {}) {
     rejectQuery(req);
     const err = schedInputError(req.body, false);
     if (err) throw stable(400, 'INVALID_SCHEDULE_INPUT', err);
+    // WMM-20261010-02: scan-level project gate (defense in depth — CP has
+    // already refused disabled/unknown before proxying here). Same catalogue
+    // root the tick resolves its snapshots from (env WEBMM_CATALOGUE_ROOT).
+    // No policy in the runtime by design (policy file is CP-only).
+    const { scanCatalogue, getCatalogueRoot } = require('../control-plane/catalogue-policy');
+    const record = scanCatalogue(getCatalogueRoot(process.env)).get(req.body.projectName.trim());
+    if (!record) throw stable(404, 'PROJECT_NOT_FOUND', 'Project not found');
+    if (!record.valid) throw stable(409, 'PROJECT_UNAVAILABLE', 'Automation source is unavailable');
     const { v4: uuidv4 } = require('uuid');
     const { computeNextFromTimeOfDay } = require('../scheduler/scheduler-v1');
     const b = req.body;

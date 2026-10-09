@@ -133,6 +133,41 @@ function createRuntimeScheduler(opts) {
           continue;
         }
 
+        // WMM-20261010-02: pre-offer catalogue gate — fail-fast BEFORE the
+        // grant is acquired (scan-level exists && valid; no policy in the
+        // runtime by design). A broken occurrence must not consume global
+        // slots, per-user limits or the 900s hold window: no acquireGrant,
+        // no executor.submitRun, no releaseGrant (nothing was granted).
+        // Scan is per-tick (freshness over perf — catalogue is operator-managed
+        // and may change between ticks). projectId is not a secret.
+        try {
+          const { scanCatalogue, getCatalogueRoot } = require('../control-plane/catalogue-policy');
+          const gateRoot = catalogueRoot || getCatalogueRoot(process.env);
+          const gateRecord = scanCatalogue(gateRoot).get(occ.project_name);
+          if (!gateRecord) {
+            logger.warn({ occurrenceId: occ.id }, 'Pre-offer gate: unknown project, occurrence failed');
+            sq.updateStatus(occ.id, 'failed', {
+              completedAt: new Date().toISOString(),
+              errorCode: 'PROJECT_NOT_FOUND',
+              errorMessage: `Unknown project: ${occ.project_name}`,
+            });
+            continue;
+          }
+          if (!gateRecord.valid) {
+            logger.warn({ occurrenceId: occ.id }, 'Pre-offer gate: invalid project, occurrence failed');
+            sq.updateStatus(occ.id, 'failed', {
+              completedAt: new Date().toISOString(),
+              errorCode: 'PROJECT_UNAVAILABLE',
+              errorMessage: `Automation source unavailable for project: ${occ.project_name}`,
+            });
+            continue;
+          }
+        } catch (gateErr) {
+          // Fail-open to the submit path: buildSnapshot's MANIFEST_* mapping
+          // there is the existing contract and stays the backstop.
+          logger.warn({ err: gateErr.message, occurrenceId: occ.id }, 'Pre-offer gate scan failed, deferring to submitRun');
+        }
+
         try {
           const occurrenceData = {
             runId,

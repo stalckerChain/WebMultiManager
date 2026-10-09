@@ -212,19 +212,24 @@ function insertOccurrence(overrides = {}) {
 }
 
 function arbiterFetch() {
-  return async (url, opts = {}) => {
-    const p = String(url).replace(/^https?:\/\/[^/]+/, '');
-    if (p.includes('/heartbeat')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
-    if (p.includes('/offer')) return { ok: true, status: 201, json: async () => ({ offerId: uuidv4(), status: 'offered' }) };
-    if (p.includes('/poll')) return { ok: true, status: 200, json: async () => ({ grantId: uuidv4(), holdUntil: new Date(Date.now() + 60_000).toISOString() }) };
-    if (p.includes('/release')) return { ok: true, status: 200, json: async () => ({ released: true }) };
-    return { ok: false, status: 404, text: async () => 'not found', json: async () => ({}) };
+  const calls = { offer: 0, poll: 0, release: 0, heartbeat: 0 };
+  return {
+    fetch: async (url, opts = {}) => {
+      const p = String(url).replace(/^https?:\/\/[^/]+/, '');
+      if (p.includes('/heartbeat')) { calls.heartbeat += 1; return { ok: true, status: 200, json: async () => ({ ok: true }) }; }
+      if (p.includes('/offer')) { calls.offer += 1; return { ok: true, status: 201, json: async () => ({ offerId: uuidv4(), status: 'offered' }) }; }
+      if (p.includes('/poll')) { calls.poll += 1; return { ok: true, status: 200, json: async () => ({ grantId: uuidv4(), holdUntil: new Date(Date.now() + 60_000).toISOString() }) }; }
+      if (p.includes('/release')) { calls.release += 1; return { ok: true, status: 200, json: async () => ({ released: true }) }; }
+      return { ok: false, status: 404, text: async () => 'not found', json: async () => ({}) };
+    },
+    calls,
   };
 }
 
 function tickWithExecutor(executor, overrides = {}) {
   const savedFetch = globalThis.fetch;
-  globalThis.fetch = arbiterFetch();
+  const arb = arbiterFetch();
+  globalThis.fetch = arb.fetch;
   const scheduler = createRuntimeScheduler({
     controlPlaneBaseUrl: 'http://cp:3101',
     runtimeAuthKey: MASTER_KEY,
@@ -236,7 +241,7 @@ function tickWithExecutor(executor, overrides = {}) {
     pollIntervalMs: 5,
     ...overrides,
   });
-  return { tick: scheduler.tick, restore: () => { globalThis.fetch = savedFetch; } };
+  return { tick: scheduler.tick, calls: arb.calls, restore: () => { globalThis.fetch = savedFetch; } };
 }
 
 describe('tick submitRun terminal mapping (WMM-20261009-04 §4.2)', () => {
@@ -383,5 +388,95 @@ describe('tick submitRun terminal mapping (WMM-20261009-04 §4.2)', () => {
     }
     // The v1 executor tables are the only run storage the tick uses.
     expect(db.prepare('SELECT COUNT(*) AS c FROM automation_runs_v1').get().c).toBe(0);
+  });
+});
+
+// --- Tick pre-offer catalogue gate (WMM-20261010-02 §4.3) ------------------
+// Fail-fast BEFORE acquireGrant: a broken occurrence must not consume slots,
+// per-user limits or the hold window. 0 calls to arbiter offer/poll and 0 to
+// the executor; grant_id stays empty; heartbeat cadence stays alive.
+describe('tick pre-offer catalogue gate (WMM-20261010-02 §4.3)', () => {
+  beforeEach(() => {
+    db.exec('DELETE FROM automation_schedule_occurrences_v1');
+    db.exec('DELETE FROM automation_schedules_v1');
+  });
+
+  function gateExecutor() {
+    return {
+      submitRun: vi.fn(),
+      queries: { getRun: vi.fn() },
+    };
+  }
+
+  function runStatusExecutor(status, errorCode = null) {
+    const runId = uuidv4();
+    return {
+      submitRun: vi.fn(() => ({ id: runId })),
+      queries: { getRun: vi.fn(() => ({ id: runId, status, error_code: errorCode })) },
+      runId,
+    };
+  }
+
+  it('unknown project_name -> occurrence failed PROJECT_NOT_FOUND, zero offer/poll, executor untouched', async () => {
+    const { occId } = insertOccurrence();
+    // Remove the fixture project dir: scan yields no record at all.
+    removeManifest();
+    try {
+      const executor = gateExecutor();
+      const { tick, calls, restore } = tickWithExecutor(executor);
+      await tick();
+      restore();
+      const row = db.prepare('SELECT status, error_code, grant_id, run_id FROM automation_schedule_occurrences_v1 WHERE id = ?').get(occId);
+      expect(row.status).toBe('failed');
+      expect(row.error_code).toBe('PROJECT_NOT_FOUND');
+      expect(row.grant_id).toBeNull();
+      expect(row.run_id).toBeNull();
+      expect(calls.offer).toBe(0);
+      expect(calls.poll).toBe(0);
+      expect(calls.release).toBe(0);
+      expect(calls.heartbeat).toBe(1);
+      expect(executor.submitRun).not.toHaveBeenCalled();
+    } finally {
+      writeManifest();
+    }
+  });
+
+  it('invalid-checkout project_name -> occurrence failed PROJECT_UNAVAILABLE, zero offer/poll, executor untouched', async () => {
+    const { occId } = insertOccurrence();
+    // Break the manifest: dir exists (scan finds a record) but !valid.
+    fs.writeFileSync(path.join(catalogueRoot, 'projects', PROJECT_ID, 'project.json'), '{ broken json');
+    try {
+      const executor = gateExecutor();
+      const { tick, calls, restore } = tickWithExecutor(executor);
+      await tick();
+      restore();
+      const row = db.prepare('SELECT status, error_code, grant_id, run_id FROM automation_schedule_occurrences_v1 WHERE id = ?').get(occId);
+      expect(row.status).toBe('failed');
+      expect(row.error_code).toBe('PROJECT_UNAVAILABLE');
+      expect(row.grant_id).toBeNull();
+      expect(row.run_id).toBeNull();
+      expect(calls.offer).toBe(0);
+      expect(calls.poll).toBe(0);
+      expect(calls.release).toBe(0);
+      expect(calls.heartbeat).toBe(1);
+      expect(executor.submitRun).not.toHaveBeenCalled();
+    } finally {
+      writeManifest();
+    }
+  });
+
+  it('valid project passes the gate and reaches the executor (no regression)', async () => {
+    const { occId } = insertOccurrence();
+    const executor = runStatusExecutor('completed');
+    const { tick, calls, restore } = tickWithExecutor(executor);
+    await tick();
+    restore();
+    const row = db.prepare('SELECT status, run_id FROM automation_schedule_occurrences_v1 WHERE id = ?').get(occId);
+    expect(row.status).toBe('completed');
+    expect(row.run_id).toBe(executor.runId);
+    expect(executor.submitRun).toHaveBeenCalledTimes(1);
+    expect(calls.offer).toBe(1);
+    expect(calls.release).toBe(1);
+    expect(calls.heartbeat).toBe(1);
   });
 });

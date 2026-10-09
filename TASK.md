@@ -135,12 +135,12 @@ submit throw (как было) MANIFEST_*        -> occurrence failed с код�
 
 ## 7. Implementation plan (пошагово, порядок обязателен)
 
-1. [ ] **CP create-gate.** `routes.js:1606-1619` + `buildSnapshot(requireEnabled:true)` + маппинг §4.1. Unit: 404/409/409-матрица + 201-passthrough для enabled+valid.
-2. [ ] **Runtime create-gate.** `automation-runtime.js:270-287` + scan §4.2 + stable-коды; CP `sendScheduleError` passthrough. Unit + gateway e2e.
-3. [ ] **Tick pre-offer gate.** `scheduler-v1-integration.js` driveQueue §4.3 (до `acquireGrant`), 0-calls asserts на grant/executor для битых. Unit + integration tick-handoff.
-4. [ ] **Smoke live.** Bad-name → 404, disabled → 409, enabled → autonomous `completed` (snapshot-pin, legacy COUNTs, grant released, heartbeat alive) — node + Docker-target на approved host.
-5. [ ] **Доки.** `docs/API.md` (коды + gate), `docs/DATABASE.md` (пометка без схемы), `CHANGELOG.md`.
-6. [ ] **Проверки §8.** `ToDo.md` только после acceptance.
+1. [x] **CP create-gate.** `routes.js:1606-1619` + `buildSnapshot(requireEnabled:true)` + маппинг §4.1. Unit: 404/409/409-матрица + 201-passthrough для enabled+valid.
+2. [x] **Runtime create-gate.** `automation-runtime.js:270-287` + scan §4.2 + stable-коды; CP `sendScheduleError` passthrough. Unit + gateway e2e.
+3. [x] **Tick pre-offer gate.** `scheduler-v1-integration.js` driveQueue §4.3 (до `acquireGrant`), 0-calls asserts на grant/executor для битых. Unit + integration tick-handoff.
+4. [x] **Smoke live.** Bad-name → 404, disabled → 409, enabled → autonomous `completed` (snapshot-pin, legacy COUNTs, grant released, heartbeat alive) — node + Docker-target на approved host.
+5. [x] **Доки.** `docs/API.md` (коды + gate), `docs/DATABASE.md` (пометка без схемы), `CHANGELOG.md`.
+6. [x] **Проверки §8.** `ToDo.md` только после acceptance.
 
 ## 8. Verification
 
@@ -160,6 +160,32 @@ npm run build --prefix gui
 ```
 
 Критерий провала среды (стоп): недоступный daemon/стенд, вендор-блокер, потребность в схеме/протоколе — фиксировать evidence и стопать, не обходить молча.
+
+### Фактические результаты (WMM-20261010-02, 2026-10-10 ~03:22 +06, approved host)
+
+- Unit/integration suites (`npx vitest run tests/unit tests/integration/control-plane-scheduler-arbiter.test.js tests/integration/control-plane-provisioner.test.js`):
+  1217 passed / 2 skipped / 5 failed. 5 failed = `tests/unit/profile-path.test.js` —
+  pre-existing baseline (проверено `git stash`: те же 5 fail на чистом дереве).
+- Новые/адаптированные тесты: `tests/integration/control-plane-automation-v1.test.js` (17/17:
+  CP gate 404/409/201-passthrough + upstream passthrough; rate-limit сессии mint'ятся
+  через `createSession` без логина), `tests/unit/scheduler-runtime-api.test.js` (10/10:
+  runtime scan-gate 404/409 + fixture `proj-a` lowercase по PROJECT_ID_RE),
+  `tests/unit/scheduler-v1-handoff.test.js` (18/18: tick-gate 0-calls asserts
+  offer/poll/release=0, executor.submitRun=0, heartbeat=1; valid-путь без регрессии).
+- `npm run lint`: 0 errors, 81 warnings (идентично baseline через `git stash`).
+- `npm run build --prefix gui`: PASS (9.44s).
+- Живой smoke (`.smoke-reports/wmm-20261010-02-final.log`, скрипт `scripts/smoke-20261010-02.sh`,
+  runtime image `webmm/user-runtime:wmm-20261010-02`): CP 404 unknown / runtime-direct 404 /
+  schedule 201 → run-now → autonomous `completed`, run_id backfilled, snapshot pins =
+  sha256(`/automation/projects/webmm-fixture/*`) — точное совпадение, legacy runs/run_tasks=0,
+  grants=[], heartbeat alive; tick-gate: injected bad-name occurrence → `failed`
+  `PROJECT_NOT_FOUND`, `grant_id=null`.
+- Ограничение доказано: invalid-checkout через CP-гейт даёт 409 (код
+  `PROJECT_NOT_ENABLED` либо `PROJECT_UNAVAILABLE` — байт-паритет manual-пути,
+  policy-check идёт до validity-check в `buildSnapshot`).
+- Disabled-after-create (§10): тест НЕ зелёный-гейт — тик политики не видит
+  (policy CP-only by design); задокументировано как ограничение, лечится
+  follow-up offer-time check (§13).
 
 ## 9. Acceptance criteria
 
@@ -200,3 +226,31 @@ npm run build --prefix gui
 ## 15. Persistent Goal
 
 Довести WMM-20261010-02 до green: три точки projectName-контроля с матрицей доказательств (CP 404/409, runtime 404/409, tick failed без гранта), v1 autonomous `completed` цел, policy CP-only, схема нетронута. После любого failure — следующий конкретный безопасный шаг, не статус-отчёт. Стоп только при недоступной среде, вендор-блокере, потребности в схеме/протоколе или требующем решения расширении scope.
+
+## 16. Попутно исправлено (вне scope, обнаружено при верификации)
+
+- **Provisioner env на стенде**: host-provisioner держит `RUNTIME_IMAGE` в своём
+  env с момента старта — новый docker-образ не подхватывается без полного
+  цикла (kill provisioner + rm state + `webmm-dev.sh down/up` + `docker rm -f
+  <old-rt>` + ensure). Зафиксировано в skill `wmm-dev-workflow`
+  (`references/docker-dev-stand.md`): процедура свапа + обязательная
+  верификация `docker inspect` + `grep -c <маркер>` в контейнере (без неё
+  smoke ложно-зелёный).
+- **loginLimiter в интеграционных тестах**: `control-plane-automation-v1.test.js`
+  упирался в лимит 20 логинов/15мин (429 → `set-cookie` undefined). Гейт-тесты
+  новая сессия минтуется через `createSession` (тот же примитив, что и логин —
+  не байпас: строка в той же per-test CP DB, проходит requireSession/requireCsrf).
+  В skill добавлена ловушка.
+- **PROJECT_ID_RE lowercase-only**: fixture-проект `projA` в
+  `scheduler-runtime-api.test.js` не сканировался (заглавная) → CP/runtime-гейт
+  отдавал 404 на валидном манифесте. Fixture переименован в `proj-a`; ловушка
+  добавлена в skill (проверять `isValidProjectId` перед дебагом «гейт сломан»).
+- **safeScheduleDto whitelist**: upstream-фикстура schedule-гейта с лишними
+  ключами (`status`, `missedPolicy`) → null → 503 вместо 201. Фикстура
+  приведена к whitelist; ловушка в skill.
+- **buildSnapshot policy-before-validity**: invalid-checkout через CP-гейт даёт
+  409 `PROJECT_NOT_ENABLED` (не `PROJECT_UNAVAILABLE`) — байт-паритет manual-пути,
+  не баг. Unit-тест допускает оба 409-кода; в skill зафиксировано.
+- **Skill `wmm-dev-workflow`**: обновлён `references/testing-precision.md`
+  (5 ловушек) и `references/docker-dev-stand.md` (процедура свапа образа,
+  верификация контейнера, `POST /profiles` требует `timezone`).

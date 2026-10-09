@@ -6,6 +6,38 @@
 
 ## Unreleased
 
+### Added (WMM-20261010-02: валидация `projectName` в трёх точках schedule-пути)
+
+- **CP create-time gate** (`src/control-plane/routes.js`, `POST
+  /api/v1/schedules`): после shape-проверок, до proxy — server-side
+  `buildSnapshot(projectName, { catalogueRoot, policyPath, requireEnabled:
+  true })` (тот же `catalogueConfig()`, что manual-путь). Snapshot
+  выбрасывается (валидация only). Коды байт-в-байт как manual: `404
+  PROJECT_NOT_FOUND`, `409 PROJECT_NOT_ENABLED`, `409 PROJECT_UNAVAILABLE`.
+- **Runtime create scan-gate** (`src/api/automation-runtime.js`, `POST
+  /api/automation-runtime/schedules`): defense in depth против дрейфа
+  каталогов CP↔runtime — `scanCatalogue(catalogueRoot)` (тот же резолв
+  `WEBMM_CATALOGUE_ROOT`, что тик). Нет записи → stable `404
+  PROJECT_NOT_FOUND`; запись невалидна → stable `409 PROJECT_UNAVAILABLE`.
+  Без policy (файл CP-only by design).
+- **Tick pre-offer gate** (`src/scheduler/scheduler-v1-integration.js`):
+  для каждого occurrence из `driveQueue`, до `acquireGrant` — scan-проверка
+  `occ.project_name` (exists && valid). Не прошёл → occurrence `failed` с
+  `errorCode PROJECT_NOT_FOUND | PROJECT_UNAVAILABLE`, `continue` — грант не
+  берётся, executor не трогается, слоты/лимиты/hold-окно не потребляются.
+  Scan на каждый тик (свежесть важнее perf; каталог маленький).
+- **CP passthrough** (`sendScheduleError`): upstream runtime-коды
+  `404 PROJECT_NOT_FOUND` / `409 PROJECT_UNAVAILABLE` пробрасываются вместо
+  схлопывания в `SCHEDULE_CONFLICT`.
+- `submitRun` внутри тика не изменён (`requireEnabled:false` — политика
+  create-time concern; тик policy-файл не читает и не монтирует). Схема БД
+  без изменений (`project_name TEXT NOT NULL` без FK — валидация кодом).
+  Ограничение: schedule, созданный при enabled-проекте, исполнится после
+  disable проекта (тик политики не видит — CP-only); лечится follow-up
+  offer-time check (отдельный срез).
+- `run-now` без правок — созданный occurrence проходит тот же tick-gate
+  естественным путём.
+
 ### Added (WMM-20261010-01: legacy automation freeze, slice 1 — отключение трафика без дропа схемы)
 
 - **Freeze-флаг** `WEBMM_LEGACY_AUTOMATION_ENABLED` (default off): один env-флаг
