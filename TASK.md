@@ -1,157 +1,148 @@
-# TASK — WMM-20261009-04: Handoff v1-tick на v1-executor (создание run, план Б)
+# TASK — WMM-20261010-01: Legacy-вывод из эксплуатации, slice 1 — freeze/disconnect (без дропа схемы)
 
 | Field | Value |
 |---|---|
-| Status | COMPLETED — принято владельцем 2026-10-10 (поручена самоприёмка; review re-proof пройден лично), final SHA `eed73f5` |
-| Completed | 2026-10-10. Первый autonomous `completed` доказан дважды: разрабом (docker-proof) и ревьюером (re-proof ниже). |
-| Scope | Тик v1 после гранта создаёт run через локальный AutomationV1Executor (snapshot из `/automation`), ждёт terminal, маппит в occurrence, пишет `run_id`, освобождает грант. Legacy launcher/таблицы не используются и не меняются |
-| Baseline | `9d73f7e` on main (после закрытия WMM-20261009-03) |
-| Architecture | Переиспользование боевого движка (доказан automation-v1 smoke 29/0) вместо шиммов legacy: snapshot fidelity по TS §15, без stub-строк (у v1-таблиц нет FK на legacy projects), без stAuto0-конфигов. Wiring 09-03 (env/heartbeat/start/stop) сохраняется; меняется только источник submit в тике |
-| Persistent Goal | §14 ниже, активировать до реализации |
+| Status | DRAFT — согласовано с владельцем 2026-10-10 (выбран legacy-вывод вместо валидации projectName), к реализации |
+| Baseline | `f4f17f5` on main (close WMM-20261009-04, review re-proof) |
+| Scope | Slice 1: отключить весь legacy automation-трафик (routes unmount → `410 LEGACY_GONE`, legacy scheduler не стартует, `launchRun` ниоткуда не вызывается, GUI не ходит в legacy), НЕ удаляя файлы, таблицы и миграции. Slice 2 (дроп кода/схемы) — отдельный TASK |
+| Architecture | Freeze-before-drop: трафик умирает первым, данные и код остаются для тривиального rollback. Один флаг `WEBMM_LEGACY_AUTOMATION_ENABLED` (default `0/off`) управляет маунтами и стартом legacy scheduler; v1-движок (`AutomationV1Executor`, `scheduler-v1*`, `/automation` catalogue) не меняется |
+| Persistent Goal | §15 ниже, активировать до реализации |
 
 ## 1. Context and goal
 
-Доказано (09-03 §15): dispatch loop доводит occurrence до submit, но
-`submitRun` зовёт legacy `launchRun(occurrence.run_id)`, а `run_id` всегда NULL
-(вставка `scheduler-v1.js:205` — «no run_id set yet»), ран никто не создаёт —
-каждый диспатч кончается `failed (execution_failed)`. Обсуждение с владельцем
-(2026-10-09) rejected план А (legacy reuse): legacy-исполнитель говорит на
-stAuto0-CLI протоколе (`src/executor/index.js:378-435`), каталог-проекты — на
-`main.py --webmm-context-file`; runtime system_config пуст (дефолты —
-Windows-пути); legacy projects-роутер смонтирован (`core/app.js:79`) — stub'ы
-торчали бы наружу. Цель: handoff на проверенный v1-движок — первый
-`completed` автономного scheduled run.
+Доказано в 09-04 §15: тик v1 больше не зовёт legacy `launchRun` — autonomous `completed` идёт через `AutomationV1Executor.submitRun`, legacy `runs/run_tasks/projects = 0` после диспатча. Но legacy-поверхность жива и принимает трафик параллельно с v1:
+
+- `src/core/app.js:79-83` монтирует `/api/projects`, `/api/matrix`, `/api/runs`, `/api/internal/runs`, `/api/schedules` (все — legacy desktop-контракт);
+- `src/api/runs.js:73-98` `POST /:id/start` зовёт `require('../executor/launcher').launchRun` (stAuto0-протокол: `cwd=stAuto0Path`, Windows-дефолт `~/AI/stAuto0/venv/Scripts/python.exe`, `launcher.js:15-19`);
+- `src/scheduler/index.js:212-214` (poll 15с) и `src/api/schedules.js:288-289` (execute missed) зовут тот же `launchRun`;
+- `src/api/projects.js:30-99` `POST /sync` читает `stAuto0/config/projects.py` + `projects/*.py` и пишет в `projects` + `matrix`;
+- `src/api/settings.js:37-115` `GET|PUT /automation` читает/пишет `stAuto0_path`/`python_path`/`parallel_limit` и сканирует чужой fs;
+- `src/api/account-setup.js:17-50` строит пути внутри stAuto0 и пишет journal-файлы туда же;
+- `src/bootstrap.js:167-174` стартует legacy scheduler всегда, `:100-107` делает `resetStaleTasks(db)` по legacy `run_tasks`;
+- GUI `stores/automation.js:16-155` и `AutomationMatrix.vue:448,495`, `AutomationScheduler.vue:96` ходят только в legacy endpoints.
+
+Цель slice 1: сделать legacy недостижимым для трафика (API + scheduler + GUI), сохранив байт-в-байт данные, файлы и схему для rollback. Успех = ни один живой путь не может создать/запустить legacy run, а v1 `pending→offered→granted→executing→completed` работает как в 09-04.
+
+Почему не валидация projectName первой (отклонённый вариант): тик идёт с `requireEnabled:false` (09-04 §2), т.е. disabled/битый `projectId` исполнится по расписанию. Это реальная дыра, но она живёт внутри v1-тика и чинится маленьким срезом поверх любого состояния. Legacy-поверхность — наоборот, целый параллельный движок с Windows-путями, fs-сканом и тремя точками `launchRun`; пока он смонтирован, любой аудит/пентест, любой GUI-клик и любой missed-поллинг могут создать stAuto0-процесс в обход v1 lease/snapshot/hash-pin гарантий. Freeze первым уменьшает attack surface и фиксирует «один движок» до того, как мы начнём затягивать policy-гайки в v1.
 
 ## 2. Scope
 
-In scope:
+In scope (slice 1 — только disconnect, ноль удалений):
 
-- Общий билдер snapshot: вынести `runSnapshot(projectId)` из
-  `src/control-plane/routes.js:1339` в shared-модуль (например
-  `src/automation-snapshot.js`) с сигнатурой
-  `buildSnapshot(projectId, { catalogueRoot, requireEnabled })`;
-  manual-путь (`routes.js:1481`) переходит на него без смены поведения
-  (policy-check остаётся включённым для manual); тик зовёт с
-  `requireEnabled: false` (policy — create-time concern, отдельный срез
-  projectName-валидации) + `automationRoot: '/automation'`;
-  `MANIFEST_UNAVAILABLE/MISMATCH` → occurrence `failed` с тем же кодом;
-- Тик `scheduler-v1-integration.js` `submitRun`: вместо legacy `launchRun` —
-  локальный `AutomationV1Executor` (runtime DB, `automationRoot`):
-  `submit({ snapshot, profileIds: [profileId], maxParallel: 1 })`
-  через тот же внутренний entry, что обслуживает runtime gateway op
-  (не дублировать `_submitMulti`-логику; если entry приватный — минимальный
-  public seam, не рефакторинг executor);
-- Backfill: `updateStatus(occ.id, 'executing', { runId })` сразу после submit
-  (поле `run_id` в схеме есть, `scheduler-v1.js:253,343`);
-- Ожидание завершения: bounded poll `queries.getRun(runId).status` до terminal
-  (лимит = `manifest.timeoutSeconds` + margin 60с, проверка каждые 2с);
-  маппинг: `completed` → occurrence `completed`; `partial|failed|timed_out|
-  cancelled` → occurrence `failed` с `errorCode` run (`EXECUTION_FAILED`
-  fallback); timeout poll → `failed` `EXECUTION_TIMEOUT` (run при этом НЕ
-  убивать — executor живёт своей жизнью; задокументировать);
-- `releaseGrant` в `finally` — как сейчас, без изменений;
-- Lease: отдельной логики не добавлять — v1-executor уже ведёт automation
-  lease (доказано automation-v1 smoke); smoke §8 подтверждает отсутствие
-  `PROFILE_BUSY`-регрессий;
-- Тесты: unit (submit вызван со snapshot каталог-фикстуры; матрица terminal-
-  маппинга; `MANIFEST_UNAVAILABLE` → failed; legacy `runs`/`run_tasks`
-  остаются пустыми — assert!), integration submit-handoff, smoke live
-  `completed`;
-- `docs/API.md` (без изменений — API не меняется; пометка), `docs/DATABASE.md`
-  (v1 run-таблицы для scheduled), `CHANGELOG.md`.
+- `src/core/app.js`: за флагом `WEBMM_LEGACY_AUTOMATION_ENABLED` (default off):
+  - НЕ монтировать `createProjectsRouter()` → `/api/projects`;
+  - НЕ монтировать `createMatrixRouter()` → `/api/matrix`;
+  - НЕ монтировать `createRunsRouter()` → `/api/runs`;
+  - НЕ монтировать `createInternalRunsRouter()` → `/api/internal/runs`;
+  - НЕ монтировать `createSchedulesRouter()` → `/api/schedules`;
+  - `settings.js` legacy-плечо: `GET|PUT /automation` (stAuto0-поля) → `410 LEGACY_GONE` либо за тем же флагом; `cloakbrowser-version` и `api-token/regenerate` НЕ трогать;
+  - `account-setup.js` (весь роутер — stAuto0-journal) → `410 LEGACY_GONE` за флагом;
+  - вместо молчаливого 404 вернуть явный `410 { error, code: 'LEGACY_GONE', docs }` на каждом отключённом префиксе (один tiny stub-middleware, ~15 строк, без бизнес-логики);
+  - файлы роутеров/экзекьютора на диске НЕ удалять, экспорты НЕ менять (тесты продолжают их импортировать);
+- `src/bootstrap.js`:
+  - legacy `scheduler.start()` (`:167-174`) НЕ вызывать при default-флаге (v1-блок `:180-229` не меняется; `deps.skipScheduler` по-прежнему гасит оба; новый флаг гасит только legacy);
+  - `resetStaleTasks(db)` (`:100-107`) НЕ вызывать при default-флаге (legacy `run_tasks` больше не пишется — ресетить нечего); `AutomationV1Executor.reconcile()` (`:91-98`) и stale-projection reset (`:79-87`) НЕ трогать;
+  - `launchRun`-совместимый параметр в `scheduler-v1-integration.js:44` (`opts.launchRun`, currently unused-compat) — удалить из сигнатуры ИЛИ оставить с deprecation-комментом (на усмотрение реализации, без поведения);
+  - `schedules.js:288` и `scheduler/index.js:212` `require('../executor/launcher')` становятся недостижимы после unmount/нестарта — файлы НЕ править, только доказать недостижимость тестом (см. §5);
+- `src/executor/launcher.js` + `src/executor/index.js` (`RunExecutor`, queue, `resetStaleTasks`, `notifyQueueConfigChanged`): НЕ удалять, НЕ менять поведение; добавить file-level `@deprecated legacy freeze — unreachable in prod, removal in slice 2` + `logger.warn` на входе `launchRun`/`resetStaleTasks` («called despite freeze») для детекта обходных вызовов в логах;
+- GUI (только скрытие, без редизайна):
+  - `stores/automation.js` legacy-методы (`fetchMatrix/updateMatrix/createRun/fetchRuns/fetchRun/startRun/cancelRun/retryRun/duplicateRun/fetchProjects/syncProjects/deleteProject/updateProject/fetchSchedules/*Schedule/fetchMissed/executeMissed/dismissMissed`) НЕ удалять; добавить ранний throw/guard `LEGACY_GONE` + консоль-warn, чтобы клики не уходили в сеть молча;
+  - `AutomationMatrix.vue`, `AutomationScheduler.vue`, `AutomationScheduler*` routes: скрыть пункты навигации за флагом (`import.meta.env.VITE_LEGACY_AUTOMATION !== '1'`), показать deprecation-баннер «Legacy automation отключён (slice 1). Используйте Projects catalogue + Scheduler v1»;
+  - `settings/automation` stAuto0-поля в тех же views (`AutomationMatrix.vue:448,495`, `AutomationScheduler.vue:96` `GET /api/settings/automation`): запрос НЕ отправлять при freeze, показать тот же баннер;
+  - i18n `stAuto0*` строки (`ru/en/zh.json:118,229-230,262`) НЕ удалять в этом срезе (чистка — slice 2);
+- Тесты:
+  - новые: mount-assert (legacy префиксы → 410 при default-флаге, → живы при `WEBMM_LEGACY_AUTOMATION_ENABLED=1`); bootstrap-assert (legacy `start`/`resetStaleTasks` не вызваны при default, вызваны при opt-in); grep-assert «ни один `src/` файл вне `executor/launcher|executor/index|api/{runs,schedules}` не `require`s launcher» (регресс-гейт против новых вызовов);
+  - существующие legacy API-тесты (`runs-api`, `projects-api`, `matrix-api`, `api-schedules`, `settings-automation`, `gui-automation-store`, `gui-scheduler`, `automation-full-cycle`) НЕ удалять: перевести на прямой импорт роутера (без `app.js` маунта) либо пометить `describe.skip` с `LEGACY-FREEZE` причиной — роутеры продолжают unit-покрытие, прод-трафик при этом мёртв;
+  - `executor*.test.js`, `default-paths.test.js` НЕ трогать (код не менялся);
+- Доки: `docs/API.md` (таблица legacy endpoints → `410 LEGACY_GONE`, дата slice 1), `docs/DATABASE.md` (пометка: legacy-таблицы frozen, writers=0, дроп — slice 2), `CHANGELOG.md` (slice 1 entry).
 
-Out of scope:
+Out of scope (строго slice 2 или отдельные срезы):
 
-- legacy launcher/таблицы/stAuto0-конфиги (не трогать вообще);
-- policy-check в тике (нет доступа к CP-policy; отдельный срез валидации);
-- смена caps/executor/arbiter-механики, hold/интервалов, cron UI, WS-push,
-  revoke из UI, CP-образ дефолт;
-- ручной revoke/повтор старых failed occurrences (только новые диспатчи).
+- удаление файлов (`launcher.js`, `executor/index.js`, `api/{runs,matrix,projects,schedules,internal-runs,account-setup}.js`, `config/stauto0-config.js`, `scheduler/index.js`);
+- дроп/alter схемы (`projects`, `project_profile_config`, `runs`, `run_tasks`, `schedules`, `scheduled_runs`, триггеры `update_projects_timestamp/update_schedules_timestamp`, индексы `idx_runs_*/idx_run_tasks_*/idx_schedules_*/idx_scheduled_runs_*` — `schema.js:20-126`) и чистка `queries.js` (`createRunQueries/createRunTaskQueries/createProjectQueries/createMatrixQueries/createScheduleQueries/createScheduledRunQueries`);
+- удаление GUI-кода/i18n/навигации и `settings/automation` stAuto0-полей из схемы API;
+- смена caps/executor/arbiter-механики, hold/интервалов, cron UI, WS-push (`schedule_update/scheduled_run_update` broadcast-формат не менять — legacy schedulers просто молчат), revoke из UI, CP-образ дефолт;
+- policy-check/валидация `projectName` в v1-тике (отдельный срез `requireEnabled:true` после каталога-валидации; тик-контракт 09-04 не меняется);
+- ручной backfill/миграция/удаление исторических legacy-строк (данные остаются как есть).
 
-## 3. Confirmed current state (code references)
+## 3. Confirmed current state (code references — проверять на baseline перед правками)
 
-- Вставка: `scheduler-v1.js:172-205` (`run_id: null`, `run_manifest: null`);
-  `updateStatus(id, status, opts)` пишет `run_id` (`:343`).
-- Submit: `scheduler-v1-integration.js:148-174` (`launchRun(occurrence.run_id,
-  {db})` → всегда throw → `failed execution_failed`; release в `finally`).
-- Движок: `services/automation-v1-executor.js:139-182` `_submitMulti`
-  (`{snapshot, profileIds, maxParallel}`, `createMulti`, run dir 0700,
-  `executeMulti` fire-and-forget `:180`); `executeMulti :215+` доводит run до
-  terminal (`_finalizeRun`); `validateManifestSnapshot :33-56` (hash-пины
-  manifest+entrypoint, zip/traversal-safe); snapshot-шейп
-  `{projectId, manifestSha256, entrypointSha256, manifest}`.
-- Билдер: `routes.js:1339-1365` (`runSnapshot`: scan + enabled-policy + хеши);
-  вызов `:1481`; клиентский snapshot никогда не принимается (`:1450`).
-- Bootstrap wiring 09-03 (env/heartbeat/start/stop) не меняется; меняется
-  только то, ЧТО тик зовёт в submit ( gateway-op entry вместо launcher).
-- Legacy контракт нетронут: ни одной строки legacy не правится в этом срезе.
+- Маунты: `src/core/app.js:79 `projects`, :80 `matrix`, :81 `runs`, :82 `internal/runs`, :83 `schedules`, :77-78 `settings/account-setup`. Коммент `:46-51` — CP v1 API в рантайме не монтируется (не трогать).
+- Запуск: `src/executor/launcher.js:22-83` `launchRun(runId)` — `getById` → template/pending-checks → `apiToken` required → `resolvePaths` (`stAuto0_path||~/AI/stAuto0`, `python_path||.../python.exe`) → `updateStatus running` → `new RunExecutor(...)` → `executor.start()` fire-and-forget, catch → tasks failed + run partial.
+- Вызовы: `src/api/runs.js:91-92` (start), `src/scheduler/index.js:212` (poll `processDueRuns`, `POLL_MS=15000`, `:243-260` start/stop), `src/api/schedules.js:288-289` (execute missed). Тик v1: `src/scheduler/scheduler-v1-integration.js:36-49` — executor уже `AutomationV1Executor`, `launchRun` только unused-compat `:44`.
+- Роутеры: `src/api/runs.js:43-62 POST /` (matrix pairs → create+batchInsert), `:73-109 POST /:id/start`, `:111-130 cancel`, `:132-189 retry/duplicate`; `src/api/schedules.js:90-95 missed, 97-102 list, 104-168 create, 170-246 update, 248-265 delete, 267-311 execute, 313-324 dismiss`; `src/api/projects.js:26-28 list, 30-99 sync(stAuto0), 101-109 get, 111-125 put, 127-142 delete(FK409)`; `src/api/matrix.js:22-82 GET/PUT`; `src/api/internal-runs.js:30-60 POST /:id/task-status` (localhost-only, статусы success/failed/running); `src/api/settings.js:37-71 GET /automation(fs-scan), 73-115 PUT /automation(пишет stAuto0_path/python_path/limits, дергает executor queue :107-110)`.
+- Bootstrap: `src/bootstrap.js:78-87` stale-projection reset, `:91-98` v1 reconcile, `:100-107` `resetStaleTasks`, `:165-174` legacy start, `:180-229` v1 start (env `WEBMM_USER_ID/API_TOKEN`, kill-switch `WEBMM_SCHEDULER_V1_ENABLED`), `:278-316` shutdown (оба стопа).
+- Схема: `src/db/schema.js:20-126 AUTOMATION_TABLES_SQL` (5 таблиц + `project_profile_config` + индексы + 2 триггера); v1 рядом `:163-... automation_runs_v1/automation_run_tasks_v1`. Запросы: `src/db/queries.js` — `createRunQueries/createRunTaskQueries/createProjectQueries/createMatrixQueries/createScheduleQueries/createScheduledRunQueries`.
+- GUI: `gui/src/renderer/stores/automation.js` (все методы — legacy префиксы, см. §2); `views/AutomationMatrix.vue:448,495`, `views/AutomationScheduler.vue:96` (`GET /api/settings/automation`); навигация/роуты scheduler/matrix (имена зафиксировать при реализации); `stores/catalogue.js:7` уже v1-only (образец).
+- Тесты (менять по §2, не удалять): `tests/unit/{runs-api,projects-api,matrix-api,settings-automation,gui-automation-store,gui-scheduler,executor,executor-queue,executor-runlog,default-paths}.test.js`, `tests/integration/{automation-full-cycle,api-schedules,api-real}.test.js`, `tests/unit/bootstrap-scheduler-v1.test.js:93` (`launchRun` undefined-assert — обновить под новую сигнатуру).
+- WS: `broadcast({type:'schedule_update'|'scheduled_run_update'})` в `scheduler/index.js:50-68` и `api/schedules.js:37-44` — формат не менять, после freeze просто не эмитится.
 
 ## 4. Required design
 
-### 4.1 Submit seam
-
-Тик НЕ дублирует `_submitMulti`: используется тот же внутренний entry, через
-который runtime gateway op обслуживает manual runs (имя entry зафиксировать
-при реализации из `automation-runtime.js` RUNTIME_*_OPS цепочки; если entry —
-приватный метод класса — добавить тонкий public `submitRun({snapshot,
-profileIds, maxParallel})`, делегат к `_submitMulti`, без рефакторинга).
-`maxParallel: 1` (пачка аккаунта 07-01: один профиль — один task).
-
-### 4.2 Terminal mapping
+### 4.1 Флаг и маунты
 
 ```text
-run completed            -> occurrence completed
-run partial|failed       -> occurrence failed (errorCode ранa)
-run timed_out            -> occurrence failed (EXECUTION_TIMEOUT? код ранa, fallback EXECUTION_FAILED)
-run cancelled            -> occurrence failed (RUN_CANCELLED)
-poll-timeout (manifest.timeoutSeconds + 60с) -> occurrence failed (EXECUTION_TIMEOUT), run не трогать
-submit throw (snapshot/executor) -> occurrence failed (код throw)
+env WEBMM_LEGACY_AUTOMATION_ENABLED in {'1','true'} -> legacy ON (rollback-режим)
+иначе (unset/''/'0'/'false')                       -> legacy OFF (default, freeze)
 ```
 
-Грант освобождается всегда (`finally` — существующий код). Retry submit
-внутри тика запрещён (один submit на occurrence; повтор — следующим
-occurrence/run-now).
+- `src/core/app.js`: вынести legacy-маунты (`:79-83` + `settings/automation` плечо + `account-setup`) в `mountLegacyAutomation(app, { enabled })`; при `enabled=false` на тех же префиксах — `app.use(prefix, legacyGoneStub)`:
+  `410 { error: 'Legacy automation отключён (slice 1 freeze)', code: 'LEGACY_GONE' }` + `logger.warn({prefix})` (без URL/секретов — только префикс).
+- `410`, не `404`: 404 молча похож на опечатку и ломает grep-аудит; 410 явно говорит «было, удалено намеренно». Телоgallery: стабильный `code`, человеческий `message` (локализацию делает UI), без секретов в `details`.
+- `GET /api/settings/automation` vs `PUT /api/settings/automation`: оба за флагом. Остальные `settings/*` (`cloakbrowser-version`, `api-token/regenerate`) вне флага.
+- Control-plane (`scripts/webmm-control-plane.js` + `src/control-plane/*`): НЕ трогать — legacy там не смонтирован; arbiter-протокол не меняется.
 
-### 4.3 Безопасность и идемпотентность
+### 4.2 Scheduler и bootstrap
 
-- Snapshot только server-side из `/automation` (read-only bind); хеш-пины
-  обязательны (`validateManifestSnapshot` внутри submit — второй рубеж).
-- Повторный тик по executing-occurrence: `SCHEDULE_OCCURRENCE_NON_TERMINAL`
-  пропускает не-pending (существующая логика 09-03 re-drive касается только
-  `offered`; `executing` не трогать — иначе двойной submit).
-- Двойной submit одного occurrence невозможен по построению: submit — один раз
-  в ветке `granted`, дальше статус `executing`.
+```text
+default:  legacy scheduler.start() НЕ вызывается; resetStaleTasks НЕ вызывается
+opt-in:   оба вызываются как раньше (rollback без пересборки образа — только env)
+v1:       всегда как в 09-03/09-04 (kill-switch WEBMM_SCHEDULER_V1_ENABLED отдельно)
+```
+
+- Порядок в `runBootstrap` сохранить: DB → projection reset → v1 reconcile → (legacy start — пропущен) → v1 start → server listen. Логи: `info 'Legacy automation scheduler skipped (freeze slice 1)'` при default.
+- `shutdown`: legacy `stop()` вызывать безусловно-идемпотентно (как сейчас `:303-307` — `if scheduler.stop`, no-op если не стартовал); v1 stop не менять.
+
+### 4.3 Executor-изоляция и детект обходов
+
+- `launchRun` и `RunExecutor` остаются вызываемыми на уровне модуля (тесты + opt-in прод), но в default-проде ни один импортер кроме мёртвых `runs.js/schedules.js/scheduler/index.js` их не дёргает — а те недостижимы (unmount/нестарт). Любой новый `require('../executor/launcher')` вне allowlist = регрессия (grep-тест в CI).
+- Вход `launchRun`/`resetStaleTasks`: первой строкой `logger.warn({ frozen: true }, 'legacy ... called despite freeze')` — чтобы обходной вызов был виден в логах, но поведение (при opt-in) не менялось.
+
+### 4.4 GUI-заморозка
+
+- Навигация: пункты Matrix/Legacy-Scheduler скрыты при `VITE_LEGACY_AUTOMATION!=='1'`; прямые URL-роуты тех же views — редирект на v1 Scheduler/Projects catalogue + баннер.
+- Store-guard: каждый legacy-метод первой строкой `throw Object.assign(new Error('LEGACY_GONE'), { code: 'LEGACY_GONE' })` — чтобы ни один клик не ушёл в сеть; unit-тесты store обновить на throw-assert.
+- v1-пути (`catalogue.js`, runtime gateway ops, scheduler-v1 UI/индикаторы 09-01/09-02) не менять.
+
+### 4.5 Безопасность и идемпотентность
+
+- Флаг читается один раз на старте процесса (env), не из запроса/БД — пользователь не может включить себе legacy через API.
+- Повторные `410` детерминированы; `DELETE/PUT/POST` на legacy не мутируют состояние (stub до роутера).
+- Схема без миграций: downgrade = `WEBMM_LEGACY_AUTOMATION_ENABLED=1` + recreate; созданные v1-runs и исторические legacy-строки сосуществуют (FK между ними нет — 09-04 architecture).
+- WS-контракт не меняется; `schedule_update/scheduled_run_update` просто перестают приходить (клиент уже умеет REST-resync по TS §19).
 
 ## 5. Functional / non-functional requirements
 
-- run-now на тихом стенде: `pending → offered → granted → executing →
-  completed` БЕЗ ручных касаний; `occurrence.run_id` заполнен;
-  `manifestSnapshot` в run соответствует `/automation` на момент submit.
-- Legacy `runs`/`run_tasks`/`projects` после диспатча — пустые (assert в
-  smoke: `SELECT COUNT(*)` = 0 — грязи ноль).
-- Битый проект (нет манифеста) → occurrence `failed MANIFEST_UNAVAILABLE`,
-  грант released, тик жив.
-- Executor-caps + arbiter-grant соблюдены (механика не менялась).
-- Heartbeat alive весь цикл (09-03 каденс).
+- Холодный стенд default-флага: `GET /api/projects|matrix|runs|schedules/*`, `POST /api/projects/sync|/api/runs|/api/schedules`, `POST /api/runs/:id/start`, `GET|PUT /api/settings/automation`, `*/account-setup*` → все `410 LEGACY_GONE`; `GET /api/v1/projects` (catalogue) и `GET /api/v1/runtime/health` — 200 как раньше.
+- run-now v1 на тихом стенде (регрессия 09-04): `pending→offered→granted→executing→completed`, `run_id` заполнен, snapshot pins = `/automation`, legacy `runs/run_tasks/projects/schedules/scheduled_runs` COUNT unchanged до/после (freeze держит writers=0).
+- Legacy scheduler молчит: после 2×`POLL_MS` (30с+) ни одного `processDueRuns`-лога (`Scheduler started` отсутствует, `Legacy ... skipped` присутствует); heartbeat v1 alive весь цикл.
+- Opt-in rollback: `WEBMM_LEGACY_AUTOMATION_ENABLED=1` + recreate → legacy endpoints снова 200 (smoke одним кейсом, без полного legacy E2E).
+- GUI: legacy-пункты скрыты, прямые URL редиректят, store-методы throw `LEGACY_GONE` без сетевых вызовов (assert на mock client: 0 http-calls).
+- Ноль новых секретов/мастер-ключей; логи без proxy-cd/токенов/cookie (существующие redaction-тесты не ломать).
 
 ## 6. Migration and rollback
 
-Схема без изменений (v1-таблицы уже есть; `run_id` колонка есть). Rollback:
-kill-switch `WEBMM_SCHEDULER_V1_ENABLED=0` + recreate рантайма; созданные
-v1-runs остаются историей (downgrade = ignore). Legacy-путь не затрагивался —
-откат тривиален.
+Схема без изменений (миграций нет; v1-таблицы и legacy-таблицы сосуществуют). Данные не мигрируются и не удаляются. Rollback: `WEBMM_LEGACY_AUTOMATION_ENABLED=1` + recreate рантайма (и CP, если флаг читается там для единообразия — решить при реализации, default везде off). Откат тривиален т.к. код/таблицы/тесты на месте. Slice 2 (drop) потребует отдельной backup/restore-процедуры — здесь её НЕТ.
 
 ## 7. Implementation plan (пошагово, порядок обязателен)
 
-1. [x] **Snapshot-модуль.** Вынести билдер, перевести manual-путь (паритет —
-   существующие automation-v1 тесты), тик-версия без policy.
-2. [x] **Submit seam.** Public entry к executor submit (делегат, без рефакторинга).
-3. [x] **Тик.** submit → backfill run_id → bounded poll → mapping (§4.2) →
-   release (существующий `finally`).
-4. [x] **Тесты.** Unit (seam вызван со snapshot; mapping-матрица; MANIFEST_*;
-   legacy-пустота), integration handoff, smoke live `completed` + asserts §5.
-5. [x] **Доки.** API (пометка), DATABASE (v1 runs для scheduled), CHANGELOG.
-6. [x] **Проверки §8.** `ToDo.md` только после acceptance.
+1. [ ] **Флаг + stub.** `WEBMM_LEGACY_AUTOMATION_ENABLED` хелпер (env-parse в одном месте, unit-covered) + `legacyGoneStub` (410) + `mountLegacyAutomation` в `core/app.js`. Тесты mount-матрицы (off→410 все префиксы, on→200 smoke одним роутером).
+2. [ ] **Bootstrap.** Gated `scheduler.start()` + `resetStaleTasks`; логи skipped; `launchRun`-compat cleanup в `scheduler-v1-integration.js:44`. Тесты `bootstrap-scheduler-v1` обновить/добавить (off: не вызваны; on: вызваны).
+3. [ ] **Executor-deprecate.** File-level `@deprecated` + warn-first-line в `launchRun`/`resetStaleTasks` (без поведения). Grep-регресс-тест allowlist импортеров launcher.
+4. [ ] **GUI freeze.** Store-guards + скрытие навигации + баннер/редирект; обновить `gui-automation-store/gui-scheduler` тесты на throw/no-http.
+5. [ ] **Legacy-тесты в freeze-режим.** `runs/projects/matrix/schedules/settings-automation` API-тесты — прямой импорт роутера (мимо `app.js`) или `skip(LEGACY-FREEZE)`; `automation-full-cycle` — skip с причиной; executor-тесты untouched.
+6. [ ] **Доки.** `docs/API.md` (410-таблица), `docs/DATABASE.md` (frozen-статус), `CHANGELOG.md`. `ToDo.md` только после acceptance.
+7. [ ] **Проверки §8.** Suites + lint + build + живой smoke (§5) на dev-стенде default- и opt-in-флагами.
 
 ## 8. Verification
 
@@ -161,93 +152,55 @@ npm run lint
 npm run build --prefix gui
 ```
 
-Результат (сессия 2026-10-09, ветка main, baseline 3fcff50):
-
-- `npx vitest run tests/unit + arbiter + provisioner`: **1193 passed / 5 failed**
-  — 5 падений в `tests/unit/profile-path.test.js` являются pre-existing
-  baseline (проверено `git stash` на чистом 3fcff50: те же 5 fail), не
-  регрессия данной задачи. Новый тестовый файл
-  `tests/unit/scheduler-v1-handoff.test.js` (14 тестов) — все pass.
-- `npm run lint`: **0 errors** (81 warning — baseline).
-- `npm run build --prefix gui`: **PASS** (chunk-size warning — baseline).
-
-Затронутые файлы (git diff --stat, 9 modified + 2 untracked):
-`CHANGELOG.md`, `docs/API.md`, `docs/DATABASE.md`, `src/bootstrap.js`,
-`src/control-plane/routes.js`, `src/scheduler/scheduler-v1-integration.js`,
-`src/services/automation-v1-executor.js`,
-`tests/unit/bootstrap-scheduler-v1.test.js`,
-`tests/unit/scheduler-v1-wiring.test.js`,
-`src/automation-snapshot.js` (новый), `tests/unit/scheduler-v1-handoff.test.js` (новый).
-
-На approved Linux Docker host (dev-стенд, текущий unified default-образ +
-пересборка при изменении runtime-кода):
+Плюс живой Linux Docker smoke на approved host (default-образ + пересборка при изменении runtime-кода):
 
 ```bash
-# schedule(webmm-fixture) → run-now → БЕЗ ручных касаний:
-# occurrences → completed, run_id set, manifestSnapshot matches /automation,
-# legacy runs/run_tasks/projects COUNT = 0, heartbeat alive, грант released
+# default (freeze): legacy префиксы -> 410 LEGACY_GONE (таблица §5), v1 catalogue/health -> 200
+# schedule(webmm-fixture) -> run-now -> БЕЗ касаний completed, run_id set,
+#   snapshot pins = /automation, legacy COUNTs unchanged, грант released, heartbeat alive
+# opt-in (WEBMM_LEGACY_AUTOMATION_ENABLED=1): legacy GET /api/projects -> 200 (smoke rollback)
 ```
 
-Живой smoke выполнен в данной сессии (node-scenario, без Docker):
-`scripts/scheduler-v1-handoff-smoke.sh` — 10/10 PASS: autonomous
-`completed` через v1-executor, run_id backfill, manifestSnapshot hash-pins
-совпадают с `/automation`, legacy `runs`/`run_tasks` пусты, грант released,
-heartbeat alive. Обновлён `scripts/scheduler-runtime-loop-smoke-scenario.js`
-(03) под executor-контракт (9/9 PASS). Docker-target smoke (Xvfb/
-CloakBrowser-цепочка) остаётся на утверждение стенда.
+Критерий провала среды (стоп): недоступный daemon/стенд, вендор-блокер CloakBrowser/Xvfb, потребность в схеме/протоколе — фиксировать evidence и стопать, не обходить молча.
 
 ## 9. Acceptance criteria
 
-1. Autonomous `completed` scheduled occurrence с заполненным `run_id` и
-   snapshot, соответствующим каталогу.
-2. Terminal mapping §4.2 доказан (минимум completed + failed-пути).
-3. Legacy-таблицы пусты после диспатча; мастер-ключ/новые секреты отсутствуют.
-4. Suites PASS, lint 0 errors, build PASS, живой smoke PASS.
-5. Bootstrap wiring/heartbeat/kill-switch 09-03 не сломаны (регрессия suites).
+1. Все legacy-префиксы §5 отвечают `410 LEGACY_GONE` при default-флаге; v1 catalogue/health/runs/scheduler — 200 и autonomous `completed` как в 09-04.
+2. Legacy scheduler не стартует и `resetStaleTasks` не вызывается при default (логи + unit); при opt-in оба работают (rollback доказан).
+3. Ни один `src/`-файл вне allowlist не требует `executor/launcher` (grep-тест green); `launchRun` вне opt-in ни разу не вызван в smoke-логах.
+4. GUI не делает legacy http-вызовов (0 calls), навигация скрыта, баннер/редирект на месте.
+5. Suites PASS (кроме 5 pre-existing `profile-path` fails baseline 09-04 — сверить через `git stash`), lint 0 errors, build PASS, живой smoke §5 PASS обеими флагами.
+6. Схема/данные нетронуты: `git diff --stat` не содержит `db/schema.js` миграций; legacy COUNTs до/после smoke равны.
 
 ## 10. Risks and stop conditions
 
-- Executor-caps vs grant-hold deadlock (executor ждёт слот, держа грант):
-  hold 900с >> executor-очереди при cap 2 — приentre deadlock live → стоп с
-  evidence, решать владельцу (не менять caps молча).
-- `launchRun`-наследие в bootstrap opts: тик больше не зовёт launcher —
-  wiring `launchRun` удалить из tick-opts (bootstrap-код 09-03 минимально
-  правится: убрать передачу; сам launcher не трогать).
-- Занятый daemon — harness-env. Стоп: недоступная среда, вендор-блокер,
-  потребность в схеме/протоколе.
+- Скрытые импортеры launcher (WS-handlers, cron-джобы, `account-setup`): grep-тест + smoke-лог `called despite freeze` их выявят; при находке — расширить stub/unmount, НЕ чинить launcher.
+- GUI `AutomationMatrix/Scheduler` могут быть точкой входа в missed-execute для операторов: freeze убирает кнопку — предупредить владельца в CHANGELOG, обход только через opt-in env (не через UI).
+- `settings PUT /automation` дёргал `notifyQueueConfigChanged/processQueue` (`settings.js:107-110`): при freeze очередь legacy мертва — убедиться, что v1 executor (`automation-v1-executor`) этот колбэк не использует (он не должен; проверить grep'ом, иначе стоп с evidence).
+- Шаблонные runs (`status='template'`, FK `schedules.template_run_id→runs.id`): остаются в БД нетронутыми; каскадов не вызывать.
+- Занятый daemon — harness-env. Стоп: недоступная среда, вендор-блокер, потребность в схеме/протоколе, требование менять caps/холды/арбитр.
 
 ## 11. Documentation requirements
 
-`docs/API.md` (пометка: scheduled исполняются v1-движком), `docs/DATABASE.md`
-(v1 run-таблицы + snapshot-поле для scheduled), `CHANGELOG.md`. SLO нет.
+`docs/API.md` (legacy-таблица → 410 + код `LEGACY_GONE`), `docs/DATABASE.md` (legacy-таблицы: `frozen since slice 1, writers=0, drop planned slice 2`), `CHANGELOG.md` (slice 1 entry + rollback-инструкция env-флагом). SLO нет. `ToDo.md` — только после acceptance (пометить slice 1 COMPLETED, slice 2 — кандидат).
 
 ## 12. Definition of Done
 
-Все критерии §9 с evidence. Legacy не тронут; один движок для scheduled.
+Все критерии §9 с evidence (unit/integration-логи, lint/build-логи, smoke-логи default+opt-in, `SELECT COUNT(*)` до/после). Прод-трафик в legacy невозможен при default-флаге; откат одной env-переменной доказан. Код/таблицы/история на месте для slice 2.
 
-## 13. Follow-ups (не входят)
+## 13. Follow-ups (не входят — кандидаты slice 2 и соседние срезы)
 
-Policy-check в тике (после projectName-валидации); legacy-вывод из
-эксплуатации; cron UI; revoke из UI; CP-образ дефолт; WS-push.
+- Slice 2 drop: удаление файлов/роутеров/экзекьютора/stAuto0-config/legacy-scheduler, дроп таблиц+индексов+триггеров, чистка `queries.js`, GUI/i18n-выпиливание, backup/restore-процедура перед destructive migration (TS §20).
+- Валидация `projectName` по каталогу + `requireEnabled:true` в тике (дыра 09-04) — следующий приоритет после freeze.
+- Полный cron UI; унификация control-plane тегов; revoke из UI; WS-push scheduler-v1; CP-образ дефолт.
 
-## 14. Persistent Goal
+## 14. Open questions (закрыть до/во время реализации, решения — в evidence)
 
-Довести WMM-20261009-04 до green: snapshot-модуль + submit seam + terminal
-mapping с доказательствами (unit/integration, legacy-пустота, lint, build,
-живой autonomous `completed` со snapshot-проверкой). После любого failure —
-следующий конкретный безопасный шаг, не статус-отчёт. Стоп только при
-недоступной среде, вендор-блокере, потребности в схеме/протоколе или
-требующем решения расширении scope.
+1. Точный список GUI-роутов/пунктов навигации legacy (зафиксировать имена файлов при реализации) и текст баннера (RU/EN?).
+2. `settings/automation` и `account-setup`: полный unmount vs 410-stub на тех же путях — выбрать один подход для всех legacy-префиксов единообразно.
+3. Нужен ли флаг и в CP-процессе (единый helper) или только в runtime `app.js`/`bootstrap.js` — решить при реализации; default везде off.
+4. `scheduler-v1-integration.js:44 launchRun` — удалить параметр сейчас или оставить compat до slice 2 (предпочтительно удалить, т.к. 09-04 уже перевёл всех caller'ов).
 
-## 15. Evidence — review re-proof (2026-10-10, лично ревьюером)
+## 15. Persistent Goal
 
-Review-повтор на живом dev-стенде (рантайм `wmm-20261009-04`, фикстура с
-override): run-now → БЕЗ касаний `completed` c `run_id`
-(`a97d5bc5-aa54-4fa1-bc16-9e0b8f47b927`), run `completed` в
-`automation_runs_v1`, snapshot sha = `/automation`, legacy `runs`/
-`run_tasks`/`projects` = 0, гранты `[]` (released), heartbeat `idle/alive`,
-слоты `0/2`. Лог:
-`.smoke-reports/scheduler-handoff-review-reproof-20261010-*.log`.
-Тестовые schedule/profile удалены (volume чист); стенд оставлен поднятым
-(был поднят до ревью). Финальные проверки на HEAD: focused 50/50, lint 0
-errors / 78 warnings baseline.
+Довести WMM-20261010-01 slice 1 до green: legacy-трафик мёртв (410), schedulers/executor изолированы, GUI молчит, v1 autonomous `completed` не сломан — всё с доказательствами (mount-матрица, bootstrap-asserts, grep-гейт, lint, build, живой smoke default+opt-in, COUNTs unchanged). После любого failure — следующий конкретный безопасный шаг, не статус-отчёт. Стоп только при недоступной среде, вендор-блокере, потребности в схеме/протоколе или требующем решения расширении scope. Slice 2 НЕ начинать внутри этого среза.
