@@ -93,9 +93,20 @@ function createRuntimeScheduler(opts) {
       // 4. Offer each due occurrence and acquire grants.
       // WMM-20261007-01 §4.1: offer without grant MUST NOT start the executor.
       // Empty queue with non-empty run => sleep POLL_INTERVAL_MS (30s) and re-poll.
-      for (const occ of dueOccurrences) {
-        // Skip occurrences already being processed (offered/granted/executing).
-        if (SCHEDULE_OCCURRENCE_NON_TERMINAL.includes(occ.status) && occ.status !== 'pending') {
+      //
+      // WMM-20261009-03 bugfix: also re-drive occurrences already OFFERED but
+      // not yet granted. getDueOccurrences returns pending only, so a grant
+      // that lands after the first acquire timeout (arbiter cadence 5s vs
+      // acquire window 30s) would leave the occurrence stuck in `offered`
+      // forever. Re-offering is idempotent (UNIQUE(user_id, run_id,
+      // profile_id, planned_at) -> same offer_id), and pollForGrant then sees
+      // the active grant the arbiter already issued.
+      const offeredStuck = sq.getOfferedOccurrences(new Date().toISOString(), 50);
+      if (offeredStuck.length > 0) sawDuePending = true;
+      const driveQueue = dueOccurrences.concat(offeredStuck.filter((o) => !dueOccurrences.some((d) => d.id === o.id)));
+      for (const occ of driveQueue) {
+        // Skip occurrences already being processed (granted/executing).
+        if (SCHEDULE_OCCURRENCE_NON_TERMINAL.includes(occ.status) && occ.status !== 'pending' && occ.status !== 'offered') {
           continue;
         }
 

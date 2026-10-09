@@ -8,7 +8,7 @@ COMPOSE=(docker compose -f "$REPO/compose.yaml")
 DEV_COMPOSE=(docker compose -f "$REPO/compose.yaml" -f "$REPO/compose.dev.yaml")
 SERVICE="control-plane"
 CONTAINER="webmm-control-plane"
-RUNTIME_IMAGE="${WEBMM_RUNTIME_IMAGE:-webmm/user-runtime:wmm-20261008-01}"
+RUNTIME_IMAGE="${WEBMM_RUNTIME_IMAGE:-webmm/user-runtime:wmm-20261009-03}"
 STATE_FILE="${XDG_RUNTIME_DIR:-/tmp}/webmm-dev-control-plane-${UID}.state"
 
 usage() {

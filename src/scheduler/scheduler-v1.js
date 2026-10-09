@@ -309,6 +309,18 @@ function createSchedulerV1Queries(db) {
     LIMIT ?
   `);
 
+  // WMM-20261009-03: occurrences the runtime already offered but that have
+  // not been granted yet. Re-offer is idempotent (UNIQUE(schedule_id,
+  // planned_start_at)); the tick re-polls them so a grant issued after the
+  // first acquire window still gets picked up instead of stalling.
+  const getOfferedOccurrences = db.prepare(`
+    SELECT * FROM automation_schedule_occurrences_v1
+    WHERE status = 'offered'
+      AND scheduled_for <= ?
+    ORDER BY planned_start_at ASC
+    LIMIT ?
+  `);
+
   const getPendingBySchedule = db.prepare(`
     SELECT * FROM automation_schedule_occurrences_v1
     WHERE schedule_id = ? AND status = 'pending'
@@ -368,6 +380,7 @@ function createSchedulerV1Queries(db) {
     getSchedule: (id) => getSchedule.get(id) || null,
     getOccurrence: (id) => getOccurrence.get(id) || null,
     getDueOccurrences: (nowIso, limit) => getDueOccurrences.all(nowIso, limit),
+    getOfferedOccurrences: (nowIso, limit) => getOfferedOccurrences.all(nowIso, limit),
     getPendingBySchedule: (scheduleId) => getPendingBySchedule.all(scheduleId),
     getRecentBySchedule: (scheduleId) => getRecentBySchedule.all(scheduleId),
     updateStatus: (id, status, opts = {}) => {

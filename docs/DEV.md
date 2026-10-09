@@ -12,7 +12,7 @@ Docker. Production compose остаётся self-contained и не монтир�
   `/run/webmm/provisioner.sock` contract контейнера. Host service, изменение
   host `/run/webmm` и operator secrets не нужны;
 - локальный immutable runtime image доступен как
-   `webmm/user-runtime:wmm-20261008-01` либо задан через
+   `webmm/user-runtime:wmm-20261009-03` либо задан через
   `WEBMM_RUNTIME_IMAGE`.
 
 ## Быстрый цикл

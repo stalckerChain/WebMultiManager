@@ -8,6 +8,13 @@
 
 ### Added (WMM-20261009-03: wiring мёртвого v1 dispatch loop — старт в bootstrap)
 
+- **Unified default image bumped** `wmm-20261008-01` → `wmm-20261009-03` во
+  всех 8 статичных местах (provisioner `RUNTIME_IMAGE`, `scripts/webmm-dev.sh`,
+  `.env.example` ×2, `docker-compose.user-runtime.yml`, `docs/DEV.md`,
+  `docs/DEPLOY.md`, `scripts/cookie-v1-docker-smoke.sh`,
+  `scripts/control-plane-provisioning-smoke.sh`) + pin-тест
+  `tests/unit/provisioner-runtime-image.test.js`. Без этого v1-фича была бы
+  мертва на дефолтном стенде (старый образ = старый `src/`).
 - Provisioner (`src/provisioner/service.js`) печёт в контейнер рантайма
   identity-env: `WEBMM_USER_ID` (валидный userId) + `WEBMM_CP_INTERNAL_URL`
   (default `http://webmm-control-plane:3101`; явный env provisioner-процесса
@@ -46,7 +53,7 @@
   Образ `webmm/user-runtime:wmm-20261009-03` (id `5929242374ae`)
   пересобран из HEAD с этим `src/` (`COPY src`).
 
-### Fixed (WMM-20261009-03: pollGrant падал на 404 NO_GRANT)
+### Fixed (WMM-20261009-03: два dispatch-loop багфикса)
 
 - `scheduler-arbiter-client.pollGrant` использовал generic `api()`, который
   бросает на любом `!res.ok`. Роутер `/internal/scheduler/poll` штатно
@@ -54,15 +61,33 @@
   offer→grant), из-за чего `acquireGrant` падал и тик помечал occurrence
   `failed` вместо ожидания. Исправлено: 404 маппится в `null` (ждать
   дальше), реальные ошибки (500 и пр.) по-прежнему бросают. Unit: 404→null,
-  500→throw; доказано живым smoke на продакшн-тайминге (первый poll 404 →
-  sleep 30с → грант на 2-м poll → completed).
+  500→throw.
+- Offered-occurrence застревало (доказано живым Docker-стендом):
+  `getDueOccurrences` фильтрует `status='pending'`, поэтому occurrence в
+  `offered` не попадал в выборку следующего тика; арбитр (каденс 5с) выдавал
+  грант после acquire-окна (30с) — offer оставался `offered` навсегда и держал
+  слот. Добавлен `getOfferedOccurrences` + тик ре-драйвит `offered`
+  (re-offer идемпотентен через `UNIQUE(schedule_id, planned_start_at)`).
+  Unit: re-drive offered → completed.
 
-### Known issues (WMM-20261009-03, не исправлены — out-of-scope §2)
+### Docker proof (WMM-20261009-03 §8/§9.1)
 
-- Offered-occurrence застревает: `getDueOccurrences` фильтрует
-  `status='pending'`, поэтому occurrence в `offered` не пере-поллится
-  следующим тиком; при медленном арбитре (>acquire-таймаута 30с) остаётся
-  `offered` навсегда. Требует отдельного follow-up.
+- `scripts/scheduler-dispatch-docker-smoke.sh`: изолированный стенд
+  (disposable provisioner fixture + control plane с read-only host `src`
+  mount + user-runtime из `wmm-20261009-03`, clean CP DB) — schedule +
+  run-now через API → occurrence доходит до terminal АВТОНОМНО (без ручных
+  offer/grant), `/api/v1/dispatch/status` heartbeat alive (running),
+  `cp_dispatch_grants.released_at` set, рантайм-лог
+  `Runtime scheduler v1 started`. SMOKE RESULT: PASS 15/15
+  (`.smoke-reports/scheduler-dispatch-20261009-*.log`).
+
+### Known issues (WMM-20261009-03, НЕ исправлены — out-of-scope §2/§10)
+
+- `launchRun(run_id=null)` для run-now: run-now создаёт occurrence с
+  `run_id=null`; submit вызывает `launchRun(null)` → «Run not found» →
+  occurrence `failed` (`execution_failed`). Живой стенд воспроизвёл;
+  dispatch loop при этом отработал полностью (offer→grant→submit→release).
+  Отдельный баг-репорт.
 
 ### Added (WMM-20261009-02: hold/heartbeat API + индикаторы арбитра)
 

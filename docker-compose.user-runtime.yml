@@ -25,7 +25,7 @@ services:
       args:
         NODE_BASE: ${NODE_BASE:-node:22.21.0-bookworm-slim}
         CLOAKBROWSER_LAUNCHER_VERSION: ${CLOAKBROWSER_LAUNCHER_VERSION:-0.5.10}
-    image: webmm/user-runtime:${WEBMM_IMAGE_TAG:-wmm-20261008-01}
+    image: webmm/user-runtime:${WEBMM_IMAGE_TAG:-wmm-20261009-03}
     init: true
     read_only: true
     # Proven minimal writable set for real CloakBrowser under a read-only

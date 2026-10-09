@@ -2,11 +2,11 @@ import { describe, it, expect, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 
-// Pin test (WMM-20261008-01): a single unified user-runtime image default.
+// Pin test (WMM-20261009-03): a single unified user-runtime image default.
 // The runtime image bakes src/ in (Dockerfile COPY src), so a stale tag means
 // stale runtime code next to a fresh control plane. Every static default must
 // carry the same literal; per-run smokes ($NS tags) are unaffected.
-const EXPECTED = 'webmm/user-runtime:wmm-20261008-01';
+const EXPECTED = 'webmm/user-runtime:wmm-20261009-03';
 const REPO = path.resolve(__dirname, '..', '..');
 const servicePath = require.resolve('../../src/provisioner/service.js');
 
@@ -25,7 +25,7 @@ function loadService() {
   return mod;
 }
 
-describe('unified RUNTIME_IMAGE default (WMM-20261008-01)', () => {
+describe('unified RUNTIME_IMAGE default (WMM-20261009-03)', () => {
   it('provisioner defaults to the unified tag without env override', () => {
     delete process.env.WEBMM_RUNTIME_IMAGE;
     expect(loadService().RUNTIME_IMAGE).toBe(EXPECTED);
@@ -48,7 +48,7 @@ describe('unified RUNTIME_IMAGE default (WMM-20261008-01)', () => {
     ];
     for (const rel of files) {
       const body = fs.readFileSync(path.join(REPO, rel), 'utf8');
-      expect(body.includes('wmm-20261008-01'), `${rel} must reference wmm-20261008-01`).toBe(true);
+      expect(body.includes('wmm-20261009-03'), `${rel} must reference wmm-20261009-03`).toBe(true);
     }
   });
 

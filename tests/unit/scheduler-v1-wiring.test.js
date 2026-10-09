@@ -188,6 +188,40 @@ describe('scheduler-v1-integration heartbeat cadence (WMM-20261009-03 §4.3)', (
     expect(hb.body.state).toBe('waiting');
   });
 
+  it('re-drives an offered occurrence once the arbiter grants it (WMM-20261009-03 stuck-offered fix)', async () => {
+    const calls = [];
+    // No grants on the first tick (offer only); grant appears from the second
+    // tick onward — the occurrence stays `offered` between ticks and the tick
+    // must re-offer (idempotent) and pick the active grant up.
+    let grantIssued = false;
+    let grantId = null;
+    globalThis.fetch = async (url, opts = {}) => {
+      const p = String(url).replace(/^https?:\/\/[^/]+/, '');
+      calls.push({ path: p, method: opts.method || 'GET', body: opts.body ? JSON.parse(opts.body) : null });
+      if (p.includes('/heartbeat')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      if (p.includes('/offer')) return { ok: true, status: 201, json: async () => ({ offerId: 'b'.repeat(8) + '-0000-4000-8000-000000000000', status: 'offered' }) };
+      if (p.includes('/poll')) {
+        if (!grantIssued) return { ok: false, status: 404, text: async () => '{"error":{"code":"NO_GRANT"}}', json: async () => ({}) };
+        return { ok: true, status: 200, json: async () => ({ grantId, holdUntil: new Date(Date.now() + 60000).toISOString() }) };
+      }
+      if (p.includes('/release')) return { ok: true, status: 200, json: async () => ({ released: true }) };
+      return { ok: false, status: 404, text: async () => 'not found', json: async () => ({}) };
+    };
+    insertDueOccurrence();
+    const scheduler = makeScheduler(deriveRuntimeToken(USER_ID, MASTER_KEY), { pollTimeoutMs: 50 });
+    // Tick 1: offer, no grant -> occurrence becomes 'offered'.
+    await scheduler.tick();
+    let rows = db.prepare('SELECT status FROM automation_schedule_occurrences_v1').all();
+    expect(rows.map((r) => r.status)).toEqual(['offered']);
+    // Arbiter issues the grant between ticks.
+    grantIssued = true;
+    grantId = 'c'.repeat(8) + '-0000-4000-8000-000000000000';
+    // Tick 2: the offered occurrence must be re-driven and granted.
+    await scheduler.tick();
+    rows = db.prepare('SELECT status FROM automation_schedule_occurrences_v1').all();
+    expect(rows.map((r) => r.status)).toEqual(['completed']);
+  });
+
   it('beats running after a submit, and heartbeat failure never breaks the tick', async () => {
     const calls = [];
     globalThis.fetch = async (url, opts = {}) => {

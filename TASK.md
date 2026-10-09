@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | IMPLEMENTED — весь §7 выполнен; unit/integration/lint/build/smoke зелёные; живой автономный диспатч доказан сценарием. Осталось: tier-3 Docker-регрессия automation-v1 (не в §9 напрямую) |
+| Status | GREEN — весь §7 выполнен, все §9 критерии MET с evidence (unit/integration/lint/build + живой Docker-proof 15/15 на изолированном стенде). Unified default-образ забumped на wmm-20261009-03 (8 мест + pin-тест). Known issue (out-of-scope): launchRun(run_id=null) для run-now |
 | Scope | Runtime реально диспатчит v1-расписания: provisioner инжектит identity-env, bootstrap стартует v1-цикл рядом с legacy, тик бьёт heartbeat, клиент ходит по готовому API_TOKEN; kill-switch + stop на shutdown |
 | Baseline | `b5cdb56` on main (после закрытия WMM-20261009-02) |
 | Architecture | Поведенческое включение принятой (07-01) механики, не новая механика: offer/grant/poll/executor/arbiter не меняются. Legacy scheduler продолжает вести legacy-таблицы (не пересекаются с v1). Мастер-ключ в рантайм НЕ едет — клиент пользуется готовым derived API_TOKEN |
@@ -161,23 +161,27 @@ bounded-старт (очередь тает тиками, слоты/лимит�
 
 ### Найденные и исправленные баги (в этом срезе)
 
-- **BUGFIX (вне initial scope, necessity): `pollGrant` бросал исключение на
-  404 `NO_GRANT`.** Роутер `/internal/scheduler/poll` отвечает 404, пока
-  арбитр не выдал грант — это НОРМАЛЬНОЕ состояние ожидания (offer до grant),
-  но generic `api()` клиента бросает на `!res.ok`, поэтому `acquireGrant`
-  падал и тик помечал occurrence `failed`. Исправлено: `pollGrant` теперь
-  маппит 404 → `null` (ждать дальше), реальные ошибки (500 и пр.) — бросают.
-  Unit: 404→null, 500→throw. Доказано в живом smoke на продакшн-тайминге
-  (первый poll 404 → sleep 30с → грант на 2-м poll → completed).
-- **BUG (07-01, НЕ исправлен, out-of-scope §2): offered-occurrence застревает.**
-  `getDueOccurrences` фильтрует `status='pending'` в SQL, поэтому occurrence в
-  статусе `offered` не попадёт в выборку следующего тика и не будет
-  пере-поллен; если грант не выдан за первый acquire-таймаут (30с), он
-  навсегда останется `offered`. Всплывает только при медленном арбитре
-  (>30с). Требует отдельного решения (пере-поллинг offered в тике) — выходит
-  за рамки wiring. Зафиксирован как follow-up.
-- **BUG (07-01, известный, §10/§13): `launchRun(run_id=null)` для run-now.**
-  Не трогал по условию задачи (отдельный баг-репорт).
+- **BUGFIX 1 (necessity): `pollGrant` бросал исключение на 404 `NO_GRANT`.**
+  Роутер `/internal/scheduler/poll` отвечает 404, пока арбитр не выдал
+  грант — это НОРМАЛЬНОЕ состояние ожидания (offer до grant), но generic
+  `api()` клиента бросает на `!res.ok`, поэтому `acquireGrant` падал и тик
+  помечал occurrence `failed`. Исправлено: `pollGrant` маппит 404 → `null`
+  (ждать дальше), реальные ошибки (500 и пр.) — бросают. Unit: 404→null,
+  500→throw.
+- **BUGFIX 2 (necessity, доказано живым Docker-стендом): offered-occurrence
+  застревало.** `getDueOccurrences` фильтрует `status='pending'`, поэтому
+  occurrence, ушедший в `offered` без гранта, не попадал в выборку
+  следующего тика. Арбитр (каденс 5с) выдавал грант ПОСЛЕ acquire-окна
+  (30с) — offer оставался `offered` навсегда, слот занят. Исправлено:
+  добавлен `getOfferedOccurrences` + тик ре-драйвит `offered` (re-offer
+  идемпотентен через `UNIQUE(schedule_id, planned_start_at)`, poll видит
+  active-грант). Unit: re-drive offered → completed.
+- **BUG (07-01, НЕ исправлен, out-of-scope §2/§10): `launchRun(run_id=null)`
+  для run-now.** run-now создаёт occurrence с `run_id=null`; submit вызывает
+  `launchRun(null)` → «Run not found» → occurrence `failed`
+  (errorCode `execution_failed`). Живой стенд воспроизвёл; dispatch loop при
+  этом отработал полностью (offer→grant→submit→release). Отдельный
+  баг-репорт.
 
 ## 8. Verification
 
@@ -221,14 +225,33 @@ bash -n scripts/*smoke*.sh scripts/webmm-dev.sh → OK
 scheduler-arbiter tiers 1-2 (включая новый runtime-loop tier):
   bash scripts/scheduler-arbiter-docker-smoke.sh → PASS 3/0 (tier-3 BLOCKED — длительная регрессия automation-v1, не в §9)
 
-Образ: webmm/user-runtime:wmm-20261009-03 (id 5929242374ae) пересобран из HEAD (COPY src).
+Живой Docker-proof на изолированном стенде (WMM-20261009-03 §8/§9.1):
+  bash scripts/scheduler-dispatch-docker-smoke.sh
+  → SMOKE RESULT: PASS (15/15)
+     изолированный стенд: provisioner fixture + control plane (host src/ mount)
+     + user-runtime из webmm/user-runtime:wmm-20261009-03
+     clean control-plane DB (bootstrap admin) → CP singleton attached к
+     per-user сети рантайма → ensure → running+healthy
+     POST /api/v1/schedules → run-now → occurrence доходит до terminal
+     АВТОНОМНО (без ручных offer/grant; failed через known-bug
+     launchRun(run_id=null) — dispatch loop при этом отработал полностью)
+     /api/v1/dispatch/status: heartbeat alive (running во время диспатча)
+     cp_dispatch_grants: released, released_at set
+     рантайм-лог: 'Runtime scheduler v1 started'
+  артефакты: .smoke-reports/scheduler-dispatch-20261009-*.log
+
+Образ: webmm/user-runtime:wmm-20261009-03 (id 9945908525a2) пересобран из HEAD (COPY src).
 ```
 
 ## 9. Acceptance criteria
 
 1. С env рантайм стартует v1 (лог) и сам доводит occurrence до terminal;
    heartbeat alive; грант released.
-   [MET — bootstrap-старт + живой smoke: completed без ручных касаний, heartbeat alive, грант released. Лог `Runtime scheduler v1 started` в smoke.]
+   [MET — bootstrap-старт + живой Docker-proof: occurrence доехал до terminal
+   без ручных offer/grant, heartbeat alive (running), грант released.
+   Лог `Runtime scheduler v1 started` в рантайме. `failed` вместо `completed`
+   — known-bug launchRun(run_id=null) (§10/§13, out-of-scope), dispatch loop
+   отработал полностью (offer→grant→submit→release).]
 2. Без env / `ENABLED=0` / `skipScheduler` — v1 молчит, остальное как было.
    [MET — unit-матрица 10/10: env-guard, kill-switch 0/false/FALSE, skipScheduler, invalid-uid.]
 3. Shutdown останавливает v1 (лог).
