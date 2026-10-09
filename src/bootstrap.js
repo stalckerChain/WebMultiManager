@@ -25,6 +25,14 @@ function _defaultLogger() {
   }
 }
 
+// WMM-20261010-01 slice 1: legacy automation freeze flag helper.
+// Read once per process from env (never from request/DB); default off.
+function _isLegacyAutomationEnabled() {
+  // eslint-disable-next-line global-require
+  const { isLegacyAutomationEnabled } = require('./core/legacy-automation-flag');
+  return isLegacyAutomationEnabled();
+}
+
 /**
  * Run production bootstrap with injectable dependencies.
  * @param {Object} [deps]
@@ -86,6 +94,14 @@ async function runBootstrap(deps = {}) {
   });
   resetStaleProjection(db);
 
+  // WMM-20261010-01 slice 1 (legacy automation freeze): the legacy
+  // resetStaleTasks touches legacy run_tasks, which no writer produces under
+  // the default freeze — there is nothing to reset. Gated behind the same
+  // env flag (default off); opt-in restores the old behavior.
+  const legacyAutomationEnabled = deps.legacyAutomationEnabled !== undefined
+    ? !!deps.legacyAutomationEnabled
+    : _isLegacyAutomationEnabled();
+
   // Automation executions cannot survive a process restart. Settle their
   // durable rows before this runtime is reported ready; no child is resumed.
   try {
@@ -97,7 +113,7 @@ async function runBootstrap(deps = {}) {
     logger.warn({ err: err.message }, 'Automation runtime reconciliation failed');
   }
 
-  if (!deps.skipExecutorReset) {
+  if (!deps.skipExecutorReset && legacyAutomationEnabled) {
     try {
       const { resetStaleTasks } = deps.executorModule || require('./executor');
       resetStaleTasks(db);
@@ -164,13 +180,15 @@ async function runBootstrap(deps = {}) {
 
   // Start scheduler AFTER reconcile settles.
   let schedulerStarted = false;
-  if (scheduler && typeof scheduler.start === 'function' && !deps.skipScheduler) {
+  if (scheduler && typeof scheduler.start === 'function' && !deps.skipScheduler && legacyAutomationEnabled) {
     try {
       await scheduler.start();
       schedulerStarted = true;
     } catch (err) {
       logger.error({ err: err.message }, 'Scheduler failed to start — automation disabled until restart');
     }
+  } else if (scheduler && typeof scheduler.start === 'function' && !deps.skipScheduler && !legacyAutomationEnabled) {
+    logger.info('Legacy automation scheduler skipped (freeze slice 1)');
   }
 
   // WMM-20261009-03: v1 dispatch loop. Legacy scheduler ведёт legacy-таблицы;

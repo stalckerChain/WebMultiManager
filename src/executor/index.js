@@ -1,3 +1,12 @@
+/**
+ * @deprecated legacy freeze — unreachable in prod, removal in slice 2
+ * (WMM-20261010-01). RunExecutor and the global profile queue back the
+ * frozen stAuto0 automation path. Under the default freeze no router or
+ * scheduler reaches this code; it stays for tests and opt-in rollback.
+ * Any entry (launchRun/resetStaleTasks/processQueue) in default prod is a
+ * bypass and is logged with frozen:true.
+ */
+
 const path = require('path');
 const fs = require('fs');
 const { getBrowserDataDir } = require('../core/profile-path');
@@ -176,6 +185,9 @@ function resetGlobalQueueForTests() {
 }
 
 function resetStaleTasks(db) {
+  // WMM-20261010-01 slice 1: legacy run_tasks have no writer under the
+  // default freeze — a call here is a bypass, logged with frozen:true.
+  try { require('../logger').logger.warn({ frozen: true }, 'legacy resetStaleTasks called despite freeze'); } catch { /* ignore */ }
   try {
     db.prepare("UPDATE run_tasks SET status = 'pending' WHERE status = 'queued'").run();
   } catch (_e) { /* ignore */ }

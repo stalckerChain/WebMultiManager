@@ -486,5 +486,9 @@
     "noRunner": "暂无运行器心跳",
     "lastSeen": "上次信号",
     "activeGrants": "活动授权"
+  },
+  "legacyFreeze": {
+    "legacyFreeze.banner": "旧版自动化已停用（slice 1）。请使用 Projects catalogue + Scheduler v1。",
+    "legacyFreeze.hint": "此页面已弃用，不再连接服务器。"
   }
 }

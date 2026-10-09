@@ -1,3 +1,12 @@
+/**
+ * @deprecated legacy freeze — unreachable in prod, removal in slice 2
+ * (WMM-20261010-01). The stAuto0 launcher path (launchRun -> RunExecutor ->
+ * Windows python.exe) is frozen: routes are unmounted (410 LEGACY_GONE) and
+ * the legacy scheduler is not started by default. The module stays callable
+ * for tests and opt-in rollback (WEBMM_LEGACY_AUTOMATION_ENABLED=1), but any
+ * call in default prod is a bypass — it is logged with frozen:true.
+ */
+
 const { spawn } = require('child_process');
 const path = require('path');
 const os = require('os');
@@ -20,6 +29,9 @@ function resolvePaths(cfg) {
 }
 
 async function launchRun(runId, opts = {}) {
+  // WMM-20261010-01 slice 1: first line, before any state touch — a call in
+  // default prod is a bypass of the freeze and must be visible in logs.
+  try { logger.warn({ frozen: true }, 'legacy launchRun called despite freeze'); } catch { /* ignore */ }
   const db = opts.db || getDatabase();
   const runQueries = opts.runQueries || createRunQueries(db);
   const runTaskQueries = opts.runTaskQueries || createRunTaskQueries(db);

@@ -34,7 +34,20 @@ router.post('/api-token/regenerate', (req, res) => {
   res.json({ token: newToken });
 });
 
-router.get('/automation', (req, res) => {
+// WMM-20261010-01 slice 1: legacy settings shoulder (/automation GET+PUT)
+// answers 410 LEGACY_GONE behind WEBMM_LEGACY_AUTOMATION_ENABLED (default off).
+// Re-imported per request so an env flip between mounts is honored without
+// touching the router registry.
+function legacyAutomationGate(req, res, next) {
+  // eslint-disable-next-line global-require -- runtime env must be read fresh
+  const { isLegacyAutomationEnabled } = require('../core/legacy-automation-flag');
+  // eslint-disable-next-line global-require
+  const { legacyGoneStub } = require('../core/legacy-gone-stub');
+  if (!isLegacyAutomationEnabled()) return legacyGoneStub(req, res);
+  return next();
+}
+
+router.get('/automation', legacyAutomationGate, (req, res) => {
   const db = getDatabase();
   const configQueries = createSystemConfigQueries(db);
 
@@ -70,7 +83,7 @@ router.get('/automation', (req, res) => {
   res.json({ stAuto0Path, pythonPath, parallelLimit, globalParallelLimit, availableProjects });
 });
 
-router.put('/automation', (req, res) => {
+router.put('/automation', legacyAutomationGate, (req, res) => {
   let { stAuto0Path, pythonPath, parallelLimit, global_parallel_limit } = req.body;
   // support both naming conventions
   if (global_parallel_limit === undefined && parallelLimit !== undefined) global_parallel_limit = parallelLimit;

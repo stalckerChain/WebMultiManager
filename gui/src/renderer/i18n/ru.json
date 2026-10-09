@@ -487,5 +487,9 @@
     "noRunner": "heartbeat раннера пока нет",
     "lastSeen": "Последний сигнал",
     "activeGrants": "Активные гранты"
+  },
+  "legacyFreeze": {
+    "legacyFreeze.banner": "Legacy automation отключён (slice 1). Используйте Projects catalogue + Scheduler v1.",
+    "legacyFreeze.hint": "Эта страница устарела и больше не подключена к серверу."
   }
 }

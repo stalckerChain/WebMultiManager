@@ -40,6 +40,16 @@ function baseDeps(overrides = {}) {
   };
 }
 
+// WMM-20261010-01 slice 1: freeze gate assertions need executorModule
+// injected so the legacy resetStaleTasks call is observable.
+function freezeDeps(overrides = {}) {
+  return baseDeps({
+    skipExecutorReset: false,
+    executorModule: { resetStaleTasks: vi.fn() },
+    ...overrides,
+  });
+}
+
 const VALID_UID = 'c'.repeat(32);
 
 function setV1Env() {
@@ -53,6 +63,7 @@ function clearV1Env() {
   delete process.env.HOSTNAME;
   delete process.env.WEBMM_CP_INTERNAL_URL;
   delete process.env.WEBMM_SCHEDULER_V1_ENABLED;
+  delete process.env.WEBMM_LEGACY_AUTOMATION_ENABLED;
 }
 
 function makeFactoryHarness({ failStart = false } = {}) {
@@ -191,6 +202,66 @@ describe('bootstrap v1 scheduler wiring (WMM-20261009-03)', () => {
     });
     await expect(shutdown('SIGTERM')).resolves.toBeTruthy();
     expect(legacyStop).toHaveBeenCalledTimes(1);
+  });
+});
+
+// WMM-20261010-01 slice 1: legacy automation freeze gate.
+describe('bootstrap legacy automation freeze (WMM-20261010-01)', () => {
+  beforeEach(() => { clearV1Env(); });
+  afterEach(() => { clearV1Env(); });
+
+  it('default (flag unset): legacy scheduler.start() and resetStaleTasks are NOT called', async () => {
+    const legacy = { start: vi.fn(), stop: vi.fn() };
+    const deps = freezeDeps({ skipServer: true, scheduler: legacy });
+    const result = await runBootstrap(deps);
+    expect(legacy.start).not.toHaveBeenCalled();
+    expect(result.schedulerStarted).toBe(false);
+    expect(deps.executorModule.resetStaleTasks).not.toHaveBeenCalled();
+    // skip is announced in logs
+    expect(deps.logger.info).toHaveBeenCalledWith(
+      expect.stringContaining('Legacy automation scheduler skipped'),
+    );
+  });
+
+  it('opt-in (flag=1): legacy scheduler.start() and resetStaleTasks ARE called', async () => {
+    process.env.WEBMM_LEGACY_AUTOMATION_ENABLED = '1';
+    const legacy = { start: vi.fn(), stop: vi.fn() };
+    const deps = freezeDeps({ skipServer: true, scheduler: legacy });
+    const result = await runBootstrap(deps);
+    expect(legacy.start).toHaveBeenCalledTimes(1);
+    expect(result.schedulerStarted).toBe(true);
+    expect(deps.executorModule.resetStaleTasks).toHaveBeenCalledTimes(1);
+  });
+
+  it('deps.legacyAutomationEnabled=true overrides env (test injection)', async () => {
+    const legacy = { start: vi.fn(), stop: vi.fn() };
+    const deps = freezeDeps({ skipServer: true, scheduler: legacy, legacyAutomationEnabled: true });
+    await runBootstrap(deps);
+    expect(legacy.start).toHaveBeenCalledTimes(1);
+    expect(deps.executorModule.resetStaleTasks).toHaveBeenCalledTimes(1);
+  });
+
+  it('freeze does not touch the v1 dispatch loop (v1 still starts with env)', async () => {
+    setV1Env();
+    const h = makeFactoryHarness();
+    const legacy = { start: vi.fn(), stop: vi.fn() };
+    const result = await runBootstrap(baseDeps({
+      skipServer: true, scheduler: legacy, runtimeSchedulerV1Factory: h.factory,
+    }));
+    expect(legacy.start).not.toHaveBeenCalled();
+    expect(result.runtimeSchedulerV1).toBeTruthy();
+  });
+
+  it('skipScheduler still gates both legacy and v1 regardless of freeze flag', async () => {
+    setV1Env();
+    const legacy = { start: vi.fn(), stop: vi.fn() };
+    const h = makeFactoryHarness();
+    const result = await runBootstrap(baseDeps({
+      skipServer: true, skipScheduler: true, scheduler: legacy, runtimeSchedulerV1Factory: h.factory,
+    }));
+    expect(legacy.start).not.toHaveBeenCalled();
+    expect(h.created).toHaveLength(0);
+    expect(result.runtimeSchedulerV1).toBeNull();
   });
 });
 

@@ -61,17 +61,21 @@ describe('POST /api/settings/api-token/regenerate', () => {
 
     const newToken = res.body.token;
 
+    // WMM-20261010-01: legacy /api/settings/automation is frozen (410).
+    // Use a non-legacy settings shoulder to prove auth acceptance — the old
+    // token must be rejected (401), the new one must pass (not 401).
     const oldRes = await request(app)
-      .get('/api/settings/automation')
+      .get('/api/settings/cloakbrowser-version')
       .set('Authorization', `Bearer ${INITIAL}`);
 
     expect(oldRes.status).toBe(401);
 
     const goodRes = await request(app)
-      .get('/api/settings/automation')
+      .get('/api/settings/cloakbrowser-version')
       .set('Authorization', `Bearer ${newToken}`);
 
-    expect(goodRes.status).toBe(200);
+    expect(goodRes.status).not.toBe(401);
+    expect(goodRes.status).not.toBe(410);
   });
 
   it('6.12: при ошибке регенерации активный и сохранённый токен не меняются', async () => {

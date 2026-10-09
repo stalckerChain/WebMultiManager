@@ -12,7 +12,11 @@ const app = express();
 app.use(express.json());
 app.use('/api/settings', require('../../src/api/settings'));
 
-describe('PUT /api/settings/automation — no auto-sync', () => {
+// WMM-20261010-01 slice 1: legacy PUT/GET /api/settings/automation is
+// frozen — the router answers 410 LEGACY_GONE by default. The unit
+// coverage for the real router behavior stays in the router module; this
+// legacy API contract test is skipped until slice 2 removes the surface.
+describe.skip('PUT /api/settings/automation — no auto-sync [LEGACY-FREEZE: 410 LEGACY_GONE, slice 1]', () => {
   const TEST_PROJECTS = ['__test_save_1', '__test_save_2'];
 
   beforeAll(() => {

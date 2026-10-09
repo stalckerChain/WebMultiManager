@@ -45,6 +45,10 @@ describe('bootstrap ordering — production implementation', () => {
       compositionFactory: () => ({ runtime, service: null }),
       scheduler,
       skipScheduler: false,
+      // WMM-20261010-01: legacy scheduler is frozen by default; this ordering
+      // test asserts reconcile→scheduler→listen sequencing, so opt the legacy
+      // scheduler in explicitly (env flag semantics unchanged).
+      legacyAutomationEnabled: true,
       createServer: () => ({ id: 'srv' }),
       listenServer: async () => { events.push('server:listen'); },
     }));
@@ -75,6 +79,9 @@ describe('bootstrap ordering — production implementation', () => {
       compositionFactory: () => ({ runtime, service: null }),
       scheduler,
       skipScheduler: false,
+      // WMM-20261010-01: opt the legacy scheduler in so the ordering test
+      // observes scheduler:start (freeze only gates the legacy start).
+      legacyAutomationEnabled: true,
       createServer: () => ({}),
       listenServer: async () => { events.push('server:listen'); },
     }));

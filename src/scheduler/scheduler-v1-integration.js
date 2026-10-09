@@ -41,7 +41,9 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-
  */
 function createRuntimeScheduler(opts) {
   const { controlPlaneBaseUrl, runtimeAuthKey, runtimeId, userId } = opts;
-  const launchRun = opts.launchRun; // eslint-disable-line no-unused-vars -- kept for signature compat
+  // WMM-20261010-01 slice 1: the legacy launchRun-compat parameter was
+  // removed from the signature — WMM-20261009-04 already moved every caller
+  // to the injected AutomationV1Executor (submitRun), so no caller passes it.
   const pollTimeoutMs = opts.pollTimeoutMs != null ? opts.pollTimeoutMs : POLL_INTERVAL_MS;
   const pollIntervalMs = opts.pollIntervalMs != null ? opts.pollIntervalMs : 2000;
   const terminalMarginMs = opts.terminalMarginMs != null ? opts.terminalMarginMs : 60000;

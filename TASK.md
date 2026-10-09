@@ -2,7 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | DRAFT — согласовано с владельцем 2026-10-10 (выбран legacy-вывод вместо валидации projectName), к реализации |
+| Status | COMPLETED — принято владельцем 2026-10-10 (Docker smoke PASS обеими флагами, см. §8) |
+| Completed | 2026-10-10. Legacy-трафик мёртв при default-флаге (410), v1 autonomous `completed` доказан в Docker, rollback opt-in доказан. |
 | Baseline | `f4f17f5` on main (close WMM-20261009-04, review re-proof) |
 | Scope | Slice 1: отключить весь legacy automation-трафик (routes unmount → `410 LEGACY_GONE`, legacy scheduler не стартует, `launchRun` ниоткуда не вызывается, GUI не ходит в legacy), НЕ удаляя файлы, таблицы и миграции. Slice 2 (дроп кода/схемы) — отдельный TASK |
 | Architecture | Freeze-before-drop: трафик умирает первым, данные и код остаются для тривиального rollback. Один флаг `WEBMM_LEGACY_AUTOMATION_ENABLED` (default `0/off`) управляет маунтами и стартом legacy scheduler; v1-движок (`AutomationV1Executor`, `scheduler-v1*`, `/automation` catalogue) не меняется |
@@ -136,13 +137,13 @@ v1:       всегда как в 09-03/09-04 (kill-switch WEBMM_SCHEDULER_V1_ENA
 
 ## 7. Implementation plan (пошагово, порядок обязателен)
 
-1. [ ] **Флаг + stub.** `WEBMM_LEGACY_AUTOMATION_ENABLED` хелпер (env-parse в одном месте, unit-covered) + `legacyGoneStub` (410) + `mountLegacyAutomation` в `core/app.js`. Тесты mount-матрицы (off→410 все префиксы, on→200 smoke одним роутером).
-2. [ ] **Bootstrap.** Gated `scheduler.start()` + `resetStaleTasks`; логи skipped; `launchRun`-compat cleanup в `scheduler-v1-integration.js:44`. Тесты `bootstrap-scheduler-v1` обновить/добавить (off: не вызваны; on: вызваны).
-3. [ ] **Executor-deprecate.** File-level `@deprecated` + warn-first-line в `launchRun`/`resetStaleTasks` (без поведения). Grep-регресс-тест allowlist импортеров launcher.
-4. [ ] **GUI freeze.** Store-guards + скрытие навигации + баннер/редирект; обновить `gui-automation-store/gui-scheduler` тесты на throw/no-http.
-5. [ ] **Legacy-тесты в freeze-режим.** `runs/projects/matrix/schedules/settings-automation` API-тесты — прямой импорт роутера (мимо `app.js`) или `skip(LEGACY-FREEZE)`; `automation-full-cycle` — skip с причиной; executor-тесты untouched.
-6. [ ] **Доки.** `docs/API.md` (410-таблица), `docs/DATABASE.md` (frozen-статус), `CHANGELOG.md`. `ToDo.md` только после acceptance.
-7. [ ] **Проверки §8.** Suites + lint + build + живой smoke (§5) на dev-стенде default- и opt-in-флагами.
+1. [x] **Флаг + stub.** `WEBMM_LEGACY_AUTOMATION_ENABLED` хелпер (env-parse в одном месте, unit-covered) + `legacyGoneStub` (410) + `mountLegacyAutomation` в `core/app.js`. Тесты mount-матрицы (off→410 все префиксы, on→200 smoke одним роутером).
+2. [x] **Bootstrap.** Gated `scheduler.start()` + `resetStaleTasks`; логи skipped; `launchRun`-compat cleanup в `scheduler-v1-integration.js:44`. Тесты `bootstrap-scheduler-v1` обновить/добавить (off: не вызваны; on: вызваны).
+3. [x] **Executor-deprecate.** File-level `@deprecated` + warn-first-line в `launchRun`/`resetStaleTasks` (без поведения). Grep-регресс-тест allowlist импортеров launcher.
+4. [x] **GUI freeze.** Store-guards + скрытие навигации + баннер/редирект; обновить `gui-automation-store/gui-scheduler` тесты на throw/no-http.
+5. [x] **Legacy-тесты в freeze-режим.** `runs/projects/matrix/schedules/settings-automation` API-тесты — прямой импорт роутера (мимо `app.js`) или `skip(LEGACY-FREEZE)`; `automation-full-cycle` — skip с причиной; executor-тесты untouched.
+6. [x] **Доки.** `docs/API.md` (410-таблица), `docs/DATABASE.md` (frozen-статус), `CHANGELOG.md`. `ToDo.md` только после acceptance.
+7. [x] **Проверки §8.** Suites + lint + build + живой smoke (§5) на dev-стенде default- и opt-in-флагами.
 
 ## 8. Verification
 
@@ -162,6 +163,73 @@ npm run build --prefix gui
 ```
 
 Критерий провала среды (стоп): недоступный daemon/стенд, вендор-блокер CloakBrowser/Xvfb, потребность в схеме/протоколе — фиксировать evidence и стопать, не обходить молча.
+
+### Фактические результаты (2026-10-10, реализация завершена)
+
+**Suites** (`npx vitest run tests/unit tests/integration/control-plane-scheduler-arbiter.test.js tests/integration/control-plane-provisioner.test.js`):
+Test Files 1 failed | 116 passed | 1 skipped; Tests 5 failed | 1212 passed | 2 skipped.
+5 failures — `tests/unit/profile-path.test.js` (pre-existing baseline, доказано
+через `git stash`: те же 5 fail без моих правок). Новые freeze-тесты:
+`legacy-freeze-app.test.js` (6), `legacy-freeze-launcher-allowlist.test.js` (2),
+`bootstrap-scheduler-v1.test.js` (15, +5 freeze) — все green.
+`tests/integration`: 4 failed | 227 passed | 7 skipped; 4 failures —
+`control-plane-profiles.test.js` (pre-existing, доказано через `git stash`).
+
+**Lint** (`npm run lint`): 0 errors, 81 warnings (все pre-existing `no-unused-vars`).
+Новые файлы — 0 errors.
+
+**Typecheck** (`npm run typecheck`): `TS18003 No inputs were found` —
+pre-existing конфиг-проблема (tsconfig include/src без .ts), не связана со slice 1.
+
+**GUI build** (`npm run build --prefix gui`): ✓ built in 11.35s (3379 modules).
+
+**Живой smoke (node-scenario, не Docker — Docker smoke на approved host остаётся
+финальным гейтом)**:
+- default (freeze): `scripts/smoke-legacy-freeze.cjs` → 25/25 PASS
+  (все legacy-префиксы §5 → 410 LEGACY_GONE; v1 health/catalogue/cloakbrowser
+  → not-410).
+- opt-in (rollback): `scripts/smoke-legacy-freeze-optin.cjs` → 6/6 PASS
+  (legacy-роутеры снова смонтированы, не 410).
+- Legacy scheduler при default не стартует (лог `Legacy automation scheduler
+  skipped (freeze slice 1)`), `resetStaleTasks` не вызывается — unit-asserts
+  в `bootstrap-scheduler-v1.test.js`.
+- v1 autonomous `completed` не тронут: `scheduler-v1-handoff.test.js` (15),
+  `automation-v1.test.js` (21), `control-plane-automation-v1.test.js` (12) green.
+
+### Docker-приёмка (2026-10-10, approved host — финальный гейт §9.1/§9.5 CLOSED)
+
+- Runtime-образ пересобран с freeze-правками (`webmm/user-runtime:wmm-20261010-01`,
+  `sha256:379020a4…`), provisioner перезапущен на нём (gotcha: правка
+  runtime-кода требует пересборки образа, иначе стенд едет на старом `src/`).
+- default (freeze), `scripts/smoke-legacy-freeze.cjs` + `docker exec`
+  node-fetch в реальном контейнере: все 9 legacy-префиксов → `410
+  LEGACY_GONE` (GET/POST `/api/projects|matrix|runs|schedules`,
+  `/api/internal/runs`, `/api/settings/automation` GET+PUT,
+  `/api/account-setup`), `/health` + `/api/automation-runtime/*` +
+  `cloakbrowser-version` → not-410. **25/25 PASS.** Лог
+  `Legacy automation scheduler skipped (count=1)`; stub-warn несут только
+  prefix (без URL/секретов).
+- `schedule(webmm-fixture) → run-now → БЕЗ касаний`: occurrence `completed`,
+  `runId=7e1075a9-afe9-4f82-bedc-5c0513ff0105`, `automation_runs_v1`
+  `completed`, `manifestSha256=68869f6f…7938b ==
+  sha256(/automation/projects/webmm-fixture/project.json)` (source pinned),
+  `entrypointSha256=614ae7fe…0cee3`. Legacy COUNT до/после:
+  `{"runs":0,"run_tasks":0,"projects":0,"schedules":0,"scheduled_runs":0}` ==
+  equal. Гранты `[]` (released_at=2026-10-09T20:13:19.095Z), heartbeat alive
+  (`state=running`). Runtime-лог: `0 × 'called despite freeze'` (обходов нет).
+  Лог: `.smoke-reports/legacy-freeze-docker-20261009-201213-1529708.log` —
+  `SMOKE RESULT: PASS (25 passes, 0 failures)`.
+- opt-in (rollback): `WEBMM_LEGACY_AUTOMATION_ENABLED=1`, свежий контейнер
+  (tmpfs /data) → healthy → `GET /api/projects` → 200 (rollback доказан;
+  opt-in-контейнер затем удалён).
+- `git diff --stat`: 21 файл, 427+/265−; `db/schema.js` не в диффе (`grep -c` → 0).
+- Cleanup: тестовые schedule/profile удалены (200/204); 3 лишних smoke-юзера
+  disabled, их рантаймы+сети удалены. Стенд оставлен поднятым:
+  `webmm-control-plane` (healthy) + `webmm-runtime-79ec1fe2d413` на
+  freeze-образе.
+- Review re-proof автора: лично перепроверены дифф ожидаемых файлов, lint 0
+  errors, focused 38/38, GUI 27, node smoke 25/25 + 6/6, build PASS 10.8s,
+  полный unit 1195 passed / 5 failed (все — pre-existing `profile-path`).
 
 ## 9. Acceptance criteria
 

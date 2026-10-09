@@ -589,3 +589,42 @@ running-рантаймах (терминал ничего не держит, с�
   Legacy `runs`/`run_tasks` не трогаются.
 - Scheduler CRUD UI не входит (только API+dispatch); Admin Users UI показывает
   лимиты и блок dispatch N.
+
+## Legacy automation freeze (WMM-20261010-01, slice 1)
+
+С 2026-10-10 legacy desktop-автоматизация выведена из эксплуатации
+(freeze-before-drop): трафик отключён первым, данные/схема/код сохранены для
+тривиального rollback. Управляется одним env-флагом
+`WEBMM_LEGACY_AUTOMATION_ENABLED` (default off):
+
+- unset/''/'0'/'false' → freeze (default): legacy-префиксы отвечают
+  `410 LEGACY_GONE`;
+- '1'/'true' → legacy ON (rollback-режим, без пересборки образа).
+
+Флаг читается один раз на старте процесса из env (не из запроса/БД) —
+пользователь не может включить legacy через API.
+
+### Legacy endpoints → `410 LEGACY_GONE` (при default-флаге)
+
+| Префикс | Поведение при freeze |
+|---|---|
+| `GET/POST/PUT/DELETE /api/projects/*` | 410 LEGACY_GONE |
+| `GET/PUT /api/matrix/*` | 410 LEGACY_GONE |
+| `GET/POST /api/runs/*` (включая `POST /:id/start`) | 410 LEGACY_GONE |
+| `POST /api/internal/runs/:id/task-status` | 410 LEGACY_GONE |
+| `GET/POST/PUT/DELETE /api/schedules/*` | 410 LEGACY_GONE |
+| `GET/PUT /api/settings/automation` | 410 LEGACY_GONE |
+| `*/api/account-setup/*` | 410 LEGACY_GONE |
+
+Тело ответа: `410 { "error": "Legacy automation отключён (slice 1 freeze)",
+"code": "LEGACY_GONE", "docs": "docs/API.md#legacy-automation-freeze" }`.
+410 (не 404) — явно говорит «было, удалено намеренно»; тело без секретов,
+лог — только префикс.
+
+**Не затронуто флагом:** `GET/PUT /api/settings/cloakbrowser-version`,
+`POST /api/settings/api-token/regenerate`, весь v1-контракт
+(`/api/v1/*`, `/api/automation-runtime/*`, control-plane v1). Legacy
+scheduler не стартует при default (лог `Legacy automation scheduler skipped
+(freeze slice 1)`), `resetStaleTasks` не вызывается; v1 dispatch loop
+(`AutomationV1Executor`, scheduler-v1) работает без изменений.
+

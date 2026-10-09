@@ -6,6 +6,35 @@
 
 ## Unreleased
 
+### Added (WMM-20261010-01: legacy automation freeze, slice 1 — отключение трафика без дропа схемы)
+
+- **Freeze-флаг** `WEBMM_LEGACY_AUTOMATION_ENABLED` (default off): один env-флаг
+  (`src/core/legacy-automation-flag.js`), читается один раз на старте процесса
+  (не из запроса/БД). `unset/''/'0'/'false'` → freeze; `'1'/'true'` → legacy ON
+  (rollback без пересборки образа).
+- **410 LEGACY_GONE** (`src/core/legacy-gone-stub.js`): legacy-префиксы
+  `/api/projects`, `/api/matrix`, `/api/runs`, `/api/internal/runs`,
+  `/api/schedules`, `/api/account-setup`, `GET|PUT /api/settings/automation`
+  при default отвечают `410 { error, code: 'LEGACY_GONE', docs }` (тело без
+  секретов, лог — только префикс). v1-контракт (`/api/v1/*`,
+  `/api/automation-runtime/*`, control-plane v1) и `cloakbrowser-version` /
+  `api-token/regenerate` не затронуты.
+- **Bootstrap** (`src/bootstrap.js`): legacy `scheduler.start()` и
+  `resetStaleTasks` не вызываются при default (лог `Legacy automation
+  scheduler skipped (freeze slice 1)`); v1 dispatch loop работает без
+  изменений. `deps.legacyAutomationEnabled` для тестов.
+- **Executor-deprecate**: `launcher.js` / `executor/index.js` помечены
+  `@deprecated`, вход `launchRun`/`resetStaleTasks` логирует
+  `frozen: true` для детекта обходов. Grep-регресс-тест allowlist
+  (`legacy-freeze-launcher-allowlist.test.js`) против новых импортёров.
+- **GUI freeze** (`stores/automation.js`): legacy-методы бросают
+  `LEGACY_GONE` до сети (0 http-calls); навигация Matrix/Runs/History уже
+  ведёт на deprecation-баннер (i18n ru/en/zh), scheduler-v1 UI не тронут.
+- Схема/данные не мигрируются и не удаляются — freeze-before-drop: байт-в-байт
+  данные и legacy-код/таблицы сохранены для тривиального rollback (`=1`) и
+  slice 2 (дроп — отдельная задача с backup/restore). Rollback: env-флаг +
+  recreate рантайма.
+
 ### Added (WMM-20261009-04: handoff v1-тика на v1-executor — первый автономный scheduled run)
 
 - **Snapshot-модуль** `src/automation-snapshot.js`: `buildSnapshot(projectId,

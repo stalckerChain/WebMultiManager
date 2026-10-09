@@ -4,72 +4,60 @@ import { useAutomationStore } from '../../gui/src/renderer/stores/automation.js'
 
 vi.mock('../../gui/src/renderer/api/client.js', () => ({
   default: {
-    get: vi.fn((url) => {
-      if (url === '/api/schedules') return Promise.resolve({ data: { items: [{ id: 's1', name: 'S' }] } });
-      if (url === '/api/schedules/missed') return Promise.resolve({ data: { items: [{ id: 'm1', status: 'missed' }] } });
-      return Promise.resolve({ data: {} });
-    }),
-    post: vi.fn(() => Promise.resolve({ data: { id: 's1' } })),
-    put: vi.fn(() => Promise.resolve({ data: { id: 's1' } })),
-    delete: vi.fn(() => Promise.resolve({ data: {} })),
-  }
+    get: vi.fn(),
+    post: vi.fn(),
+    put: vi.fn(),
+    delete: vi.fn(),
+  },
 }));
 
-describe('GUI scheduler store', () => {
-  beforeEach(() => { setActivePinia(createPinia()); });
+import client from '../../gui/src/renderer/api/client.js';
 
-  it('fetchSchedules loads schedules', async () => {
+// WMM-20261010-01 slice 1: the legacy scheduler/missed store methods are
+// frozen. They throw LEGACY_GONE before any network call — no http traffic
+// leaves the browser on a frozen click.
+
+describe('GUI scheduler store — legacy freeze (WMM-20261010-01)', () => {
+  beforeEach(() => { setActivePinia(createPinia()); vi.clearAllMocks(); });
+
+  it('fetchSchedules throws LEGACY_GONE, zero http calls', async () => {
     const store = useAutomationStore();
-    const res = await store.fetchSchedules();
-    expect(res.length).toBe(1);
-    expect(store.schedules.length).toBe(1);
+    await expect(store.fetchSchedules()).rejects.toMatchObject({ code: 'LEGACY_GONE' });
+    expect(client.get).not.toHaveBeenCalled();
   });
 
-  it('fetchMissed loads missed', async () => {
+  it('fetchMissed throws LEGACY_GONE, zero http calls', async () => {
     const store = useAutomationStore();
-    const res = await store.fetchMissed();
-    expect(res.length).toBe(1);
-    expect(store.missedRuns.length).toBe(1);
+    await expect(store.fetchMissed()).rejects.toMatchObject({ code: 'LEGACY_GONE' });
+    expect(client.get).not.toHaveBeenCalled();
   });
 
-  it('createSchedule posts pairs', async () => {
+  it('createSchedule throws LEGACY_GONE, zero http calls', async () => {
     const store = useAutomationStore();
-    const client = (await import('../../gui/src/renderer/api/client.js')).default;
-    await store.createSchedule({ name: 'S', time_of_day: '09:00', days_of_week: [1], pairs: [{ project_name: 'p', profile_id: '1' }] });
-    expect(client.post).toHaveBeenCalledWith('/api/schedules', expect.objectContaining({ name: 'S' }));
+    await expect(store.createSchedule({ name: 'S', time_of_day: '09:00', days_of_week: [1] }))
+      .rejects.toMatchObject({ code: 'LEGACY_GONE' });
+    expect(client.post).not.toHaveBeenCalled();
   });
 
-  it('updateSchedule sends pairs without transformation', async () => {
+  it('updateSchedule throws LEGACY_GONE, zero http calls', async () => {
     const store = useAutomationStore();
-    const client = (await import('../../gui/src/renderer/api/client.js')).default;
-    const pairs = [{ project_name: 'proj', profile_id: 'p1' }, { project_name: 'proj2', profile_id: 'p2' }];
-    await store.updateSchedule('s1', { pairs });
-    expect(client.put).toHaveBeenCalledWith('/api/schedules/s1', { pairs });
+    await expect(store.updateSchedule('s1', { pairs: [] })).rejects.toMatchObject({ code: 'LEGACY_GONE' });
+    expect(client.put).not.toHaveBeenCalled();
   });
 
-  it('schedule list keeps total_tasks', async () => {
+  it('executeMissed / dismissMissed throw LEGACY_GONE, zero http calls', async () => {
     const store = useAutomationStore();
-    const client = (await import('../../gui/src/renderer/api/client.js')).default;
-    client.get.mockResolvedValueOnce({ data: { items: [{ id: 's1', name: 'S', total_tasks: 3 }] } });
-    const res = await store.fetchSchedules();
-    expect(res[0].total_tasks).toBe(3);
-    expect(store.schedules[0].total_tasks).toBe(3);
+    await expect(store.executeMissed('s1', 'r1')).rejects.toMatchObject({ code: 'LEGACY_GONE' });
+    await expect(store.dismissMissed('s1', 'r1')).rejects.toMatchObject({ code: 'LEGACY_GONE' });
+    expect(client.post).not.toHaveBeenCalled();
   });
 });
 
-describe('GUI missed modal', () => {
+describe('GUI missed modal (unchanged pure logic)', () => {
   it('pagination shows total count', () => {
     const total = 12;
     const pageSize = 5;
     const pages = Math.ceil(total / pageSize);
     expect(pages).toBe(3);
-  });
-
-  it('matrix does not call updateMatrix on schedule create', async () => {
-    // Verify that schedule creation uses pairs directly, not matrix update
-    // This is a contract test: creation should not modify matrix
-    const pairs = [{ project_name: 'proj', profile_id: 'p1' }];
-    expect(pairs.length).toBe(1);
-    expect(pairs[0].project_name).toBe('proj');
   });
 });

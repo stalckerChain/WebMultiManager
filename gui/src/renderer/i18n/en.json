@@ -487,5 +487,9 @@
     "noRunner": "no runner heartbeat yet",
     "lastSeen": "Last seen",
     "activeGrants": "Active grants"
+  },
+  "legacyFreeze": {
+    "legacyFreeze.banner": "Legacy automation is disabled (slice 1). Use Projects catalogue + Scheduler v1.",
+    "legacyFreeze.hint": "This screen is deprecated and no longer connected to the server."
   }
 }

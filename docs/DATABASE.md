@@ -94,6 +94,19 @@ plaintext `username TEXT` / `password TEXT` в per-user runtime SQLite.
 - `schedules` — расписания для scheduler
 - `system_config` — несекретные системные настройки
 
+### Legacy-таблицы frozen (WMM-20261010-01, slice 1)
+
+Legacy-таблицы `projects`, `runs`, `run_tasks`, `schedules`,
+`scheduled_runs` и связанные индексы/триггеры **frozen** с 2026-10-10:
+writers = 0 (legacy routes → `410 LEGACY_GONE`, legacy scheduler не стартует,
+`resetStaleTasks` не вызывается при default-флаге
+`WEBMM_LEGACY_AUTOMATION_ENABLED`). Данные и схема **не** мигрируются и не
+удаляются — они остаются для тривиального rollback (`=1`) и будут выпилены
+в slice 2 (дроп кода/схемы — отдельная задача с backup/restore-процедурой).
+v1-таблицы (`automation_runs_v1`, `automation_run_tasks_v1`,
+`automation_schedules_v1`, `automation_schedule_occurrences_v1`) сосуществуют
+с legacy без FK между ними (архитектура 09-04).
+
 ## Правила изменения схемы
 
 - Обязательность migration versioning, backup, integrity и rollback
