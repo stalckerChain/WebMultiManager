@@ -17,6 +17,12 @@
  *   - every tick beats a heartbeat (idle|waiting|running), alive in CP DB;
  *   - shutdown stops the loop.
  *
+ * WMM-20261009-04: the tick now submits via the local AutomationV1Executor
+ * (executor-backed), not a launchRun callback. The deeper autonomous
+ * `completed` proof (snapshot/run_id/legacy-empty) lives in
+ * scheduler-v1-handoff-smoke; this scenario keeps the offer/grant/release +
+ * heartbeat cadence coverage with an executor-backed submit.
+ *
  * Sanitized output only: counts, states, ids presence — never secrets.
  */
 
@@ -24,7 +30,9 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
+const { EventEmitter } = require('events');
 const { v4: uuidv4 } = require('uuid');
+const Database = require('better-sqlite3');
 
 const cpDb = require('../src/control-plane/db');
 const users = require('../src/control-plane/users');
@@ -33,10 +41,23 @@ const { createInternalSchedulerRouter } = require('../src/control-plane/internal
 const { deriveRuntimeApiToken } = require('../src/runtime-auth');
 const { createRuntimeScheduler } = require('../src/scheduler/scheduler-v1-integration');
 const { createSchedulerV1Queries } = require('../src/scheduler/scheduler-v1.js');
+const { AutomationV1Executor } = require('../src/services/automation-v1-executor');
+const { createTables } = require('../src/db/schema');
 
 const MASTER_KEY = 'wmm-20261009-03-smoke-master-key-0123456789abcdef';
 const RUNTIME_ID = 'rt-smoke';
+const PROJECT_ID = 'proj-smoke';
 const TERMINAL = ['completed', 'failed'];
+
+function immediateChild() {
+  const child = new EventEmitter();
+  child.pid = 99999;
+  child.exitCode = null;
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  queueMicrotask(() => { child.exitCode = 0; child.emit('close', 0); });
+  return child;
+}
 
 let pass = 0;
 let fail = 0;
@@ -67,6 +88,22 @@ async function waitFor(cond, timeoutMs, label) {
 async function main() {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'wmm-runtime-loop-smoke-'));
   const cpPath = path.join(work, 'control-plane.db');
+  const catalogueRoot = path.join(work, 'automation');
+
+  // ---- Catalogue fixture (server-side snapshot source for the executor).
+  const projectDir = path.join(catalogueRoot, 'projects', PROJECT_ID);
+  fs.mkdirSync(projectDir, { recursive: true });
+  const manifest = {
+    projectId: PROJECT_ID,
+    displayName: 'Loop Smoke',
+    version: '1.0.0',
+    manifestFormat: 'webmm-automation-project',
+    manifestVersion: 1,
+    entrypoint: 'main.py',
+    timeoutSeconds: 30,
+  };
+  fs.writeFileSync(path.join(projectDir, 'project.json'), JSON.stringify(manifest));
+  fs.writeFileSync(path.join(projectDir, 'main.py'), 'print("ok")\n');
 
   // ---- Runtime DB (per-user, in the runtime container this is /data/app.db)
   // The integration resolves ../db via its own require at load time, so
@@ -115,29 +152,46 @@ async function main() {
   // ---- Due occurrence in the runtime DB (run-now style: already due).
   const nowIso = new Date(Date.now() - 1000).toISOString();
   const scheduleId = uuidv4();
+  const profileId = uuidv4();
   rtLive.prepare(`
     INSERT INTO automation_schedules_v1
       (id, user_id, project_name, profile_id, template_run_id, cron_expr, time_of_day, days_of_week, timezone, is_active, next_fire_at, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 'UTC', 0, NULL, ?, ?)
-  `).run(scheduleId, USER_ID, 'proj-smoke', uuidv4(), uuidv4(), '00:00', '[]', nowIso, nowIso);
+  `).run(scheduleId, USER_ID, PROJECT_ID, profileId, uuidv4(), '00:00', '[]', nowIso, nowIso);
   const occId = uuidv4();
-  const runId = uuidv4();
   const taskIds = [uuidv4()];
   rtLive.prepare(`
     INSERT INTO automation_schedule_occurrences_v1
       (id, schedule_id, user_id, project_name, profile_id, template_run_id, run_id, task_ids_json, scheduled_for, planned_start_at, status, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-  `).run(occId, scheduleId, USER_ID, 'proj-smoke', uuidv4(), uuidv4(), runId, JSON.stringify(taskIds), nowIso, nowIso, nowIso, nowIso);
+    VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'pending', ?, ?)
+  `).run(occId, scheduleId, USER_ID, PROJECT_ID, profileId, uuidv4(), JSON.stringify(taskIds), nowIso, nowIso, nowIso, nowIso);
+
+  // ---- Executor's own DB + REAL AutomationV1Executor (immediate-exit child).
+  const exeDb = new Database(':memory:');
+  createTables(exeDb);
+  exeDb.prepare("INSERT INTO profiles (id, number, name, fingerprint_seed, platform, user_agent, screen_resolution, hardware_cores, hardware_memory, extensions, tags, notes, status) VALUES (?, 1, 'p', 'seed', 'windows', 'ua', '1280x800', 2, 4, '[]', '[]', '', 'stopped')").run(profileId);
+  const executor = new AutomationV1Executor({
+    db: exeDb,
+    automationRoot: catalogueRoot,
+    dataDir: path.join(work, 'runs'),
+    python: '/bin/sh',
+    browserLifecycle: {
+      start: async (args) => ({ browser_instance_id: args.browserInstanceId }),
+      runtime: { getCdpEndpoint: async () => 'http://127.0.0.1:19999' },
+      stop: async () => ({}),
+    },
+    spawn: () => immediateChild(),
+  });
 
   // ---- The runtime scheduler under test: Bearer = runtimeToken (no master).
-  let launched = [];
   const scheduler = await createRuntimeScheduler({
     controlPlaneBaseUrl: cpBaseUrl,
     runtimeAuthKey: MASTER_KEY, // ignored on the wire: runtimeToken wins
     runtimeToken,
     runtimeId: RUNTIME_ID,
     userId: USER_ID,
-    launchRun: async (rid, opts) => { launched.push({ rid, db: !!opts.db }); },
+    executor,
+    catalogueRoot,
     // Acquire window spans one full POLL_INTERVAL_MS poll cycle: the first
     // poll legitimately 404s (grant not yet issued), the client sleeps 30s,
     // the next poll sees the grant the 100ms arbiter loop already issued.
@@ -159,8 +213,10 @@ async function main() {
     return row && TERMINAL.includes(row.status) ? row : null;
   }, 90000);
   ok('occurrence reaches terminal WITHOUT manual offer/grant', !!terminal, `status=${terminal && terminal.status}`);
-  ok('launchRun was invoked by the tick', launched.length === 1, `launched=${launched.length}`);
-  ok('launchRun received the occurrence run_id', launched[0] && launched[0].rid === runId);
+  // WMM-20261009-04: the tick submits via the executor (not launchRun), so
+  // the occurrence is backfilled with the v1 run id and reaches completed.
+  ok('occurrence.run_id backfilled by executor submit', !!terminal && !!terminal.run_id, terminal && terminal.run_id ? 'set' : 'null');
+  ok('occurrence completed via v1-executor', !!terminal && terminal.status === 'completed', `status=${terminal && terminal.status}`);
 
   // Grant released (released_at set) in the CP DB.
   const grantRow = cpd.prepare(
@@ -187,6 +243,9 @@ async function main() {
 
   clearInterval(arbiterInterval);
   await new Promise((r) => server.close(r));
+  // Drain the executor's fire-and-forget executeMulti before closing its DB.
+  await waitFor(() => (terminal && terminal.run_id ? !executor.running.has(terminal.run_id) : true), 5000);
+  try { exeDb.close(); } catch { /* ignore */ }
   try { rtDbModule.closeDatabase(); } catch { /* ignore */ }
   cpDb.closeControlPlaneDb();
   try { fs.rmSync(work, { recursive: true, force: true }); } catch { /* ignore */ }

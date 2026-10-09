@@ -57,9 +57,6 @@
  */
 
 const express = require('express');
-const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
 const { verifyPassword } = require('./password');
 const { normalizeLogin } = require('./users');
 const { createSession, revokeSession, sessionCookieHeader, clearSessionCookieHeader } = require('./sessions');

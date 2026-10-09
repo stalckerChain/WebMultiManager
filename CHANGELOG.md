@@ -33,6 +33,12 @@
   seam, полная mapping-матрица terminal, poll-timeout, MANIFEST_* → failed,
   legacy `runs`/`run_tasks` пусты). Обновлены `bootstrap-scheduler-v1` и
   `scheduler-v1-wiring` под новый контракт (executor вместо launcher).
+- Живой smoke: `scripts/scheduler-v1-handoff-smoke.sh` + scenario — 10/10
+  PASS (autonomous `completed` через v1-executor, run_id backfill,
+  hash-pins совпадают, legacy пусты, грант released, heartbeat alive).
+  Обновлён `scripts/scheduler-runtime-loop-smoke-scenario.js` (03) под
+  executor-контракт (9/9 PASS). Handoff-тесты: teardown дожидается idle
+  executor перед закрытием БД (0 unhandled rejections).
 - Доки: `docs/API.md` (пометка), `docs/DATABASE.md` (v1 run-таблицы для
   scheduled). Схема без изменений; rollback `WEBMM_SCHEDULER_V1_ENABLED=0`.
 

@@ -187,9 +187,13 @@ npm run build --prefix gui
 # legacy runs/run_tasks/projects COUNT = 0, heartbeat alive, грант released
 ```
 
-Живой smoke не выполнялся в данной сессии (требует dev-стенда с provisioner,
-identity-env и Xvfb/CloakBrowser-цепочкой). Unit/integration-покрытие
-доказано; критерий живого `completed` — на утверждение стенда.
+Живой smoke выполнен в данной сессии (node-scenario, без Docker):
+`scripts/scheduler-v1-handoff-smoke.sh` — 10/10 PASS: autonomous
+`completed` через v1-executor, run_id backfill, manifestSnapshot hash-pins
+совпадают с `/automation`, legacy `runs`/`run_tasks` пусты, грант released,
+heartbeat alive. Обновлён `scripts/scheduler-runtime-loop-smoke-scenario.js`
+(03) под executor-контракт (9/9 PASS). Docker-target smoke (Xvfb/
+CloakBrowser-цепочка) остаётся на утверждение стенда.
 
 ## 9. Acceptance criteria
 

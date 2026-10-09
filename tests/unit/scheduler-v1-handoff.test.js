@@ -128,7 +128,21 @@ describe('AutomationV1Executor submit seam (WMM-20261009-04 §4.1)', () => {
     };
   }
 
-  it('submitRun is a public delegate: same submit entry as the gateway op', () => {
+  async function waitForExecutorIdle(executor, runId) {
+    // The fire-and-forget executeMulti keeps a `running` Map entry until it
+    // finalizes the run AND drains its dispatch loop. Its post-close
+    // getRun/getTasks throw "database connection is not open", so the
+    // in-memory DB must stay open until the entry is fully released.
+    for (let i = 0; i < 200; i++) {
+      const run = executor.queries.getRun(runId);
+      const terminal = run && ['completed', 'partial', 'failed', 'cancelled', 'timed_out'].includes(run.status);
+      if (terminal && !executor.running.has(runId)) return run;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error(`run ${runId} executor never went idle`);
+  }
+
+  it('submitRun is a public delegate: same submit entry as the gateway op', async () => {
     const { db, executor } = makeExecutor();
     const snapshot = buildSnapshot(PROJECT_ID, { catalogueRoot, requireEnabled: false });
     const run = executor.submitRun({ snapshot, profileIds: ['11111111-1111-4111-8111-111111111111'], maxParallel: 1 });
@@ -137,6 +151,12 @@ describe('AutomationV1Executor submit seam (WMM-20261009-04 §4.1)', () => {
     const tasks = executor.queries.getTasks(run.id);
     expect(tasks).toHaveLength(1);
     expect(tasks[0].profile_id).toBe('11111111-1111-4111-8111-111111111111');
+    // Teardown: the fire-and-forget executeMulti must fully release its
+    // running entry BEFORE the in-memory DB closes, otherwise its post-close
+    // getRun/getTasks throws "database connection is not open" (Vitest
+    // unhandled rejection / possible false positive).
+    const terminal = await waitForExecutorIdle(executor, run.id);
+    expect(terminal.status).toBe('completed');
     db.close();
   });
 
