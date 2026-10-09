@@ -2,7 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | DRAFT — согласовано с владельцем 2026-10-10 (выбрана вместо legacy slice 2 и cron UI как единственная открытая security-дыра), к реализации |
+| Status | COMPLETED — принято владельцем 2026-10-10 (review re-proof пройден лично) |
+| Completed | 2026-10-10. Три точки projectName-контроля доказаны: CP 404/409-матрица, runtime 404/409, tick failed без гранта; enabled autonomous `completed` цел (pins, COUNTs, грант, heartbeat); policy CP-only; схема нетронута. |
 | Baseline | `8f828ce` on main (close WMM-20261010-01 legacy freeze slice 1) |
 | Scope | Три точки валидации `projectName`: CP create-time (existence + enabled-policy), runtime create (existence + validity), tick pre-offer gate (existence + validity, fail-fast без гранта). Policy-файл остаётся CP-only; distribution политики в runtime — отдельный срез |
 | Architecture | Defense in depth вокруг уже проверенного `buildSnapshot`: CP переиспользует shared-модуль с `requireEnabled:true` (паритет с manual), runtime и тик — scan-уровень (`scanCatalogue`: exists && valid) без политики. Ни одного нового протокола, ни одной миграции, ни одного секрета через границу |

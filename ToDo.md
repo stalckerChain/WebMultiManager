@@ -29,9 +29,12 @@ handoff v1-тика на v1-executor** COMPLETED 2026-10-10 (первый autono
 review re-proof лично) и **WMM-20261010-01 legacy freeze slice 1**
 COMPLETED 2026-10-10 (410-матрица 25/25, Docker autonomous `completed` со
 snapshot-pin, legacy COUNTs 0/0/0/0/0 до/после равны, opt-in rollback 200,
-`db/schema.js` не тронут). Кандидаты на следующие срезы: legacy slice 2
+`db/schema.js` не тронут) и **WMM-20261010-02 projectName-валидация**
+COMPLETED 2026-10-10 (CP 404/409-матрица, runtime 404/409, tick failed без
+гранта, autonomous `completed` цел, policy CP-only, схема нетронута; review
+re-proof лично). Кандидаты на следующие срезы: legacy slice 2
 (дроп кода/схемы), полный cron UI,
-валидация `projectName` по каталогу, унификация control-plane тегов.
+унификация control-plane тегов.
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))
