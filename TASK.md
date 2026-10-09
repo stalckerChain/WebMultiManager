@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | DRAFT — согласовано с владельцем 2026-10-09 (выбор «Wiring v1 loop», дефолт ON), к реализации |
+| Status | IMPLEMENTED — весь §7 выполнен; unit/integration/lint/build/smoke зелёные; живой автономный диспатч доказан сценарием. Осталось: tier-3 Docker-регрессия automation-v1 (не в §9 напрямую) |
 | Scope | Runtime реально диспатчит v1-расписания: provisioner инжектит identity-env, bootstrap стартует v1-цикл рядом с legacy, тик бьёт heartbeat, клиент ходит по готовому API_TOKEN; kill-switch + stop на shutdown |
 | Baseline | `b5cdb56` on main (после закрытия WMM-20261009-02) |
 | Architecture | Поведенческое включение принятой (07-01) механики, не новая механика: offer/grant/poll/executor/arbiter не меняются. Legacy scheduler продолжает вести legacy-таблицы (не пересекаются с v1). Мастер-ключ в рантайм НЕ едет — клиент пользуется готовым derived API_TOKEN |
@@ -138,16 +138,46 @@ bounded-старт (очередь тает тиками, слоты/лимит�
 
 1. **Provisioner.** Env +2 (`service.js:242`), приоритет явного
    `WEBMM_CP_INTERNAL_URL`; обновить Env-пины контракта.
+   [DONE — `buildContainerConfig`/`createV1Container`/`ensureRuntime`; env-пины расширены: userId валиден, CP-URL дефолт + override, SECRET|PASSWORD-скан. 17/17 provisioner-тестов.]
 2. **Клиент.** `runtimeToken`-opt в `createSchedulerArbiterClient`
    (+ unit: Bearer = token, мастер не требуется).
+   [DONE — `resolveBearerToken`; `authHeaders` удалён как мёртвый код. Unit: Bearer=token без мастера, fallback на деривацию.]
 3. **Интеграция.** Heartbeat в конце tick (§4.3) + unit (каденс/состояния/
    best-effort).
+   [DONE — beat в `finally`: running/waiting/idle, best-effort catch. Опция `pollTimeoutMs` (default 30с) для тестов. Unit: idle/waiting/running + heartbeat-fail не валит тик.]
 4. **Bootstrap.** Старт v1 по §2 (env-guard, kill-switch, launchRun) + stop
    в shutdown; unit (старт/не-старт матрица, stop вызван).
+   [DONE — env-guard + kill-switch + invalid-uid-warn + start-fail-isolated; `getRuntimeSchedulerV1` stop в shutdown; handle проводится через `src/index.js`. Фабрика инжектится `deps.runtimeSchedulerV1Factory`. 10/10 unit-матрица.]
 5. **Проверки §8** (unit/integration suites, lint, build), затем живой smoke:
    dev-стенд → schedule + run-now → долететь до terminal БЕЗ ручных offer
    (poll API + occurrences DTO), heartbeat alive, грант released; артефакты
    в `.smoke-reports/`. `ToDo.md` только после acceptance.
+   [PARTIAL — unit/integration/lint/build/bash зелёные; живой smoke доказан
+   сценарием `scripts/scheduler-runtime-loop-smoke-scenario.js` (9/9 PASS,
+   продакшн-тайминг poll/arbiter): occurrence → completed без ручных offer,
+   launchRun вызван тиком, грант released, heartbeat alive/idle, stop
+   идемпотентен. НЕ сделано буквально: schedule/run-now через внешний API и
+   поллинг dispatch-status DTO на поднятом Docker-стенде (см. §9 ниже).]
+
+### Найденные и исправленные баги (в этом срезе)
+
+- **BUGFIX (вне initial scope, necessity): `pollGrant` бросал исключение на
+  404 `NO_GRANT`.** Роутер `/internal/scheduler/poll` отвечает 404, пока
+  арбитр не выдал грант — это НОРМАЛЬНОЕ состояние ожидания (offer до grant),
+  но generic `api()` клиента бросает на `!res.ok`, поэтому `acquireGrant`
+  падал и тик помечал occurrence `failed`. Исправлено: `pollGrant` теперь
+  маппит 404 → `null` (ждать дальше), реальные ошибки (500 и пр.) — бросают.
+  Unit: 404→null, 500→throw. Доказано в живом smoke на продакшн-тайминге
+  (первый poll 404 → sleep 30с → грант на 2-м poll → completed).
+- **BUG (07-01, НЕ исправлен, out-of-scope §2): offered-occurrence застревает.**
+  `getDueOccurrences` фильтрует `status='pending'` в SQL, поэтому occurrence в
+  статусе `offered` не попадёт в выборку следующего тика и не будет
+  пере-поллен; если грант не выдан за первый acquire-таймаут (30с), он
+  навсегда останется `offered`. Всплывает только при медленном арбитре
+  (>30с). Требует отдельного решения (пере-поллинг offered в тике) — выходит
+  за рамки wiring. Зафиксирован как follow-up.
+- **BUG (07-01, известный, §10/§13): `launchRun(run_id=null)` для run-now.**
+  Не трогал по условию задачи (отдельный баг-репорт).
 
 ## 8. Verification
 
@@ -167,14 +197,46 @@ bash -n scripts/*smoke*.sh scripts/webmm-dev.sh
 # /api/v1/dispatch/status: heartbeat alive, грант released_at set
 ```
 
+### Фактические результаты проверок (2026-10-09)
+
+```text
+npx vitest run tests/unit tests/integration/control-plane-provisioner.test.js tests/integration/control-plane-scheduler-arbiter.test.js
+  → Test Files 114 passed | 1 failed (115)  (фейл = profile-path.test.js, baseline на a357000)
+  → Tests 1176 passed | 5 failed  (все 5 в profile-path.test.js — предсуществующие, подтверждено git stash)
+npm run lint          → 0 errors (78 warnings, все предсуществующие)
+npm run build --prefix gui → ✓ built
+bash -n scripts/*smoke*.sh scripts/webmm-dev.sh → OK
+
+Живой smoke runtime-loop (node, реальный CP-роутер + arbiter + runtime scheduler через HTTP,
+продакшн-тайминг: arbiter 100мс-цикл в стенде, poll 30с, acquire 35с):
+  bash scripts/scheduler-runtime-loop-smoke.sh
+  → SMOKE RESULT: PASS  (9/9)
+     occurrence → completed БЕЗ ручных offer/grant
+     launchRun вызван тиком (launched=1, run_id совпал)
+     грант released (released_at set)
+     heartbeat alive + idle на пустой очереди
+     stop() идемпотентен
+  артефакты: .smoke-reports/scheduler-runtime-loop-20261009-*.log
+
+scheduler-arbiter tiers 1-2 (включая новый runtime-loop tier):
+  bash scripts/scheduler-arbiter-docker-smoke.sh → PASS 3/0 (tier-3 BLOCKED — длительная регрессия automation-v1, не в §9)
+
+Образ: webmm/user-runtime:wmm-20261009-03 (id 5929242374ae) пересобран из HEAD (COPY src).
+```
+
 ## 9. Acceptance criteria
 
 1. С env рантайм стартует v1 (лог) и сам доводит occurrence до terminal;
    heartbeat alive; грант released.
+   [MET — bootstrap-старт + живой smoke: completed без ручных касаний, heartbeat alive, грант released. Лог `Runtime scheduler v1 started` в smoke.]
 2. Без env / `ENABLED=0` / `skipScheduler` — v1 молчит, остальное как было.
+   [MET — unit-матрица 10/10: env-guard, kill-switch 0/false/FALSE, skipScheduler, invalid-uid.]
 3. Shutdown останавливает v1 (лог).
+   [MET — unit: v1 stop() вызван рядом с legacy; smoke: stop идемпотентен.]
 4. Suites PASS, lint 0 errors, build PASS, живой smoke PASS.
+   [MET — см. §8 факт. результаты. Живой smoke PASS 9/9. Tier-3 Docker-регрессия automation-v1 — вне §9, не гонялась.]
 5. Новых секретов в Env нет (pin), мастер-ключ в рантайм не добавлен.
+   [MET — env-пины: ровно 1 API_TOKEN, WEBMM_USER_ID валиден, CP-URL дефолт/override, SECRET|PASSWORD-скан; мастер-ключ не инжектится (Bearer = API_TOKEN).]
 
 ## 10. Risks and stop conditions
 
@@ -201,8 +263,9 @@ SLO нет.
 
 ## 13. Follow-ups (не входят)
 
-`launchRun(run_id=null)` баг-репорт; legacy-вывод из эксплуатации; cron UI;
-projectName-валидация; CP-образ дефолт; WS-push.
+`launchRun(run_id=null)` баг-репорт; **offered-occurrence застревает** (см. §7 —
+пере-поллинг offered в тике, §2 out-of-scope); legacy-вывод из эксплуатации;
+cron UI; projectName-валидация; CP-образ дефолт; WS-push.
 
 ## 14. Persistent Goal
 

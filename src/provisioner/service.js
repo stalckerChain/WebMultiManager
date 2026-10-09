@@ -227,7 +227,7 @@ function ownershipConflict(what) {
  * could hit runtime B (token mismatch → 503). Unique per-user aliases keep
  * simultaneous multi-user routing deterministic.
  */
-function buildContainerConfig({ names, labels, seccompJson, configBind, automationBind, apiToken, userDirs }) {
+function buildContainerConfig({ names, labels, seccompJson, configBind, automationBind, apiToken, userDirs, userId, cpInternalUrl }) {
   const binds = [
     `${userDirs.dataDir}:/data`,
     `${userDirs.logsDir}:/logs`,
@@ -246,6 +246,8 @@ function buildContainerConfig({ names, labels, seccompJson, configBind, automati
         'MM_LISTEN_HOST=0.0.0.0',
         'NODE_ENV=production',
         `API_TOKEN=${apiToken}`,
+        `WEBMM_USER_ID=${userId}`,
+        `WEBMM_CP_INTERNAL_URL=${cpInternalUrl}`,
       ],
       Entrypoint: ['/app/scripts/container-entrypoint.sh'],
       Labels: labels,
@@ -626,10 +628,10 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
     } catch { /* ignore */ }
   }
 
-  async function createV1Container({ names, labels, apiToken }) {
+  async function createV1Container({ names, labels, apiToken, userId, cpInternalUrl }) {
     const { automationBind, configBind, userDirs } = resolveBinds(names);
     const { name, body } = buildContainerConfig({
-      names, labels, seccompJson: sec.json, configBind, automationBind, apiToken, userDirs,
+      names, labels, seccompJson: sec.json, configBind, automationBind, apiToken, userDirs, userId, cpInternalUrl,
     });
     const createRes = await docker('POST', `/containers/create?name=${encodeURIComponent(name)}`, body);
     if (createRes.status === 409) throw ownershipConflict(`container ${name}`);
@@ -654,6 +656,11 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
     return locked(userId, async () => {
       const runtimeKey = resolveRuntimeKey();
       const apiToken = deriveRuntimeApiToken(userId, runtimeKey);
+      // WMM-20261009-03: identity-env для v1 dispatch loop. Явный
+      // WEBMM_CP_INTERNAL_URL из окружения provisioner имеет приоритет
+      // (host-процесс dev-CP для отладки); иначе — имя контейнера CP,
+      // резолвится на per-user net (CP слушает 0.0.0.0:3101).
+      const cpInternalUrl = process.env.WEBMM_CP_INTERNAL_URL || 'http://webmm-control-plane:3101';
       const names = deriveResourceNames(userId);
       const labels = expectedLabels(userId, names.runtimeId);
       const labelsV0 = expectedLabelsV0(userId, names.runtimeId);
@@ -697,7 +704,7 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
             // (running/stopping/exited/created); browser/lease recovery is
             // owned by boot reconcile in the fresh container.
             await removeVerifiedContainer(names.containerName);
-            await createV1Container({ names, labels, apiToken });
+            await createV1Container({ names, labels, apiToken, userId, cpInternalUrl });
             created.container = true;
             const start = await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/start`, undefined);
             if (start.status !== 204 && start.status !== 304) {
@@ -728,7 +735,7 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
             await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/stop?t=${STOP_TIMEOUT_SECS}`, undefined).catch(() => {});
           }
           await docker('DELETE', `/containers/${encodeURIComponent(names.containerName)}?force=1`, undefined);
-          await createV1Container({ names, labels, apiToken });
+          await createV1Container({ names, labels, apiToken, userId, cpInternalUrl });
           created.container = true;
           const start = await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/start`, undefined);
           if (start.status !== 204 && start.status !== 304) {
@@ -753,7 +760,7 @@ function createProvisioner({ dockerSocket = '/var/run/docker.sock', provisionerS
         created.network = n.created;
         const userDirs = ensureUserDirs(names);
         await initializeRuntimeVolumes(names, userDirs);
-        await createV1Container({ names, labels, apiToken });
+        await createV1Container({ names, labels, apiToken, userId, cpInternalUrl });
         created.container = true;
         const start = await docker('POST', `/containers/${encodeURIComponent(names.containerName)}/start`, undefined);
         if (start.status !== 204 && start.status !== 304) {

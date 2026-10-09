@@ -15,6 +15,7 @@ const explicitToken = tokenArg ? tokenArg.split('=')[1] : (process.env.API_TOKEN
 const port = portArg ? parseInt(portArg.split('=')[1], 10) : (process.env.PORT || 3000);
 
 let server = null;
+let runtimeSchedulerV1 = null;
 
 /**
  * Async bootstrap: init DB → reset stale projection → eager composition wiring
@@ -29,6 +30,7 @@ let server = null;
     generateToken: () => crypto.randomBytes(32).toString('hex'),
   });
   server = result.server;
+  runtimeSchedulerV1 = result.runtimeSchedulerV1 || null;
 })().catch(err => {
   logger.error({ err: err.message }, 'Bootstrap failed');
   process.exit(1);
@@ -41,6 +43,7 @@ let server = null;
 const { shutdown } = createShutdownHandler({
   logger,
   getServer: () => server,
+  getRuntimeSchedulerV1: () => runtimeSchedulerV1,
 });
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));

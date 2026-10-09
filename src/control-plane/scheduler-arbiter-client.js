@@ -36,9 +36,21 @@ function deriveRuntimeToken(userId, runtimeAuthKey) {
     .digest('hex');
 }
 
-function authHeaders(userId, runtimeAuthKey) {
-  const token = deriveRuntimeToken(userId, runtimeAuthKey);
-  return { 'authorization': `Bearer ${token}`, 'content-type': 'application/json' };
+/**
+ * Resolve the Bearer token for the internal channel.
+ *
+ * WMM-20261009-03: inside the runtime container the master key is no longer
+ * present, so callers pass the already-derived runtime API_TOKEN via
+ * `runtimeToken` (provisioner-injected, byte-identical to the derivation).
+ * The master-key derivation path remains for CP-side/legacy consumers.
+ *
+ * @returns {string} Bearer token value
+ */
+function resolveBearerToken(userId, runtimeAuthKey, runtimeToken) {
+  if (typeof runtimeToken === 'string' && runtimeToken.length > 0) {
+    return runtimeToken;
+  }
+  return deriveRuntimeToken(userId, runtimeAuthKey);
 }
 
 /**
@@ -49,12 +61,19 @@ function authHeaders(userId, runtimeAuthKey) {
  * @param {string} opts.runtimeAuthKey     - shared secret (WEBMM_RUNTIME_AUTH_KEY)
  * @param {string} opts.runtimeId          - this runtime's ID (from provisioner-client)
  * @param {string} opts.userId             - control-plane user ID this runtime is bound to
+ * @param {string} [opts.runtimeToken]     - pre-derived Bearer token (provisioner-injected
+ *                                            API_TOKEN inside the runtime container);
+ *                                            takes priority over runtimeAuthKey derivation
  * @param {function} opts.logger           - optional logger
  */
 function createSchedulerArbiterClient(opts) {
   const { controlPlaneBaseUrl, runtimeAuthKey, runtimeId, userId } = opts;
   const logger = opts.logger || { info: () => {}, warn: () => {}, error: () => {} };
-  const baseHeaders = authHeaders(userId, runtimeAuthKey);
+  const bearerToken = resolveBearerToken(userId, runtimeAuthKey, opts.runtimeToken);
+  const baseHeaders = {
+    'authorization': `Bearer ${bearerToken}`,
+    'content-type': 'application/json',
+  };
   let heartbeatTimer = null;
   let currentGrant = null;
 
@@ -77,12 +96,36 @@ function createSchedulerArbiterClient(opts) {
 
   /**
    * Poll for a grant on a previously-offered occurrence.
+   *
+   * WMM-20261009-03 bugfix: the CP router answers 404 `NO_GRANT` /
+   * `OFFER_NOT_FOUND` while the arbiter has not issued a grant yet — this
+   * is the NORMAL waiting state (offer before grant), not a failure.
+   * The generic api() throws on !ok; here that 404 must map to null so
+   * acquireGrant keeps polling instead of aborting the tick.
+   *
    * @param {string} offerId - the offer_id returned from offer()
    * @returns {Promise<object|null>} grant object or null if no grant yet
    */
   async function pollGrant(offerId) {
     const params = new URLSearchParams({ userId, offer_id: offerId });
-    const result = await api(`/poll?${params}`, 'GET');
+    const url = `${controlPlaneBaseUrl}/internal/scheduler/poll?${params}`;
+    // Network-level failures propagate as real errors.
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { ...baseHeaders, 'x-runtime-id': runtimeId, 'x-user-id': userId },
+      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+    });
+    if (res.status === 404) {
+      // No grant yet (arbiter still deciding) — not an error.
+      return null;
+    }
+    if (!res.ok) {
+      const err = new Error(`Scheduler API GET /poll failed: ${res.status}`);
+      err.status = res.status;
+      err.body = await res.text().catch(() => '');
+      throw err;
+    }
+    const result = await res.json();
     if (result && result.grantId && result.holdUntil) {
       currentGrant = {
         grantId: result.grantId,
@@ -224,6 +267,7 @@ function createSchedulerArbiterClient(opts) {
 module.exports = {
   createSchedulerArbiterClient,
   deriveRuntimeToken,
+  resolveBearerToken,
   POLL_INTERVAL_MS,
   HEARTBEAT_INTERVAL_MS,
   DEFAULT_TIMEOUT_MS,

@@ -209,6 +209,8 @@ Preflight до резервации проверяет платформу (то�
 host-loopback порт DNAT'ится на eth0 контейнера, который
 `127.0.0.1`-listener отбрасывает; дефолт кода — `127.0.0.1`, поведение
 host-запуска не изменилось), `API_TOKEN` (disposable операторский токен),
+`WEBMM_USER_ID` + `WEBMM_CP_INTERNAL_URL` (identity-env v1 dispatch loop,
+WMM-20261009-03 — см. Host-arbiter dispatch выше),
 остальные `MM_*` — дефолты `LocalXvfbRuntime`.
 
 ### Host-arbiter dispatch (WMM-20261007-01, implemented)
@@ -220,10 +222,48 @@ default 2 (только admin, `PUT /operator/dispatch`); per-user
 hold scheduled-гранта 900с (долгие задачи не убиваются; слот освобождается по
 `release|cancel|hold_until|stale-heartbeat`; ручные runs считаются живьём и
 hold не пишут); load-gate
-(`loadavg1 < cpu_count`, mem free ≥ 10%, иначе `503 DISPATCH_PAUSED_OVERLOAD`,
+(loadavg1 < cpu_count, mem free ≥ 10%, иначе `503 DISPATCH_PAUSED_OVERLOAD`,
 текущие не убиваются); arbiter loop 5с. Capacity SLO не заявляется — N
 зависит от хоста; smoke: `scripts/scheduler-arbiter-docker-smoke.sh`
 (tiers 1-2 везде, tier-3 regression только на Linux Docker-хосте).
+
+#### Runtime-side v1 loop (WMM-20261009-03: wiring включён по умолчанию)
+
+Цикл диспатча в рантайме оживлён: `runBootstrap` (`src/bootstrap.js`) после
+старта legacy scheduler стартует `createRuntimeScheduler().start()` из
+`src/scheduler/scheduler-v1-integration.js` — тик 15с (due→offer→grant→
+submit→release), heartbeat каждый тик (`running` — был submit, `waiting` —
+видел due-pending, иначе `idle`; best-effort, провал heartbeat не валит тик),
+stop при shutdown рядом с legacy.
+
+Identity-env, который provisioner печёт в контейнер рантайма
+(`buildContainerConfig`, `src/provisioner/service.js`):
+
+- `WEBMM_USER_ID` — свой `userId` (валидируется `assertValidUserId` в
+  bootstrap до старта; невалиден → v1 не стартует + warn, legacy/HTTP как были);
+- `WEBMM_CP_INTERNAL_URL` — default `http://webmm-control-plane:3101`
+  (имя контейнера CP резолвится на per-user net; CP слушает `0.0.0.0:3101`).
+  Явный `WEBMM_CP_INTERNAL_URL` в окружении **provisioner-процесса** имеет
+  приоритет (host-процесс dev-CP для отладки).
+
+Мастер-ключ (`WEBMM_RUNTIME_AUTH_KEY`) в контейнер НЕ инжектируется: клиент
+шлёт готовый `API_TOKEN` как Bearer (`runtimeToken`-опция
+`createSchedulerArbiterClient`; значение байт-в-байт совпадает с деривацией
+`deriveRuntimeApiToken`, сервер сверяет тем же `timingSafeEqual`).
+
+Fail-closed: нет `WEBMM_USER_ID`+`API_TOKEN` → v1 молча не стартует
+(dev host-процессы, тесты, smoke-харнесы без env не меняют поведения).
+Kill-switch `WEBMM_SCHEDULER_V1_ENABLED=0|false` в окружении рантайма
+выключает v1 (default ON); `deps.skipScheduler` (тесты) гасит оба scheduler'а.
+Rollback без пересборки: `WEBMM_SCHEDULER_V1_ENABLED=0` (env печётся при
+ensure — смена требует recreate рантайма через ensure; иначе откат образа).
+
+First boot: накопленные due occurrences ограничены LIMIT 50 на тик
+(`getDueOccurrences`) + caps executor'а + missed-policy `skip|run_once` —
+массового шторма нет по построению. Живое доказательство wiring:
+`scripts/scheduler-runtime-loop-smoke.sh` (node-сценарий с настоящим
+CP-роутером + arbiter + runtime scheduler через HTTP: occurrence → terminal
+без ручных offer, грант released, heartbeat alive).
 
 ### Custom seccomp profile, option C (статус: принят и доказан smoke 19/19)
 

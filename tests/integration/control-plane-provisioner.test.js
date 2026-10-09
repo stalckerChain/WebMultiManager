@@ -190,6 +190,7 @@ beforeEach(async () => {
   process.env.WEBMM_HOST_ROOT = hostRoot;
   delete process.env.WEBMM_AUTOMATION_ROOT;
   delete process.env.WEBMM_CONFIG_ROOT;
+  delete process.env.WEBMM_CP_INTERNAL_URL;
   process.env.WEBMM_RUNTIME_AUTH_KEY = 'provisioner-legacy-test-master-key-0123456789abcdef';
   // v1 gateway singleton required for ensure (WMM-20260922-01 §4.1).
   fake.state.containers.set('webmm-control-plane', {
@@ -211,6 +212,7 @@ afterEach(async () => {
   try { fs.rmSync(hostRoot, { recursive: true, force: true }); } catch { /* ignore */ }
   delete process.env.WEBMM_HOST_ROOT;
   delete process.env.WEBMM_AUTOMATION_ROOT;
+  delete process.env.WEBMM_CP_INTERNAL_URL;
   delete process.env.WEBMM_RUNTIME_AUTH_KEY;
 });
 
@@ -294,6 +296,15 @@ describe('provisioner service (fake Docker Engine)', () => {
     expect(tokenEntries).toHaveLength(1);
     expect(tokenEntries[0].slice('API_TOKEN='.length)).toMatch(/^[0-9a-f]{64}$/);
     expect(JSON.stringify(body.Env)).not.toMatch(/SECRET|PASSWORD/i);
+    // WMM-20261009-03: identity-env для v1 dispatch loop — WEBMM_USER_ID
+    // валиден + WEBMM_CP_INTERNAL_URL дефолт. Мастер-ключ в Env не едет.
+    const { assertValidUserId: assertValidUid } = require('../../src/control-plane/user-ids.js');
+    const userIdEntry = body.Env.find((e) => String(e).startsWith('WEBMM_USER_ID='));
+    expect(userIdEntry).toBeTruthy();
+    expect(() => assertValidUid(userIdEntry.slice('WEBMM_USER_ID='.length))).not.toThrow();
+    expect(userIdEntry.slice('WEBMM_USER_ID='.length)).toBe(USER_A);
+    const cpUrlEntry = body.Env.find((e) => String(e).startsWith('WEBMM_CP_INTERNAL_URL='));
+    expect(cpUrlEntry).toBe('WEBMM_CP_INTERNAL_URL=http://webmm-control-plane:3101');
     // Unique per-user DNS alias (never the shared bare `runtime`).
     const { runtimeAliasForUser } = require('../../src/control-plane/user-ids.js');
     const { deriveResourceNames: deriveNames } = require('../../src/control-plane/user-ids.js');
@@ -316,6 +327,17 @@ describe('provisioner service (fake Docker Engine)', () => {
     // WMM-20261002-01: PID headroom for two concurrent cold Chromium starts.
     expect(body.HostConfig.PidsLimit).toBe(4096);
     expect(body.HostConfig.Init).toBe(true);
+  });
+
+  it('explicit WEBMM_CP_INTERNAL_URL overrides the baked-in default', async () => {
+    process.env.WEBMM_CP_INTERNAL_URL = 'http://127.0.0.1:3199';
+    const prov = makeProvisioner();
+    await prov.start();
+    const call = (method, params) => callProvisioner({ socketPath: provSock, authToken: 'test-token-12345678', method, params });
+    await call('ensureRuntime', { userId: USER_A });
+    const body = fake.state.containerBodies[0];
+    const cpUrlEntry = body.Env.find((e) => String(e).startsWith('WEBMM_CP_INTERNAL_URL='));
+    expect(cpUrlEntry).toBe('WEBMM_CP_INTERNAL_URL=http://127.0.0.1:3199');
   });
 
   it('two users get distinct resources; remove is idempotent and scoped', async () => {

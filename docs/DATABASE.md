@@ -139,6 +139,14 @@ Runtime DB: `automation_schedules_v1` + `automation_schedule_occurrences_v1`
 (UTC + IANA TZ, `UNIQUE(schedule_id, planned_start_at)` — повторный tick или
 restart дублей не создаёт).
 
+Цикл оживлён (WMM-20261009-03: wiring, схемы без изменений): рантайм стартует
+v1 dispatch loop в bootstrap (identity-env `WEBMM_USER_ID` +
+`WEBMM_CP_INTERNAL_URL` от provisioner, Bearer `API_TOKEN` вместо мастер-ключа,
+kill-switch `WEBMM_SCHEDULER_V1_ENABLED`). Таблицы, статусы, лимиты, hold и
+missed-policy — те же; миграций нет. Heartbeat бьётся каждый тик
+(`cp_runner_heartbeat`); grant released в `finally` submit'а
+(`cp_dispatch_grants.released_at`).
+
 ## Dispatch-status readers (WMM-20261009-02, схемы без изменений)
 
 Только SELECT поверх существующих таблиц/индексов

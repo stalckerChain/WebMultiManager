@@ -173,6 +173,54 @@ async function runBootstrap(deps = {}) {
     }
   }
 
+  // WMM-20261009-03: v1 dispatch loop. Legacy scheduler ведёт legacy-таблицы;
+  // v1 оживляет grant-gated dispatch (offer/grant/poll/executor). Fail-closed:
+  // вне runtime-контейнера env нет → v1 молча не стартует. Kill-switch
+  // WEBMM_SCHEDULER_V1_ENABLED=0/false выключает; deps.skipScheduler гасит оба.
+  let runtimeSchedulerV1 = null;
+  if (!deps.skipScheduler) {
+    const v1Enabled = deps.runtimeSchedulerV1Enabled !== undefined
+      ? !!deps.runtimeSchedulerV1Enabled
+      : (() => {
+        const flag = String(process.env.WEBMM_SCHEDULER_V1_ENABLED || '').toLowerCase();
+        return !(flag === '0' || flag === 'false');
+      })();
+    const v1UserId = process.env.WEBMM_USER_ID;
+    const v1Token = process.env.API_TOKEN;
+    if (!v1Enabled) {
+      logger.info('Runtime scheduler v1 disabled via WEBMM_SCHEDULER_V1_ENABLED');
+    } else if (!v1UserId || !v1Token) {
+      // Fail-closed: dev host-процессы/тесты без env не меняют поведения.
+      logger.info('Runtime scheduler v1 skipped (no WEBMM_USER_ID/API_TOKEN env)');
+    } else {
+      let userIdValid = false;
+      try {
+        require('./control-plane/user-ids').assertValidUserId(v1UserId);
+        userIdValid = true;
+      } catch {
+        logger.warn('Runtime scheduler v1 skipped (invalid WEBMM_USER_ID)');
+      }
+      if (userIdValid) {
+        try {
+          const factory = deps.runtimeSchedulerV1Factory
+            || require('./scheduler/scheduler-v1-integration').createRuntimeScheduler;
+          runtimeSchedulerV1 = await factory({
+            controlPlaneBaseUrl: process.env.WEBMM_CP_INTERNAL_URL || 'http://webmm-control-plane:3101',
+            runtimeToken: v1Token,
+            userId: v1UserId,
+            runtimeId: process.env.HOSTNAME || 'runtime',
+            launchRun: deps.launchRun || ((runId, launchOpts) => require('./executor/launcher').launchRun(runId, launchOpts)),
+          });
+          await runtimeSchedulerV1.start();
+          if (deps.onRuntimeSchedulerV1Started) deps.onRuntimeSchedulerV1Started(runtimeSchedulerV1);
+        } catch (err) {
+          logger.error({ err: err.message }, 'Runtime scheduler v1 failed to start — legacy scheduler unaffected');
+          runtimeSchedulerV1 = null;
+        }
+      }
+    }
+  }
+
   // Create/listen HTTP server AFTER reconcile and scheduler start.
   let server = null;
   if (createServer || listenServer) {
@@ -210,7 +258,7 @@ async function runBootstrap(deps = {}) {
     });
   }
 
-  return { server, schedulerStarted, composition, runtime };
+  return { server, schedulerStarted, composition, runtime, runtimeSchedulerV1 };
 }
 
 /**
@@ -223,6 +271,10 @@ async function runBootstrap(deps = {}) {
 function createShutdownHandler(deps = {}) {
   const logger = deps.logger || _defaultLogger();
   const getScheduler = deps.getScheduler || (() => { try { return require('./scheduler'); } catch { return null; } });
+  // WMM-20261009-03: handle v1 останавливается в shutdown рядом с legacy.
+  // Инжектится из index.js (результат runBootstrap); дефолт — прямой require
+  // для симметрии с getScheduler, когда handle не передан явно.
+  const getRuntimeSchedulerV1 = deps.getRuntimeSchedulerV1 || (() => null);
   const getRuntimeFn = deps.getRuntime
     || (() => require('./runtime').getBrowserRuntime());
   const getComposition = deps.getComposition || null;
@@ -244,6 +296,15 @@ function createShutdownHandler(deps = {}) {
         const scheduler = getScheduler();
         if (scheduler && typeof scheduler.stop === 'function') {
           scheduler.stop();
+        }
+      } catch { /* ignore */ }
+
+      // WMM-20261009-03: остановить v1 dispatch loop рядом с legacy.
+      // Идемпотентно (тик проверяет stopped); ошибка stop не блокирует shutdown.
+      try {
+        const runtimeSchedulerV1 = getRuntimeSchedulerV1();
+        if (runtimeSchedulerV1 && typeof runtimeSchedulerV1.stop === 'function') {
+          runtimeSchedulerV1.stop();
         }
       } catch { /* ignore */ }
 

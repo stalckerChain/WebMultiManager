@@ -6,6 +6,64 @@
 
 ## Unreleased
 
+### Added (WMM-20261009-03: wiring мёртвого v1 dispatch loop — старт в bootstrap)
+
+- Provisioner (`src/provisioner/service.js`) печёт в контейнер рантайма
+  identity-env: `WEBMM_USER_ID` (валидный userId) + `WEBMM_CP_INTERNAL_URL`
+  (default `http://webmm-control-plane:3101`; явный env provisioner-процесса
+  имеет приоритет). Мастер-ключ границу контейнера не пересекает.
+- `createSchedulerArbiterClient` принимает `runtimeToken` — готовый Bearer
+  (provisioner-injected `API_TOKEN`, байт-в-байт совпадает с деривацией
+  `deriveRuntimeApiToken`); приоритет над деривацией из мастер-ключа,
+  которой в рантайме больше нет. `authHeaders` удалён как мёртвый код.
+- Тик v1 (`scheduler-v1-integration.js`) бьёт heartbeat каждый цикл
+  (`running` — был submit, `waiting` — видел due-pending, иначе `idle`;
+  best-effort, провал heartbeat не валит тик). `pollTimeoutMs`-опция
+  (default `POLL_INTERVAL_MS` 30с) для тестов.
+- Bootstrap (`src/bootstrap.js`): после старта legacy scheduler стартует
+  `createRuntimeScheduler().start()` — только при заданных `WEBMM_USER_ID` +
+  `API_TOKEN` (fail-closed вне runtime-контейнера), kill-switch
+  `WEBMM_SCHEDULER_V1_ENABLED=0|false` (default ON), `skipScheduler` гасит
+  оба; handle v1 останавливается в shutdown рядом с legacy
+  (`getRuntimeSchedulerV1`, `src/index.js` проводит результат runBootstrap).
+  Фабрика инжектится через `deps.runtimeSchedulerV1Factory` (конвенция
+  проекта: тесты не мокают CJS-модули).
+- Тесты: env-пины provisioner (userId валиден, CP-URL дефолт + override,
+  без новых секретов), Bearer `runtimeToken` без мастер-ключа,
+  heartbeat-каденс (idle/waiting/running + best-effort), bootstrap
+  start/stop матрица (env-guard, kill-switch, skipScheduler, invalid uid,
+  start-failure, shutdown). Проверки: unit+integration 1176 pass
+  (5 baseline-фейлов `profile-path.test.js` — предсуществующие, на `a357000`),
+  lint 0 errors, build PASS, `bash -n` скриптов PASS.
+- Живой smoke (`scripts/scheduler-runtime-loop-smoke-scenario.js` +
+  обёртка `scripts/scheduler-runtime-loop-smoke.sh`, встроен как tier в
+  `scheduler-arbiter-docker-smoke.sh`): настоящий CP-роутер + настоящий
+  arbiter + настоящий runtime scheduler через HTTP — occurrence доходит
+  до `completed` БЕЗ ручных offer/grant, `launchRun` вызван тиком,
+  грант `released` (`released_at`), heartbeat alive + `idle` на пустой
+  очереди, `stop()` идемпотентен. SMOKE RESULT: PASS 9/9
+  (`.smoke-reports/scheduler-runtime-loop-20261009-*.log`).
+  Образ `webmm/user-runtime:wmm-20261009-03` (id `5929242374ae`)
+  пересобран из HEAD с этим `src/` (`COPY src`).
+
+### Fixed (WMM-20261009-03: pollGrant падал на 404 NO_GRANT)
+
+- `scheduler-arbiter-client.pollGrant` использовал generic `api()`, который
+  бросает на любом `!res.ok`. Роутер `/internal/scheduler/poll` штатно
+  отвечает `404 NO_GRANT`, пока арбитр не выдал грант (нормальное ожидание
+  offer→grant), из-за чего `acquireGrant` падал и тик помечал occurrence
+  `failed` вместо ожидания. Исправлено: 404 маппится в `null` (ждать
+  дальше), реальные ошибки (500 и пр.) по-прежнему бросают. Unit: 404→null,
+  500→throw; доказано живым smoke на продакшн-тайминге (первый poll 404 →
+  sleep 30с → грант на 2-м poll → completed).
+
+### Known issues (WMM-20261009-03, не исправлены — out-of-scope §2)
+
+- Offered-occurrence застревает: `getDueOccurrences` фильтрует
+  `status='pending'`, поэтому occurrence в `offered` не пере-поллится
+  следующим тиком; при медленном арбитре (>acquire-таймаута 30с) остаётся
+  `offered` навсегда. Требует отдельного follow-up.
+
 ### Added (WMM-20261009-02: hold/heartbeat API + индикаторы арбитра)
 
 - Read-only dispatch-статус без смены схемы: `GET /api/v1/dispatch/status`

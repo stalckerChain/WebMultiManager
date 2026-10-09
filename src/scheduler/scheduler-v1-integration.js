@@ -28,17 +28,23 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-
  *
  * @param {object} opts
  * @param {string} opts.controlPlaneBaseUrl - base URL for CP internal API
- * @param {string} opts.runtimeAuthKey       - shared secret for HMAC auth
+ * @param {string} opts.runtimeAuthKey       - shared secret for HMAC auth (legacy/CP-side only)
+ * @param {string} opts.runtimeToken         - pre-derived Bearer token (provisioner API_TOKEN);
+ *                                             takes priority over runtimeAuthKey (WMM-20261009-03)
  * @param {string} opts.runtimeId           - this runtime's ID
  * @param {string} opts.userId              - control-plane user ID
  * @param {function} opts.launchRun         - executor launcher function (runId, opts) => Promise
+ * @param {number} [opts.pollTimeoutMs]     - grant-acquire timeout per occurrence;
+ *                                             defaults to POLL_INTERVAL_MS (30s, WMM-20261007-01)
  */
 function createRuntimeScheduler(opts) {
   const { controlPlaneBaseUrl, runtimeAuthKey, runtimeId, userId } = opts;
   const launchRun = opts.launchRun;
+  const pollTimeoutMs = opts.pollTimeoutMs != null ? opts.pollTimeoutMs : POLL_INTERVAL_MS;
   const client = createSchedulerArbiterClient({
     controlPlaneBaseUrl,
     runtimeAuthKey,
+    runtimeToken: opts.runtimeToken,
     runtimeId,
     userId,
     logger,
@@ -54,6 +60,8 @@ function createRuntimeScheduler(opts) {
   async function tick() {
     if (processing || stopped) return;
     processing = true;
+    let submitted = false;
+    let sawDuePending = false;
 
     try {
       const db = getDatabase();
@@ -80,6 +88,7 @@ function createRuntimeScheduler(opts) {
 
       // 3. Get due occurrences (pending, scheduled_for <= now)
       const dueOccurrences = sq.getDueOccurrences(new Date().toISOString(), 50);
+      if (dueOccurrences.length > 0) sawDuePending = true;
 
       // 4. Offer each due occurrence and acquire grants.
       // WMM-20261007-01 §4.1: offer without grant MUST NOT start the executor.
@@ -116,7 +125,7 @@ function createRuntimeScheduler(opts) {
 
           // acquireGrant offers internally then polls every 30s until the
           // deadline; null means no grant yet -> sleep and retry next tick.
-          const grant = await client.acquireGrant(occurrenceData, { timeoutMs: POLL_INTERVAL_MS });
+          const grant = await client.acquireGrant(occurrenceData, { timeoutMs: pollTimeoutMs });
 
           if (grant) {
             // Mark occurrence as offered -> granted -> executing in order.
@@ -127,6 +136,7 @@ function createRuntimeScheduler(opts) {
             });
             sq.updateStatus(occ.id, 'executing');
             await submitRun(occ, grant, sq, db);
+            submitted = true;
           } else {
             // No grant: leave pending so the next tick re-offers; log the
             // 30s sleep interval for acceptance §9.4 evidence.
@@ -142,6 +152,15 @@ function createRuntimeScheduler(opts) {
       logger.error({ err: err.message, component: 'scheduler-v1' }, 'Scheduler v1 tick failed');
     } finally {
       processing = false;
+      // WMM-20261009-03 §4.3: heartbeat каденс тика. submit был → running,
+      // иначе видел due-pending → waiting, иначе idle. Best-effort: провал
+      // heartbeat никогда не валит тик.
+      try {
+        const state = submitted ? 'running' : (sawDuePending ? 'waiting' : 'idle');
+        await client.heartbeat(state);
+      } catch (err) {
+        logger.warn({ err: err.message, component: 'scheduler-v1' }, 'Heartbeat failed');
+      }
     }
   }
 

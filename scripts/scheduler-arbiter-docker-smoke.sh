@@ -35,6 +35,15 @@ else
   fail "arbiter live scenario"
 fi
 
+# WMM-20261009-03: runtime-side v1 loop end-to-end (real CP router + real
+# arbiter + real runtime scheduler over HTTP): occurrence -> terminal
+# without manual offer, grant released, heartbeat cadence, stop idempotent.
+if timeout 150 node scripts/scheduler-runtime-loop-smoke-scenario.js >> "$REPORT" 2>&1; then
+  pass "runtime v1 dispatch loop (offer/grant/submit/release + heartbeat, autonomous)"
+else
+  fail "runtime v1 dispatch loop"
+fi
+
 if [ "$FAIL" != 0 ]; then
   printf 'SMOKE RESULT: FAIL (%s passes, %s failures)\n' "$PASS" "$FAIL" | tee -a "$REPORT"
   exit 1
