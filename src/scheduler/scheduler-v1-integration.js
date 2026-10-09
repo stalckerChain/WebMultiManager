@@ -33,14 +33,20 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-
  *                                             takes priority over runtimeAuthKey (WMM-20261009-03)
  * @param {string} opts.runtimeId           - this runtime's ID
  * @param {string} opts.userId              - control-plane user ID
- * @param {function} opts.launchRun         - executor launcher function (runId, opts) => Promise
- * @param {number} [opts.pollTimeoutMs]     - grant-acquire timeout per occurrence;
- *                                             defaults to POLL_INTERVAL_MS (30s, WMM-20261007-01)
+ * @param {object} [opts.executor]          - AutomationV1Executor instance (WMM-20261009-04);
+ *                                             required for the tick to submit runs
+ * @param {string} [opts.catalogueRoot]     - automation catalogue root (default: env resolution)
+ * @param {number} [opts.pollIntervalMs]    - terminal poll interval (default 2000ms, §2 bounded poll)
+ * @param {number} [opts.terminalMarginMs]  - margin over manifest.timeoutSeconds (default 60000ms)
  */
 function createRuntimeScheduler(opts) {
   const { controlPlaneBaseUrl, runtimeAuthKey, runtimeId, userId } = opts;
-  const launchRun = opts.launchRun;
+  const launchRun = opts.launchRun; // eslint-disable-line no-unused-vars -- kept for signature compat
   const pollTimeoutMs = opts.pollTimeoutMs != null ? opts.pollTimeoutMs : POLL_INTERVAL_MS;
+  const pollIntervalMs = opts.pollIntervalMs != null ? opts.pollIntervalMs : 2000;
+  const terminalMarginMs = opts.terminalMarginMs != null ? opts.terminalMarginMs : 60000;
+  const executor = opts.executor || null;
+  const catalogueRoot = opts.catalogueRoot || process.env.WEBMM_CATALOGUE_ROOT || process.env.WEBMM_AUTOMATION_ROOT;
   const client = createSchedulerArbiterClient({
     controlPlaneBaseUrl,
     runtimeAuthKey,
@@ -146,7 +152,7 @@ function createRuntimeScheduler(opts) {
               grantedAt: new Date().toISOString(),
             });
             sq.updateStatus(occ.id, 'executing');
-            await submitRun(occ, grant, sq, db);
+            await submitRun(occ, grant, sq);
             submitted = true;
           } else {
             // No grant: leave pending so the next tick re-offers; log the
@@ -176,21 +182,96 @@ function createRuntimeScheduler(opts) {
   }
 
   /**
-   * Submit a run to the executor and release the grant after completion.
+   * Submit a run to the local AutomationV1Executor and release the grant after
+   * terminal (WMM-20261009-04 §4.2).
+   *
+   * - Snapshot is built server-side from the catalogue (no policy gate).
+   * - After submit, run_id is backfilled on the occurrence.
+   * - Bounded poll: manifest.timeoutSeconds + terminalMarginMs, every
+   *   pollIntervalMs. Terminal run status maps to occurrence status per §4.2.
+   * - Poll timeout does NOT kill the run (executor lives its own lifecycle).
+   * - The grant is released in finally regardless of outcome.
    */
-  async function submitRun(occurrence, grant, sq, db) {
+  async function submitRun(occurrence, grant, sq) {
+    let runId = null;
     try {
-      if (launchRun) {
-        await launchRun(occurrence.run_id, { db });
+      if (!executor) {
+        throw Object.assign(new Error('executor missing'), { code: 'EXECUTOR_UNAVAILABLE' });
+      }
+      // Server-side snapshot; policy-check is a create-time concern (out of
+      // scope for the tick). MANIFEST_* → occurrence failed with the code.
+      const { buildSnapshot } = require('../automation-snapshot');
+      const snapshot = buildSnapshot(occurrence.project_name, {
+        catalogueRoot: catalogueRoot || undefined,
+        requireEnabled: false,
+      });
+      const run = executor.submitRun({
+        snapshot,
+        profileIds: [occurrence.profile_id],
+        maxParallel: 1,
+      });
+      runId = run.id;
+      sq.updateStatus(occurrence.id, 'executing', { runId });
+
+      const timeoutMs = Math.max(1, Math.floor(Number(snapshot.manifest.timeoutSeconds) * 1000)) + terminalMarginMs;
+      const deadline = Date.now() + timeoutMs;
+      const terminal = await new Promise((resolve) => {
+        const poll = () => {
+          const current = executor.queries.getRun(runId);
+          if (current && ['completed', 'partial', 'failed', 'cancelled', 'timed_out'].includes(current.status)) {
+            resolve(current);
+            return;
+          }
+          if (Date.now() >= deadline) {
+            resolve(null);
+            return;
+          }
+          setTimeout(poll, pollIntervalMs);
+        };
+        poll();
+      });
+
+      if (!terminal) {
+        // Poll timeout: occurrence failed, run untouched.
+        logger.warn({ runId, occurrenceId: occurrence.id }, 'Run terminal poll timed out; run left running');
+        sq.updateStatus(occurrence.id, 'failed', {
+          runId,
+          completedAt: new Date().toISOString(),
+          errorCode: 'EXECUTION_TIMEOUT',
+          errorMessage: 'Run did not reach terminal within poll window',
+        });
+        return;
       }
 
-      sq.updateStatus(occurrence.id, 'completed', {
-        completedAt: new Date().toISOString(),
-      });
+      // Terminal mapping (§4.2). runId is re-passed on every update: the
+      // occurrence UPDATE rewrites all optional columns, so omitting it
+      // would wipe the backfilled run_id.
+      if (terminal.status === 'completed') {
+        sq.updateStatus(occurrence.id, 'completed', { runId, completedAt: new Date().toISOString() });
+      } else if (terminal.status === 'cancelled') {
+        sq.updateStatus(occurrence.id, 'failed', {
+          runId,
+          completedAt: new Date().toISOString(),
+          errorCode: 'RUN_CANCELLED',
+          errorMessage: 'Run was cancelled',
+        });
+      } else {
+        // partial | failed | timed_out
+        const code = terminal.error_code && String(terminal.error_code).length <= 64
+          ? String(terminal.error_code)
+          : 'EXECUTION_FAILED';
+        sq.updateStatus(occurrence.id, 'failed', {
+          runId,
+          completedAt: new Date().toISOString(),
+          errorCode: code,
+          errorMessage: `Run ${terminal.status}`,
+        });
+      }
     } catch (err) {
-      logger.error({ err: err.message, runId: occurrence.run_id }, 'Run execution failed');
+      logger.error({ err: err.message, runId, occurrenceId: occurrence.id }, 'Run execution failed');
       sq.updateStatus(occurrence.id, 'failed', {
-        completed: new Date().toISOString(),
+        ...(runId ? { runId } : {}),
+        completedAt: new Date().toISOString(),
         errorCode: err.code || 'execution_failed',
         errorMessage: err.message,
       });

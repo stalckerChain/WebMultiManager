@@ -6,6 +6,36 @@
 
 ## Unreleased
 
+### Added (WMM-20261009-04: handoff v1-тика на v1-executor — первый автономный scheduled run)
+
+- **Snapshot-модуль** `src/automation-snapshot.js`: `buildSnapshot(projectId,
+  { catalogueRoot, requireEnabled })` вынесен из manual-пути
+  `routes.js:1339`. Manual сохраняет policy-гейт (`requireEnabled: true`);
+  тик v1 вызывает с `requireEnabled: false` (policy — create-time concern).
+  Hash-pins `manifestSha256`/`entrypointSha256` обязательны; клиентский
+  snapshot не принимается.
+- **Submit seam**: `AutomationV1Executor.submitRun({ snapshot, profileIds,
+  maxParallel })` — тонкий публичный делегат к `_submitMulti` (без рефакторинга
+  executor). Тик и gateway op используют один внутренний entry.
+- **Тик** `scheduler-v1-integration.js` `submitRun`: вместо legacy `launchRun`
+  (который всегда падал, `run_id` всегда NULL → `failed execution_failed`) —
+  локальный `AutomationV1Executor` submit → backfill
+  `occurrence.run_id = automation_runs_v1.id` → bounded poll
+  (`manifest.timeoutSeconds + 60с`, каждые 2с) → terminal mapping:
+  `completed`→occurrence completed; `partial|failed|timed_out`→failed
+  (errorCode ранa, fallback `EXECUTION_FAILED`); `cancelled`→`RUN_CANCELLED`;
+  poll-timeout→`EXECUTION_TIMEOUT` (run НЕ убивается). Grant release в `finally`
+  без изменений.
+- Bootstrap (`src/bootstrap.js`): tick opts больше не передают `launchRun` —
+  вместо этого инъектируется `AutomationV1Executor` (`deps.automationExecutor`)
+  и `catalogueRoot`. Legacy launcher не трогается.
+- Тесты: `tests/unit/scheduler-v1-handoff.test.js` (snapshot-модуль, submit
+  seam, полная mapping-матрица terminal, poll-timeout, MANIFEST_* → failed,
+  legacy `runs`/`run_tasks` пусты). Обновлены `bootstrap-scheduler-v1` и
+  `scheduler-v1-wiring` под новый контракт (executor вместо launcher).
+- Доки: `docs/API.md` (пометка), `docs/DATABASE.md` (v1 run-таблицы для
+  scheduled). Схема без изменений; rollback `WEBMM_SCHEDULER_V1_ENABLED=0`.
+
 ### Added (WMM-20261009-03: wiring мёртвого v1 dispatch loop — старт в bootstrap)
 
 - **Unified default image bumped** `wmm-20261008-01` → `wmm-20261009-03` во

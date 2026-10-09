@@ -147,6 +147,20 @@ missed-policy — те же; миграций нет. Heartbeat бьётся к�
 (`cp_runner_heartbeat`); grant released в `finally` submit'а
 (`cp_dispatch_grants.released_at`).
 
+Scheduled runs исполняются v1-движком (WMM-20261009-04, схемы без изменений):
+granted occurrence делает submit в локальный `AutomationV1Executor` (snapshot
+строится server-side из каталога `/automation`, `requireEnabled: false` —
+policy-check остаётся create-time concern), backfill'ит
+`automation_schedule_occurrences_v1.run_id` (`automation_runs_v1.id`) и
+bounded-poll'ит `automation_runs_v1.status` до terminal
+(`manifest.timeoutSeconds + margin 60с`, каждые 2с). Маппинг terminal:
+`completed`→occurrence `completed`; `partial|failed|timed_out`→`failed`
+(errorCode ранa, fallback `EXECUTION_FAILED`); `cancelled`→`RUN_CANCELLED`;
+poll-timeout→`EXECUTION_TIMEOUT` (run НЕ убивается — executor живёт своей
+жизнью). Legacy `runs`/`run_tasks` не используются и остаются пустыми
+(assert в smoke). Rollback: `WEBMM_SCHEDULER_V1_ENABLED=0`; созданные
+v1-runs остаются историей (downgrade = ignore).
+
 ## Dispatch-status readers (WMM-20261009-02, схемы без изменений)
 
 Только SELECT поверх существующих таблиц/индексов

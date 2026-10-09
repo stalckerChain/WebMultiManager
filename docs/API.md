@@ -580,5 +580,12 @@ running-рантаймах (терминал ничего не держит, с�
 - Внутренний runtime→CP канал (HMAC, fixed ops, без host/path input):
   `POST /internal/scheduler/offer|heartbeat|release`,
   `GET /internal/scheduler/poll?offer_id=`.
+- Scheduled runs исполняются v1-движком (WMM-20261009-04, API не меняется):
+  granted occurrence делает submit в локальный `AutomationV1Executor` через
+  тот же внутренний entry (`submitRun`), что и manual-путь; snapshot
+  строится server-side из каталога `/automation` (клиентский snapshot не
+  принимается). `automation_schedule_occurrences_v1.run_id` заполняется
+  `automation_runs_v1.id`; occurrence-статусы и grant/hold-механика те же.
+  Legacy `runs`/`run_tasks` не трогаются.
 - Scheduler CRUD UI не входит (только API+dispatch); Admin Users UI показывает
   лимиты и блок dispatch N.

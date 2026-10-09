@@ -204,12 +204,19 @@ async function runBootstrap(deps = {}) {
         try {
           const factory = deps.runtimeSchedulerV1Factory
             || require('./scheduler/scheduler-v1-integration').createRuntimeScheduler;
+          // WMM-20261009-04: тик заминает runs через локальный v1-executor
+          // (snapshot из каталога, automation lease), а не legacy launchRun.
+          const executor = deps.automationExecutor || (() => {
+            const { AutomationV1Executor } = require('./services/automation-v1-executor');
+            return new AutomationV1Executor();
+          })();
           runtimeSchedulerV1 = await factory({
             controlPlaneBaseUrl: process.env.WEBMM_CP_INTERNAL_URL || 'http://webmm-control-plane:3101',
             runtimeToken: v1Token,
             userId: v1UserId,
             runtimeId: process.env.HOSTNAME || 'runtime',
-            launchRun: deps.launchRun || ((runId, launchOpts) => require('./executor/launcher').launchRun(runId, launchOpts)),
+            executor,
+            catalogueRoot: process.env.WEBMM_CATALOGUE_ROOT || process.env.WEBMM_AUTOMATION_ROOT,
           });
           await runtimeSchedulerV1.start();
           if (deps.onRuntimeSchedulerV1Started) deps.onRuntimeSchedulerV1Started(runtimeSchedulerV1);

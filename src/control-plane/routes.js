@@ -88,6 +88,7 @@ const cookieSerializers = require('./cookie-serializers');
 const browserSerializers = require('./browser-serializers');
 const streamTickets = require('./stream-tickets');
 const cataloguePolicy = require('./catalogue-policy');
+const { buildSnapshot } = require('../automation-snapshot');
 
 // WMM-20260930-04: server-owned caps for multi-profile runs. Must match the
 // runtime executor (single source of truth lives in the runtime; these are
@@ -1336,27 +1337,6 @@ function createControlPlaneRouter(options = {}) {
     if (req.query && Object.keys(req.query).length) throw Object.assign(new Error('query'), { code: 'INVALID_RUN_INPUT' });
   }
 
-  function runSnapshot(projectId) {
-    const cfg = catalogueConfig();
-    const records = cataloguePolicy.scanCatalogue(cfg.catalogueRoot);
-    const record = records.get(projectId);
-    const validIds = new Set([...records.values()].filter((item) => item.valid).map((item) => item.projectId));
-    const enabled = new Set(cataloguePolicy.readPolicy(cfg.policyPath, validIds).enabledIds);
-    if (!record) throw Object.assign(new Error('unknown'), { code: 'PROJECT_NOT_FOUND' });
-    if (!enabled.has(projectId)) throw Object.assign(new Error('disabled'), { code: 'PROJECT_NOT_ENABLED' });
-    if (!record.valid || !record.manifest) throw Object.assign(new Error('invalid'), { code: 'PROJECT_UNAVAILABLE' });
-    const manifestPath = path.join(cfg.catalogueRoot, 'projects', projectId, 'project.json');
-    const raw = fs.readFileSync(manifestPath);
-    const entrypointPath = path.join(cfg.catalogueRoot, 'projects', projectId, record.manifest.entrypoint);
-    const entrypoint = fs.readFileSync(entrypointPath);
-    return {
-      projectId,
-      manifestSha256: crypto.createHash('sha256').update(raw).digest('hex'),
-      entrypointSha256: crypto.createHash('sha256').update(entrypoint).digest('hex'),
-      manifest: record.manifest,
-    };
-  }
-
   // Upstream runtime bodies carry flat stable codes ({ error, code }); legacy
   // ApiError bodies nest under error.code. Accept either shape, never relay.
   function upstreamRunCode(err) {
@@ -1478,7 +1458,11 @@ function createControlPlaneRouter(options = {}) {
         if (!Number.isInteger(n) || n < 1) throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
         clampedParallel = Math.min(n, MAX_PARALLEL_LIMIT);
       }
-      const snapshotResult = runSnapshot(req.body.projectId);
+      const snapshotResult = buildSnapshot(req.body.projectId, {
+        catalogueRoot: catalogueConfig().catalogueRoot,
+        policyPath: catalogueConfig().policyPath,
+        requireEnabled: true,
+      });
       // WMM-20260930-04: preflight every profile — stable 404 for absent, no run record.
       for (const pid of runProfiles) {
         await profileRequest({ ...ctx.target, op: 'getProfile', profileId: pid });

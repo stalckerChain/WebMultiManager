@@ -2,6 +2,8 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { EventEmitter } from 'events';
+import crypto from 'crypto';
 const { v4: uuidv4 } = require('uuid');
 
 /**
@@ -16,6 +18,10 @@ const {
 } = require('../../src/control-plane/scheduler-arbiter-client');
 const { createRuntimeScheduler } = require('../../src/scheduler/scheduler-v1-integration');
 const { SCHEDULER_V1_TABLES_SQL, createSchedulerV1Queries } = require('../../src/scheduler/scheduler-v1.js');
+const { AutomationV1Executor } = require('../../src/services/automation-v1-executor');
+const { createAutomationV1Queries } = require('../../src/db/automation-v1');
+const { createBrowserLifecycleQueries } = require('../../src/db/browser-instances');
+const { createTables } = require('../../src/db/schema');
 
 const MASTER_KEY = 'integration-runtime-master-key-0123456789abcdef';
 const USER_ID = 'a'.repeat(32);
@@ -26,14 +32,33 @@ const USER_ID = 'a'.repeat(32);
 // destructured at module load).
 let tmpDataDir;
 let db;
+// WMM-20261009-04: catalogue fixture root (project 'proj-test').
+let tmpCatalogueRoot;
 beforeAll(() => {
   tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wmm-v1-wiring-'));
   process.env.MULTIMANAGER_DATA_DIR = tmpDataDir;
   db = require('../../src/db').initDatabase();
+  tmpCatalogueRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wmm-v1-cat-'));
+  const projectDir = path.join(tmpCatalogueRoot, 'projects', 'proj-test');
+  fs.mkdirSync(projectDir, { recursive: true });
+  const manifest = {
+    projectId: 'proj-test',
+    displayName: 'Test Project',
+    version: '1.0.0',
+    manifestFormat: 'webmm-automation-project',
+    manifestVersion: 1,
+    entrypoint: 'main.py',
+    timeoutSeconds: 1,
+  };
+  const raw = JSON.stringify(manifest);
+  const entry = 'print("ok")\n';
+  fs.writeFileSync(path.join(projectDir, 'project.json'), raw);
+  fs.writeFileSync(path.join(projectDir, 'main.py'), entry);
 });
 afterAll(() => {
   try { require('../../src/db').closeDatabase(); } catch { /* ignore */ }
   try { fs.rmSync(tmpDataDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  try { fs.rmSync(tmpCatalogueRoot, { recursive: true, force: true }); } catch { /* ignore */ }
   delete process.env.MULTIMANAGER_DATA_DIR;
 });
 
@@ -162,7 +187,6 @@ describe('scheduler-v1-integration heartbeat cadence (WMM-20261009-03 §4.3)', (
       runtimeToken: token,
       runtimeId: 'rt-test',
       userId: USER_ID,
-      launchRun: async () => {},
       ...overrides,
     });
   }
@@ -208,7 +232,14 @@ describe('scheduler-v1-integration heartbeat cadence (WMM-20261009-03 §4.3)', (
       return { ok: false, status: 404, text: async () => 'not found', json: async () => ({}) };
     };
     insertDueOccurrence();
-    const scheduler = makeScheduler(deriveRuntimeToken(USER_ID, MASTER_KEY), { pollTimeoutMs: 50 });
+    // Executor returning a completed run immediately: the granted occurrence
+    // lands in `executing` (grant picked up) then completes.
+    const runId = uuidv4();
+    const executor = {
+      submitRun: vi.fn(() => ({ id: runId })),
+      queries: { getRun: vi.fn(() => ({ id: runId, status: 'completed' })) },
+    };
+    const scheduler = makeScheduler(deriveRuntimeToken(USER_ID, MASTER_KEY), { pollTimeoutMs: 50, executor, catalogueRoot: tmpCatalogueRoot, pollIntervalMs: 10 });
     // Tick 1: offer, no grant -> occurrence becomes 'offered'.
     await scheduler.tick();
     let rows = db.prepare('SELECT status FROM automation_schedule_occurrences_v1').all();
@@ -216,10 +247,17 @@ describe('scheduler-v1-integration heartbeat cadence (WMM-20261009-03 §4.3)', (
     // Arbiter issues the grant between ticks.
     grantIssued = true;
     grantId = 'c'.repeat(8) + '-0000-4000-8000-000000000000';
-    // Tick 2: the offered occurrence must be re-driven and granted.
+    // Tick 2: the offered occurrence must be re-driven, granted, submitRun
+    // called, run_id backfilled, and the occurrence completed.
     await scheduler.tick();
-    rows = db.prepare('SELECT status FROM automation_schedule_occurrences_v1').all();
+    rows = db.prepare('SELECT status, run_id FROM automation_schedule_occurrences_v1').all();
     expect(rows.map((r) => r.status)).toEqual(['completed']);
+    expect(rows[0].run_id).toBe(runId);
+    expect(executor.submitRun).toHaveBeenCalledTimes(1);
+    expect(executor.submitRun).toHaveBeenCalledWith(expect.objectContaining({
+      profileIds: expect.arrayContaining([expect.any(String)]),
+      maxParallel: 1,
+    }));
   });
 
   it('beats running after a submit, and heartbeat failure never breaks the tick', async () => {
@@ -240,7 +278,13 @@ describe('scheduler-v1-integration heartbeat cadence (WMM-20261009-03 §4.3)', (
       return { ok: false, status: 404, text: async () => 'not found', json: async () => ({}) };
     };
     insertDueOccurrence();
-    const scheduler = makeScheduler(deriveRuntimeToken(USER_ID, MASTER_KEY));
+    // Executor returning a terminal run immediately: occurrence completes.
+    const runId = uuidv4();
+    const executor = {
+      submitRun: vi.fn(() => ({ id: runId })),
+      queries: { getRun: vi.fn(() => ({ id: runId, status: 'completed' })) },
+    };
+    const scheduler = makeScheduler(deriveRuntimeToken(USER_ID, MASTER_KEY), { executor, catalogueRoot: tmpCatalogueRoot, pollIntervalMs: 5 });
     // Tick must resolve even though heartbeat throws.
     await scheduler.tick();
     const hbAttempt = calls.find((c) => c.path.includes('/heartbeat'));
@@ -249,5 +293,9 @@ describe('scheduler-v1-integration heartbeat cadence (WMM-20261009-03 §4.3)', (
     // The grant was released after submit (finally block).
     const release = calls.find((c) => c.path.includes('/release'));
     expect(release).toBeTruthy();
+    // Occurrence reached completed with run_id backfilled.
+    const rows = db.prepare('SELECT status, run_id FROM automation_schedule_occurrences_v1').all();
+    expect(rows.map((r) => r.status)).toEqual(['completed']);
+    expect(rows[0].run_id).toBe(runId);
   });
 });

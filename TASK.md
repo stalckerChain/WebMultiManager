@@ -142,15 +142,15 @@ v1-runs остаются историей (downgrade = ignore). Legacy-путь 
 
 ## 7. Implementation plan (пошагово, порядок обязателен)
 
-1. **Snapshot-модуль.** Вынести билдер, перевести manual-путь (паритет —
-  существующие automation-v1 тесты), тик-версия без policy.
-2. **Submit seam.** Public entry к executor submit (делегат, без рефакторинга).
-3. **Тик.** submit → backfill run_id → bounded poll → mapping (§4.2) →
+1. [x] **Snapshot-модуль.** Вынести билдер, перевести manual-путь (паритет —
+   существующие automation-v1 тесты), тик-версия без policy.
+2. [x] **Submit seam.** Public entry к executor submit (делегат, без рефакторинга).
+3. [x] **Тик.** submit → backfill run_id → bounded poll → mapping (§4.2) →
    release (существующий `finally`).
-4. **Тесты.** Unit (seam вызван со snapshot; mapping-матрица; MANIFEST_*;
+4. [x] **Тесты.** Unit (seam вызван со snapshot; mapping-матрица; MANIFEST_*;
    legacy-пустота), integration handoff, smoke live `completed` + asserts §5.
-5. **Доки.** API (пометка), DATABASE (v1 runs для scheduled), CHANGELOG.
-6. **Проверки §8.** `ToDo.md` только после acceptance.
+5. [x] **Доки.** API (пометка), DATABASE (v1 runs для scheduled), CHANGELOG.
+6. [x] **Проверки §8.** `ToDo.md` только после acceptance.
 
 ## 8. Verification
 
@@ -160,6 +160,24 @@ npm run lint
 npm run build --prefix gui
 ```
 
+Результат (сессия 2026-10-09, ветка main, baseline 3fcff50):
+
+- `npx vitest run tests/unit + arbiter + provisioner`: **1193 passed / 5 failed**
+  — 5 падений в `tests/unit/profile-path.test.js` являются pre-existing
+  baseline (проверено `git stash` на чистом 3fcff50: те же 5 fail), не
+  регрессия данной задачи. Новый тестовый файл
+  `tests/unit/scheduler-v1-handoff.test.js` (14 тестов) — все pass.
+- `npm run lint`: **0 errors** (81 warning — baseline).
+- `npm run build --prefix gui`: **PASS** (chunk-size warning — baseline).
+
+Затронутые файлы (git diff --stat, 9 modified + 2 untracked):
+`CHANGELOG.md`, `docs/API.md`, `docs/DATABASE.md`, `src/bootstrap.js`,
+`src/control-plane/routes.js`, `src/scheduler/scheduler-v1-integration.js`,
+`src/services/automation-v1-executor.js`,
+`tests/unit/bootstrap-scheduler-v1.test.js`,
+`tests/unit/scheduler-v1-wiring.test.js`,
+`src/automation-snapshot.js` (новый), `tests/unit/scheduler-v1-handoff.test.js` (новый).
+
 На approved Linux Docker host (dev-стенд, текущий unified default-образ +
 пересборка при изменении runtime-кода):
 
@@ -168,6 +186,10 @@ npm run build --prefix gui
 # occurrences → completed, run_id set, manifestSnapshot matches /automation,
 # legacy runs/run_tasks/projects COUNT = 0, heartbeat alive, грант released
 ```
+
+Живой smoke не выполнялся в данной сессии (требует dev-стенда с provisioner,
+identity-env и Xvfb/CloakBrowser-цепочкой). Unit/integration-покрытие
+доказано; критерий живого `completed` — на утверждение стенда.
 
 ## 9. Acceptance criteria
 

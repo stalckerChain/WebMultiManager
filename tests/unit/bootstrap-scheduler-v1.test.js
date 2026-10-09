@@ -34,6 +34,8 @@ function baseDeps(overrides = {}) {
     skipLogCleanup: true,
     compositionFactory: () => ({ runtime: null, service: null }),
     scheduler: { start: vi.fn(), stop: vi.fn() },
+    // WMM-20261009-04: injected stub executor (no real DB in these tests).
+    automationExecutor: { submitRun: vi.fn(), queries: {} },
     ...overrides,
   };
 }
@@ -86,19 +88,20 @@ describe('bootstrap v1 scheduler wiring (WMM-20261009-03)', () => {
       userId: VALID_UID,
       runtimeId: 'rt-test',
     });
-    expect(typeof h.created[0].launchRun).toBe('function');
+    // WMM-20261009-04: tick gets the executor, not a legacy launcher.
+    expect(h.created[0].executor).toBeTruthy();
+    expect(h.created[0].launchRun).toBeUndefined();
     expect(result.runtimeSchedulerV1).toBeTruthy();
     expect(result.runtimeSchedulerV1.stop).toBeTypeOf('function');
   });
 
-  it('uses explicit WEBMM_CP_INTERNAL_URL and injected launchRun', async () => {
+  it('uses explicit WEBMM_CP_INTERNAL_URL and injected executor', async () => {
     setV1Env();
     process.env.WEBMM_CP_INTERNAL_URL = 'http://127.0.0.1:3199';
-    const launchRun = vi.fn();
     const h = makeFactoryHarness();
-    const result = await runBootstrap(baseDeps({ skipServer: true, runtimeSchedulerV1Factory: h.factory, launchRun }));
+    const result = await runBootstrap(baseDeps({ skipServer: true, runtimeSchedulerV1Factory: h.factory }));
     expect(h.created[0].controlPlaneBaseUrl).toBe('http://127.0.0.1:3199');
-    expect(h.created[0].launchRun).toBe(launchRun);
+    expect(h.created[0].executor).toBeTruthy();
     expect(result.runtimeSchedulerV1).toBeTruthy();
   });
 

@@ -99,6 +99,13 @@ class AutomationV1Executor {
     return this._submitMulti({ snapshot: request.snapshot, profileIds: request.profileIds, maxParallel: request.maxParallel });
   }
 
+  // WMM-20261009-04: public submit seam for the v1 scheduler tick. Thin
+  // delegate to _submitMulti (no refactor of the executor internals) so the
+  // tick and the runtime gateway op share one internal entry.
+  submitRun({ snapshot, profileIds, maxParallel }) {
+    return this.submit({ snapshot, profileIds, maxParallel });
+  }
+
   _submitSingle(request) {
     if (!request || typeof request !== 'object' || Array.isArray(request) || Object.keys(request).some((key) => !['snapshot', 'profileId'].includes(key))) throw safeError('INVALID_REQUEST');
     const { snapshot, profileId } = request;

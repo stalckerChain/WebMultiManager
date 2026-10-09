@@ -1,0 +1,350 @@
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+
+/**
+ * WMM-20261009-04: unit tests for the v1-tick -> v1-executor handoff.
+ *
+ * Matrix:
+ *  - buildSnapshot: parity with the manual path, requireEnabled=false (tick),
+ *    MANIFEST_UNAVAILABLE -> PROJECT_UNAVAILABLE code.
+ *  - Executor submit seam: submitRun delegates to _submitMulti via submit.
+ *  - Tick submitRun: terminal mapping matrix (completed/failed/cancelled/
+ *    timed_out/poll-timeout/submit-throw), run_id backfill, legacy emptiness.
+ */
+
+const { buildSnapshot } = require('../../src/automation-snapshot');
+const { AutomationV1Executor } = require('../../src/services/automation-v1-executor');
+const { createRuntimeScheduler } = require('../../src/scheduler/scheduler-v1-integration');
+const { v4: uuidv4 } = require('uuid');
+const Database = require('better-sqlite3');
+
+const MASTER_KEY = 'wmm-20261009-04-master-key-0123456789abcdef';
+const USER_ID = 'a'.repeat(32);
+
+// --- Catalogue fixture -----------------------------------------------------
+let catalogueRoot;
+const PROJECT_ID = 'proj-test';
+
+function writeManifest(overrides = {}) {
+  const projectDir = path.join(catalogueRoot, 'projects', PROJECT_ID);
+  fs.mkdirSync(projectDir, { recursive: true });
+  const manifest = {
+    projectId: PROJECT_ID,
+    displayName: 'Test Project',
+    version: '1.0.0',
+    manifestFormat: 'webmm-automation-project',
+    manifestVersion: 1,
+    entrypoint: 'main.py',
+    timeoutSeconds: 1,
+    ...overrides,
+  };
+  fs.writeFileSync(path.join(projectDir, 'project.json'), JSON.stringify(manifest));
+  fs.writeFileSync(path.join(projectDir, 'main.py'), 'print("ok")\n');
+  return manifest;
+}
+
+function removeManifest() {
+  fs.rmSync(path.join(catalogueRoot, 'projects', PROJECT_ID), { recursive: true, force: true });
+}
+
+beforeAll(() => {
+  catalogueRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wmm-04-snap-'));
+  writeManifest();
+});
+
+afterAll(() => {
+  try { fs.rmSync(catalogueRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+});
+
+describe('automation-snapshot buildSnapshot (WMM-20261009-04)', () => {
+  it('builds a snapshot with hash pins for a valid project', () => {
+    const snapshot = buildSnapshot(PROJECT_ID, { catalogueRoot, requireEnabled: false });
+    expect(snapshot.projectId).toBe(PROJECT_ID);
+    expect(snapshot.manifestSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(snapshot.entrypointSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(snapshot.manifest.entrypoint).toBe('main.py');
+    expect(snapshot.manifest.timeoutSeconds).toBe(1);
+  });
+
+  it('requireEnabled=false (tick) does not consult the policy file', () => {
+    // No policy file exists at the resolved path; a policy-gated call would
+    // throw PROJECT_NOT_ENABLED. The tick variant must not.
+    expect(() => buildSnapshot(PROJECT_ID, { catalogueRoot, requireEnabled: false })).not.toThrow();
+  });
+
+  it('invalid manifest -> PROJECT_UNAVAILABLE', () => {
+    const manifestPath = path.join(catalogueRoot, 'projects', PROJECT_ID, 'project.json');
+    const good = fs.readFileSync(manifestPath);
+    fs.writeFileSync(manifestPath, '{ broken json');
+    try {
+      let caught = null;
+      try { buildSnapshot(PROJECT_ID, { catalogueRoot, requireEnabled: false }); } catch (e) { caught = e; }
+      expect(caught).toBeTruthy();
+      expect(caught.code).toBe('PROJECT_UNAVAILABLE');
+    } finally {
+      fs.writeFileSync(manifestPath, good);
+    }
+  });
+
+  it('unknown project -> PROJECT_NOT_FOUND', () => {
+    let caught = null;
+    try { buildSnapshot('no-such-project', { catalogueRoot, requireEnabled: false }); } catch (e) { caught = e; }
+    expect(caught).toBeTruthy();
+    expect(caught.code).toBe('PROJECT_NOT_FOUND');
+  });
+});
+
+describe('AutomationV1Executor submit seam (WMM-20261009-04 §4.1)', () => {
+  function makeExecutor() {
+    const db = new Database(':memory:');
+    const { createTables } = require('../../src/db/schema');
+    createTables(db);
+    db.prepare("INSERT INTO profiles (id, number, name, fingerprint_seed, platform, user_agent, screen_resolution, hardware_cores, hardware_memory, extensions, tags, notes, status) VALUES ('11111111-1111-4111-8111-111111111111', 1, 'p', 'seed', 'windows', 'ua', '1280x800', 2, 4, '[]', '[]', '', 'stopped')").run();
+    return {
+      db,
+      executor: new AutomationV1Executor({
+        db,
+        automationRoot: catalogueRoot,
+        dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'wmm-04-run-')),
+        python: '/bin/sh',
+        browserLifecycle: {
+          start: async (args) => ({ browser_instance_id: args.browserInstanceId }),
+          runtime: { getCdpEndpoint: async () => 'http://127.0.0.1:19999' },
+          stop: async () => ({}),
+        },
+        spawn: () => {
+          const { EventEmitter } = require('events');
+          const child = new EventEmitter();
+          child.pid = 99999;
+          child.exitCode = null;
+          child.stdout = new EventEmitter();
+          child.stderr = new EventEmitter();
+          queueMicrotask(() => { child.exitCode = 0; child.emit('close', 0); });
+          return child;
+        },
+      }),
+    };
+  }
+
+  it('submitRun is a public delegate: same submit entry as the gateway op', () => {
+    const { db, executor } = makeExecutor();
+    const snapshot = buildSnapshot(PROJECT_ID, { catalogueRoot, requireEnabled: false });
+    const run = executor.submitRun({ snapshot, profileIds: ['11111111-1111-4111-8111-111111111111'], maxParallel: 1 });
+    expect(run).toBeTruthy();
+    expect(run.project_id).toBe(PROJECT_ID);
+    const tasks = executor.queries.getTasks(run.id);
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0].profile_id).toBe('11111111-1111-4111-8111-111111111111');
+    db.close();
+  });
+
+  it('submitRun rejects an invalid snapshot (defense-in-depth via validateManifestSnapshot)', () => {
+    const { db, executor } = makeExecutor();
+    const snapshot = buildSnapshot(PROJECT_ID, { catalogueRoot, requireEnabled: false });
+    const tampered = { ...snapshot, manifestSha256: 'a'.repeat(64) };
+    let caught = null;
+    try { executor.submitRun({ snapshot: tampered, profileIds: ['11111111-1111-4111-8111-111111111111'], maxParallel: 1 }); } catch (e) { caught = e; }
+    expect(caught).toBeTruthy();
+    expect(caught.code).toBe('MANIFEST_MISMATCH');
+    expect(db.prepare('SELECT COUNT(*) AS c FROM automation_runs_v1').get().c).toBe(0);
+    db.close();
+  });
+});
+
+// --- Tick submitRun matrix ------------------------------------------------
+// The tick resolves getDatabase() at tick time through its own require of
+// ../db, so the production initDatabase path is exercised here (a property
+// patch on the module would not be visible to the reference destructured at
+// module load).
+let tmpDataDir;
+let db;
+beforeAll(() => {
+  tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wmm-04-handoff-'));
+  process.env.MULTIMANAGER_DATA_DIR = tmpDataDir;
+  db = require('../../src/db').initDatabase();
+});
+afterAll(() => {
+  try { require('../../src/db').closeDatabase(); } catch { /* ignore */ }
+  try { fs.rmSync(tmpDataDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  delete process.env.MULTIMANAGER_DATA_DIR;
+});
+
+function insertOccurrence(overrides = {}) {
+  const scheduleId = uuidv4();
+  const occId = uuidv4();
+  const profileId = '11111111-1111-4111-8111-111111111111';
+  const now = new Date(Date.now() - 60_000).toISOString();
+  db.prepare(`
+    INSERT INTO automation_schedules_v1
+      (id, user_id, project_name, profile_id, template_run_id, cron_expr, time_of_day, days_of_week, timezone, is_active, next_fire_at, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 'UTC', 0, NULL, ?, ?)
+  `).run(scheduleId, USER_ID, PROJECT_ID, profileId, uuidv4(), '09:00', '[]', now, now);
+  db.prepare(`
+    INSERT INTO automation_schedule_occurrences_v1
+      (id, schedule_id, user_id, project_name, profile_id, template_run_id, run_id, task_ids_json, scheduled_for, planned_start_at, status, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'pending', ?, ?)
+  `).run(occId, scheduleId, USER_ID, PROJECT_ID, profileId, uuidv4(), JSON.stringify([profileId]), now, now, now, now);
+  // profiles table row for FK-free integrity of the occurrence profile.
+  db.prepare("INSERT OR IGNORE INTO profiles (id, number, name, fingerprint_seed, platform, user_agent, screen_resolution, hardware_cores, hardware_memory, extensions, tags, notes, status) VALUES (?, 1, 'p', 'seed', 'windows', 'ua', '1280x800', 2, 4, '[]', '[]', '', 'stopped')").run(profileId);
+  return { scheduleId, occId, profileId };
+}
+
+function arbiterFetch() {
+  return async (url, opts = {}) => {
+    const p = String(url).replace(/^https?:\/\/[^/]+/, '');
+    if (p.includes('/heartbeat')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    if (p.includes('/offer')) return { ok: true, status: 201, json: async () => ({ offerId: uuidv4(), status: 'offered' }) };
+    if (p.includes('/poll')) return { ok: true, status: 200, json: async () => ({ grantId: uuidv4(), holdUntil: new Date(Date.now() + 60_000).toISOString() }) };
+    if (p.includes('/release')) return { ok: true, status: 200, json: async () => ({ released: true }) };
+    return { ok: false, status: 404, text: async () => 'not found', json: async () => ({}) };
+  };
+}
+
+function tickWithExecutor(executor, overrides = {}) {
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = arbiterFetch();
+  const scheduler = createRuntimeScheduler({
+    controlPlaneBaseUrl: 'http://cp:3101',
+    runtimeAuthKey: MASTER_KEY,
+    runtimeToken: MASTER_KEY,
+    runtimeId: 'rt-test',
+    userId: USER_ID,
+    executor,
+    catalogueRoot,
+    pollIntervalMs: 5,
+    ...overrides,
+  });
+  return { tick: scheduler.tick, restore: () => { globalThis.fetch = savedFetch; } };
+}
+
+describe('tick submitRun terminal mapping (WMM-20261009-04 §4.2)', () => {
+  beforeEach(() => {
+    db.exec('DELETE FROM automation_schedule_occurrences_v1');
+    db.exec('DELETE FROM automation_schedules_v1');
+  });
+
+  function runStatusExecutor(status, errorCode = null) {
+    const runId = uuidv4();
+    return {
+      submitRun: vi.fn(() => ({ id: runId })),
+      queries: { getRun: vi.fn(() => ({ id: runId, status, error_code: errorCode })) },
+      runId,
+    };
+  }
+
+  it('completed -> occurrence completed with run_id backfilled', async () => {
+    const { occId } = insertOccurrence();
+    const executor = runStatusExecutor('completed');
+    const { tick, restore } = tickWithExecutor(executor);
+    await tick();
+    restore();
+    const row = db.prepare('SELECT status, run_id FROM automation_schedule_occurrences_v1 WHERE id = ?').get(occId);
+    expect(row.status).toBe('completed');
+    expect(row.run_id).toBe(executor.runId);
+  });
+
+  it('failed -> occurrence failed with run error code (fallback EXECUTION_FAILED)', async () => {
+    const { occId } = insertOccurrence();
+    const executor = runStatusExecutor('failed', 'PROCESS_FAILED');
+    const { tick, restore } = tickWithExecutor(executor);
+    await tick();
+    restore();
+    const row = db.prepare('SELECT status, run_id, error_code FROM automation_schedule_occurrences_v1 WHERE id = ?').get(occId);
+    expect(row.status).toBe('failed');
+    expect(row.error_code).toBe('PROCESS_FAILED');
+    expect(row.run_id).toBe(executor.runId);
+  });
+
+  it('cancelled -> occurrence failed RUN_CANCELLED', async () => {
+    const { occId } = insertOccurrence();
+    const executor = runStatusExecutor('cancelled');
+    const { tick, restore } = tickWithExecutor(executor);
+    await tick();
+    restore();
+    const row = db.prepare('SELECT status, error_code FROM automation_schedule_occurrences_v1 WHERE id = ?').get(occId);
+    expect(row.status).toBe('failed');
+    expect(row.error_code).toBe('RUN_CANCELLED');
+  });
+
+  it('timed_out -> occurrence failed with run code TIMED_OUT', async () => {
+    const { occId } = insertOccurrence();
+    const executor = runStatusExecutor('timed_out', 'TIMED_OUT');
+    const { tick, restore } = tickWithExecutor(executor);
+    await tick();
+    restore();
+    const row = db.prepare('SELECT status, error_code FROM automation_schedule_occurrences_v1 WHERE id = ?').get(occId);
+    expect(row.status).toBe('failed');
+    expect(row.error_code).toBe('TIMED_OUT');
+  });
+
+  it('partial -> occurrence failed PARTIAL_FAILURE', async () => {
+    const { occId } = insertOccurrence();
+    const executor = runStatusExecutor('partial', 'PARTIAL_FAILURE');
+    const { tick, restore } = tickWithExecutor(executor);
+    await tick();
+    restore();
+    const row = db.prepare('SELECT status, error_code FROM automation_schedule_occurrences_v1 WHERE id = ?').get(occId);
+    expect(row.status).toBe('failed');
+    expect(row.error_code).toBe('PARTIAL_FAILURE');
+  });
+
+  it('poll-timeout (run never terminal) -> failed EXECUTION_TIMEOUT, run untouched', async () => {
+    const { occId } = insertOccurrence();
+    const runId = uuidv4();
+    const executor = {
+      submitRun: vi.fn(() => ({ id: runId })),
+      queries: { getRun: vi.fn(() => ({ id: runId, status: 'running' })) },
+    };
+    // terminalMarginMs: 0 -> poll window = manifest timeoutSeconds (1s in fixture).
+    const { tick, restore } = tickWithExecutor(executor, { terminalMarginMs: 0 });
+    await tick();
+    restore();
+    const row = db.prepare('SELECT status, error_code, run_id FROM automation_schedule_occurrences_v1 WHERE id = ?').get(occId);
+    expect(row.status).toBe('failed');
+    expect(row.error_code).toBe('EXECUTION_TIMEOUT');
+    expect(row.run_id).toBe(runId);
+    // The run itself is never killed by the tick (executor lifecycle).
+    expect(executor.queries.getRun).toHaveBeenCalled();
+  });
+
+  it('MANIFEST_UNAVAILABLE (project gone) -> failed, grant released, tick alive', async () => {
+    const { occId } = insertOccurrence();
+    // Break the manifest (invalid checkout -> scan yields no valid record,
+    // but the project dir still exists) so buildSnapshot raises
+    // PROJECT_UNAVAILABLE, matching the tick MANIFEST_* -> failed contract.
+    fs.writeFileSync(path.join(catalogueRoot, 'projects', PROJECT_ID, 'project.json'), '{ broken json');
+    try {
+      const executor = { submitRun: vi.fn(), queries: { getRun: vi.fn() } };
+      const { tick, restore } = tickWithExecutor(executor);
+      await tick();
+      restore();
+      const row = db.prepare('SELECT status, error_code FROM automation_schedule_occurrences_v1 WHERE id = ?').get(occId);
+      expect(row.status).toBe('failed');
+      expect(row.error_code).toBe('PROJECT_UNAVAILABLE');
+      expect(executor.submitRun).not.toHaveBeenCalled();
+    } finally {
+      writeManifest();
+    }
+  });
+
+  it('legacy runs/run_tasks tables stay empty after dispatch', async () => {
+    insertOccurrence();
+    const executor = runStatusExecutor('completed');
+    const { tick, restore } = tickWithExecutor(executor);
+    await tick();
+    restore();
+    // Legacy tables exist in the schema (kept untouched by this task).
+    const legacyRuns = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='runs'").get();
+    if (legacyRuns) {
+      expect(db.prepare('SELECT COUNT(*) AS c FROM runs').get().c).toBe(0);
+    }
+    const legacyTasks = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='run_tasks'").get();
+    if (legacyTasks) {
+      expect(db.prepare('SELECT COUNT(*) AS c FROM run_tasks').get().c).toBe(0);
+    }
+    // The v1 executor tables are the only run storage the tick uses.
+    expect(db.prepare('SELECT COUNT(*) AS c FROM automation_runs_v1').get().c).toBe(0);
+  });
+});
