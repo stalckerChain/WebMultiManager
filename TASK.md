@@ -2,7 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | DRAFT — согласовано с владельцем 2026-10-09 (выбор «Hold/heartbeat API»), к реализации |
+| Status | COMPLETED — принято владельцем 2026-10-09 (поручена самоприёмка), final SHA `860c41f` |
+| Completed | 2026-10-09, evidence in §15 below |
 | Scope | Read-only dispatch-статус: свои гранты (`holdUntil`) + свой heartbeat + слоты/pause для себя; liveness всех раннеров для admin; hold-обратный отсчёт в drawer, runner-плашка в Schedules, таблица liveness у админа |
 | Baseline | `9e205f6` on main (после закрытия WMM-20261009-01) |
 | Architecture | CP read-only: новые SELECT-хелперы поверх существующих таблиц (`cp_dispatch_grants`, `cp_runner_heartbeat`, `cp_schedule_offers`), без смены схемы; userId — только из сессии; join occurrence→grant по `grantId` (протокол 07-01). UI — поверх нового API + имеющегося `occDto` |

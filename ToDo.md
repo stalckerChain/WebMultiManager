@@ -17,9 +17,13 @@ PASS, живой redraw PASS — баннер ушёл на t+15с),
 **WMM-20261008-01 единый RUNTIME_IMAGE-дефолт** COMPLETED 2026-10-08/09
 (pin 4/4, lint 0 errors, build PASS, dev-стенд без override PASS) и
 **WMM-20261009-01 grant-индикаторы в Scheduler UI** COMPLETED 2026-10-09
-(матрица 6/6, store 7/7, recent-50 API-фикс, redraw 5/5). Кандидаты на
-следующие срезы: полный cron UI, `hold_until`/heartbeat API-срез,
-валидация `projectName` по каталогу, унификация control-plane тегов.
+(матрица 6/6, store 7/7, recent-50 API-фикс, redraw 5/5) и
+**WMM-20261009-02 hold/heartbeat API + индикаторы арбитра** COMPLETED
+2026-10-09 (ридеры 3/3, CP-изоляция 4/4, store 3/3, живой hold-countdown
+`13:20`, strip alive, admin liveness). Кандидаты на следующие срезы:
+wiring мёртвого v1 dispatch loop (HIGH — scheduled automation молча не
+диспатчится), полный cron UI, валидация `projectName` по каталогу,
+унификация control-plane тегов.
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))
