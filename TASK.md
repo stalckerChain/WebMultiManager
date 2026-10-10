@@ -1,83 +1,117 @@
-# TASK — WMM-20261011-01: Scheduler-v1 таблицы создаются с первого прохода (migration-order quirk)
+# TASK — WMM-20261011-02: Полный cron UI (cronExpr end-to-end: парсер, API, preview, интерфейс)
 
 | Field | Value |
 |---|---|
-| Status | COMPLETED — принято владельцем 2026-10-11 (review re-proof пройден лично: quirk доказан stash-тестом до/после) |
-| Completed | 2026-10-11. Ensure вне widening-ветки: quirk-кейс green, no-op второго прохода, widening цел, suites 1086/5 pre-existing, lint 0, build PASS. |
-| Baseline | `f9783f7` on main (close WMM-20261010-04 legacy slice 2) |
-| Scope | Вынести ensure scheduler-v1 таблиц из `migrateAutomationV1Statuses` в безусловный шаг `migrateTables`: БД без v1-таблиц получает полный набор за один проход. Поведение widening-миграции, integrity-чеков и остальных веток не меняется |
-| Architecture | Разделение «ensure» и «migrate»: создание таблиц — идемпотентный ensure всегда; rebuild/widening — только по необходимости. Один проход `initDatabase` оставляет БД полностью готовой, второй проход — no-op |
+| Status | DRAFT — согласовано с владельцем 2026-10-11 (выбрано вместо CP-тегов, probe-чистки и account-setup — крупнейший пользовательский пробел), к реализации |
+| Baseline | `d59ba1e` on main (docs TASK WMM-20261011-01) |
+| Scope | Cron-расписания из UI: расширенный парсер (ranges/steps), Vixie-семантика, матчинг в IANA-timezone расписания, `cronExpr` в runtime+CP API (строго один режим), CP-local preview следующих срабатываний, редактор в Schedules.vue. Недельный режим не меняется |
+| Architecture | Движок уже хранит/тикает `cron_expr` (колонка, `computeDue`, next-пересчёт в тике), но прод-пути его не пишут (API шьёт `null`, DTO без поля, UI без ввода) и парсер покрывает игрушечное подмножество. Срез доводит существующий каркас до контракта, не изобретая второй планировщик. Новых зависимостей нет (TZ — stdlib Intl) |
 | Persistent Goal | §15 ниже, активировать до реализации |
 
 ## 1. Context and goal
 
-Наблюдение из приёмки 10-04: `automation_schedules_v1` / `automation_schedule_occurrences_v1` создаются строками `schema.js:310-318` внутри `migrateAutomationV1Statuses`, а та вызывается из `migrateTables` только в else-ветке `:367-391` — когда `automation_runs_v1` уже существует. БД без v1-таблиц (старый профиль volume, минимальная фикстура, любой pre-v1 слепок) за один `migrateTables` получает только runs/tasks; scheduler-таблицы появляются лишь со второго прохода.
+Состояние cron в коде — наполовину построенный мост (§3):
 
-Практический эффект: свежий/старый volume стартует с нерабочим scheduler-v1 — `createSchedulerV1Queries` готовит `INSERT INTO automation_schedules_v1` в конструкторе (`scheduler-v1.js:240+`, better-sqlite3 валидирует statement сразу), т.е. `POST /schedules` и тик падают `no such table` до первого рестарта процесса. Маскируется тем, что на пустой fresh-БД task-probe `:244` случайно падает по FK (нет родителя) и тянет widening-путь вместе с таблицами, — т.е. сегодня спасает побочный эффект зонда, а не контракт.
+- Хранение/тик готовы: колонка `cron_expr`, `computeDue` идёт по cron-курсору, тик пересчитывает `next_fire_at` через `computeNextFromCron` — но в проде туда ничего не попадает: runtime create шьёт `cronExpr: null` (`automation-runtime.js:289`), DTO (`schedDto`, CP `safeScheduleDto`) поля не несут, UI (`Schedules.vue`, `stores/schedules.js`) ввода не имеет.
+- Парсер (`parseCron`) понимает только `*`, числа и списки через запятую — стандартные `*/15`, `1-5`, `0 9 * * 1-5` отвергаются. Полноценный UI поверх него врал бы пользователю.
+- Матчинг — в UTC (`getUTCMinutes/...`), поле `timezone` игнорируется (`computeNextFromTimeOfDay(from,…, _tz)` — параметр с подчёркиванием). TS §16.2 требует IANA-timezone и детерминированный DST.
 
-Цель среза: один `initDatabase` (createTables + один migrateTables) = полностью готовая БД всегда; повторные проходы — no-op по scheduler-части.
+Цель: расписание вида «каждый будний день в 09:30 Europe/Berlin» создаётся из UI, валидируется сервером, тикает в своей зоне, превью показывает следующие срабатывания до сохранения.
 
 ## 2. Scope
 
 In scope:
 
-- `src/db/schema.js`: вынести блок `:310-318` (exec `SCHEDULER_V1_TABLES_SQL` + `CREATE UNIQUE INDEX uq_occurrences_v1_schedule_planned`) из `migrateAutomationV1Statuses` в `migrateTables` — безусловный ensure-шаг после v1 if/else (`:364-391`), до extensions-ветки. Условие `table_info` оставить (дешёвый pre-check), `CREATE ... IF NOT EXISTS` внутри SQL — второй рубеж.
-- `migrateAutomationV1Statuses`: integrity-check `:320-323` и вся widening-логика не меняются; ранний return `:248` больше не влияет на scheduler-таблицы. Экспорт/сигнатура не меняются.
-- Тесты: fresh-BD без v1 (только profiles или пустая, БЕЗ `createTables`-v1 — точный кейс quirk): один `migrateTables` → обе scheduler-таблицы + unique-индекс есть; второй проход — no-op (schema diff пуст); уже-широкая БД — без изменений (данные/строки на месте); старые narrow-БД — widening по-прежнему доводит + таблицы есть; `createSchedulerV1Queries` конструируется на БД после одного прохода (регрессия `no such table`).
-- Доки: `docs/DATABASE.md` (абзац порядка миграций), `CHANGELOG.md`.
+- **Парсер** (`scheduler-v1.js:parseCron`): 5 полей, числа; добавить ranges (`1-5`), steps (`*/15`, `0-23/2`, `1-10/3` — шаг только с range или `*`), комбинации (`1-5,7`); границы полей (min 0-59, hour 0-23, dom 1-31, month 1-12, dow 0-6 + `7` как alias Sunday, нормализуется в 0); пробелы любые; пустые сегменты/имена (`MON`)/секундное 6-е поле — reject. Ошибки — `Error('invalid cron expression: ...')` как сейчас (контракт тестов сохранить).
+- **Семантика**: Vixie dom/dow — когда оба поля restricted (не `*`), срабатывание при совпадении ЛЮБОГО (OR); когда одно `*` — решает другое. (Менять безопасно: ни одной прод-строки с `cron_expr` не существует — API всегда писал null.)
+- **Timezone**: новый хелпер `getWallParts(date, timeZone)` (stdlib Intl, без зависимостей): cron матчится против wall-clock в зоне расписания. DST gap (несуществующее wall-время) — пропуск; DST overlap (двузначность) — оба инстанта срабатывают (разные UTC, детерминировано); задокументировать в `docs/API.md`. Недельный режим НЕ переводить (ограничение §10, отдельный срез).
+- **Runtime API** (`automation-runtime.js`): `POST /schedules` принимает `cronExpr` (строка ≤64), строго один режим: либо (`timeOfDay`+`daysOfWeek`), либо `cronExpr` (оба/ни одного → 400). Валидация: shape → parse (400) → есть срабатывание в пределах 366 дней (day-coarse + minute-fine, иначе 400 «never fires»). `cronExpr` пишется в строку (trim), `timeOfDay/daysOfWeek` второго режима — NULL? схема `NOT NULL` у `time_of_day/days_of_week` — проверить: если NOT NULL, хранить для cron-режима sentinel (`time_of_day='--:--'`? грязно). Решение при реализации: либо миграция NULLability (аддитивная, с дефолтом), либо `timeOfDay='00:00', daysOfWeek='[]'` + флаг-режим `cron_expr IS NOT NULL` как источник истины. Предпочтительно второе (без миграции); зафиксировать в evidence. `PATCH`: смена режима + пересчёт `nextFireAt` (зеркально `:306-321`); `schedDto`/`occDto` + `safeScheduleDto` (CP) несут `cronExpr`.
+- **CP proxy** (`routes.js:proxySchedule createSchedule/patchSchedule`): те же shape+parse+never-fires проверки до проксирования (CP держит копию валидации как для остальных полей — fail-fast до runtime), passthrough новых runtime-кодов не нужен (runtime отвечает тем же 400 `INVALID_SCHEDULE_INPUT`).
+- **Preview** (CP-local, без runtime): `POST /api/v1/schedules/preview`, body — тот же schedule-input (режим + timezone), ответ `{ fires: [ISO×5] }` (или меньше, если окно 366д исчерпано + `truncated: true`?). Чистая функция движка, без БД/каталога/грантов; rate-limit общий. Нужен UI для живого превью до сохранения.
+- **GUI** (`Schedules.vue` + `stores/schedules.js`): toggle режима (week / cron), cron-input + timezone (существующий input), live-preview (debounce → preview API, список + ошибки валидации серверным текстом), колонка таблицы показывает cron или время/дни, create/edit оба режима, i18n ru/en/zh.
+- **Тик**: пути есть — покрыть тестами (cron due-цепочка, next-пересчёт, DST-gap пропуск).
+- Тесты/доки/CHANGELOG как обычно.
 
 Out of scope (строго):
 
-- смена widening-логики/зондов (`:233-248`), CHECK-наборов, rebuild-паттерна;
-- перенос scheduler-таблиц в `createTables` (миграционный путь единый — через `migrateTables`; два источника истины не создаём);
-- task-probe FK-побочка (`:244` падает на пустой БД и тянет rebuild каждый проход — pre-existing, безвредно на пустых таблицах; чинить зонд — отдельный срез, см. §13);
-- `ensureGlobalParallelLimitDefault`/widening integrity-чеки — не трогать;
-- cron UI, CP-теги, WS-push, account-setup редизайн, чистка `system_config` ключей.
+- имена дней/месяцев (`MON`, `JAN`), секундное поле, `L/W/#` — не cron-стандарт Vixie-базы, не здесь;
+- перевод недельного режима на TZ-матчинг (отдельный срез; зафиксировать limitation);
+- смена tick-каденса/grant-механики, missedPolicy, retry, revoke, WS-push;
+- удаление/миграция `time_of_day/days_of_week` NOT NULL (см. решение §2 без миграции);
+- новые зависимости (Intl достаточно; `date-fns` в репо для другого — не тянуть).
 
 ## 3. Confirmed current state (code references — проверять на baseline перед правками)
 
-- Создание: `SCHEDULER_V1_TABLES_SQL` (`scheduler-v1.js:42-91`, обе таблицы + индексы + `uq_occurrences_v1_schedule_planned`), exec только в `schema.js:310-318`.
-- Вызов: `migrateTables :364-391` — if (нет runs_v1/tasks_v1 → создать, БЕЗ widening-вызова) / else (widening `:390` → внутри scheduler-блок). `initDatabase` (`db/index.js:29-51`) — один проход create+migrate.
-- Зонды: `:233-248` (max_parallel/probe-run/probe-task; ранний return `:248`).
-- Потребитель: `createSchedulerV1Queries` (`scheduler-v1.js:240+`) — `db.prepare(INSERT...)` падает при отсутствии таблиц сразу в конструкторе.
-- Маскировка: на пустой fresh-БД task-probe `:244` падает по FK (родителя `__migrate_probe__` нет) → `needsTaskWidening=true` → widening-путь тянет таблицы; на БД с профилями без v1 — первый проход без таблиц (quirk).
-- ToDo-наблюдение зафиксировано в `ToDo.md §«Наблюдения»` (f9783f7).
+- Парсер/матчинг: `scheduler-v1.js:108-135` (`*`/числа/списки, UTC-геттеры), `computeNextFromCron :156-165` (скан 31д), `computeDue :177-237` (cron-курсор `:225-226`), колонка `cron_expr :49`.
+- Тик: `scheduler-v1-integration.js:119-120` (next через cron при наличии).
+- API runtime: `schedInputError :243-263` (ключей cron нет), create `:270-287` (`cronExpr: null` `:289`), patch `:296-322` (только time/days/tz/active), `schedDto :222-231` (без cronExpr).
+- CP: `proxySchedule createSchedule` (`routes.js:1606-1619`, shape-only), `safeScheduleDto :1552-1565` (без cronExpr), patch-ключи `:1629` (без cron).
+- GUI: `Schedules.vue:56-90` (форма time/days/tz/missedPolicy, колонки `:26-29`), `stores/schedules.js:28-34` (body без cron).
+- Тесты-опоры: `scheduler-v1.test.js:52+` (`parseCron('0 9 * * 1,3,5')` — контракт формата ошибок держать), wiring/handoff cron-упоминания.
+- Прод-факт: `cron_expr` всегда NULL (других писателей колонки нет — проверить grep'ом при реализации).
 
 ## 4. Required design
 
+### 4.1 Грамматика поля
+
 ```text
-migrateTables:
-  ...legacy drop (10-04), lifecycle, v1 if/else (без изменений)...
-  НОВОЕ: ensureSchedulerV1Tables(db) — безусловно:
-    automation_schedules_v1/automation_schedule_occurrences_v1 отсутствуют
-      -> db.exec(SCHEDULER_V1_TABLES_SQL)
-    всегда -> CREATE UNIQUE INDEX IF NOT EXISTS uq_...
-migrateAutomationV1Statuses: блок :310-318 удалить (переехал), остальное 1:1.
+field := item (',' item)* ; item := '*' | '*/step' | 'a-b' | 'a-b/step' | number
+bounds: min 0-59, hour 0-23, dom 1-31, month 1-12, dow 0-6 (+7→0)
 ```
 
-- Новый хелпер рядом с миграцией (имя зафиксировать при реализации, напр. `ensureSchedulerV1Tables`), вызывается из `migrateTables`; из `migrateAutomationV1Statuses` убрать во избежание двойного пути.
-- Порядок внутри `migrateTables`: после v1 if/else, до extensions-ветки ( extensions-ветка делает свой integrity-check `:407-410` — scheduler-ensure до неё, чтобы проверки видели финал).
-- Никаких новых CHECK/индексов/колонок; `uq_occurrences_v1_schedule_planned` — тот же statement, что `:318`.
-- Rollback не нужен (аддитивный ensure; downgrade = ignore).
+- Шаг без базы (`/15`) — reject; `*/0`, out-of-range, `5-1` (инверсия), пустые item — reject. Лимит длины всего выражения 64.
+- `match(wallParts)`: числа/списки как сейчас + range/step-предикаты; dom/dow — Vixie OR (§2).
+
+### 4.2 Wall-clock helper
+
+```text
+getWallParts(instant, timeZone) -> { minute, hour, day, month, dow }
+  via Intl.DateTimeFormat('en-US', { timeZone, ..., hourCycle: 'h23' })
+```
+
+- Невалидная зона → throw (API маппит в 400; список зон не валидируем — Intl сам authority; `timeZone` длина ≤64 как сейчас).
+- Матчинг идёт по wall-частям UTC-инстанта-кандидата; скан — UTC-минутами (31д для next, 366д coarse для never-fires). DST-gap естественно пропускается (таких wall-минут нет у инстантов), overlap даёт два инстанта — оба срабатывают.
+
+### 4.3 API-контракт
+
+```text
+POST /api/v1/schedules { ..., cronExpr? } — ровно один режим, иначе 400
+  cronExpr: trim, ≤64, parse OK, fire ≤366д, иначе 400 INVALID_SCHEDULE_INPUT
+  ответ DTO + cronExpr + nextFireAt (по cron)
+PATCH: cronExpr/timeOfDay/daysOfWeek пересчёт nextFireAt; очистка режима — cronExpr: null + time/days (и наоборот)
+POST /api/v1/schedules/preview { mode-fields } -> { fires: ISO[0..5] } (CP-local, без auth-изменений: та же requireSession)
+```
+
+- Runtime и CP валидируют независимо (fail-fast на CP, defense на runtime — как projectName в 10-02).
+- `missedPolicy`/create-остальное не меняется.
+
+### 4.4 GUI
+
+- Toggle week/cron в create+edit; cron-input моноширинный + пример-плейсхолдер (`*/15 9-18 * * 1-5`); preview-блок (debounce 400мс, 5 дат локальным форматом + timezone-подпись); серверные 400 — текстом под полем; таблица: `cronExpr ?? timeOfDay + days`.
+- i18n-ключи `schedules.cron*` в ru/en/zh.
 
 ## 5. Functional / non-functional requirements
 
-- БД «только profiles» (или пустая без v1): один `migrateTables` → обе таблицы + unique-индекс; `createSchedulerV1Queries(db)` конструируется без throw; повторный проход — schema diff пуст.
-- Fresh-БД через `initDatabase`-путь: таблицы с первого прохода (а не через побочку зонда — доказать кейсом, где task-probe успешен: FK OFF? нет — кейс «БД без v1» достаточен, см. §3).
-- Существующие данные (v1 runs/tasks, schedules, profiles) — untouched; widening narrow→wide работает как раньше (регрессионные кейсы `migration-automation.test.js` green).
-- Perf: два `table_info` + (при отсутствии) один exec — пренебрежимо к времени старта.
-- Ноль новых секретов; логи не меняются (новый ensure молчит либо debug-уровень как соседи).
+- `0 9 * * 1-5` Europe/Berlin: срабатывания 09:30 Berlin wall (зим/лет — по стене, не сдвиг UTC); DST-gap день — пропуск без failed; overlap — два occurrence с разными UTC.
+- `*/15 9-18 * * *` валиден и тикает; `61 * * * *`, `MON * * * *`, `* * * *` (4 поля), `never: 0 0 30 2 *` → 400 с понятным текстом.
+- Смешанный body (cron + time/days) → 400; weekly-путь без регрессии (матрица старых тестов green).
+- Preview без сохранения: 5 дат за ≤31д; пустой `fires: []` для редких валидных (напр. 29 Feb вне окна) + флаг.
+- Perf: parse — микросекунды; next-скан ≤44k итераций на вызов (как сейчас); preview — тот же бюджет; тик-каденс не меняется.
+- Ноль новых секретов/зависимостей; логи без выражений сверх debug (cron-строка не секрет, но не спамить).
 
 ## 6. Migration and rollback
 
-Новая миграция — чистый аддитивный ensure (IF NOT EXISTS с обеих сторон). Существующие БД: отсутствует → создаётся; присутствует → no-op. Деструктивных шагов нет, backup не требуется (нечего откатывать — downgrade игнорирует таблицы как раньше игнорировал). `db/schema.js` — единственный файл схемы в срезе.
+Схема без изменений (колонка есть, NOT NULL вопрос решается без миграции по §2). Данные не мигрируются (cron-строк в проде нет). Rollback: revert кода; созданные cron-schedules после отката тикают по `computeDue`-fallback? — после revert движок cron-пути тоже старые (они и так в коде с 07-01): поведение downgrade = как до среза (невалидированные cron-строки невозможны — их нечем было создать). Отдельный kill-switch не нужен.
 
 ## 7. Implementation plan (пошагово, порядок обязателен)
 
-1. [x] **Ensure-хелпер + переезд блока.** `schema.js`: новый `ensureSchedulerV1Tables`, вызов в `migrateTables`, удаление `:310-318` из widening-функции.
-2. [x] **Тесты.** Quirk-кейс (БД без v1 → один проход → таблицы+индекс), no-op второго прохода, конструктор queries, регрессия widening (существующие кейсы).
-3. [x] **Доки.** `docs/DATABASE.md`, `CHANGELOG.md`.
-4. [x] **Проверки §8.** `ToDo.md` (наблюдение закрыть) только после acceptance.
+1. [ ] **Парсер+семантика+wall-helper.** `scheduler-v1.js` (грамматика §4.1, Vixie OR, `getWallParts`, cron-матчинг на стене). Unit-матрица (bounds/steps/ranges/OR/DST-gap/overlap/never-fires).
+2. [ ] **API runtime+CP.** `cronExpr` в create/patch/DTO (§4.3), never-fires ≤366д, решение NOT NULL (§2). Unit + gateway e2e.
+3. [ ] **Preview.** CP-local endpoint + тесты (5 дат, пустое окно, 400-кейсы).
+4. [ ] **Тик-покрытие.** Cron due/next/DST unit (пути есть — зафиксировать).
+5. [ ] **GUI.** Toggle + preview + таблица + i18n; store-тесты.
+6. [ ] **Доки.** `docs/API.md` (грамматика+семантика+DST), `docs/DATABASE.md` (пометка без схемы), `CHANGELOG.md`.
+7. [ ] **Проверки §8.** `ToDo.md` только после acceptance.
 
 ## 8. Verification
 
@@ -87,46 +121,43 @@ npm run lint
 npm run build --prefix gui
 ```
 
-Плюс живой кейс (node, без Docker): скрипт/однострочник «profiles-only БД → один migrateTables → таблицы есть → queries конструируется → второй проход diff пуст» — вывод в evidence.
-
-### Фактические результаты (review re-proof, 2026-10-11)
-
-- Quirk доказан до/после: тот же кейс на дофиксном коде (`git stash`) → таблиц нет; на фиксе → обе таблицы + uq-индекс, конструктор `createSchedulerV1Queries` без throw, второй проход no-op, integrity ok.
-- Suites: **1086 passed / 5 failed** (все 5 — `profile-path` pre-existing), lint **0 errors / 43 warnings**, migration-тесты **8/8**, build PASS (GUI в диффе нет).
-- ToDo-наблюдение закрыто пометкой о фиксе.
+Плюс живой smoke на approved host (runtime-образ с пересборкой): cron-schedule → occurrences по стене зоны → run-now/completed цепочка как в 09-04; disabled-проект по cron → failed без гранта (регрессия 10-03); preview в UI.
 
 ## 9. Acceptance criteria
 
-1. Quirk-кейс green: один проход на БД без v1 даёт обе таблицы + unique-индекс.
-2. No-op второго прохода доказан (schema diff пуст).
-3. Widening-регрессия отсутствует (`migration-automation.test.js` + friends green).
-4. Suites PASS (кроме известных pre-existing — сверить), lint 0 errors, build PASS.
-5. `ToDo.md`-наблюдение закрыто пометкой о фиксе.
+1. Грамматика §4.1 + Vixie OR доказаны матрицей (включая reject-кейсы и `7`→Sunday).
+2. TZ: Berlin DST-gap пропуск + overlap-два-инстанта доказаны (детерминированные даты в тестах).
+3. API-матрица §4.3 (режимы, never-fires, PATCH-переключение) + preview endpoint.
+4. GUI: оба режима end-to-end, preview до сохранения, i18n три языка.
+5. Weekly-регрессии нет; suites PASS (кроме pre-existing), lint 0, build PASS, живой smoke PASS.
 
 ## 10. Risks and stop conditions
 
-- `migrateAutomationV1Statuses` вызывается только из `migrateTables` (проверить grep'ом при реализации — если есть второй caller, ensure дублировать там же, а не предполагать).
-- Task-probe побочка остаётся: на пустых БД rebuild tasks идёт каждый проход (pre-existing, безвредно) — не чинить здесь (§13).
-- Занятый стенд не нужен (срез без Docker). Стоп: потребность в схеме сверх ensure, требование менять widening.
+- Vixie OR vs AND: прод-данных с cron нет — безопасно, но зафиксировать выбор в CHANGELOG (пользователи 07-01 эпохи могли читать код — поведения в проде не было).
+- Never-fires скан 366д: day-coarse обязателен (минутный — 500k+ итераций на запрос); perf assert в тестах (preview p95 — зафиксировать порядок, напр. <200мс).
+- Intl-зоны: экзотика вида `Factory` — Intl бросит → 400, ок. Системный ICU в node-образе полный (проверить при реализации `node -e` на runtime-образе — если small-icu, стоп с evidence).
+- Занятый daemon — harness-env. Стоп: недоступная среда, вендор-блокер, потребность в схеме, требование менять tick/grant-протокол.
 
 ## 11. Documentation requirements
 
-`docs/DATABASE.md` (порядок ensure + quirk-история одной строкой), `CHANGELOG.md`. SLO нет.
+`docs/API.md` (грамматика, OR-семантика, DST-правила, preview-контракт), `docs/DATABASE.md` (без схемы — пометка + NOT NULL решение), `CHANGELOG.md`. SLO нет.
 
 ## 12. Definition of Done
 
-Все критерии §9 с evidence. Один проход = готовая БД; scheduler-v1 больше не зависит от побочки зонда.
+Все критерии §9 с evidence. Cron — полноправный режим расписаний: парсер, зона, API, preview, UI, тик.
 
 ## 13. Follow-ups (не входят)
 
-- Task-probe FK-побочка (rebuild пустой tasks каждый проход) — отдельная чистка зондов.
-- Чистка мёртвых `system_config` ключей; полный cron UI; унификация CP тегов; WS-push; account-setup редизайн; periodic revalidation; ручной revoke гранта.
+- Недельный режим на wall-матчинг (убрать `_tz` игнор).
+- Имена (`MON`), секунды, `L/W/#`.
+- Periodic revalidation; revoke гранта; WS-push; CP-теги; probe-чистка; system_config-ключи; account-setup редизайн.
 
 ## 14. Open questions (закрыть до/во время реализации, решения — в evidence)
 
-1. Точное имя/место ensure-хелпера (рядом с `migrateAutomationV1Statuses` — да).
-2. Нужен ли лог-уровень при создании (соседи молчат кроме ошибок — молчать).
+1. NOT NULL `time_of_day/days_of_week` для cron-строк: sentinel vs миграция (предпочтительно sentinel + `cron_expr IS NOT NULL` как истина).
+2. Preview-флаг пустого окна (`truncated` vs пустой `fires`) — выбрать один.
+3. ICU в runtime-образе full/small — проверить первым делом (риск §10).
 
 ## 15. Persistent Goal
 
-Довести WMM-20261011-01 до green: ensure вне widening-ветки, quirk-кейс и no-op доказаны, widening цел, один проход — готовая БД. После любого failure — следующий конкретный безопасный шаг, не статус-отчёт. Стоп только при потребности в схеме сверх ensure или требовании менять widening.
+Довести WMM-20261011-02 до green: грамматика, стена-зона, API, preview, UI и тик-покрытие с матрицей доказательств; weekly цел; схема нетронута. После любого failure — следующий конкретный безопасный шаг, не статус-отчёт. Стоп только при недоступной среде, вендор-блокере, потребности в схеме или требующем решения расширении scope.
