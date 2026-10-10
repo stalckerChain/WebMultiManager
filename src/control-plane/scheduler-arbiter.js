@@ -151,15 +151,19 @@ function getDispatchConfig(database) {
  * @param {string} offer.profileId
  * @param {string[]} offer.taskIds
  * @param {string} offer.plannedAt
+ * @param {string} [offer.projectName] - WMM-20261010-03: optional project
+ *   identifier for audit/observability (never used in grant decisions).
+ *   NULL for offers from the pre-projectName era.
  * @returns {{offerId: string, status: string}}
  */
 function upsertOffer(database, userId, offer) {
-  const { runId, profileId, taskIds, plannedAt } = offer;
+  const { runId, profileId, taskIds, plannedAt, projectName } = offer;
   if (!runId || !profileId || !Array.isArray(taskIds) || !plannedAt) {
     const err = new Error('Invalid offer fields');
     err.code = 'INVALID_OFFER';
     throw err;
   }
+  const projectNameValue = typeof projectName === 'string' && projectName.trim() ? projectName.trim() : null;
   const offerId = require('crypto').randomUUID();
   const taskIdsJson = JSON.stringify(taskIds);
   const now = new Date().toISOString();
@@ -173,16 +177,18 @@ function upsertOffer(database, userId, offer) {
       // Already granted — don't overwrite. Runtime should poll, not re-offer.
       return { offerId: existing.offer_id, status: existing.status };
     }
-    // Refresh offered_at for idempotency (re-offer from runtime re-connect)
+    // Refresh offered_at for idempotency (re-offer from runtime re-connect).
+    // WMM-20261010-03: the re-offer refresh also updates project_name so an
+    // old-runtime->new-runtime upgrade fixes up the name on the same row.
     database.prepare(
-      'UPDATE cp_schedule_offers SET offered_at = ?, status = ? WHERE offer_id = ?'
-    ).run(now, 'offered', existing.offer_id);
+      'UPDATE cp_schedule_offers SET offered_at = ?, status = ?, project_name = ? WHERE offer_id = ?'
+    ).run(now, 'offered', projectNameValue, existing.offer_id);
     return { offerId: existing.offer_id, status: 'offered' };
   }
 
   database.prepare(
-    'INSERT INTO cp_schedule_offers (offer_id, user_id, run_id, profile_id, task_ids_json, planned_at, offered_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-  ).run(offerId, userId, runId, profileId, taskIdsJson, plannedAt, now, 'offered');
+    'INSERT INTO cp_schedule_offers (offer_id, user_id, run_id, profile_id, task_ids_json, planned_at, offered_at, status, project_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  ).run(offerId, userId, runId, profileId, taskIdsJson, plannedAt, now, 'offered', projectNameValue);
   return { offerId, status: 'offered' };
 }
 
@@ -349,9 +355,11 @@ function arbiterStep(database) {
   ).get(ROUND_ROBIN_CURSOR_KEY);
   let cursorUserId = cursorRow ? cursorRow.value : null;
 
-  // Get offers in FIFO order (oldest first), only 'offered' status
+  // Get offers in FIFO order (oldest first), only 'offered' status.
+  // WMM-20261010-03: project_name is selected for audit/observability only —
+  // grant decisions never read it (the policy gate lives in the offer route).
   const offers = database.prepare(
-    "SELECT offer_id, user_id, run_id, profile_id, task_ids_json, planned_at, offered_at " +
+    "SELECT offer_id, user_id, run_id, profile_id, task_ids_json, planned_at, offered_at, project_name " +
     "FROM cp_schedule_offers WHERE status = 'offered' ORDER BY offered_at ASC"
   ).all();
 

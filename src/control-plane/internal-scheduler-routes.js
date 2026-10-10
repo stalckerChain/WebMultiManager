@@ -12,15 +12,25 @@
  * caller-supplied host/path/port/credentials.
  *
  * Routes (mounted under /internal/scheduler):
- *   POST /internal/scheduler/offer     { runId, profileId, taskIds[], plannedAt }
+ *   POST /internal/scheduler/offer     { runId, profileId, taskIds[], plannedAt, projectName? }
  *   POST /internal/scheduler/heartbeat { state: 'idle'|'waiting'|'running' }
  *   GET  /internal/scheduler/poll?offer_id=...  -> { grantId, holdUntil } | 404
  *   POST /internal/scheduler/release  { grantId }
+ *
+ * WMM-20261010-03: the offer route optionally carries `projectName`. When
+ * present, the control-plane applies the operator policy BEFORE upsertOffer
+ * (the offer-gate): a disabled/unknown/invalid project is rejected with the
+ * same stable codes as the manual path (PROJECT_NOT_FOUND 404,
+ * PROJECT_NOT_ENABLED 409, PROJECT_UNAVAILABLE 409), so no offer row, no
+ * grant, no hold window is ever created for it. Absent projectName keeps the
+ * pre-gate behavior (backward compat during rollout).
  */
 
 const express = require('express');
 const { deriveRuntimeApiToken } = require('../runtime-auth');
 const { assertValidUserId } = require('./user-ids');
+const { buildSnapshot } = require('../automation-snapshot');
+const cataloguePolicy = require('./catalogue-policy');
 const {
   upsertOffer,
   recordHeartbeat,
@@ -34,6 +44,25 @@ const OFFER_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-9][0-9a-f]{3}-[89ab][0-9a-f]{3}
 const GRANT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-9][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_TASK_IDS = 10;
 const MAX_BODY_BYTES = 64 * 1024;
+
+// WMM-20261010-03: catalogue roots for the offer-gate. Injected for tests;
+// falls back to env-derived roots exactly like the admin catalogue routes.
+function catalogueConfig(options) {
+  if (options && options.catalogue) {
+    return { catalogueRoot: options.catalogue.catalogueRoot, policyPath: options.catalogue.policyPath };
+  }
+  return {
+    catalogueRoot: cataloguePolicy.getCatalogueRoot(process.env),
+    policyPath: cataloguePolicy.getPolicyPath(process.env),
+  };
+}
+
+// WMM-20261010-03 §4.1: offer-gate codes — byte-parity with the manual path.
+const OFFER_GATE_CODES = {
+  PROJECT_NOT_FOUND: [404, 'Project not found'],
+  PROJECT_NOT_ENABLED: [409, 'Project is not enabled'],
+  PROJECT_UNAVAILABLE: [409, 'Automation source is unavailable'],
+};
 
 function getLogger() {
   try { return require('../logger').logger; } catch { return console; }
@@ -71,7 +100,9 @@ function requireInternalBody(req, res, next) {
 /**
  * Create the internal scheduler router.
  * The runtimeAuthKey is injected here so the router is testable without env.
- * @param {{runtimeAuthKey: string}} options
+ * @param {{runtimeAuthKey: string, catalogue?: {catalogueRoot: string, policyPath: string}}} options
+ *        options.catalogue (WMM-20261010-03) — injected catalogue/policy roots
+ *        for the offer-gate; falls back to env-derived roots when absent.
  */
 function createInternalSchedulerRouter(options = {}) {
   const router = express.Router();
@@ -79,8 +110,11 @@ function createInternalSchedulerRouter(options = {}) {
   if (!runtimeAuthKey) throw new Error('runtimeAuthKey is required');
 
   // POST /internal/scheduler/offer
-  // Offer body: { userId, runId, profileId, taskIds[], plannedAt }
+  // Offer body: { userId, runId, profileId, taskIds[], plannedAt, projectName? }
   // The userId identifies which runtime is offering; the HMAC token must match.
+  // WMM-20261010-03: projectName (optional) — when present, the CP applies the
+  // operator policy BEFORE upsertOffer, so a disabled/unknown/invalid project
+  // never gets an offer row, a grant, or a hold window.
   router.post('/offer', requireInternalBody, (req, res) => {
     const logger = getLogger();
     let database;
@@ -88,7 +122,7 @@ function createInternalSchedulerRouter(options = {}) {
       return res.status(503).json({ error: { code: 'CONTROL_PLANE_UNAVAILABLE', message: 'Control plane is not initialized' } });
     }
     try {
-      const { userId, runId, profileId, taskIds, plannedAt } = req.body || {};
+      const { userId, runId, profileId, taskIds, plannedAt, projectName } = req.body || {};
       if (!assertValidUserId(userId)) {
         return res.status(400).json({ error: { code: 'INVALID_USER_ID', message: 'Invalid userId' } });
       }
@@ -104,8 +138,36 @@ function createInternalSchedulerRouter(options = {}) {
       if (typeof plannedAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(plannedAt)) {
         return res.status(400).json({ error: { code: 'INVALID_PLANNED_AT', message: 'plannedAt must be ISO 8601' } });
       }
-      const result = upsertOffer(database, userId, { runId, profileId, taskIds, plannedAt });
-      logger.info({ component: 'arbiter', userId, offerId: result.offerId, status: result.status }, 'Offer received');
+
+      // WMM-20261010-03: offer-gate. Order matters — cheap shape checks first,
+      // then the (fs-scan) policy gate, exactly like the create-gate. The
+      // snapshot is discarded: validation only, execution stays the tick's
+      // concern. projectName absent -> skip the gate entirely (compat).
+      if (projectName !== undefined) {
+        if (typeof projectName !== 'string' || !cataloguePolicy.isValidProjectId(projectName.trim())) {
+          return res.status(400).json({ error: { code: 'INVALID_PROJECT_NAME', message: 'projectName must be a valid project id' } });
+        }
+        const cfg = catalogueConfig(options);
+        try {
+          buildSnapshot(projectName.trim(), {
+            catalogueRoot: cfg.catalogueRoot,
+            policyPath: cfg.policyPath,
+            requireEnabled: true,
+          });
+        } catch (gateErr) {
+          const mapped = OFFER_GATE_CODES[gateErr && gateErr.code];
+          if (mapped) {
+            logger.warn({ component: 'arbiter', userId, projectName, code: gateErr.code }, 'Offer rejected by policy gate');
+            return res.status(mapped[0]).json({ error: { code: gateErr.code, message: mapped[1] } });
+          }
+          // Unknown gate error (e.g. bad catalogue config) — fail closed into
+          // the generic 500 path below rather than leaking internals.
+          throw gateErr;
+        }
+      }
+
+      const result = upsertOffer(database, userId, { runId, profileId, taskIds, plannedAt, projectName });
+      logger.info({ component: 'arbiter', userId, offerId: result.offerId, status: result.status, projectName: projectName ?? null }, 'Offer received');
       return res.status(201).json({ offerId: result.offerId, status: result.status });
     } catch (err) {
       logger.error({ component: 'arbiter', error: err.message }, 'Offer failed');

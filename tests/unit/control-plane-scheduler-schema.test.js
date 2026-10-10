@@ -118,3 +118,52 @@ describe('Control-plane scheduler schema (WMM-20261007-01)', () => {
     expect(row.value).toBe('4');
   });
 });
+
+// --- WMM-20261010-03: additive project_name column on cp_schedule_offers --
+// Audit-only column. Migration is additive (NULL for legacy rows); no backfill,
+// no index (no reads key on it — audit SELECTs are manual/occasional).
+describe('cp_schedule_offers.project_name migration (WMM-20261010-03)', () => {
+  it('migrate adds project_name column to a legacy DB without it', () => {
+    createControlPlaneTables(db);
+    // Simulate a legacy DB: drop the column is not possible in SQLite, so
+    // build the legacy table shape by recreating without project_name.
+    db.exec('DROP TABLE cp_schedule_offers');
+    db.exec(`
+      CREATE TABLE cp_schedule_offers (
+        offer_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES cp_users(user_id) ON DELETE CASCADE,
+        run_id TEXT NOT NULL,
+        profile_id TEXT NOT NULL,
+        task_ids_json TEXT NOT NULL,
+        planned_at TEXT NOT NULL,
+        offered_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        status TEXT NOT NULL DEFAULT 'offered' CHECK(status IN ('offered','granted','cancelled','expired')),
+        UNIQUE(user_id, run_id, profile_id, planned_at)
+      )
+    `);
+    // A legacy offer row exists before the migration.
+    db.prepare("INSERT INTO cp_users (user_id, login_norm, login_display, password_hash, role) VALUES ('legacyuser', 'legacy', 'legacy', 'x', 'user')").run();
+    db.prepare(`INSERT INTO cp_schedule_offers (offer_id, user_id, run_id, profile_id, task_ids_json, planned_at, status)
+      VALUES ('offer-legacy', 'legacyuser', 'r1', 'p1', '["t1"]', '2026-10-10T00:00:00Z', 'offered')`).run();
+
+    migrateControlPlaneTables(db);
+
+    const cols = db.pragma('table_info(cp_schedule_offers)').map(r => r.name);
+    expect(cols).toContain('project_name');
+    const legacyRow = db.prepare('SELECT project_name FROM cp_schedule_offers WHERE offer_id = ?').get('offer-legacy');
+    expect(legacyRow.project_name).toBeNull();
+  });
+
+  it('migrate is idempotent (second run keeps the column, no error)', () => {
+    init();
+    migrateControlPlaneTables(db);
+    const cols = db.pragma('table_info(cp_schedule_offers)').map(r => r.name);
+    expect(cols.filter(c => c === 'project_name')).toHaveLength(1);
+  });
+
+  it('fresh DB has project_name column on offers', () => {
+    init();
+    const cols = db.pragma('table_info(cp_schedule_offers)').map(r => r.name);
+    expect(cols).toContain('project_name');
+  });
+});

@@ -480,3 +480,144 @@ describe('tick pre-offer catalogue gate (WMM-20261010-02 §4.3)', () => {
     expect(calls.heartbeat).toBe(1);
   });
 });
+
+// --- Tick offer-gate mapping (WMM-20261010-03 §4.3) -------------------------
+// The CP offer-gate rejects offers of disabled/unknown/invalid projects BEFORE
+// upsert (no grant ever exists). The tick must map the rejection to occurrence
+// failed with the SAME code, call no poll/release, and stay alive (heartbeat).
+describe('tick offer-gate rejection mapping (WMM-20261010-03 §4.3)', () => {
+  beforeEach(() => {
+    db.exec('DELETE FROM automation_schedule_occurrences_v1');
+    db.exec('DELETE FROM automation_schedules_v1');
+  });
+
+  function gateExecutor() {
+    return {
+      submitRun: vi.fn(),
+      queries: { getRun: vi.fn() },
+    };
+  }
+
+  // CP answers the offer with a policy-gate rejection. envelope='nested'
+  // exercises { error: { code } }, 'flat' exercises { code }.
+  function offerRejectionFetch(code, envelope = 'nested') {
+    const calls = { offer: 0, poll: 0, release: 0, heartbeat: 0 };
+    const body = envelope === 'nested'
+      ? JSON.stringify({ error: { code } })
+      : JSON.stringify({ code });
+    return {
+      fetch: async (url, opts = {}) => {
+        const p = String(url).replace(/^https?:\/\/[^/]+/, '');
+        if (p.includes('/heartbeat')) { calls.heartbeat += 1; return { ok: true, status: 200, json: async () => ({ ok: true }) }; }
+        if (p.includes('/offer')) {
+          calls.offer += 1;
+          return { ok: false, status: code === 'PROJECT_NOT_FOUND' ? 404 : 409, text: async () => body, json: async () => ({}) };
+        }
+        if (p.includes('/poll')) { calls.poll += 1; return { ok: true, status: 200, json: async () => ({ grantId: uuidv4(), holdUntil: new Date(Date.now() + 60_000).toISOString() }) }; }
+        if (p.includes('/release')) { calls.release += 1; return { ok: true, status: 200, json: async () => ({ released: true }) }; }
+        return { ok: false, status: 404, text: async () => 'not found', json: async () => ({}) };
+      },
+      calls,
+    };
+  }
+
+  for (const [code, envelope] of [['PROJECT_NOT_ENABLED', 'nested'], ['PROJECT_NOT_FOUND', 'nested'], ['PROJECT_UNAVAILABLE', 'nested'], ['PROJECT_NOT_ENABLED', 'flat']]) {
+    it(`offer rejected ${code} (${envelope} body) -> occurrence failed with the same code, zero poll/release`, async () => {
+      const { occId } = insertOccurrence();
+      const executor = gateExecutor();
+      const savedFetch = globalThis.fetch;
+      const arb = offerRejectionFetch(code, envelope);
+      globalThis.fetch = arb.fetch;
+      const scheduler = createRuntimeScheduler({
+        controlPlaneBaseUrl: 'http://cp:3101',
+        runtimeAuthKey: MASTER_KEY,
+        runtimeToken: MASTER_KEY,
+        runtimeId: 'rt-test',
+        userId: USER_ID,
+        executor,
+        catalogueRoot,
+        pollIntervalMs: 5,
+      });
+      try {
+        await scheduler.tick();
+      } finally {
+        globalThis.fetch = savedFetch;
+      }
+      const row = db.prepare('SELECT status, error_code, grant_id, run_id FROM automation_schedule_occurrences_v1 WHERE id = ?').get(occId);
+      expect(row.status).toBe('failed');
+      expect(row.error_code).toBe(code);
+      expect(row.grant_id).toBeNull();
+      expect(row.run_id).toBeNull();
+      expect(arb.calls.offer).toBe(1);
+      expect(arb.calls.poll).toBe(0);
+      expect(arb.calls.release).toBe(0);
+      expect(arb.calls.heartbeat).toBe(1); // tick stayed alive
+      expect(executor.submitRun).not.toHaveBeenCalled();
+    });
+  }
+
+  it('non-gate offer failure still maps to dispatch_failure (no false positive)', async () => {
+    const { occId } = insertOccurrence();
+    const executor = gateExecutor();
+    const savedFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      const p = String(url).replace(/^https?:\/\/[^/]+/, '');
+      if (p.includes('/heartbeat')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      if (p.includes('/offer')) return { ok: false, status: 500, text: async () => JSON.stringify({ error: { code: 'INTERNAL_ERROR' } }), json: async () => ({}) };
+      return { ok: false, status: 404, text: async () => '', json: async () => ({}) };
+    };
+    const scheduler = createRuntimeScheduler({
+      controlPlaneBaseUrl: 'http://cp:3101',
+      runtimeAuthKey: MASTER_KEY,
+      runtimeToken: MASTER_KEY,
+      runtimeId: 'rt-test',
+      userId: USER_ID,
+      executor,
+      catalogueRoot,
+      pollIntervalMs: 5,
+    });
+    try {
+      await scheduler.tick();
+    } finally {
+      globalThis.fetch = savedFetch;
+    }
+    const row = db.prepare('SELECT status, error_code FROM automation_schedule_occurrences_v1 WHERE id = ?').get(occId);
+    expect(row.status).toBe('failed');
+    expect(row.error_code).toBe('dispatch_failure');
+  });
+
+  it('offer body carries projectName from the occurrence row', async () => {
+    insertOccurrence();
+    const executor = gateExecutor();
+    const savedFetch = globalThis.fetch;
+    let offerBodySeen = null;
+    globalThis.fetch = async (url, opts = {}) => {
+      const p = String(url).replace(/^https?:\/\/[^/]+/, '');
+      if (p.includes('/heartbeat')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      if (p.includes('/offer')) {
+        offerBodySeen = JSON.parse(opts.body);
+        return { ok: true, status: 201, json: async () => ({ offerId: uuidv4(), status: 'offered' }) };
+      }
+      if (p.includes('/poll')) return { ok: true, status: 200, json: async () => ({ grantId: uuidv4(), holdUntil: new Date(Date.now() + 60_000).toISOString() }) };
+      if (p.includes('/release')) return { ok: true, status: 200, json: async () => ({ released: true }) };
+      return { ok: false, status: 404, text: async () => '', json: async () => ({}) };
+    };
+    const scheduler = createRuntimeScheduler({
+      controlPlaneBaseUrl: 'http://cp:3101',
+      runtimeAuthKey: MASTER_KEY,
+      runtimeToken: MASTER_KEY,
+      runtimeId: 'rt-test',
+      userId: USER_ID,
+      executor,
+      catalogueRoot,
+      pollIntervalMs: 5,
+    });
+    try {
+      await scheduler.tick();
+    } finally {
+      globalThis.fetch = savedFetch;
+    }
+    expect(offerBodySeen).not.toBeNull();
+    expect(offerBodySeen.projectName).toBe(PROJECT_ID);
+  });
+});

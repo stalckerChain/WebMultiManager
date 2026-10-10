@@ -593,6 +593,16 @@ running-рантаймах (терминал ничего не держит, с�
 - Внутренний runtime→CP канал (HMAC, fixed ops, без host/path input):
   `POST /internal/scheduler/offer|heartbeat|release`,
   `GET /internal/scheduler/poll?offer_id=`.
+  WMM-20261010-03: `POST /internal/scheduler/offer` принимает **опциональное**
+  `projectName` (строка). Когда поле присутствует, CP применяет политику
+  оператора (тот же `buildSnapshot(requireEnabled:true)`, что и manual-путь)
+  ДО `upsertOffer`: disabled/unknown/invalid проект отклоняется с теми же
+  кодами, что manual/create-gate, и ни offer-строки, ни гранта, ни hold-окна
+  для него не создаётся. Матрица отказов: `400 INVALID_PROJECT_NAME`
+  (bad-shape), `404 PROJECT_NOT_FOUND`, `409 PROJECT_NOT_ENABLED`,
+  `409 PROJECT_UNAVAILABLE`; тело — `{ error: { code, message } }`.
+  Без `projectName` поведение прежнее (201 compat, backstop — tick-gate 10-02).
+  Отказ маппится тиком в occurrence `failed` с тем же кодом.
 - Scheduled runs исполняются v1-движком (WMM-20261009-04, API не меняется):
   granted occurrence делает submit в локальный `AutomationV1Executor` через
   тот же внутренний entry (`submitRun`), что и manual-путь; snapshot

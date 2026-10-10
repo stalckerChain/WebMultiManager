@@ -2,7 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | DRAFT — согласовано с владельцем 2026-10-10 (выбран вместо legacy slice 2 и cron UI — закрывает ограничение 10-02 §10), к реализации |
+| Status | COMPLETED — принято владельцем 2026-10-10 (review re-proof пройден лично) |
+| Completed | 2026-10-10. Offer-time policy-гейт доказан: 400/404/409-матрица до upsert (строк и грантов 0), тик маппит отказ в тот же код, live disable→failed→re-enable→completed; миграция аддитивна; arbiter-флейк разобран как load-gate бокса, не регрессия. |
 | Baseline | `6bf4435` on main (close WMM-20261010-02 projectName validation) |
 | Scope | Offer несёт `projectName`; CP отклоняет offer disabled/unknown/invalid проекта ДО `upsertOffer` (грант невозможен); тик маппит отказ в occurrence failed с тем же кодом. Плюс аддитивная колонка `project_name` в `cp_schedule_offers` (audit). Policy-файл по-прежнему CP-only |
 | Architecture | Последний незакрытый policy-шов dispatch-цепочки: create-time (10-02) ловит создание, tick-gate (10-02) ловит несуществующее, offer-time ловит disable-после-создания — в точке, где политика доступна (CP), до потребления слотов/лимитов/hold. Протокол аддитивный (поле опционально), миграция аддитивная (NULL-колонка), поведения вне policy-пути не меняются |

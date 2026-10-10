@@ -6,6 +6,44 @@
 
 ## Unreleased
 
+### Added (WMM-20261010-03: offer-time policy-check в CP-арбитре — disabled проект не получает грант)
+
+- **CP offer-gate** (`src/control-plane/internal-scheduler-routes.js`,
+  `POST /internal/scheduler/offer`): опциональное поле `projectName` в теле
+  offer. Когда присутствует — CP применяет политику оператора
+  (`buildSnapshot(requireEnabled:true)`, тот же вызов, что create-gate 10-02;
+  snapshot выбрасывается) ДО `upsertOffer`. Отказ: `400
+  INVALID_PROJECT_NAME` (bad-shape), `404 PROJECT_NOT_FOUND`, `409
+  PROJECT_NOT_ENABLED`, `409 PROJECT_UNAVAILABLE` — тело
+  `{ error: { code, message } }`, тексты в байт-паритет с manual-путём.
+  Отказ детерминирован и идемпотентен: строк в `cp_schedule_offers` /
+  `cp_dispatch_grants` 0, hold-окно и слоты не потребляются. Без
+  `projectName` — прежнее поведение (201 compat; backstop — tick-gate 10-02).
+  Отказ логируется `warn` с `userId/projectName/code` (без путей/секретов).
+- **Аддитивная колонка** `cp_schedule_offers.project_name TEXT NULL`
+  (`migrateControlPlaneTables`, PRAGMA+ALTER; NULL = pre-projectName-эра,
+  backfill не нужен, индекса нет). `upsertOffer` пишет `projectName`
+  (insert + re-offer refresh-ветка — old→new runtime переход фиксирует имя);
+  SELECT `arbiterStep` включает колонку (audit/наблюдаемость, решения не
+  читают). Runtime DB и `automation_schedules_v1` без миграций; rollback =
+  revert кода (колонка игнорируется старым кодом).
+- **Клиент + тик** (`scheduler-arbiter-client.js`,
+  `scheduler-v1-integration.js`): `offer()` отправляет `projectName` только
+  непустой строкой; `occurrenceData` несёт `occ.project_name`; catch-ветка
+  тика маппит отказ offer (`{ error: { code } }` и плоский `{ code }`) в
+  occurrence `failed` с ТЕМ ЖЕ кодом — `PROJECT_NOT_FOUND/PROJECT_NOT_ENABLED/
+  PROJECT_UNAVAILABLE`; всё остальное → `dispatch_failure` как раньше.
+  `releaseGrant` не вызывается (грант не выдавался; вызов только в
+  `submitRun.finally`), heartbeat-каденс не меняется.
+- **Семантика disable/re-enable**: disable проекта оператором →
+  следующий тик по его schedule: offer отклонён, occurrence
+  `failed PROJECT_NOT_ENABLED`, `grant_id` NULL, heartbeat alive; re-enable →
+  автономный `completed` (регрессий нет). Уже выданный грант дорабатывает
+  (hold 900с, отмена на середине запрещена архитектурой 07-01).
+- Живой smoke (стенд, образ `webmm/user-runtime:wmm-20261010-03`):
+  disable→failed→re-enable→completed PASS; pins = sha256 каталога, legacy
+  COUNTs 0, гранты 0 active / все released.
+
 ### Added (WMM-20261010-02: валидация `projectName` в трёх точках schedule-пути)
 
 - **CP create-time gate** (`src/control-plane/routes.js`, `POST

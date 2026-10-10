@@ -32,7 +32,10 @@ snapshot-pin, legacy COUNTs 0/0/0/0/0 до/после равны, opt-in rollbac
 `db/schema.js` не тронут) и **WMM-20261010-02 projectName-валидация**
 COMPLETED 2026-10-10 (CP 404/409-матрица, runtime 404/409, tick failed без
 гранта, autonomous `completed` цел, policy CP-only, схема нетронута; review
-re-proof лично). Кандидаты на следующие срезы: legacy slice 2
+re-proof лично) и **WMM-20261010-03 offer-time policy-check**
+COMPLETED 2026-10-10 (offer 400/404/409 до upsert, тик маппит отказ, live
+disable→failed→re-enable→completed, миграция аддитивна; review re-proof
+лично). Кандидаты на следующие срезы: legacy slice 2
 (дроп кода/схемы), полный cron UI,
 унификация control-plane тегов.
 

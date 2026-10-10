@@ -236,3 +236,53 @@ describe('Host-arbiter dispatch algorithm', () => {
     expect(getMaxConcurrentRuntimes(db)).toBe(7);
   });
 });
+
+// --- WMM-20261010-03: upsertOffer project_name (audit column) --------------
+describe('upsertOffer project_name (WMM-20261010-03)', () => {
+  it('writes project_name on insert', () => {
+    const u1 = createUser();
+    const runId = uuidv4();
+    const profileId = uuidv4();
+    const result = upsertOffer(db, u1.userId, { runId, profileId, taskIds: ['t1'], plannedAt: nowIso(), projectName: 'proj-test' });
+    expect(result.status).toBe('offered');
+    const row = db.prepare('SELECT project_name FROM cp_schedule_offers WHERE offer_id = ?').get(result.offerId);
+    expect(row.project_name).toBe('proj-test');
+  });
+
+  it('stores NULL when projectName is absent (pre-projectName compat)', () => {
+    const u1 = createUser();
+    const runId = uuidv4();
+    const result = upsertOffer(db, u1.userId, { runId, profileId: uuidv4(), taskIds: ['t1'], plannedAt: nowIso() });
+    const row = db.prepare('SELECT project_name FROM cp_schedule_offers WHERE offer_id = ?').get(result.offerId);
+    expect(row.project_name).toBeNull();
+  });
+
+  it('re-offer refresh updates project_name (old->new runtime upgrade)', () => {
+    const u1 = createUser();
+    const runId = uuidv4();
+    const profileId = uuidv4();
+    const plannedAt = nowIso();
+    // First offer: old runtime, no projectName.
+    const first = upsertOffer(db, u1.userId, { runId, profileId, taskIds: ['t1'], plannedAt });
+    // Re-offer: new runtime carries the name — same row must be updated.
+    const second = upsertOffer(db, u1.userId, { runId, profileId, taskIds: ['t1'], plannedAt, projectName: 'proj-test' });
+    expect(second.offerId).toBe(first.offerId);
+    const row = db.prepare('SELECT project_name FROM cp_schedule_offers WHERE offer_id = ?').get(first.offerId);
+    expect(row.project_name).toBe('proj-test');
+  });
+
+  it('granted rows are never overwritten by a re-offer (no project_name change)', () => {
+    setSystemConfig('max_concurrent_runtimes', '1');
+    const u1 = createUser();
+    const runId = uuidv4();
+    const profileId = uuidv4();
+    const plannedAt = nowIso();
+    const first = upsertOffer(db, u1.userId, { runId, profileId, taskIds: ['t1'], plannedAt });
+    arbiterStep(db); // issue a grant for the offer
+    const second = upsertOffer(db, u1.userId, { runId, profileId, taskIds: ['t1'], plannedAt, projectName: 'proj-test' });
+    expect(second.status).toBe('granted');
+    const row = db.prepare('SELECT project_name, status FROM cp_schedule_offers WHERE offer_id = ?').get(first.offerId);
+    expect(row.status).toBe('granted');
+    expect(row.project_name).toBeNull();
+  });
+});

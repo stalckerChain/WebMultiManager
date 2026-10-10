@@ -140,6 +140,14 @@ function migrateControlPlaneTables(database) {
   if (!scheduledExists) {
     database.exec('ALTER TABLE cp_users ADD COLUMN scheduled_limit INTEGER NOT NULL DEFAULT 1 CHECK(scheduled_limit >= 1 AND scheduled_limit <= 1000)');
   }
+  // WMM-20261010-03: additive project_name column on offers (audit only —
+  // dispatcher decisions never read it). NULL = "offer from the pre-projectName
+  // era"; old rows need no backfill. The CREATE TABLE above stays authoritative
+  // for fresh DBs; this ALTER upgrades existing ones.
+  const offerCols = database.prepare('PRAGMA table_info(cp_schedule_offers)').all();
+  if (!offerCols.some((c) => c.name === 'project_name')) {
+    database.exec('ALTER TABLE cp_schedule_offers ADD COLUMN project_name TEXT NULL');
+  }
   // WMM-20261007-01: seed default max_concurrent_runtimes into system_config.
   const scExists = database.prepare("SELECT 1 FROM cp_system_config WHERE key = 'max_concurrent_runtimes'").get();
   if (!scExists) {

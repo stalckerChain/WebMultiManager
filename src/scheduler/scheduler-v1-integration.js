@@ -23,6 +23,37 @@ const { createSchedulerArbiterClient, POLL_INTERVAL_MS } = require('../control-p
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+// WMM-20261010-03: offer-gate rejection codes mirrored from the CP internal
+// scheduler router (internal-scheduler-routes.js). The tick maps a rejected
+// offer (CP policy gate, before upsert — no grant ever exists) to occurrence
+// failed with the SAME code; safe error messages carry no paths/secrets.
+const OFFER_GATE_MESSAGES = {
+  PROJECT_NOT_FOUND: 'Project not found',
+  PROJECT_NOT_ENABLED: 'Project is not enabled',
+  PROJECT_UNAVAILABLE: 'Automation source is unavailable',
+};
+
+/**
+ * Parse the offer-gate code out of a rejected-offer error. The CP answers
+ * with a stable envelope ({ error: { code } }); upstream legacy bodies may
+ * use the flat { code } shape — accept both (same pattern as upstreamRunCode).
+ * Returns the mapped code, or null for any other error (dispatch_failure).
+ * @param {Error & {body?: string}} err
+ * @returns {string|null}
+ */
+function parseOfferGateCode(err) {
+  let body = null;
+  if (err && typeof err.body === 'string') {
+    try { body = JSON.parse(err.body); } catch { return null; }
+  } else if (err && typeof err.body === 'object') {
+    body = err.body;
+  }
+  if (!body || typeof body !== 'object') return null;
+  const code = (body.error && body.error.code) || body.code;
+  if (typeof code === 'string' && Object.prototype.hasOwnProperty.call(OFFER_GATE_MESSAGES, code)) return code;
+  return null;
+}
+
 /**
  * Create the runtime scheduler v1 integration.
  *
@@ -175,6 +206,10 @@ function createRuntimeScheduler(opts) {
             taskIds,
             plannedAt: occ.scheduled_for,
             scheduledFor: occ.scheduled_for,
+            // WMM-20261010-03: the CP offer-gate needs the project name to
+            // apply the operator policy before upsert. Always present on the
+            // occurrence row (schedule-created occurrences carry it).
+            projectName: occ.project_name,
           };
 
           // acquireGrant offers internally then polls every 30s until the
@@ -198,6 +233,21 @@ function createRuntimeScheduler(opts) {
             logger.info({ occurrenceId: occ.id }, `No grant available, sleeping ${POLL_INTERVAL_MS}ms before re-poll`);
           }
         } catch (err) {
+          // WMM-20261010-03: the CP offer-gate rejects offers of
+          // disabled/unknown/invalid projects BEFORE upsert (no grant ever
+          // exists). Map those stable codes to occurrence failed with the SAME
+          // code; anything else stays dispatch_failure. Both body shapes are
+          // accepted (nested { error: { code } } and flat { code }).
+          const offerGateCode = parseOfferGateCode(err);
+          if (offerGateCode) {
+            logger.warn({ occurrenceId: occ.id, code: offerGateCode }, 'Offer rejected by control-plane policy gate');
+            sq.updateStatus(occ.id, 'failed', {
+              completedAt: new Date().toISOString(),
+              errorCode: offerGateCode,
+              errorMessage: OFFER_GATE_MESSAGES[offerGateCode],
+            });
+            continue;
+          }
           logger.error({ err: err.message, occurrenceId: occ.id }, 'Failed to process occurrence');
           sq.updateStatus(occ.id, 'failed', { errorCode: 'dispatch_failure', errorMessage: err.message });
         }

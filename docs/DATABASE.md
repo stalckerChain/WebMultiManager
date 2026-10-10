@@ -183,6 +183,18 @@ scan-гейт, tick pre-offer scan-гейт до `acquireGrant`). Схема н�
 естественным тиком (gate переводит в `failed`, `error_code` пишется в уже
 существующую колонку).
 
+Offer-time policy-гейт (WMM-20261010-03): аддитивная колонка
+`cp_schedule_offers.project_name TEXT NULL` (`migrateControlPlaneTables`,
+PRAGMA+ALTER по образцу предыдущих миграций; `NULL` = offer до
+projectName-эры, backfill не нужен, индекса нет — чтений по колонке нет).
+`upsertOffer` пишет `projectName` (insert + re-offer refresh-ветка);
+SELECT-список `arbiterStep` включает колонку (audit/наблюдаемость,
+dispatch-решения её не читают). Policy-гейт живёт в роутере
+`POST /internal/scheduler/offer` до `upsertOffer`: disabled/unknown/invalid
+проект отклоняется (400/404/409-матрица), строк в `cp_schedule_offers` /
+`cp_dispatch_grants` для него 0; тик маппит отказ в occurrence `failed`
+с тем же кодом. Runtime DB без миграций; downgrade = ignore column.
+
 ## Dispatch-status readers (WMM-20261009-02, схемы без изменений)
 
 Только SELECT поверх существующих таблиц/индексов

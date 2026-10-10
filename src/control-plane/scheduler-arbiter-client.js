@@ -139,18 +139,25 @@ function createSchedulerArbiterClient(opts) {
 
   /**
    * Offer a due occurrence to the control-plane arbiter.
-   * @param {object} occurrence - { runId, profileId, taskIds, plannedAt, scheduledFor }
+   * WMM-20261010-03: occurrence may carry `projectName` (string). Sent as a
+   * non-empty string only; omitted when absent/empty (never null — the CP
+   * treats an explicit null as a bad-shape body).
+   * @param {object} occurrence - { runId, profileId, taskIds, plannedAt, scheduledFor, projectName? }
    * @returns {Promise<{offerId: string, status: string}>}
    */
   async function offer(occurrence) {
-    const result = await api('/offer', 'POST', {
+    const body = {
       userId,
       runId: occurrence.runId,
       profileId: occurrence.profileId,
       taskIds: occurrence.taskIds,
       plannedAt: occurrence.plannedAt,
       scheduledFor: occurrence.scheduledFor,
-    });
+    };
+    if (typeof occurrence.projectName === 'string' && occurrence.projectName.trim()) {
+      body.projectName = occurrence.projectName;
+    }
+    const result = await api('/offer', 'POST', body);
     logger.info({ occurrenceId: occurrence.runId, result }, 'Offered occurrence to arbiter');
     return { offerId: result.offerId, status: result.status };
   }
