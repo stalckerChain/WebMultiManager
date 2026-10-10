@@ -178,6 +178,16 @@ Runtime DB: `automation_schedules_v1` + `automation_schedule_occurrences_v1`
 (UTC + IANA TZ, `UNIQUE(schedule_id, planned_start_at)` — повторный tick или
 restart дублей не создаёт).
 
+WMM-20261011-01 (схемы без изменений): создание scheduler-v1 таблиц —
+безусловный ensure-шаг `ensureSchedulerV1Tables` в `migrateTables`
+после v1 if/else, до extensions-ветки. Ранее блок создавал их только
+внутри `migrateAutomationV1Statuses` (widening-ветка): pre-v1 БД
+(старый volume, минимальная фикстура) за один проход получали только
+runs/tasks, и `createSchedulerV1Queries` падал `no such table` до
+первого рестарта процесса (на пустых fresh-БД маскировала побочка
+task-probe FK). Теперь один `initDatabase` = полностью готовая БД,
+второй проход — no-op. Rollback: ignore таблиц как раньше.
+
 Цикл оживлён (WMM-20261009-03: wiring, схемы без изменений): рантайм стартует
 v1 dispatch loop в bootstrap (identity-env `WEBMM_USER_ID` +
 `WEBMM_CP_INTERNAL_URL` от provisioner, Bearer `API_TOKEN` вместо мастер-ключа,

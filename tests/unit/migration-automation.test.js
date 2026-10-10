@@ -95,3 +95,110 @@ describe('migrateTables — automation v1 widening (WMM-20260930-04)', () => {
     expect(runCols).toContain('max_parallel');
   });
 });
+
+// WMM-20261011-01: scheduler-v1 tables must be ensured unconditionally —
+// a pre-v1 DB (profiles only, no v1 tables) gets the full scheduler set
+// in ONE migrateTables pass, without depending on the widening branch
+// (previously created only inside migrateAutomationV1Statuses, reachable
+// solely via the widening path).
+describe('migrateTables — scheduler-v1 unconditional ensure (WMM-20261011-01)', () => {
+  const schedulerTables = ['automation_schedules_v1', 'automation_schedule_occurrences_v1'];
+  let db;
+
+  beforeEach(() => {
+    db = new Database(':memory:');
+    db.pragma('foreign_keys = ON');
+    // Pre-v1 DB: profiles exist, NO automation v1 / scheduler v1 tables,
+    // and createTables was never called — the exact quirk input.
+    db.exec(`CREATE TABLE profiles (id TEXT PRIMARY KEY, number INTEGER, name TEXT);`);
+    db.prepare("INSERT INTO profiles (id, number, name) VALUES (?, 1, 'p')").run('11111111-1111-4111-8111-111111111111');
+  });
+
+  it('one pass creates both scheduler tables + unique index on a pre-v1 DB', () => {
+    migrateTables(db);
+    for (const t of schedulerTables) {
+      expect(db.pragma(`table_info(${t})`).length).toBeGreaterThan(0);
+    }
+    const idx = db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='uq_occurrences_v1_schedule_planned'").all();
+    expect(idx.length).toBe(1);
+  });
+
+  it('second pass is a no-op (schema diff empty)', () => {
+    migrateTables(db);
+    const before = db.prepare("SELECT type, name, sql FROM sqlite_master WHERE name LIKE 'automation_%' ORDER BY type, name").all();
+    migrateTables(db);
+    const after = db.prepare("SELECT type, name, sql FROM sqlite_master WHERE name LIKE 'automation_%' ORDER BY type, name").all();
+    // Object set (names/types) identical; scheduler objects byte-identical.
+    // The runs/tasks table SQL may differ cosmetically — pre-existing
+    // task-probe FK side effect rebuilds them each pass (TASK §2 out of scope);
+    // that is unrelated to the scheduler ensure.
+    expect(after.map((r) => `${r.type}:${r.name}`)).toEqual(before.map((r) => `${r.type}:${r.name}`));
+    const schedulerSql = (rows) => rows.filter((r) => r.name.includes('schedules_v1') || r.name.includes('occurrences_v1')).map((r) => r.sql);
+    expect(schedulerSql(after)).toEqual(schedulerSql(before));
+  });
+
+  it('createSchedulerV1Queries constructs without throwing after one pass', () => {
+    const { createSchedulerV1Queries } = require('../../src/scheduler/scheduler-v1');
+    migrateTables(db);
+    // Constructor prepares INSERTs immediately — 'no such table' throws here.
+    expect(() => createSchedulerV1Queries(db)).not.toThrow();
+  });
+
+  it('already-wide DB: scheduler ensure does not alter rows or tables', () => {
+    // Pre-existing wide v1 tables + a seeded run.
+    db.exec(`
+      CREATE TABLE automation_runs_v1 (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL, profile_id TEXT NOT NULL,
+        manifest_snapshot TEXT NOT NULL, max_parallel INTEGER NOT NULL DEFAULT 2,
+        status TEXT NOT NULL CHECK(status IN ('queued','running','completed','partial','cancelling','failed','cancelled','timed_out')),
+        cancel_requested INTEGER NOT NULL DEFAULT 0, error_code TEXT,
+        created_at TEXT NOT NULL, started_at TEXT, completed_at TEXT, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE automation_run_tasks_v1 (
+        id TEXT PRIMARY KEY, run_id TEXT NOT NULL, profile_id TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('queued','waiting_lease','starting_browser','running','completed','cancelling','cancelled','failed','timed_out')),
+        exit_code INTEGER, browser_instance_id TEXT, child_pgid INTEGER, error_code TEXT,
+        started_at TEXT, completed_at TEXT, updated_at TEXT NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES automation_runs_v1(id) ON DELETE CASCADE,
+        UNIQUE(run_id, profile_id)
+      );
+    `);
+    db.prepare("INSERT INTO automation_runs_v1 (id, project_id, profile_id, manifest_snapshot, status, created_at, updated_at) VALUES ('r1','p','11111111-1111-4111-8111-111111111111','{}','partial','t','t')").run();
+    migrateTables(db);
+    expect(db.prepare('SELECT COUNT(*) AS c FROM automation_runs_v1').get().c).toBe(1);
+    expect(db.pragma('table_info(automation_schedules_v1)').length).toBeGreaterThan(0);
+    expect(db.prepare('PRAGMA integrity_check').pluck().get()).toBe('ok');
+    expect(db.prepare('PRAGMA foreign_key_check').all().length).toBe(0);
+  });
+
+  it('narrow pre-v1 DB: widening still runs AND scheduler tables ensured', () => {
+    // Narrow tables with a seeded 1x1 row (widening path must preserve it).
+    db.exec(`
+      CREATE TABLE automation_runs_v1 (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL, profile_id TEXT NOT NULL,
+        manifest_snapshot TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','cancelled','timed_out')),
+        cancel_requested INTEGER NOT NULL DEFAULT 0, error_code TEXT,
+        created_at TEXT NOT NULL, started_at TEXT, completed_at TEXT, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE automation_run_tasks_v1 (
+        id TEXT PRIMARY KEY, run_id TEXT NOT NULL, profile_id TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','cancelled','timed_out')),
+        exit_code INTEGER, browser_instance_id TEXT, child_pgid INTEGER, error_code TEXT,
+        started_at TEXT, completed_at TEXT, updated_at TEXT NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES automation_runs_v1(id) ON DELETE CASCADE,
+        UNIQUE(run_id, profile_id)
+      );
+    `);
+    db.prepare("INSERT INTO automation_runs_v1 (id, project_id, profile_id, manifest_snapshot, status, created_at, updated_at) VALUES ('old-run','p','11111111-1111-4111-8111-111111111111','{}','queued','t1','t1')").run();
+    db.prepare("INSERT INTO automation_run_tasks_v1 (id, run_id, profile_id, status, updated_at) VALUES ('old-task','old-run','11111111-1111-4111-8111-111111111111','queued','t1')").run();
+    migrateTables(db);
+    // Widening happened.
+    const run = db.prepare("SELECT * FROM automation_runs_v1 WHERE id='old-run'").get();
+    expect(run).toBeTruthy();
+    expect(db.pragma('table_info(automation_runs_v1)').map((r) => r.name)).toContain('max_parallel');
+    // Scheduler ensured too.
+    expect(db.pragma('table_info(automation_schedules_v1)').length).toBeGreaterThan(0);
+    expect(db.pragma('table_info(automation_schedule_occurrences_v1)').length).toBeGreaterThan(0);
+  });
+});

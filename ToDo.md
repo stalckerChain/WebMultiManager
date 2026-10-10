@@ -41,7 +41,10 @@ disable→failed→re-enable→completed, миграция аддитивна; r
 побайтово, дроп кода/GUI/схемы с backup-гейтом и FK-safe порядком,
 live-стенд: legacy-таблицы ушли, 404-матрица, reservation acquire/release,
 schedule→completed + disabled→failed без гранта; 1081/5 pre-existing,
-lint 0, build PASS; review re-proof + стендовое evidence).
+lint 0, build PASS; review re-proof + стендовое evidence) и
+**WMM-20261011-01 scheduler first-pass ensure** COMPLETED 2026-10-11
+(quirk доказан stash-тестом до/после, no-op второго прохода, widening цел;
+1086/5 pre-existing, lint 0; review re-proof лично).
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))
@@ -165,12 +168,10 @@ lint 0, build PASS; review re-proof + стендовое evidence).
 
 ## Наблюдения (не acceptance, кандидаты отдельных срезов)
 
-- **Migration-order quirk scheduler-v1**: `automation_schedules_v1` /
-  `automation_schedule_occurrences_v1` создаются внутри
-  `migrateAutomationV1Statuses` (`src/db/schema.js`), которая запускается
-  только когда `automation_runs_v1` уже существует — на свежей БД таблицы
-  появляются лишь со второго `migrateTables`-прохода. Pre-existing (не
-  slice 2); кандидат на вынос scheduler-v1 DDL в начало `migrateTables`.
+- **Migration-order quirk scheduler-v1** — ~~исправлено в WMM-20261011-01~~
+  (ensure-хелпер `ensureSchedulerV1Tables` в `migrateTables`, один проход =
+  готовая БД; `createSchedulerV1Queries` не падает `no such table`).
+  Аддитивный ensure, widening-ветка больше не создаёт таблицы.
 - **Smoke-сценарии и offer-gate env**: `scheduler-runtime-loop-smoke` и
   `scheduler-v1-handoff-smoke` требовали `WEBMM_CATALOGUE_ROOT` +
   `WEBMM_CP_POLICY_PATH` фикстуры (10-03 gate читает каталог оттуда);

@@ -307,8 +307,19 @@ function migrateAutomationV1Statuses(db, runColumns, _taskColumns) {
   mig();
   db.exec('PRAGMA foreign_keys = ON');
 
-  // WMM-20261007-01: runtime scheduler v1 (host-arbiter dispatch).
-  // Tables live in the per-user runtime SQLite volume alongside automation_v1.
+  const integrity = db.prepare('PRAGMA integrity_check').pluck().get();
+  if (integrity !== 'ok' || db.prepare('PRAGMA foreign_key_check').all().length > 0) {
+    throw new Error('Automation v1 widening migration integrity check failed');
+  }
+}
+
+// WMM-20261007-01: runtime scheduler v1 (host-arbiter dispatch).
+// Tables live in the per-user runtime SQLite volume alongside automation_v1.
+// WMM-20261011-01: unconditional ensure — one migrateTables pass leaves a
+// scheduler-ready DB on ANY input (pre-v1 volumes, minimal fixtures),
+// regardless of whether the widening branch ran. Additive + idempotent
+// (IF NOT EXISTS both sides); rollback = ignore.
+function ensureSchedulerV1Tables(db) {
   const { SCHEDULER_V1_TABLES_SQL } = require('../scheduler/scheduler-v1');
   if (db.pragma('table_info(automation_schedules_v1)').length === 0
     || db.pragma('table_info(automation_schedule_occurrences_v1)').length === 0) {
@@ -316,11 +327,6 @@ function migrateAutomationV1Statuses(db, runColumns, _taskColumns) {
   }
   // Idempotency: UNIQUE(schedule, plannedStartAt) for pre-existing v1 tables.
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS uq_occurrences_v1_schedule_planned ON automation_schedule_occurrences_v1(schedule_id, planned_start_at)');
-
-  const integrity = db.prepare('PRAGMA integrity_check').pluck().get();
-  if (integrity !== 'ok' || db.prepare('PRAGMA foreign_key_check').all().length > 0) {
-    throw new Error('Automation v1 widening migration integrity check failed');
-  }
 }
 
 function migrateTables(db) {
@@ -389,6 +395,11 @@ function migrateTables(db) {
     // integrity_check + foreign_key_check after migration.
     migrateAutomationV1Statuses(db, runColumns, taskColumns);
   }
+
+  // WMM-20261011-01: unconditional scheduler-v1 ensure after the v1 if/else
+  // and before the extensions branch (its integrity checks see the final
+  // schema). The widening branch no longer creates these tables.
+  ensureSchedulerV1Tables(db);
 
   // WMM-20260927-01: additive per-runtime extension catalogue. Existing
   // profiles.extensions JSON remains untouched for rollback compatibility.

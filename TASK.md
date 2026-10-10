@@ -2,7 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | DRAFT — согласовано с владельцем 2026-10-11 (выбрано из «Наблюдений» 10-04 вместо cron UI и CP-тегов — маленький детерминированный фикс), к реализации |
+| Status | COMPLETED — принято владельцем 2026-10-11 (review re-proof пройден лично: quirk доказан stash-тестом до/после) |
+| Completed | 2026-10-11. Ensure вне widening-ветки: quirk-кейс green, no-op второго прохода, widening цел, suites 1086/5 pre-existing, lint 0, build PASS. |
 | Baseline | `f9783f7` on main (close WMM-20261010-04 legacy slice 2) |
 | Scope | Вынести ensure scheduler-v1 таблиц из `migrateAutomationV1Statuses` в безусловный шаг `migrateTables`: БД без v1-таблиц получает полный набор за один проход. Поведение widening-миграции, integrity-чеков и остальных веток не меняется |
 | Architecture | Разделение «ensure» и «migrate»: создание таблиц — идемпотентный ensure всегда; rebuild/widening — только по необходимости. Один проход `initDatabase` оставляет БД полностью готовой, второй проход — no-op |
@@ -73,10 +74,10 @@ migrateAutomationV1Statuses: блок :310-318 удалить (переехал)
 
 ## 7. Implementation plan (пошагово, порядок обязателен)
 
-1. [ ] **Ensure-хелпер + переезд блока.** `schema.js`: новый `ensureSchedulerV1Tables`, вызов в `migrateTables`, удаление `:310-318` из widening-функции.
-2. [ ] **Тесты.** Quirk-кейс (БД без v1 → один проход → таблицы+индекс), no-op второго прохода, конструктор queries, регрессия widening (существующие кейсы).
-3. [ ] **Доки.** `docs/DATABASE.md`, `CHANGELOG.md`.
-4. [ ] **Проверки §8.** `ToDo.md` (наблюдение закрыть) только после acceptance.
+1. [x] **Ensure-хелпер + переезд блока.** `schema.js`: новый `ensureSchedulerV1Tables`, вызов в `migrateTables`, удаление `:310-318` из widening-функции.
+2. [x] **Тесты.** Quirk-кейс (БД без v1 → один проход → таблицы+индекс), no-op второго прохода, конструктор queries, регрессия widening (существующие кейсы).
+3. [x] **Доки.** `docs/DATABASE.md`, `CHANGELOG.md`.
+4. [x] **Проверки §8.** `ToDo.md` (наблюдение закрыть) только после acceptance.
 
 ## 8. Verification
 
@@ -87,6 +88,12 @@ npm run build --prefix gui
 ```
 
 Плюс живой кейс (node, без Docker): скрипт/однострочник «profiles-only БД → один migrateTables → таблицы есть → queries конструируется → второй проход diff пуст» — вывод в evidence.
+
+### Фактические результаты (review re-proof, 2026-10-11)
+
+- Quirk доказан до/после: тот же кейс на дофиксном коде (`git stash`) → таблиц нет; на фиксе → обе таблицы + uq-индекс, конструктор `createSchedulerV1Queries` без throw, второй проход no-op, integrity ok.
+- Suites: **1086 passed / 5 failed** (все 5 — `profile-path` pre-existing), lint **0 errors / 43 warnings**, migration-тесты **8/8**, build PASS (GUI в диффе нет).
+- ToDo-наблюдение закрыто пометкой о фиксе.
 
 ## 9. Acceptance criteria
 

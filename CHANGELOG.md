@@ -6,6 +6,21 @@
 
 ## Unreleased
 
+### Fixed (WMM-20261011-01: scheduler-v1 таблицы создаются с первого прохода)
+
+- **Migration-order quirk закрыт** (`src/db/schema.js`): создание
+  `automation_schedules_v1` / `automation_schedule_occurrences_v1`
+  (`SCHEDULER_V1_TABLES_SQL` + unique-индекс `uq_occurrences_v1_schedule_planned`)
+  вынесено из `migrateAutomationV1Statuses` (widening-ветка) в новый
+  безусловный шаг `ensureSchedulerV1Tables`, вызываемый из `migrateTables`
+  после v1 if/else, до extensions-ветки. Pre-v1 БД (старый volume,
+  минимальная фикстура) за один проход `initDatabase` получают полный
+  scheduler-набор; `createSchedulerV1Queries` больше не падает
+  `no such table` до первого рестарта. Widening-логика, integrity-чеки и
+  прочие ветки не изменены; аддитивный ensure, rollback = ignore.
+  Регрессионные тесты — `tests/unit/migration-automation.test.js`
+  (quirk-кейс, no-op второго прохода, конструктор queries, widening).
+
 ### Removed (WMM-20261010-04: legacy-вывод из эксплуатации, slice 2 — дроп кода и схемы)
 
 - **Legacy automation code deleted** (после freeze slice 1 10-01):
