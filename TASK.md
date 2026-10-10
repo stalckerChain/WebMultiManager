@@ -1,142 +1,116 @@
-# TASK — WMM-20261010-03: Offer-time policy-check в CP-арбитре (disabled проект не получает грант)
+# TASK — WMM-20261010-04: Legacy-вывод из эксплуатации, slice 2 — дроп кода и схемы
 
 | Field | Value |
 |---|---|
-| Status | COMPLETED — принято владельцем 2026-10-10 (review re-proof пройден лично) |
-| Completed | 2026-10-10. Offer-time policy-гейт доказан: 400/404/409-матрица до upsert (строк и грантов 0), тик маппит отказ в тот же код, live disable→failed→re-enable→completed; миграция аддитивна; arbiter-флейк разобран как load-gate бокса, не регрессия. |
-| Baseline | `6bf4435` on main (close WMM-20261010-02 projectName validation) |
-| Scope | Offer несёт `projectName`; CP отклоняет offer disabled/unknown/invalid проекта ДО `upsertOffer` (грант невозможен); тик маппит отказ в occurrence failed с тем же кодом. Плюс аддитивная колонка `project_name` в `cp_schedule_offers` (audit). Policy-файл по-прежнему CP-only |
-| Architecture | Последний незакрытый policy-шов dispatch-цепочки: create-time (10-02) ловит создание, tick-gate (10-02) ловит несуществующее, offer-time ловит disable-после-создания — в точке, где политика доступна (CP), до потребления слотов/лимитов/hold. Протокол аддитивный (поле опционально), миграция аддитивная (NULL-колонка), поведения вне policy-пути не меняются |
+| Status | DRAFT — согласовано с владельцем 2026-10-10 (выбран вместо cron UI и CP-тегов — завершить арку freeze→drop), к реализации |
+| Baseline | `e5f0536` on main (close WMM-20261010-03 offer-time policy-check) |
+| Scope | Удаление всего, что slice 1 (10-01) заморозил: dead-роутеры, `launcher.js`, `RunExecutor`, `stauto0-config.js`, legacy `scheduler/index.js`, flag/stub/freeze-проводка, legacy-тесты, GUI-хвосты — плюс дроп legacy-таблиц с backup-процедурой по TS §20. Живая slot-очередь выделяется в отдельный модуль без смены поведения |
+| Architecture | Split-before-delete: сначала извлечь живое (`acquireProfileSlot` + queue-core) в новый модуль с теми же инвариантами, доказать тестами паритет, только потом удалять файлы и схему. Схема — последней, после zero-writer proof и backup. Ни одного нового поведения, кроме исчезновения legacy-поверхности |
 | Persistent Goal | §15 ниже, активировать до реализации |
 
 ## 1. Context and goal
 
-Ограничение 10-02 §10, принятое как known limitation: тик не видит `enabled-projects.txt` (policy CP-only by design), поэтому schedule, созданный при enabled-проекте, продолжает исполняться после disable оператором. Create-gate и tick-gate эту дыру не закрывают — оба смотрят в каталог, а не в политику.
+Slice 1 доказал нулевой legacy-трафик (410-матрица 25/25, `COUNTs` неизменны, opt-in rollback проверен). Замороженное лежит мёртвым грузом: stAuto0-протокол с Windows-путями, пять роутеров, целый планировщик, шесть таблиц — и всё это в прод-образе. Цель slice 2 — вырезать мёртвое полностью: код, схему, GUI-хвосты, тесты.
 
-Точка, где политика доступна И решение ещё не стоило ничего: `POST /internal/scheduler/offer` (CP, `internal-scheduler-routes.js:84-115`). Сейчас offer несёт только идентификаторы (`runId/profileId/taskIds/plannedAt`, клиент `:145-156`, TS §16.6) — CP физически не может проверить policy. Хватит одного опционального поля, чтобы CP отклонял offer до `upsertOffer`: ни строки в `cp_schedule_offers`, ни гранта, ни hold-окна, ни слотов.
+Инвентаризация при подготовке вскрыла три живые зависимости от `src/executor/index.js` — вслепую удалять нельзя:
 
-Цель среза: disable проекта оператором останавливает ВСЕ будущие исполнения его schedules (следующий тик offer-ится → отказ → occurrence failed), без distribution политики в runtime и без смены trust-границ.
+1. `acquireProfileSlot` ← `POST /api/internal/profiles/:id/setup-reservation` (`api/internal.js:11,151`) — живой account-setup reservation flow (GUI `AccountSetupModal.vue` ходит в `/api/account-setup*`, reservation — часть той же фичи);
+2. `removeQueuedGroupsForProfile` ← `DELETE /api/profiles/:id` (`api/profiles.js:260`, best-effort зачистка очереди при удалении профиля);
+3. `notifyQueueConfigChanged/processQueue` ← `PUT /api/settings/automation` (`api/settings.js:120`).
+
+Плюс два GUI-хвоста, молча умершие ещё в slice 1 (store бросает `LEGACY_GONE`): missed-modal в `App.vue:8-40` и legacy-ветки `useWebSocket.js:44-46,74+` (`fetchSchedules/fetchMissed`, `scheduled_run_update/schedule_update`). V1-расписания живут в `Schedules.vue` + `stores/schedules.js` — legacy-хуки только шумят в catch.
+
+И одно последствие slice 1, требующее глаз владельца (§10): `POST /api/account-setup*` (stAuto0-journal роутер) заморожен целиком, а `AccountSetupModal.vue` зовёт именно его — bulk account-setup мёртв с 10-01. Slice 2 это фиксирует удалением (не чинит): фича либо перепроектируется без stAuto0 отдельным срезом, либо уходит.
 
 ## 2. Scope
 
-In scope:
+In scope (строгий порядок, §7):
 
-- Протокол: `POST /internal/scheduler/offer` принимает опциональное `projectName` (строка). Отсутствует → поведение как сейчас (backward compat на время rollout; backstop — tick-gate 10-02). Присутствует → policy-гейт до `upsertOffer`:
-  - не `isValidProjectId` → 400 `INVALID_PROJECT_NAME`;
-  - `buildSnapshot(projectName, { catalogueRoot, policyPath, requireEnabled: true })` (тот же вызов, что create-gate 10-02 и manual; snapshot выбрасывается) → `PROJECT_NOT_FOUND` 404 / `PROJECT_NOT_ENABLED` 409 / `PROJECT_UNAVAILABLE` 409, тексты байт-в-паритет с `sendRunError`;
-  - отказ — ДО вставки offer (ни `cp_schedule_offers`, ни грантов, ни cursor-движения).
-- Миграция CP: `ALTER TABLE cp_schedule_offers ADD COLUMN project_name TEXT NULL` по образцу `migrateControlPlaneTables` (`db.js:124-139`, PRAGMA-check + ADD; backfill не нужен — NULL для старых строк). `upsertOffer` принимает и пишет `projectName` (insert + re-offer refresh-ветка `:177-180` обновляет и его); SELECT-списки, где перечислены колонки (`arbiterStep :353-356`), добавить `project_name` (audit/наблюдаемость; диспетчерская логика не меняется).
-- Клиент (`scheduler-arbiter-client.js`): `offer()` отправляет `projectName` (`occurrence.projectName`); `acquireGrant` прокидывает поле прозрачно (сигнатура occurrence `{ runId, profileId, taskIds, plannedAt, scheduledFor, projectName }`).
-- Тик (`scheduler-v1-integration.js:115-169`): `occurrenceData` включает `projectName: occ.project_name`; catch-ветка `:165-168` маппит отказ offer: распарсить `err.body` (JSON `{ error: { code } }` / `{ code }` — оба шейпа, см. `upstreamRunCode` образец `routes.js:1339-1346`); коды `PROJECT_NOT_FOUND/PROJECT_NOT_ENABLED/PROJECT_UNAVAILABLE` → occurrence failed с ТЕМ ЖЕ кодом; всё остальное → `dispatch_failure` как сейчас. `pollGrant`-404 (`NO_GRANT`/`OFFER_NOT_FOUND`) не трогать — это нормальное ожидание.
-- Тесты: unit (offer: disabled → 409 + нет строки в offers; unknown → 404; invalid → 409; bad-shape → 400; без projectName → 201 compat; upsert пишет project_name; миграция на старой БД без колонки; tick: отказ offer → failed с кодом, `releaseGrant` не вызван, грантов в CP 0; enabled-путь без регрессии), integration (CP offer e2e через HMAC-роутер), smoke live (disable → run-now → failed `PROJECT_NOT_ENABLED`, `grant_id` пуст, грантов 0, heartbeat alive; re-enable → autonomous `completed`).
-- Доки: `docs/API.md` (offer-поле + коды отказа), `docs/DATABASE.md` (колонка + миграция), `CHANGELOG.md`.
+**A. Slot-queue split (первым, поведение 1:1).** Новый `src/services/profile-slot-queue.js`: переезд `globalQueue/activeProfiles/activeProfileToRun/runActiveCounts/activeItems` + `processQueue`, `notifyQueueConfigChanged`, `acquireProfileSlot`, `removeQueuedGroupsForProfile`, `resetGlobalQueueForTests`, `getGlobalParallelLimit` (чтение `global_parallel_limit`/`parallel_limit` из `system_config` как было). Логика — построчно та же (только пути require поправить). Импортёры переводятся: `api/internal.js:11`, `api/profiles.js:260`, `api/settings.js:120`. Паритет доказывается существующими executor-queue тестами (перенести на новый модуль без ослабления assert'ов) + живые пути: setup-reservation acquire/release/cancel, delete-profile с queued-слотом.
+
+**B. Delete кода.** Удалить файлы: `src/executor/index.js`, `src/executor/launcher.js` (целиком `src/executor/`), `src/api/{runs,matrix,projects,schedules,internal-runs,account-setup}.js`, `src/config/stauto0-config.js`, `src/scheduler/index.js`. Убрать: маунты + `legacyGoneStub`-ветки + `isLegacyAutomationEnabled` (`core/app.js:80-106`, `legacy-automation-flag.js`, `legacy-gone-stub.js`), `settings.js` legacy-плечо (`legacyAutomationGate`, stAuto0-поля `stAuto0Path/pythonPath/availableProjects` в GET/PUT — лимиты `parallelLimit` оставить, очередь их читает), bootstrap legacy-ветки (`scheduler.start` gate, `resetStaleTasks` gate, `_isLegacyAutomationEnabled`, `WEBMM_LEGACY_AUTOMATION_ENABLED`), `scheduler-v1-integration.js` мёртвые комменты про legacy (поведение не трогать). `core/app.js` legacy-префиксы исчезают полностью (дефолтный Express 404, не 410 — stub тоже удаляется).
+
+**C. Схема.** `DROP TABLE projects, project_profile_config, runs, run_tasks, schedules, scheduled_runs` + дроп триггеров `update_projects_timestamp/update_schedules_timestamp` + индексов `idx_runs_*/idx_run_tasks_*/idx_schedules_*/idx_scheduled_runs_*/idx_project_profile_config_*` (`db/schema.js:20-126`). `queries.js`: удалить `createRunQueries/createRunTaskQueries/createProjectQueries/createMatrixQueries/createScheduleQueries/createScheduledRunQueries` (+ `db/index.js` экспорты, `schema.js:561 run_tasks_new`-миграционный мусор если относится к legacy — проверить). Процедура строго по TS §20: backup до (`performBackup`/`createSchedulerBackupSync` — что есть), `PRAGMA integrity_check` + `foreign_key_check` после, rollback = restore-процедура (прописать шагами в `docs/DATABASE.md`). Только после zero-writer proof (grep по удалённым creators + green suites).
+
+**D. GUI.** Удалить `stores/automation.js` (все методы бросают с 10-01); вычистить импортёров: `App.vue` missed-modal (`:8-40`, store `:40`, `handleExecute/handleDismiss`), `useWebSocket.js` legacy-хуки (`:44-46`, `scheduled_run_update`, `schedule_update` — v1-ветки WS не трогать, имена зафиксировать при реализации); удалить views `AutomationMatrix/AutomationScheduler/AutomationRuns/AutomationHistory.vue` + роуты `/automation/matrix|runs|history` (scheduler-роут `/automation/scheduler` — v1 `Schedules`, не трогать); `NotAvailable.vue` вернуть к нейтральному виду (убрать legacyFreeze-баннер) или удалить вместе с роутами — решить при реализации, но legacyFreeze-i18n-строки (`ru/en/zh.json`) удалить; `AccountSetupModal.vue` + его маунты удалить (фича мертва с 10-01, §10); `settings/automation` stAuto0-поля в GUI — проверить отсутствие (Settings.vue чист по grep) и не добавлять.
+
+**E. Тесты.** Удалить: `runs-api`, `projects-api`, `matrix-api`, `api-schedules`, `automation-full-cycle`, `gui-automation-store`, `executor*.test.js` (кроме перенесённых queue-кейсов в split), `settings-automation` stAuto0-кейсы (лимит-кейсы оставить), `default-paths` (stAuto0-дефолты), `internal-runs-api` (legacy), `legacy-freeze-*.test.js` (гейты эпохи freeze — цель выполнена; заменить drop-assert'ами: префиксы не смонтированы, `require('../executor/launcher')` падает `MODULE_NOT_FOUND`, таблиц нет в схеме). Обновить: `bootstrap-ordering`, `bootstrap-scheduler-v1` (legacy-веток больше нет), `settings-token`, `internal-profiles` (новый путь queue-модуля), `gui-scheduler` (если трогал legacy store).
+
+**F. Доки.** `docs/API.md` (legacy- absence: таблица 410 → «удалено в slice 2», актуальные v1-пути), `docs/DATABASE.md` (дроп + backup/restore-процедура), `CHANGELOG.md` (entry + список удалённого + потеря account-setup/missed-modal как breaking-ноты).
 
 Out of scope (строго):
 
-- distribution политики/ревизии в runtime, чтение policy тиком (граница не меняется);
-- grant-time проверка в `arbiterStep` (отказ на offer достаточен; степ работает только с `offered`-строками — битые туда не попадают);
-- periodic revalidation активных schedules / уже выданных грантов (выданный грант дорабатывает — hold 900с; отмена на середине запрещена архитектурой 07-01);
-- ручной revoke/повтор старых failed occurrences;
-- `PATCH/DELETE/cancel`, manual-путь (уже gated), legacy slice 2, cron UI, WS-push, CP-теги.
+- перепроектирование bulk account-setup без stAuto0 (отдельный продуктовый срез, см. §10);
+- v1 missed/missed-policy UI (в v1 missed-концепции legacy нет — не восстанавливать);
+- смена caps/арбитра/executor-механики, cron UI, WS-push, CP-теги, offer-time доработки;
+- чистка `system_config` ключей `stAuto0_path/python_path/parallel_limit` (мёртвые значения без читателей безвредны; ключи трогать — отдельная миграция данных, не здесь);
+- удаление `.smoke-reports/` логов и smoke-скриптов freeze-эпохи (история; скрипты `smoke-legacy-freeze*.cjs` удалить как мёртвые — это часть B, не история).
 
 ## 3. Confirmed current state (code references — проверять на baseline перед правками)
 
-- Offer-сервер: `internal-scheduler-routes.js:84-115` (auth → shape runId/profileId/taskIds/plannedAt → `upsertOffer` → 201; catch: INVALID_OFFER 400, иначе 500). Документация протокола `:14-19`.
-- `upsertOffer` (`scheduler-arbiter.js:156-187`): required `runId/profileId/taskIds/plannedAt` (иначе `INVALID_OFFER`), idempotent по `UNIQUE(user_id,run_id,profile_id,planned_at)`, granted-строки не перезаписывает.
-- `arbiterStep` (`:336-437`): читает только `status='offered'` (`:353-356`, явный SELECT-список без `project_name`), гранты — insert + `offered→granted`.
-- Схема CP: `control-plane/db.js:91-101` (`cp_schedule_offers` без project-колонки), миграции `:124-139` (аддитивный паттерн PRAGMA+ALTER).
-- Клиент: `offer() :145-156` (тело без projectName), `acquireGrant :187-209` (Step 1 offer-throw → наружу), `pollGrant :109-138` (404 → null — норма).
-- Тик: `occurrenceData :137-143` (без projectName), submit-вызов `:157`, catch `:165-168` (всегда `dispatch_failure`), pre-offer gate 10-02 (existence/validity, политики нет).
-- Create-gate 10-02: `routes.js:1606+` (`buildSnapshot requireEnabled:true`, snapshot discard) — переиспользовать тот же вызов и `catalogueConfig()`.
-- `catalogue-policy.js`: `isValidProjectId :39-41`, `buildSnapshot` коды NOT_FOUND/NOT_ENABLED/UNAVAILABLE.
-- Unified `RUNTIME_IMAGE` пинит флот рантаймов (10-01/09-03) — mixed-version окно короткое; старое поведение без поля сохраняется.
+- Freeze-проводка: `core/app.js:80-106` (флаг-маунты/410-stub), `core/legacy-automation-flag.js`, `core/legacy-gone-stub.js`, `api/settings.js:37+` (`legacyAutomationGate`), `bootstrap.js` (`_isLegacyAutomationEnabled`, gated `scheduler.start`/`resetStaleTasks`).
+- Мёртвое: `executor/launcher.js` (`launchRun`, только мёртвые вызовы `runs.js:91`, `schedules.js:288`, `scheduler/index.js:212`), `executor/index.js` (`RunExecutor` + queue-core), `api/{runs,matrix,projects,schedules,internal-runs,account-setup}.js`, `config/stauto0-config.js` (импортёры только мёртвые: `projects.js:8`, `matrix.js:4`), `scheduler/index.js` (стартуется только gated-веткой bootstrap).
+- Живое внутри мёртвого: `acquireProfileSlot` (`executor/index.js:116` ← `internal.js:151` setup-reservation), `removeQueuedGroupsForProfile` (`:164` ← `profiles.js:260`), `processQueue/notifyQueueConfigChanged` (`:45/:112` ← `settings.js:120`), `getGlobalParallelLimit` (`:13-34`, читает `system_config`, дефолт 2).
+- Схема: `db/schema.js:20-126` (`AUTOMATION_TABLES_SQL`: 5 таблиц + `project_profile_config` + индексы + 2 триггера), `:812` (`ensureGlobalParallelLimitDefault` — оставить, очередь жива), `:561` (`run_tasks_new` — проверить принадлежность).
+- GUI: `stores/automation.js` (всё бросает), `App.vue:8-40` (missed-modal), `useWebSocket.js:44-46,74+` (legacy-хуки), views `Automation{Matrix,Scheduler,Runs,History}.vue` (роутер уже на `NotAvailable`), `AccountSetupModal.vue` (зовёт 410-роутер), `NotAvailable.vue` (legacyFreeze-баннер 10-01), i18n `legacyFreeze.*`.
+- V1-опоры не трогать: `api/automation-runtime.js`, `scheduler/scheduler-v1*.js`, `services/automation-v1-executor.js` (caps — константы `:22-23`, DB-лимиты не читает), `stores/schedules.js`, `Schedules.vue`, `catalogue.js`.
+- Тесты-кандидаты на удаление/перенос: перечислены в §2E (имена зафиксировать при реализации; executor-queue кейсы — перенести, не удалять).
 
 ## 4. Required design
 
-### 4.1 Offer-gate (CP, до upsert)
+### 4.1 Split инварианты
 
 ```text
-POST /offer { userId, runId, profileId, taskIds, plannedAt, projectName? }
-  auth/shape как сейчас (порядок: auth -> ids-shape -> projectName-gate -> upsert)
-  projectName absent -> upsert как сейчас (compat)
-  projectName present:
-    !isValidProjectId -> 400 INVALID_PROJECT_NAME
-    buildSnapshot(requireEnabled:true) throw -> 404 PROJECT_NOT_FOUND
-                                            -> 409 PROJECT_NOT_ENABLED
-                                            -> 409 PROJECT_UNAVAILABLE
-    ok (discard) -> upsertOffer(..., projectName) -> 201
+profile-slot-queue.js = executor/index.js минус RunExecutor/spawn/stAuto0:
+  queue-структуры, processQueue (incl. random-choice и runActiveCounts),
+  acquireProfileSlot (pending/cancel/release семантика), removeQueuedGroupsForProfile,
+  notifyQueueConfigChanged, resetGlobalQueueForTests, getGlobalParallelLimit.
+Запрещено: менять выборку/тайминги/семантику cancel/release, добавлять лимиты,
+  читать новые конфиги. Файл — move + rename, diff должен ревьюиться как move.
 ```
 
-- Порядок важен: дешёвые shape-проверки до fs-скана каталога (как в create-gate).
-- Логи: отказ — `warn` с `userId/projectName/code` (без путей/секретов); успех — существующий `info` + projectName в полях.
-- 500-ветка catch не меняется.
+### 4.2 Delete-правила
 
-### 4.2 Миграция и хранение
+- Файл удаляется только если `grep require` показывает ноль живых импортёров (после split — перепроверить; grep-тест 10-01 обновить в drop-assert, allowlist пустеет вместе с файлами).
+- `settings.js`: `GET /automation` отдаёт `{ parallelLimit, globalParallelLimit }` (stAuto0-поля уходят); `PUT` принимает только лимиты + дёргает queue-notify как сейчас; `cloakbrowser-version`/`api-token` не трогать.
+- `bootstrap.js`: остаётся v1-старт + `AutomationV1Executor.reconcile` + projection-reset; `deps.scheduler`/`skipScheduler` семантика — v1 не покрывался `skipScheduler`? проверить: `skipScheduler` гасил оба; после удаления legacy он гасит v1 (единственный). Поведение сохранить, тесты обновить.
+- Префиксы `/api/projects|matrix|runs|internal/runs|schedules|account-setup` (legacy) — нет маунтов вообще; `/api/settings/automation` жив в урезанном виде; `/api/internal/*` (setup-reservation и др.) жив.
+
+### 4.3 Schema-drop процедура (TS §20, обязательна)
 
 ```text
-PRAGMA table_info(cp_schedule_offers) без project_name -> ALTER TABLE ADD COLUMN project_name TEXT NULL
-upsertOffer(db, userId, offer{..., projectName?}): INSERT включает колонку (NULL если нет);
-  re-offer refresh UPDATE ставит offered_at/status И project_name (чтобы апгрейд runtime с old->new фиксировал имя).
-SELECT-списки: arbiterStep :353-356 + project_name (не используется в решениях — только audit/логи/будущее).
+1. suites green на коде после B (ноль ссылок на creators — grep-proof)
+2. hot backup (существующий performBackup) + зафиксировать путь/размер в evidence
+3. DROP TABLEs + triggers + indexes одной миграцией (IF EXISTS не маскирует: pre-check наличия)
+4. PRAGMA integrity_check + foreign_key_check — оба clean, вывод в evidence
+5. smoke §8 (setup-reservation, delete-profile, schedule completed)
+6. restore-процедура в docs/DATABASE.md (db close -> replace из backup -> checks) — шагами, не ссылкой
 ```
 
-- Backfill старых строк не нужен (NULL = «offer до projectName-эры»).
-- Rollback: revert кода; колонка остаётся (аддитивна, читателям без неё всё равно).
+### 4.4 GUI-правила
 
-### 4.3 Клиент и тик
-
-```text
-offer({..., projectName}) -> POST включает projectName если непустая строка, иначе omit (не null!)
-tick: occurrenceData.projectName = occ.project_name
-catch(err): parse err.body -> code in {PROJECT_NOT_FOUND, PROJECT_NOT_ENABLED, PROJECT_UNAVAILABLE}
-  -> failed с этим кодом (errorMessage safe-строка, без путей)
-  else -> dispatch_failure (как сейчас)
-```
-
-- `acquireGrant` Step 1 throw при отказе — гранта нет, `releaseGrant` не вызывается (tick catch вне submit-контекста — проверить, что release там и так только внутри `submitRun.finally`, не дублировать).
-- `pollForGrant`-путь (re-drive offered) не меняется: отклонённые offers не существуют, re-drive их не видит.
-- Heartbeat-каденс не меняется (sawDuePending уже true — `waiting`).
-
-### 4.4 Матрица кодов среза
-
-```text
-offer без projectName              -> 201 как раньше (compat)
-offer bad-shape projectName        -> 400 INVALID_PROJECT_NAME
-offer unknown id                   -> 404 PROJECT_NOT_FOUND (до upsert, строк 0)
-offer valid+disabled               -> 409 PROJECT_NOT_ENABLED (до upsert, грантов 0)
-offer invalid checkout             -> 409 PROJECT_UNAVAILABLE
-tick при отказе                    -> occurrence failed тем же кодом, grant_id пуст
-disable -> run-now (live)          -> failed PROJECT_NOT_ENABLED, grants [], heartbeat alive
-re-enable -> run-now (live)        -> autonomous completed (регрессии нет)
-```
-
-### 4.5 Безопасность и идемпотентность
-
-- Policy решает только CP по своему файлу; runtime не получает ни файла, ни новой capability (поле — имя проекта, уже известное рантайму из его schedule-строки).
-- Отказ детерминирован и идемпотентен: повторный offer того же occurrence — тот же отказ, строк 0 (UNIQUE-идемпотентность не задействована, т.к. вставки нет).
-- Mixed-version: старый runtime без поля — fail-open к поведению 10-02 (tick-gate ловит несуществующее; disabled исполнится до bump образа — окно закрывается unified-образом; зафиксировать в evidence версию образа рантайма).
-- Мастер-ключ границу не пересекает (HMAC-derive как был, 09-03).
+- Ни одного импорта удалённого store; `App.vue`/`useWebSocket` без legacy-хуков; build без новых warnings сверх baseline; i18n без `legacyFreeze.*`/`stAuto0*` (stAuto0-строки settings — проверить, удалить если orphan).
+- `AccountSetupModal` удаление — целиком (компонент + маунты + i18n-ключи только его).
 
 ## 5. Functional / non-functional requirements
 
-- Disable оператором (`admin PUT /operator/projects`) → следующий тик по schedule этого проекта: offer отклонён, occurrence `failed PROJECT_NOT_ENABLED`, `grant_id` NULL, в `cp_schedule_offers`/`cp_dispatch_grants` новых строк 0, heartbeat alive, тик жив.
-- Unknown/invalid/bad-shape projectName в offer → 400/404/409-матрица §4.4, строк 0.
-- Offer без projectName → 201 (compat), дальше цепочка 10-02 без изменений.
-- Re-enable → run-now → autonomous `completed` (run_id, pins, legacy COUNTs, грант released) — регрессии нет.
-- Per-tick overhead: один catalogue-scan уже есть в tick-gate 10-02; CP offer-gate — один scan на offer (offer-каденс ≤ tick-каденс). Кэшей не вводить.
-- Логи без путей/секретов; envelope ошибок — `TS §18.1` shape как у соседних internal-ошибок (`{ error: { code, message } }`).
+- Живые пути 1:1: setup-reservation (acquire → hold → release/cancel/abort), delete-profile с queued-слотом (best-effort, без 500), settings limits read/write + queue-notify.
+- Мёртвые пути отсутствуют: `require('../executor/launcher')` → `MODULE_NOT_FOUND`; legacy-префиксы → Express 404 (не 410); legacy-таблиц нет (`sqlite_master` пуст по списку §2C); `grep stAuto0` по `src/` — только CHANGELOG/docs-история.
+- V1-регрессии нет: schedule → run-now → autonomous `completed` (run_id, pins, COUNTs — legacy COUNTs теперь неприменимы, заменить проверкой отсутствия таблиц), грант released, heartbeat alive; offer-gate 10-03 (disabled → failed без гранта) green.
+- GUI build PASS, v1 Scheduler/Projects flows кликабельны (smoke-уровень), missed-modal отсутствует, консоль без `LEGACY_GONE`.
+- Ноль новых секретов; бэкап-файл не коммитится (только путь/размер/хеш в evidence).
 
 ## 6. Migration and rollback
 
-Миграция аддитивная (NULL-колонка, §4.2); runtime-БД не меняется вообще; `automation_schedules_v1` не меняется. Данные не мигрируются (NULL для старых offers). Rollback: revert кода + recreate CP (колонка игнорируется старым кодом); созданные failed-occurrences — история. Отдельный kill-switch не нужен (гейт только отклоняет, не включает фонового поведения).
+Единственная деструктивная миграция проекта: дроп §2C. Rollback = restore из backup по процедуре §4.3 (прописана до выполнения дропа). Кодовый rollback (до дропа): revert коммита. После дропа без backup — невосстановимо, поэтому backup — гейт, а не галочка: без зафиксированного backup дроп запрещён. `WEBMM_LEGACY_AUTOMATION_ENABLED` умирает вместе с флагом (opt-in rollback эпохи freeze прекращается — явно указать в CHANGELOG breaking-ноте).
 
 ## 7. Implementation plan (пошагово, порядок обязателен)
 
-1. [ ] **Миграция + upsert.** `control-plane/db.js` (PRAGMA+ALTER) + `upsertOffer(projectName?)` + SELECT-списки. Unit на старой БД (без колонки → появляется, NULL) и новой.
-2. [ ] **Offer-gate.** `internal-scheduler-routes.js` §4.1 + логи. Unit: 400/404/409-матрица, compat без поля, строк 0 при отказе.
-3. [ ] **Клиент + тик.** `offer()` поле + `occurrenceData.projectName` + catch-маппинг §4.3 (оба body-шейпа). Unit: отказ → failed с кодом, release 0 calls, грантов 0; enabled-путь без регрессии.
-4. [ ] **Smoke live.** Disable → failed `PROJECT_NOT_ENABLED` (гранты [], heartbeat alive) → re-enable → `completed` (pins, COUNTs, release) — на approved host, образ с пересборкой.
-5. [ ] **Доки.** `docs/API.md`, `docs/DATABASE.md`, `CHANGELOG.md`.
+1. [ ] **Split.** `profile-slot-queue.js` + 3 импортёра + перенос queue-тестов (паритет assert'ов). Green suites.
+2. [ ] **Delete кода.** Файлы §2B + проводка (app/bootstrap/settings) + drop-assert тесты. Green suites + grep-proofs.
+3. [ ] **GUI.** Store/views/modal/App/WS/i18n §2D. Build + store-тесты + smoke-клики v1.
+4. [ ] **Schema-drop.** Процедура §4.3 (backup → drop → checks → smoke). Evidence с путями/выводами.
+5. [ ] **Доки.** API/DATABASE (restore-процедура)/CHANGELOG (breaking-ноты).
 6. [ ] **Проверки §8.** `ToDo.md` только после acceptance.
 
 ## 8. Verification
@@ -147,52 +121,55 @@ npm run lint
 npm run build --prefix gui
 ```
 
-Плюс живой smoke на approved host (runtime-образ с пересборкой — gotcha 10-01/10-02: без пересборки стенд едет на старом `src/`):
+Плюс живой smoke на approved host (runtime-образ с пересборкой — gotcha 10-01/10-02/10-03):
 
 ```bash
-# admin disable <project> -> schedule(run-now) -> БЕЗ касаний failed PROJECT_NOT_ENABLED,
-#   grant_id NULL, cp_schedule_offers/cp_dispatch_grants новых строк 0, heartbeat alive
-# admin re-enable -> run-now -> completed, run_id set, pins = /automation,
-#   legacy COUNTs unchanged, грант released
+# setup-reservation acquire/release + delete-profile с queued-слотом — как раньше
+# schedule -> run-now -> autonomous completed (run_id, pins, грант released, heartbeat alive)
+# offer disabled -> failed PROJECT_NOT_ENABLED без гранта (регрессия 10-03)
+# legacy-таблиц нет; legacy-префиксы -> 404; grep stAuto0 в src/ пуст
 ```
 
-Критерий провала среды (стоп): недоступный daemon/стенд, вендор-блокер, потребность в схеме сверх §4.2 — фиксировать evidence и стопать, не обходить молча.
+Критерий провала среды (стоп): недоступный daemon/стенд, вендор-блокер, backup-инфра сломана (дроп без backup запрещён) — фиксировать evidence и стопать.
 
 ## 9. Acceptance criteria
 
-1. Матрица §4.4 доказана тестами (минимум: 409 disabled + 404 unknown + compat 201 + tick failed с кодом).
-2. Live: disable → failed без гранта (строк 0, heartbeat alive); re-enable → autonomous `completed` (регрессии 09-04/10-01/10-02 нет).
-3. Policy-файл и мастер-ключ границу CP не пересекают; новых секретов нет; runtime-БД без миграций; CP-миграция строго аддитивна.
-4. Suites PASS (кроме известных pre-existing baseline — сверить через worktree/`git stash`), lint 0 errors, build PASS, живой smoke PASS.
-5. Mixed-version поведение зафиксировано в evidence (версия образа рантайма в smoke).
+1. Split-паритет: queue-тесты перенесены без ослабления; живые пути §5 green.
+2. Файлы §2B удалены; grep-proofs (импортёры/таблицы/stAuto0) пусты; Express отдаёт 404 на legacy-префиксах.
+3. Схема: backup зафиксирован, `integrity_check`/`foreign_key_check` clean, таблицы §2C отсутствуют, restore-процедура в доках.
+4. GUI: store/views/modal/хуки удалены, build PASS, v1-flows целы, `LEGACY_GONE` нигде.
+5. Suites PASS (кроме известных pre-existing — сверить), lint 0 errors, живой smoke PASS.
+6. V1-регрессии нет (§5, включая offer-gate 10-03).
 
 ## 10. Risks and stop conditions
 
-- Уже выданный грант (hold до 900с) дорабатывает после disable — архитектура 07-01 (текущие не убиваются); гейт действует со следующего offer. Не пытаться ревокать активные гранты в этом срезе.
-- Offer-шторм отклонённых occurrences каждый тик (15с): отказ дешёвый (до upsert, без строк), но логи warn каждый раз — rate не менять, в evidence показать один цикл; если шум — отдельный срез backoff, не здесь.
-- CP/runtime catalogue drift: CP отказал, runtime tick-gate пропустил бы — итог fail-closed (отказ раньше исполнения). Правильно, не маскировать.
-- Занятый daemon — harness-env. Стоп: недоступная среда, вендор-блокер, потребность в схеме сверх §4.2, требование менять hold/лимиты/grant-протокол сверх добавления поля.
+- **Account-setup feature loss.** Bulk account-setup мёртв с 10-01 (410), slice 2 удаляет модалку и роутер. Если владелец считает фичу нужной — стоп, вынести её перепроектирование отдельным срезом ДО дропа `account-setup.js` (код можно дропнуть позже). По умолчанию: удалять.
+- **Missed-modal loss.** Legacy `missedRuns` UI уходит без замены (в v1 концепции missed нет). Не восстанавливать в этом срезе.
+- **`run_tasks_new` (:561) и `ensureGlobalParallelLimitDefault` (:812)** — проверить принадлежность перед правкой; очередь и её дефолт живут.
+- **Backup-инфра.** Если `performBackup` не покрывает CP/runtime-БД одинаково — стоп с evidence, чинить backup отдельным шагом внутри среза (не молча).
+- Занятый daemon — harness-env. Стоп: недоступная среда, вендор-блокер, потребность в схеме сверх §2C, требование менять caps/холды/арбитр.
 
 ## 11. Documentation requirements
 
-`docs/API.md` (offer-поле + матрица отказов), `docs/DATABASE.md` (колонка `project_name` + аддитивная миграция), `CHANGELOG.md` (entry + disable/re-enable семантика). SLO нет.
+`docs/API.md` (legacy gone, v1-актуальность), `docs/DATABASE.md` (дроп-лист + backup/restore-процедура шагами), `CHANGELOG.md` (entry + breaking-ноты: account-setup, missed-modal, конец `WEBMM_LEGACY_AUTOMATION_ENABLED`). SLO нет.
 
 ## 12. Definition of Done
 
-Все критерии §9 с evidence (unit/integration-матрица, lint/build-логи, живой smoke disable→failed→re-enable→completed с COUNTs и грантами). Dispatch-цепочка полностью policy-gated: create (10-02) → offer (этот срез) → tick-existence (10-02) → submit pins (09-04). Legacy freeze 10-01 не ослаблен.
+Все критерии §9 с evidence (grep-proofs, backup-путь/хеш, checks-выводы, suites/lint/build-логи, живой smoke). В образе нет stAuto0-кода, legacy-схемы и freeze-проводки; живые queue-пути побайтово те же; откат схемы — только restore из backup.
 
 ## 13. Follow-ups (не входят)
 
-- Periodic revalidation активных schedules при смене политики (cron-сторона; offer покрывает fire-момент, между файрами schedule спит).
-- Ручной revoke выданного гранта из UI (смена архитектуры hold — отдельный security decision).
-- Legacy slice 2 (дроп кода/схемы); полный cron UI; унификация CP тегов; WS-push.
+- Перепроектирование bulk account-setup без stAuto0 (если владелец решит — продуктовый срез).
+- Periodic revalidation schedules; ручной revoke гранта; полный cron UI; унификация CP тегов; WS-push.
+- Чистка мёртвых `system_config` ключей (`stAuto0_path/python_path/parallel_limit`) — миграция данных, отдельно.
 
 ## 14. Open questions (закрыть до/во время реализации, решения — в evidence)
 
-1. `INVALID_PROJECT_NAME` 400 vs fold в `INVALID_RUN_INPUT`-стиль internal-кодов: предпочтителен явный `INVALID_PROJECT_NAME` (специфичнее тюнинга arbiter-тестов) — подтвердить при реализации.
-2. Писать ли `project_name` в re-offer refresh-ветку (§4.2: да) — подтвердить тестом old-runtime→new-runtime переход.
-3. Нужен ли индекс по `project_name` в offers (нет: чтений по нему нет, только audit-SELECT вручную) — по умолчанию нет.
+1. `NotAvailable.vue`: вернуть нейтральный вид или удалить с роутами (предпочтительно удалить, если роутов-юзеров не останется).
+2. `run_tasks_new` (:561): legacy-миграционный хвост или живое — проверить и решить.
+3. Smoke-скрипты freeze-эпохи (`smoke-legacy-freeze*.cjs`, `legacy-freeze-docker-proof.sh`): удалить как мёртвые (да, в §2B) — подтвердить отсутствием ссылок.
+4. Точный текст breaking-нот (RU/EN).
 
 ## 15. Persistent Goal
 
-Довести WMM-20261010-03 до green: offer несёт имя, CP отклоняет disabled до строк и грантов, тик маппит отказ, live доказывает disable→failed→re-enable→completed, миграция аддитивна, флот на одном образе. После любого failure — следующий конкретный безопасный шаг, не статус-отчёт. Стоп только при недоступной среде, вендор-блокере, потребности в схеме сверх §4.2 или требующем решения расширении scope.
+Довести WMM-20261010-04 до green в строгом порядке split→delete→GUI→schema: живое выделено 1:1, мёртвое удалено с grep-proofs, схема дропнута только под backup и checks, v1 и offer-gate целы. После любого failure — следующий конкретный безопасный шаг, не статус-отчёт. Стоп только при недоступной среде, вендор-блокере, сломанной backup-инфре, потребности в схеме сверх §2C или требующем решения расширении scope (account-setup!).
