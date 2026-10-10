@@ -16,115 +16,6 @@ const NEW_PROFILE_COLUMNS = [
   'profile_path',
 ];
 
-const AUTOMATION_TABLES_SQL = `
-    CREATE TABLE IF NOT EXISTS projects (
-      name TEXT PRIMARY KEY,
-      display_name TEXT NOT NULL DEFAULT '',
-      module_path TEXT NOT NULL DEFAULT '',
-      class_name TEXT NOT NULL DEFAULT '',
-      is_active INTEGER DEFAULT 1,
-      default_config TEXT DEFAULT '{}',
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    );
-
-    CREATE TABLE IF NOT EXISTS project_profile_config (
-      project_name TEXT NOT NULL,
-      profile_id TEXT NOT NULL,
-      is_enabled INTEGER DEFAULT 0,
-      config_override TEXT DEFAULT '{}',
-      PRIMARY KEY (project_name, profile_id),
-      FOREIGN KEY (project_name) REFERENCES projects(name) ON DELETE CASCADE,
-      FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS runs (
-      id TEXT PRIMARY KEY,
-      name TEXT DEFAULT '',
-      status TEXT DEFAULT 'pending' CHECK(status IN ('pending','running','completed','partial','cancelled','template')),
-      parallel_limit INTEGER DEFAULT 2,
-      total_tasks INTEGER DEFAULT 0,
-      completed_tasks INTEGER DEFAULT 0,
-      success_tasks INTEGER DEFAULT 0,
-      failed_tasks INTEGER DEFAULT 0,
-      started_at DATETIME,
-      completed_at DATETIME,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    );
-
-    CREATE TABLE IF NOT EXISTS run_tasks (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      run_id TEXT NOT NULL,
-      project_name TEXT NOT NULL,
-      profile_id TEXT NOT NULL,
-      status TEXT DEFAULT 'pending' CHECK(status IN ('pending','running','success','failed','queued')),
-      exit_code INTEGER,
-      log_file_path TEXT,
-      attempts INTEGER,
-      error_message TEXT,
-      started_at DATETIME,
-      completed_at DATETIME,
-      FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE,
-      FOREIGN KEY (project_name) REFERENCES projects(name) ON DELETE CASCADE,
-      FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS schedules (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      template_run_id TEXT NOT NULL UNIQUE,
-      time_of_day TEXT NOT NULL,
-      days_of_week TEXT NOT NULL,
-      is_active INTEGER DEFAULT 1 CHECK(is_active IN (0,1)),
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (template_run_id) REFERENCES runs(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS scheduled_runs (
-      id TEXT PRIMARY KEY,
-      schedule_id TEXT NOT NULL,
-      planned_start_at TEXT NOT NULL,
-      status TEXT NOT NULL CHECK(status IN ('scheduled','processing','executed','missed','dismissed','failed')),
-      actual_run_id TEXT,
-      attempt_count INTEGER DEFAULT 0,
-      last_error TEXT,
-      last_error_at DATETIME,
-      next_retry_at DATETIME,
-      claimed_at DATETIME,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (schedule_id) REFERENCES schedules(id) ON DELETE CASCADE,
-      FOREIGN KEY (actual_run_id) REFERENCES runs(id) ON DELETE SET NULL,
-      UNIQUE(schedule_id, planned_start_at)
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_project_profile_config_project ON project_profile_config(project_name);
-    CREATE INDEX IF NOT EXISTS idx_project_profile_config_profile ON project_profile_config(profile_id);
-    CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
-    CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at);
-    CREATE INDEX IF NOT EXISTS idx_run_tasks_run_id ON run_tasks(run_id);
-    CREATE INDEX IF NOT EXISTS idx_run_tasks_profile_id ON run_tasks(profile_id);
-    CREATE INDEX IF NOT EXISTS idx_run_tasks_status ON run_tasks(status);
-    CREATE INDEX IF NOT EXISTS idx_schedules_is_active ON schedules(is_active);
-    CREATE INDEX IF NOT EXISTS idx_schedules_template_run_id ON schedules(template_run_id);
-    CREATE INDEX IF NOT EXISTS idx_scheduled_runs_schedule_id ON scheduled_runs(schedule_id);
-    CREATE INDEX IF NOT EXISTS idx_scheduled_runs_status ON scheduled_runs(status);
-    CREATE INDEX IF NOT EXISTS idx_scheduled_runs_planned_start_at ON scheduled_runs(planned_start_at);
-    CREATE INDEX IF NOT EXISTS idx_scheduled_runs_next_retry_at ON scheduled_runs(next_retry_at);
-
-    CREATE TRIGGER IF NOT EXISTS update_projects_timestamp
-    AFTER UPDATE ON projects
-    BEGIN
-      UPDATE projects SET updated_at = CURRENT_TIMESTAMP WHERE name = NEW.name;
-    END;
-
-    CREATE TRIGGER IF NOT EXISTS update_schedules_timestamp
-    AFTER UPDATE ON schedules
-    BEGIN
-      UPDATE schedules SET updated_at = CURRENT_TIMESTAMP WHERE id = NEW.id;
-    END;
-`;
-
 const BROWSER_LIFECYCLE_TABLES_SQL = `
     CREATE TABLE IF NOT EXISTS browser_instances (
       browser_instance_id TEXT PRIMARY KEY,
@@ -326,7 +217,6 @@ function createTables(db) {
       UPDATE extensions SET updated_at = CURRENT_TIMESTAMP WHERE id = NEW.id;
     END;
 
-    ${AUTOMATION_TABLES_SQL}
     ${BROWSER_LIFECYCLE_TABLES_SQL}
     ${AUTOMATION_V1_TABLES_SQL}
   `);
@@ -455,10 +345,12 @@ function migrateTables(db) {
     mig();
   }
 
-  // Создаём automation-таблицы если их нет (используем тот же SQL что и createTables)
-  if (db.pragma('table_info(projects)').length === 0) {
-    db.exec(AUTOMATION_TABLES_SQL);
-  }
+  // WMM-20261010-04 slice 2: the legacy automation tables (projects,
+  // project_profile_config, runs, run_tasks, schedules, scheduled_runs)
+  // were dropped from createTables. On an upgraded DB they may still
+  // exist from the freeze era — drop them here under the TS §20 procedure
+  // (backup -> drop -> integrity/foreign-key checks). Idempotent.
+  dropLegacyAutomationTables(db);
 
   // Manual browser lifecycle tables (WMM-20260922-03 §4): per-runtime SQLite
   // persistence for browser instances + profile leases. Leases keep only
@@ -541,167 +433,107 @@ function migrateTables(db) {
       db.exec('ALTER TABLE proxies ADD COLUMN location TEXT');
     }
   }
-
-  // Миграция run_tasks: добавляем колонку error_message если её нет
-  const runTasksExists = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='run_tasks'").all();
-  if (runTasksExists.length > 0) {
-    const runTaskColumns = db.pragma('table_info(run_tasks)').map(r => r.name);
-    if (!runTaskColumns.includes('error_message')) {
-      db.exec('ALTER TABLE run_tasks ADD COLUMN error_message TEXT');
-    }
-  }
-
-  // Миграция run_tasks: добавляем ON DELETE CASCADE для profile_id и project_name
-  if (runTasksExists.length > 0) {
-    const createSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='run_tasks'").pluck().get();
-    if (createSql && (!createSql.includes('ON DELETE CASCADE') || !createSql.includes('REFERENCES projects(name) ON DELETE CASCADE'))) {
-      const mig = db.transaction(() => {
-        db.pragma('foreign_keys = OFF');
-        db.exec(`
-          CREATE TABLE run_tasks_new (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            run_id TEXT NOT NULL,
-            project_name TEXT NOT NULL,
-            profile_id TEXT NOT NULL,
-            status TEXT DEFAULT 'pending' CHECK(status IN ('pending','running','success','failed')),
-            exit_code INTEGER,
-            log_file_path TEXT,
-            attempts INTEGER,
-            error_message TEXT,
-            started_at DATETIME,
-            completed_at DATETIME,
-            FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE,
-            FOREIGN KEY (project_name) REFERENCES projects(name) ON DELETE CASCADE,
-            FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
-          );
-        `);
-        db.exec('INSERT INTO run_tasks_new SELECT * FROM run_tasks');
-        db.exec('DROP TABLE run_tasks');
-        db.exec('ALTER TABLE run_tasks_new RENAME TO run_tasks');
-        db.exec('CREATE INDEX IF NOT EXISTS idx_run_tasks_run_id ON run_tasks(run_id)');
-        db.exec('CREATE INDEX IF NOT EXISTS idx_run_tasks_profile_id ON run_tasks(profile_id)');
-        db.pragma('foreign_keys = ON');
-      });
-      mig();
-    }
-  }
-
-  // --- Destructive migration for scheduler (1.6.0): runs -> template, run_tasks -> queued, schedules/scheduled_runs ---
-  ensureSchedulerSchema(db);
 }
 
-function hasStatusInCheck(sql, status) {
-  if (!sql) return false;
-  const m = sql.match(/CHECK\s*\(\s*status\s+IN\s*\(([^)]+)\)/i);
-  if (m) {
-    const list = m[1];
-    return list.includes(`'${status}'`) || list.includes(`"${status}"`);
-  }
-  return sql.includes(`'${status}'`) || sql.includes(`"${status}"`);
-}
+// WMM-20261010-04 slice 2: legacy automation schema drop (TASK §2C, §4.3).
+//
+// TS §20 procedure, applied to an upgraded DB that still carries the
+// freeze-era tables:
+//   1. backup (existing createSchedulerBackupSync — the same hot-backup
+//      helper the scheduler migration used) BEFORE any destructive step;
+//   2. DROP the tables + triggers + indexes in one transaction;
+//   3. PRAGMA integrity_check + foreign_key_check — both must be clean.
+// Memory DBs skip the backup (nothing to lose). Idempotent: a fresh DB
+// has nothing to drop and the pre-check short-circuits.
+//
+// The drop runs AFTER the zero-writer proof (slice 2 removed every creator
+// of these tables from queries.js and every router that wrote them).
+//
+// FK-safe drop order (children before parents): scheduled_runs references
+// runs+schedules, schedules references runs, run_tasks references
+// runs+projects, project_profile_config references projects. Dropping a
+// parent before its children makes SQLite fail the child DROP with
+// "no such table" (the FK target is already gone) — hence the order below.
+const LEGACY_TABLES = [
+  'scheduled_runs',
+  'schedules',
+  'run_tasks',
+  'runs',
+  'project_profile_config',
+  'projects',
+];
+const LEGACY_INDEXES = [
+  'idx_project_profile_config_project',
+  'idx_project_profile_config_profile',
+  'idx_runs_status',
+  'idx_runs_created_at',
+  'idx_run_tasks_run_id',
+  'idx_run_tasks_profile_id',
+  'idx_run_tasks_status',
+  'idx_schedules_is_active',
+  'idx_schedules_template_run_id',
+  'idx_scheduled_runs_schedule_id',
+  'idx_scheduled_runs_status',
+  'idx_scheduled_runs_planned_start_at',
+  'idx_scheduled_runs_next_retry_at',
+];
+const LEGACY_TRIGGERS = [
+  'update_projects_timestamp',
+  'update_schedules_timestamp',
+];
 
-function needsSchedulerMigration(db) {
-  try {
-    const runsSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='runs'").pluck().get();
-    if (!runsSql) return true;
-    const hasTemplate = hasStatusInCheck(runsSql, 'template');
-    const hasQueuedTask = (() => {
-      try {
-        const rtSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='run_tasks'").pluck().get();
-        return hasStatusInCheck(rtSql, 'queued');
-      } catch { return false; }
-    })();
-    const schedulesExists = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='schedules'").get();
-    const scheduledRunsExists = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='scheduled_runs'").get();
-    if (!schedulesExists || !scheduledRunsExists) return true;
-    if (!hasTemplate || !hasQueuedTask) return true;
-    return false;
-  } catch {
-    return true;
-  }
-}
+function dropLegacyAutomationTables(db) {
+  const tableNames = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").pluck().all();
+  const present = LEGACY_TABLES.filter(t => tableNames.includes(t));
+  if (present.length === 0) return; // fresh DB or already dropped — idempotent
 
-function ensureSchedulerSchema(db) {
-  if (!needsSchedulerMigration(db)) {
-    ensureSchedulerIndexes(db);
-    ensureGlobalParallelLimitDefault(db);
-    return;
-  }
-
-  // Before destructive ops: create backup if file-based DB
+  // Step 1: hot backup BEFORE destructive drop (file DBs only).
   let backupPath = null;
-  let isMemoryDb = false;
   try {
-    // Detect memory DB: sqlite_master for db path not applicable; try to get db name via pragma database_list
     const list = db.pragma('database_list');
     const main = list.find(r => r.name === 'main');
-    if (main && (main.file === '' || main.file === ':memory:' || !main.file)) {
-      isMemoryDb = true;
+    const isMemoryDb = !main || !main.file || main.file === '' || main.file === ':memory:';
+    if (!isMemoryDb) {
+      backupPath = createSchedulerBackupSync(db);
+      const integrity = checkBackupIntegrity(backupPath);
+      if (integrity !== 'ok') {
+        throw new Error(`Legacy drop backup integrity check failed: ${integrity}`);
+      }
     }
-  } catch { isMemoryDb = true; }
-
-  if (!isMemoryDb) {
-    backupPath = createSchedulerBackupSync(db);
-    // Verify backup integrity read-only
-    const integrity = checkBackupIntegrity(backupPath);
-    if (integrity !== 'ok') {
-      throw new Error(`Backup integrity check failed: ${integrity}`);
-    }
+  } catch (err) {
+    // Backup is a gate, not a checkbox: without a verified backup the drop
+    // is forbidden (TASK §6 — the only destructive migration of the project).
+    throw new Error(`Legacy automation drop blocked (backup failed): ${err.message}`);
   }
 
-  // Destructive migration: delete old runs/run_tasks and recreate with new schema
+  // Step 2: drop in one transaction (children before parents by FK order;
+  // foreign_keys is OFF for the drop and restored after).
   const migration = db.transaction(() => {
     db.pragma('foreign_keys = OFF');
-    // Delete in correct order: run_tasks then runs (with FK ON would require order; we OFF anyway)
-    db.exec('DROP TABLE IF EXISTS run_tasks');
-    db.exec('DROP TABLE IF EXISTS runs');
-    // Drop possibly partially created scheduler tables to recreate cleanly
-    db.exec('DROP TABLE IF EXISTS scheduled_runs');
-    db.exec('DROP TABLE IF EXISTS schedules');
-    // Recreate all automation tables with new schema
-    db.exec(AUTOMATION_TABLES_SQL);
+    for (const t of present) {
+      db.exec(`DROP TABLE IF EXISTS ${t}`);
+    }
+    for (const i of LEGACY_INDEXES) {
+      db.exec(`DROP INDEX IF EXISTS ${i}`);
+    }
+    for (const trg of LEGACY_TRIGGERS) {
+      db.exec(`DROP TRIGGER IF EXISTS ${trg}`);
+    }
     db.pragma('foreign_keys = ON');
   });
+  migration();
 
-  try {
-    migration();
-  } catch (err) {
-    // If migration fails, backup remains, do not delete
-    throw new Error(`Destructive scheduler migration failed: ${err.message}`);
-  }
-
-  // Delete old file run logs from getAppDir()/logs/runs (not project root)
-  try {
-    cleanupSchedulerRunLogs();
-  } catch (err) {
-    // non-critical, log but continue
-    try { require('../logger').logger.warn({ err: err.message }, 'Failed to cleanup run logs during scheduler migration'); } catch (_e) { /* ignore */ }
-  }
-
-  // Verify working DB integrity after migration
+  // Step 3: integrity + foreign-key checks after the drop.
   const integrityCheck = db.prepare('PRAGMA integrity_check').pluck().get();
   if (integrityCheck !== 'ok') {
-    throw new Error(`Working DB integrity check failed after scheduler migration: ${integrityCheck}`);
+    throw new Error(`Working DB integrity check failed after legacy drop: ${integrityCheck}`);
   }
   const fkCheck = db.prepare('PRAGMA foreign_key_check').all();
   if (fkCheck.length > 0) {
-    throw new Error(`Working DB foreign_key_check failed after scheduler migration: ${JSON.stringify(fkCheck)}`);
+    throw new Error(`Working DB foreign_key_check failed after legacy drop: ${JSON.stringify(fkCheck)}`);
   }
 
-  // Verify expected tables/indexes exist
-  const expectedTables = ['projects', 'project_profile_config', 'runs', 'run_tasks', 'schedules', 'scheduled_runs'];
-  for (const t of expectedTables) {
-    const exists = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(t);
-    if (!exists) throw new Error(`Missing expected table after migration: ${t}`);
-  }
-  const uniq = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='scheduled_runs'").pluck().get();
-  if (!uniq || !uniq.includes('UNIQUE(schedule_id, planned_start_at)')) {
-    throw new Error('scheduled_runs unique constraint missing after migration');
-  }
-
-  ensureGlobalParallelLimitDefault(db);
-
-  try { require('../logger').logger.info({ backupPath: backupPath || 'memory' }, 'Scheduler destructive migration completed'); } catch (_e) { /* ignore */ }
+  try { require('../logger').logger.info({ backupPath: backupPath || 'memory', dropped: present }, 'Legacy automation tables dropped (slice 2)'); } catch (_e) { /* ignore */ }
 }
 
 function createSchedulerBackupSync(db) {
@@ -770,50 +602,4 @@ function checkBackupIntegrity(backupPath) {
   }
 }
 
-function cleanupSchedulerRunLogs() {
-  const path = require('path');
-  const fs = require('fs');
-  let getAppDir;
-  try { getAppDir = require('../logger').getAppDir; } catch { getAppDir = require('../core/data-dir').getDataDir; }
-  const runsDir = path.join(getAppDir(), 'logs', 'runs');
-  if (!fs.existsSync(runsDir)) return;
-  for (const entry of fs.readdirSync(runsDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const full = path.join(runsDir, entry.name);
-    try { fs.rmSync(full, { recursive: true, force: true }); } catch (_e) { /* ignore */ }
-  }
-}
-
-function ensureSchedulerIndexes(db) {
-  db.exec(`
-    CREATE INDEX IF NOT EXISTS idx_run_tasks_status ON run_tasks(status);
-    CREATE INDEX IF NOT EXISTS idx_schedules_is_active ON schedules(is_active);
-    CREATE INDEX IF NOT EXISTS idx_schedules_template_run_id ON schedules(template_run_id);
-    CREATE INDEX IF NOT EXISTS idx_scheduled_runs_schedule_id ON scheduled_runs(schedule_id);
-    CREATE INDEX IF NOT EXISTS idx_scheduled_runs_status ON scheduled_runs(status);
-    CREATE INDEX IF NOT EXISTS idx_scheduled_runs_planned_start_at ON scheduled_runs(planned_start_at);
-    CREATE INDEX IF NOT EXISTS idx_scheduled_runs_next_retry_at ON scheduled_runs(next_retry_at);
-  `);
-  // Ensure trigger exists
-  const trig = db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name='update_schedules_timestamp'").get();
-  if (!trig) {
-    db.exec(`
-      CREATE TRIGGER IF NOT EXISTS update_schedules_timestamp
-      AFTER UPDATE ON schedules
-      BEGIN
-        UPDATE schedules SET updated_at = CURRENT_TIMESTAMP WHERE id = NEW.id;
-      END;
-    `);
-  }
-}
-
-function ensureGlobalParallelLimitDefault(db) {
-  try {
-    const row = db.prepare("SELECT value FROM system_config WHERE key='global_parallel_limit'").get();
-    if (!row) {
-      db.prepare("INSERT OR IGNORE INTO system_config (key, value) VALUES ('global_parallel_limit','2')").run();
-    }
-  } catch (_e) { /* ignore */ }
-}
-
-module.exports = { createTables, migrateTables, migrateAutomationV1Statuses, ensureSchedulerSchema, createSchedulerBackupSync, checkBackupIntegrity, BROWSER_LIFECYCLE_TABLES_SQL, AUTOMATION_V1_TABLES_SQL, SCHEDULER_V1_TABLES_SQL: require('../scheduler/scheduler-v1').SCHEDULER_V1_TABLES_SQL };
+module.exports = { createTables, migrateTables, migrateAutomationV1Statuses, dropLegacyAutomationTables, createSchedulerBackupSync, checkBackupIntegrity, BROWSER_LIFECYCLE_TABLES_SQL, AUTOMATION_V1_TABLES_SQL, SCHEDULER_V1_TABLES_SQL: require('../scheduler/scheduler-v1').SCHEDULER_V1_TABLES_SQL };

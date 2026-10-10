@@ -78,9 +78,6 @@ plaintext `username TEXT` / `password TEXT` в per-user runtime SQLite.
   БД. Миграция аддитивна и идемпотентна, с `integrity_check` и
   `foreign_key_check`.
 - `cookies` — если хранятся отдельно от runtime state
-- `projects` — automation projects
-- `runs` — запуски автоматизации
-- `run_tasks` — задачи внутри run
 - `automation_runs_v1` и `automation_run_tasks_v1` — аддитивный isolated
   single-task contract. Они не переиспользуют legacy `runs`/`run_tasks` и
   содержат только IDs, status/timestamps, bounded failure code и scoped child
@@ -91,21 +88,50 @@ plaintext `username TEXT` / `password TEXT` в per-user runtime SQLite.
   хранится как JSON (`manifestSha256 + entrypointSha256 + projectId/version`)
   и повторно сверяется при dispatch. Durable `waiting_lease` нет: создание
   либо сразу резервирует lease, либо возвращает `PROFILE_BUSY` без записей.
-- `schedules` — расписания для scheduler
 - `system_config` — несекретные системные настройки
 
-### Legacy-таблицы frozen (WMM-20261010-01, slice 1)
+### Legacy-таблицы удалены (WMM-20261010-04, slice 2)
 
-Legacy-таблицы `projects`, `runs`, `run_tasks`, `schedules`,
-`scheduled_runs` и связанные индексы/триггеры **frozen** с 2026-10-10:
-writers = 0 (legacy routes → `410 LEGACY_GONE`, legacy scheduler не стартует,
-`resetStaleTasks` не вызывается при default-флаге
-`WEBMM_LEGACY_AUTOMATION_ENABLED`). Данные и схема **не** мигрируются и не
-удаляются — они остаются для тривиального rollback (`=1`) и будут выпилены
-в slice 2 (дроп кода/схемы — отдельная задача с backup/restore-процедурой).
+Legacy-таблицы `projects`, `project_profile_config`, `runs`, `run_tasks`,
+`schedules`, `scheduled_runs` и связанные индексы/триггеры удалены
+2026-10-10 после zero-writer proof (slice 1 зафиксировала нулевой трафик,
+slice 2 удалила всех creators). Дроп выполняется миграцией
+`dropLegacyAutomationTables` (`src/db/schema.js`) по процедуре TS §20:
+
+1. hot backup (существующий `createSchedulerBackupSync` — копия файла БД
+   в `<dataDir>/backups/app_<stamp>.db` + read-only `integrity_check`);
+2. `DROP TABLE` (children → parents) + `DROP INDEX` + `DROP TRIGGER` в
+   одной транзакции;
+3. `PRAGMA integrity_check` + `PRAGMA foreign_key_check` — оба clean.
+
+Backup — гейт: при сбое backup дроп запрещён (`Legacy automation drop
+blocked`). На memory-БД backup пропускается. Миграция идемпотентна: свежая
+БД не содержит legacy-таблиц и pre-check короткозамыкается. Кодовый
+rollback (до дропа) — revert коммита.
+
+#### Restore-процедура (rollback после дропа)
+
+После дропа без backup восстановление невозможно, поэтому backup —
+обязательный гейт. Restore из backup:
+
+1. Остановить writer: остановить сервер (`SIGTERM`), дождаться закрытия
+   БД (`База данных закрыта` в логе). При работающем writer restore
+   запрещён (TS §24.2).
+2. Заменить файл: `cp <dataDir>/backups/app_<stamp>.db <dataDir>/app.db`
+   (путь и stamp фиксируются в логе `Legacy automation tables dropped`).
+3. Удалить WAL/SHM sidecars, если остались от старой БД:
+   `rm -f <dataDir>/app.db-wal <dataDir>/app.db-shm`.
+4. Проверки: открыть БД и выполнить
+   `PRAGMA integrity_check` (ожидается `ok`) и `PRAGMA foreign_key_check`
+   (ожидается пусто).
+5. Запустить сервер; миграции идемпотентны — повторный дроп не выполнится
+   (таблиц уже нет), а отсутствующие legacy-таблицы НЕ будут пересозданы
+   (creators удалены в slice 2). Для полного откатa кода — revert коммита
+   slice 2 + restore БД из backup.
+
 v1-таблицы (`automation_runs_v1`, `automation_run_tasks_v1`,
-`automation_schedules_v1`, `automation_schedule_occurrences_v1`) сосуществуют
-с legacy без FK между ними (архитектура 09-04).
+`automation_schedules_v1`, `automation_schedule_occurrences_v1`)
+не затронуты дропом и продолжают работать.
 
 ## Правила изменения схемы
 

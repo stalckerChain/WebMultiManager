@@ -2,7 +2,6 @@ import { createRouter, createWebHashHistory } from 'vue-router';
 import Profiles from './views/Profiles.vue';
 import Settings from './views/Settings.vue';
 import Login from './views/Login.vue';
-import NotAvailable from './views/NotAvailable.vue';
 import BrowserStream from './views/BrowserStream.vue';
 import Proxies from './views/Proxies.vue';
 import Extensions from './views/Extensions.vue';
@@ -30,11 +29,11 @@ const routes = [
   { path: '/operator/projects', name: 'operator-projects', component: OperatorProjects, meta: { admin: true } },
   { path: '/admin/users', name: 'admin-users', component: AdminUsers, meta: { admin: true } },
   { path: '/settings', name: 'settings', component: Settings },
-  { path: '/automation/matrix', name: 'automation-matrix', component: NotAvailable, meta: { unavailable: true } },
-  { path: '/automation/runs', name: 'automation-runs', component: NotAvailable, meta: { unavailable: true } },
-  { path: '/automation/history', name: 'automation-history', component: NotAvailable, meta: { unavailable: true } },
   // WMM-20261007-02: scheduler CRUD UI on the public v1 API. Own schedules
   // for any authenticated user (API authorizes per-user); no admin meta.
+  // WMM-20261010-04 slice 2: the legacy /automation/matrix|runs|history
+  // routes and NotAvailable view were removed with the legacy automation
+  // surface.
   { path: '/automation/scheduler', name: 'automation-scheduler', component: Schedules },
 ];
 

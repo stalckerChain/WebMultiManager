@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | DRAFT — согласовано с владельцем 2026-10-10 (выбран вместо cron UI и CP-тегов — завершить арку freeze→drop), к реализации |
+| Status | COMPLETED — 2026-10-10/11, реализовано с review re-proof и стендовым evidence (`.smoke-reports/wmm-20261010-04-slice2-evidence.md`) |
 | Baseline | `e5f0536` on main (close WMM-20261010-03 offer-time policy-check) |
 | Scope | Удаление всего, что slice 1 (10-01) заморозил: dead-роутеры, `launcher.js`, `RunExecutor`, `stauto0-config.js`, legacy `scheduler/index.js`, flag/stub/freeze-проводка, legacy-тесты, GUI-хвосты — плюс дроп legacy-таблиц с backup-процедурой по TS §20. Живая slot-очередь выделяется в отдельный модуль без смены поведения |
 | Architecture | Split-before-delete: сначала извлечь живое (`acquireProfileSlot` + queue-core) в новый модуль с теми же инвариантами, доказать тестами паритет, только потом удалять файлы и схему. Схема — последней, после zero-writer proof и backup. Ни одного нового поведения, кроме исчезновения legacy-поверхности |
@@ -106,12 +106,27 @@ profile-slot-queue.js = executor/index.js минус RunExecutor/spawn/stAuto0:
 
 ## 7. Implementation plan (пошагово, порядок обязателен)
 
-1. [ ] **Split.** `profile-slot-queue.js` + 3 импортёра + перенос queue-тестов (паритет assert'ов). Green suites.
-2. [ ] **Delete кода.** Файлы §2B + проводка (app/bootstrap/settings) + drop-assert тесты. Green suites + grep-proofs.
-3. [ ] **GUI.** Store/views/modal/App/WS/i18n §2D. Build + store-тесты + smoke-клики v1.
-4. [ ] **Schema-drop.** Процедура §4.3 (backup → drop → checks → smoke). Evidence с путями/выводами.
-5. [ ] **Доки.** API/DATABASE (restore-процедура)/CHANGELOG (breaking-ноты).
-6. [ ] **Проверки §8.** `ToDo.md` только после acceptance.
+1. [x] **Split.** `profile-slot-queue.js` + 3 импортёра + перенос queue-тестов (паритет assert'ов). Green suites.
+2. [x] **Delete кода.** Файлы §2B + проводка (app/bootstrap/settings) + drop-assert тесты. Green suites + grep-proofs.
+3. [x] **GUI.** Store/views/modal/App/WS/i18n §2D. Build + store-тесты + smoke-клики v1.
+4. [x] **Schema-drop.** Процедура §4.3 (backup → drop → checks → smoke). Evidence с путями/выводами.
+5. [x] **Доки.** API/DATABASE (restore-процедура)/CHANGELOG (breaking-ноты).
+6. [x] **Проверки §8.** `ToDo.md` после acceptance.
+
+### Evidence (COMPLETED)
+
+- Split-паритет: `profile-slot-queue.test.js` 8/8; targeted suites 47 PASS.
+- Full run: 1081 passed, 5 failed (все `profile-path.test.js` — pre-existing baseline, Windows-пути).
+- lint 0 errors (43 warnings, baseline 86); gui build PASS.
+- Drop-asserts (`legacy-drop-asserts.test.js`) 10/10: 404-матрица, MODULE_NOT_FOUND, отсутствие legacy-таблиц (fresh + upgraded с FK-цепочкой), grep-proofs.
+- File-ДБ: backup 69632/327680 б, integrity ok, backup содержит legacy; drop → integrity ok, 0 FK-нарушений; third-pass schema_diff=[].
+- Live-стенд (`webmm/user-runtime:wmm-20261010-04`): backup `/data/backups/app_20261010_211055_1791666655555.db` (327680 б, sha256 `35440ede…`), dropped 6 таблиц FK-safe порядком, LIVE_LEGACY_TABLES=[], integrity ok, 0 FK-нарушений.
+- Restore: дроп → restore (sidecars убраны) → legacy вернулись, строка цела, integrity ok → повторный дроп чист.
+- Reservation live: acquire 200 → release 204 → reacquire 200; delete с held-резервацией 204 без 500; legacy-префиксы 404; settings/automation 200 без stAuto0-полей.
+- Живые сценарии: runtime-loop 12/12 (completed, грант released, heartbeat, disabled → failed PROJECT_NOT_ENABLED без гранта); handoff 8/8 (hash pins).
+- Сценарии 10-03 gate'ом были сломаны pre-slice-2 (baseline через git stash — тот же FAIL); восстановлены env-фикстурой.
+- Сводка: `.smoke-reports/wmm-20261010-04-slice2-evidence.md`.
+- Баг-фикс при ревью: DROP-порядок родителей-перед-детьми ломал child-DROP (`no such table: main.runs`) — исправлено на FK-safe порядок, тест усилен FK-цепочкой.
 
 ## 8. Verification
 

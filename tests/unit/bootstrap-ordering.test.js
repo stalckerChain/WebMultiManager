@@ -1,9 +1,13 @@
 /**
  * Behavioral bootstrap ordering tests against the real production
  * implementation (src/bootstrap.js), not a local pseudo-bootstrap copy.
+ *
+ * WMM-20261010-04 slice 2: the legacy scheduler is deleted. The ordering
+ * test asserts reconcile -> v1 scheduler start -> listen sequencing via the
+ * injected runtimeSchedulerV1Factory (the only scheduler that remains).
  */
 
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { runBootstrap } from '../../src/bootstrap';
 import { execFileSync } from 'child_process';
 
@@ -29,26 +33,38 @@ function baseDeps(overrides = {}) {
     skipBackup: true,
     skipLogCleanup: true,
     compositionFactory: () => ({ runtime: null, service: null }),
+    skipServer: true,
+    // WMM-20261010-04: injected stub executor (no real DB in ordering tests).
+    automationExecutor: { submitRun: vi.fn(), queries: {} },
     ...overrides,
   };
 }
 
 describe('bootstrap ordering — production implementation', () => {
+  beforeEach(() => {
+    process.env.WEBMM_USER_ID = 'c'.repeat(32);
+    process.env.API_TOKEN = 'f'.repeat(64);
+    process.env.HOSTNAME = 'rt-test';
+  });
+  afterEach(() => {
+    delete process.env.WEBMM_USER_ID;
+    delete process.env.API_TOKEN;
+    delete process.env.HOSTNAME;
+  });
+
   it('scheduler start and server listen wait for deferred reconcile resolve', async () => {
     const events = [];
     const deferred = createDeferred();
     const runtime = { reconcile: vi.fn(() => { events.push('reconcile:start'); return deferred.promise; }) };
-    const scheduler = { start: vi.fn(async () => { events.push('scheduler:start'); }) };
+    const started = vi.fn(async () => { events.push('scheduler:start'); });
 
     const bootstrapPromise = runBootstrap(baseDeps({
       getRuntime: () => runtime,
       compositionFactory: () => ({ runtime, service: null }),
-      scheduler,
       skipScheduler: false,
-      // WMM-20261010-01: legacy scheduler is frozen by default; this ordering
-      // test asserts reconcile→scheduler→listen sequencing, so opt the legacy
-      // scheduler in explicitly (env flag semantics unchanged).
-      legacyAutomationEnabled: true,
+      // WMM-20261010-04: the v1 scheduler factory is injected; its start is
+      // observed as scheduler:start (slice 2 removed the legacy scheduler).
+      runtimeSchedulerV1Factory: () => ({ start: started, stop: vi.fn(), tick: async () => {}, client: {} }),
       createServer: () => ({ id: 'srv' }),
       listenServer: async () => { events.push('server:listen'); },
     }));
@@ -56,7 +72,7 @@ describe('bootstrap ordering — production implementation', () => {
     await new Promise((r) => setTimeout(r, 30));
     // Reconcile still pending: scheduler/server must not have started.
     expect(events).toEqual(['reconcile:start']);
-    expect(scheduler.start).not.toHaveBeenCalled();
+    expect(started).not.toHaveBeenCalled();
 
     events.push('reconcile:resolve');
     deferred.resolve({ resetCount: 0 });
@@ -71,17 +87,14 @@ describe('bootstrap ordering — production implementation', () => {
       reconcile: vi.fn(async () => { events.push('reconcile:start'); throw new Error('in-memory nope'); }),
     };
     const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
-    const scheduler = { start: vi.fn(async () => { events.push('scheduler:start'); }) };
+    const started = vi.fn(async () => { events.push('scheduler:start'); });
 
     await runBootstrap(baseDeps({
       logger,
       getRuntime: () => runtime,
       compositionFactory: () => ({ runtime, service: null }),
-      scheduler,
       skipScheduler: false,
-      // WMM-20261010-01: opt the legacy scheduler in so the ordering test
-      // observes scheduler:start (freeze only gates the legacy start).
-      legacyAutomationEnabled: true,
+      runtimeSchedulerV1Factory: () => ({ start: started, stop: vi.fn(), tick: async () => {}, client: {} }),
       createServer: () => ({}),
       listenServer: async () => { events.push('server:listen'); },
     }));

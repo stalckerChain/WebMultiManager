@@ -8,7 +8,7 @@ const { getBrowserDataDir } = require('../core/profile-path');
 const { asyncHandler, notFound, badRequest, serverError, ApiError } = require('./errors');
 const { getDataDir } = require('../core/data-dir');
 const { randomUUID } = require('crypto');
-const { acquireProfileSlot } = require('../executor');
+const { acquireProfileSlot } = require('../services/profile-slot-queue');
 const { stopProfile } = require('../runtime-provider');
 
 const router = express.Router();

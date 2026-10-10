@@ -613,41 +613,46 @@ running-рантаймах (терминал ничего не держит, с�
 - Scheduler CRUD UI не входит (только API+dispatch); Admin Users UI показывает
   лимиты и блок dispatch N.
 
-## Legacy automation freeze (WMM-20261010-01, slice 1)
+## Legacy automation removed (WMM-20261010-04, slice 2)
 
-С 2026-10-10 legacy desktop-автоматизация выведена из эксплуатации
-(freeze-before-drop): трафик отключён первым, данные/схема/код сохранены для
-тривиального rollback. Управляется одним env-флагом
-`WEBMM_LEGACY_AUTOMATION_ENABLED` (default off):
+С 2026-10-10 legacy desktop-автоматизация удалена полностью (slice 2,
+после freeze slice 1): код, схема и GUI-хвосты вырезаны. Env-флаг
+`WEBMM_LEGACY_AUTOMATION_ENABLED` больше не существует — opt-in rollback
+эпохи freeze прекращён.
 
-- unset/''/'0'/'false' → freeze (default): legacy-префиксы отвечают
-  `410 LEGACY_GONE`;
-- '1'/'true' → legacy ON (rollback-режим, без пересборки образа).
+### Удалённые endpoints → `404`
 
-Флаг читается один раз на старте процесса из env (не из запроса/БД) —
-пользователь не может включить legacy через API.
-
-### Legacy endpoints → `410 LEGACY_GONE` (при default-флаге)
-
-| Префикс | Поведение при freeze |
+| Префикс | Поведение |
 |---|---|
-| `GET/POST/PUT/DELETE /api/projects/*` | 410 LEGACY_GONE |
-| `GET/PUT /api/matrix/*` | 410 LEGACY_GONE |
-| `GET/POST /api/runs/*` (включая `POST /:id/start`) | 410 LEGACY_GONE |
-| `POST /api/internal/runs/:id/task-status` | 410 LEGACY_GONE |
-| `GET/POST/PUT/DELETE /api/schedules/*` | 410 LEGACY_GONE |
-| `GET/PUT /api/settings/automation` | 410 LEGACY_GONE |
-| `*/api/account-setup/*` | 410 LEGACY_GONE |
+| `GET/POST/PUT/DELETE /api/projects/*` | 404 (роутер удалён) |
+| `GET/PUT /api/matrix/*` | 404 (роутер удалён) |
+| `GET/POST /api/runs/*` (включая `POST /:id/start`) | 404 (роутер удалён) |
+| `POST /api/internal/runs/:id/task-status` | 404 (роутер удалён) |
+| `GET/POST/PUT/DELETE /api/schedules/*` | 404 (роутер удалён) |
+| `*/api/account-setup/*` | 404 (роутер удалён; bulk account-setup мёртв с 10-01) |
 
-Тело ответа: `410 { "error": "Legacy automation отключён (slice 1 freeze)",
-"code": "LEGACY_GONE", "docs": "docs/API.md#legacy-automation-freeze" }`.
-410 (не 404) — явно говорит «было, удалено намеренно»; тело без секретов,
-лог — только префикс.
+404 (не 410) — freeze-эпоха закончилась, префиксы больше не существуют;
+дефолтный Express 404. Тела ошибок нет.
 
-**Не затронуто флагом:** `GET/PUT /api/settings/cloakbrowser-version`,
-`POST /api/settings/api-token/regenerate`, весь v1-контракт
-(`/api/v1/*`, `/api/automation-runtime/*`, control-plane v1). Legacy
-scheduler не стартует при default (лог `Legacy automation scheduler skipped
-(freeze slice 1)`), `resetStaleTasks` не вызывается; v1 dispatch loop
-(`AutomationV1Executor`, scheduler-v1) работает без изменений.
+### Удалённые таблицы БД
+
+`projects`, `project_profile_config`, `runs`, `run_tasks`, `schedules`,
+`scheduled_runs` + индексы `idx_runs_*`/`idx_run_tasks_*`/`idx_schedules_*`/
+`idx_scheduled_runs_*`/`idx_project_profile_config_*` + триггеры
+`update_projects_timestamp`/`update_schedules_timestamp`. Процедура дропа
+и restore — в `docs/DATABASE.md`.
+
+### Изменённый endpoint
+
+`GET /api/settings/automation` жив в урезанном виде: возвращает только
+`{ parallelLimit, globalParallelLimit }` (лимиты читает живая slot-очередь
+`services/profile-slot-queue.js`); stAuto0-поля (`stAuto0Path`,
+`pythonPath`, `availableProjects`) удалены. `PUT` принимает только лимиты.
+
+**Не затронуто:** `GET/PUT /api/settings/cloakbrowser-version`,
+`POST /api/settings/api-token/regenerate`, `POST /api/internal/profiles/:id/
+setup-reservation` (живая reservation-очередь на выделенном модуле),
+весь v1-контракт (`/api/v1/*`, `/api/automation-runtime/*`,
+control-plane v1). v1 dispatch loop (`AutomationV1Executor`,
+scheduler-v1) работает без изменений.
 

@@ -80,9 +80,7 @@ const languageLabel = computed(() => {
 });
 
 function handleMenuClick({ key }) {
-  if (key !== 'automation') {
-    router.push(`/${key}`);
-  }
+  router.push(`/${key}`);
 }
 
 function handleLanguageChange({ key }) {

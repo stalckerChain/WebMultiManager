@@ -1,10 +1,9 @@
 const express = require('express');
-const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { getDatabase } = require('../db');
-const { createSystemConfigQueries, createProjectQueries, createMatrixQueries } = require('../db/queries');
+const { createSystemConfigQueries } = require('../db/queries');
 const { setToken, notifyToken } = require('./auth');
 const { closeAllWebSocketClients } = require('../core/websocket');
 const { logger } = require('../logger');
@@ -34,31 +33,14 @@ router.post('/api-token/regenerate', (req, res) => {
   res.json({ token: newToken });
 });
 
-// WMM-20261010-01 slice 1: legacy settings shoulder (/automation GET+PUT)
-// answers 410 LEGACY_GONE behind WEBMM_LEGACY_AUTOMATION_ENABLED (default off).
-// Re-imported per request so an env flip between mounts is honored without
-// touching the router registry.
-function legacyAutomationGate(req, res, next) {
-  // eslint-disable-next-line global-require -- runtime env must be read fresh
-  const { isLegacyAutomationEnabled } = require('../core/legacy-automation-flag');
-  // eslint-disable-next-line global-require
-  const { legacyGoneStub } = require('../core/legacy-gone-stub');
-  if (!isLegacyAutomationEnabled()) return legacyGoneStub(req, res);
-  return next();
-}
-
-router.get('/automation', legacyAutomationGate, (req, res) => {
+// WMM-20261010-04 slice 2: the legacy stAuto0 settings shoulder (stAuto0Path/
+// pythonPath/availableProjects) was deleted with the legacy automation
+// surface. Only the queue limits remain — the live profile slot queue
+// (services/profile-slot-queue.js) reads them from system_config.
+router.get('/automation', (req, res) => {
   const db = getDatabase();
   const configQueries = createSystemConfigQueries(db);
 
-  const rawPath = configQueries.get('stAuto0_path') || '';
-  const rawPython = configQueries.get('python_path') || '';
-
-  const defaultStAuto0 = path.join(os.homedir(), 'AI', 'stAuto0');
-  const defaultPython = path.join(os.homedir(), 'AI', 'stAuto0', 'venv', 'Scripts', 'python.exe');
-
-  const stAuto0Path = resolvePath(rawPath) || resolvePath(defaultStAuto0);
-  const pythonPath = resolvePath(rawPython) || resolvePath(defaultPython);
   // global_parallel_limit is primary, fallback to legacy parallel_limit
   let parallelLimit = parseInt(configQueries.get('global_parallel_limit'), 10);
   if (!Number.isInteger(parallelLimit) || parallelLimit < 1 || parallelLimit > 20) {
@@ -66,36 +48,17 @@ router.get('/automation', legacyAutomationGate, (req, res) => {
   }
   const globalParallelLimit = parallelLimit;
 
-  let availableProjects = [];
-  if (stAuto0Path) {
-    const projectsDir = path.join(stAuto0Path, 'projects');
-    try {
-      if (fs.existsSync(projectsDir)) {
-        availableProjects = fs.readdirSync(projectsDir)
-          .filter(f => f.endsWith('.py'))
-          .map(f => f.replace(/\.py$/, ''));
-      }
-    } catch {
-      availableProjects = [];
-    }
-  }
-
-  res.json({ stAuto0Path, pythonPath, parallelLimit, globalParallelLimit, availableProjects });
+  res.json({ parallelLimit, globalParallelLimit });
 });
 
-router.put('/automation', legacyAutomationGate, (req, res) => {
-  let { stAuto0Path, pythonPath, parallelLimit, global_parallel_limit } = req.body;
+router.put('/automation', (req, res) => {
+  let { parallelLimit, global_parallel_limit } = req.body;
   // support both naming conventions
   if (global_parallel_limit === undefined && parallelLimit !== undefined) global_parallel_limit = parallelLimit;
 
   const db = getDatabase();
   const configQueries = createSystemConfigQueries(db);
 
-  stAuto0Path = resolvePath(stAuto0Path) || resolvePath('~/AI/stAuto0');
-  pythonPath = resolvePath(pythonPath) || resolvePath('~/AI/stAuto0/venv/Scripts/python.exe');
-
-  configQueries.set('stAuto0_path', stAuto0Path);
-  configQueries.set('python_path', pythonPath);
   let newLimit = null;
   if (global_parallel_limit !== undefined) {
     const n = parseInt(global_parallel_limit, 10);
@@ -117,14 +80,14 @@ router.put('/automation', legacyAutomationGate, (req, res) => {
 
   if (newLimit !== null) {
     try {
-      const { notifyQueueConfigChanged, processQueue } = require('../executor');
+      const { notifyQueueConfigChanged, processQueue } = require('../services/profile-slot-queue');
       const fn = notifyQueueConfigChanged || processQueue;
       if (typeof fn === 'function') fn();
     } catch (_e) { /* ignore */ }
   }
 
-  logger.info({ stAuto0Path, pythonPath, parallelLimit: newLimit }, 'Настройки автоматизации сохранены');
-  res.json({ status: 'success', syncResult: { added: 0, removed: 0, total: 0 } });
+  logger.info({ parallelLimit: newLimit }, 'Настройки автоматизации сохранены');
+  res.json({ status: 'success' });
 });
 
 // --- CloakBrowser Version ---

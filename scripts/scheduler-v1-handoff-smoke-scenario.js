@@ -141,6 +141,14 @@ async function main() {
   });
 
   // ---- CP HTTP server with the REAL internal scheduler router.
+  // WMM-20261010-04: the offer-gate (10-03) reads the catalogue via
+  // WEBMM_CATALOGUE_ROOT + the operator policy file. Point both at the
+  // fixture so the happy path is exercised instead of PROJECT_NOT_FOUND.
+  process.env.WEBMM_CATALOGUE_ROOT = catalogueRoot;
+  const policyDir = path.join(work, 'policy');
+  fs.mkdirSync(policyDir, { recursive: true });
+  fs.writeFileSync(path.join(policyDir, 'enabled-projects.txt'), `${PROJECT_ID}\n`);
+  process.env.WEBMM_CP_POLICY_PATH = path.join(policyDir, 'enabled-projects.txt');
   const runtimeToken = deriveRuntimeApiToken(USER_ID, MASTER_KEY);
   const express = require('express');
   const app = express();
@@ -239,6 +247,8 @@ async function main() {
   try { exeDb.close(); } catch { /* ignore */ }
   try { rtDbModule.closeDatabase(); } catch { /* ignore */ }
   cpDb.closeControlPlaneDb();
+  delete process.env.WEBMM_CATALOGUE_ROOT;
+  delete process.env.WEBMM_CP_POLICY_PATH;
   try { fs.rmSync(work, { recursive: true, force: true }); } catch { /* ignore */ }
 
   console.log(`SCENARIO RESULT: ${fail === 0 ? 'PASS' : 'FAIL'} (${pass} passes, ${fail} failures)`);

@@ -129,6 +129,15 @@ async function main() {
 
   // ---- CP HTTP server with the REAL internal scheduler router.
   // The runtime token is the pre-derived API_TOKEN (master key never sent).
+  // WMM-20261010-04: the offer-gate (10-03) reads the catalogue via
+  // WEBMM_CATALOGUE_ROOT + the operator policy file. Point both at the
+  // fixture so the happy path (grant -> submit -> completed) is exercised
+  // instead of PROJECT_NOT_FOUND.
+  process.env.WEBMM_CATALOGUE_ROOT = catalogueRoot;
+  const policyDir = path.join(work, 'policy');
+  fs.mkdirSync(policyDir, { recursive: true });
+  fs.writeFileSync(path.join(policyDir, 'enabled-projects.txt'), `${PROJECT_ID}\n`);
+  process.env.WEBMM_CP_POLICY_PATH = path.join(policyDir, 'enabled-projects.txt');
   const runtimeToken = deriveRuntimeApiToken(USER_ID, MASTER_KEY);
   const express = require('express');
   const app = express();
@@ -234,6 +243,28 @@ async function main() {
   const hbRow = cpd.prepare('SELECT state FROM cp_runner_heartbeat WHERE user_id = ?').get(USER_ID);
   ok('idle heartbeat when queue empty', hbRow && hbRow.state === 'idle', `state=${hbRow && hbRow.state}`);
 
+  // ---- WMM-20261010-03 regression, live on the stand: a DISABLED project
+  // (policy file drops it) must fail the occurrence WITHOUT a grant.
+  // Remove the project from the operator policy, then re-tick a fresh
+  // occurrence for the same schedule shape.
+  fs.writeFileSync(process.env.WEBMM_CP_POLICY_PATH, '');
+  const negOccId = uuidv4();
+  rtLive.prepare(`
+    INSERT INTO automation_schedule_occurrences_v1
+      (id, schedule_id, user_id, project_name, profile_id, template_run_id, run_id, task_ids_json, scheduled_for, planned_start_at, status, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'pending', ?, ?)
+  `).run(negOccId, scheduleId, USER_ID, PROJECT_ID, profileId, uuidv4(), JSON.stringify([uuidv4()]), new Date().toISOString(), new Date().toISOString(), new Date().toISOString(), new Date().toISOString());
+  await scheduler.tick();
+  const negRow = sq.getOccurrence(negOccId);
+  ok('disabled project -> occurrence failed PROJECT_NOT_ENABLED', !!negRow && negRow.status === 'failed' && negRow.error_code === 'PROJECT_NOT_ENABLED',
+    `status=${negRow && negRow.status} code=${negRow && negRow.error_code}`);
+  const negGrants = cpd.prepare(
+    "SELECT COUNT(*) AS c FROM cp_dispatch_grants WHERE user_id = ? AND state != 'released'"
+  ).get(USER_ID).c;
+  ok('disabled project -> no grant held (rejected before upsert)', negGrants === 0, `active_grants=${negGrants}`);
+  // No run was created for the disabled occurrence (executor untouched).
+  ok('disabled project -> no run submitted', !negRow || !negRow.run_id, `run_id=${negRow && negRow.run_id}`);
+
   // ---- shutdown stops the loop.
   if (stop) stop();
   const before = sq.getOccurrence(occId).status;
@@ -248,6 +279,8 @@ async function main() {
   try { exeDb.close(); } catch { /* ignore */ }
   try { rtDbModule.closeDatabase(); } catch { /* ignore */ }
   cpDb.closeControlPlaneDb();
+  delete process.env.WEBMM_CATALOGUE_ROOT;
+  delete process.env.WEBMM_CP_POLICY_PATH;
   try { fs.rmSync(work, { recursive: true, force: true }); } catch { /* ignore */ }
 
   console.log(`SCENARIO RESULT: ${fail === 0 ? 'PASS' : 'FAIL'} (${pass} passes, ${fail} failures)`);

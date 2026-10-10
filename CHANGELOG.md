@@ -6,6 +6,59 @@
 
 ## Unreleased
 
+### Removed (WMM-20261010-04: legacy-вывод из эксплуатации, slice 2 — дроп кода и схемы)
+
+- **Legacy automation code deleted** (после freeze slice 1 10-01):
+  `src/executor/` целиком (`RunExecutor`, `launcher.js`),
+  `src/api/{runs,matrix,projects,schedules,internal-runs,account-setup}.js`,
+  `src/config/stauto0-config.js`, `src/scheduler/index.js`. Freeze-проводка
+  (`WEBMM_LEGACY_AUTOMATION_ENABLED`, `legacy-automation-flag.js`,
+  `legacy-gone-stub.js`, 410-маунты, `legacyAutomationGate`, bootstrap-gates)
+  удалена. Legacy-префиксы теперь отвечают дефолтным Express **404**
+  (не 410).
+- **Slot-queue split**: живое (`acquireProfileSlot`, `processQueue`,
+  `notifyQueueConfigChanged`, `removeQueuedGroupsForProfile`,
+  `getGlobalParallelLimit`) выделено в `src/services/profile-slot-queue.js`
+  (move + rename, поведение 1:1); импортёры переведены
+  (`api/internal.js`, `api/profiles.js`, `api/settings.js`). Паритет
+  доказан тестами (`profile-slot-queue.test.js`, живые setup-reservation /
+  delete-profile / settings-limits пути).
+- **Legacy schema dropped** (`src/db/schema.js`):
+  `projects`, `project_profile_config`, `runs`, `run_tasks`, `schedules`,
+  `scheduled_runs` + индексы + триггеры `update_projects_timestamp` /
+  `update_schedules_timestamp`. Миграция `dropLegacyAutomationTables` —
+  TS §20: backup-гейт → drop в транзакции → `integrity_check` +
+  `foreign_key_check`. Restore-процедура шагами — в `docs/DATABASE.md`.
+  Legacy query-factories (`createProjectQueries`, `createRunQueries`,
+  `createRunTaskQueries`, `createMatrixQueries`, `createScheduleQueries`,
+  `createScheduledRunQueries`) удалены из `src/db/queries.js` и
+  `src/db/index.js`.
+- **GUI cleanup**: `stores/automation.js` (все методы бросали `LEGACY_GONE`),
+  missed-modal в `App.vue`, legacy-хуки `useWebSocket.js`
+  (`fetchSchedules/fetchMissed`, `scheduled_run_update`, `schedule_update`),
+  views `Automation{Matrix,Runs,History}.vue` + роуты
+  `/automation/matrix|runs|history`, `NotAvailable.vue`,
+  `AccountSetupModal.vue`, i18n `legacyFreeze.*` и orphan stAuto0-строки
+  удалены. v1 Scheduler/Projects flows не тронуты.
+- **Settings automation shoulder урезан**: `GET /api/settings/automation`
+  возвращает только `{ parallelLimit, globalParallelLimit }` (stAuto0-поля
+  удалены); `PUT` принимает только лимиты + queue-notify.
+- Тесты freeze-эпохи заменены drop-assert'ами
+  (`legacy-drop-asserts.test.js`: 404-матрица, MODULE_NOT_FOUND,
+  отсутствие таблиц, grep-proofs).
+
+### Breaking notes (WMM-20261010-04)
+
+- **Bulk account-setup удалён** (`/api/account-setup*` роутер и
+  `AccountSetupModal.vue`): фича была мертва с 10-01 (410). Reservation-путь
+  `POST /api/internal/profiles/:id/setup-reservation` жив на выделенном
+  модуле. Перепроектирование без stAuto0 — отдельный продуктовый срез.
+- **Missed-modal удалён** без замены: в v1-концепции missed нет; v1 UI
+  использует `Schedules.vue` + `stores/schedules.js`.
+- **`WEBMM_LEGACY_AUTOMATION_ENABLED` удалён**: opt-in rollback эпохи
+  freeze прекращён. Кодовый rollback — revert коммита; rollback схемы —
+  только restore из backup.
+
 ### Added (WMM-20261010-03: offer-time policy-check в CP-арбитре — disabled проект не получает грант)
 
 - **CP offer-gate** (`src/control-plane/internal-scheduler-routes.js`,

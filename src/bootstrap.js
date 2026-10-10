@@ -25,18 +25,10 @@ function _defaultLogger() {
   }
 }
 
-// WMM-20261010-01 slice 1: legacy automation freeze flag helper.
-// Read once per process from env (never from request/DB); default off.
-function _isLegacyAutomationEnabled() {
-  // eslint-disable-next-line global-require
-  const { isLegacyAutomationEnabled } = require('./core/legacy-automation-flag');
-  return isLegacyAutomationEnabled();
-}
-
 /**
  * Run production bootstrap with injectable dependencies.
  * @param {Object} [deps]
- * @returns {Promise<{server: Object|null, schedulerStarted: boolean, composition: Object|null}>}
+ * @returns {Promise<{server: Object|null, composition: Object|null, runtime: Object|null, runtimeSchedulerV1: Object|null}>}
  */
 async function runBootstrap(deps = {}) {
   const logger = deps.logger || _defaultLogger();
@@ -52,7 +44,6 @@ async function runBootstrap(deps = {}) {
     || require('./browser-composition').createProductionBrowserComposition;
   const getRuntimeFn = deps.getRuntime
     || (() => require('./runtime').getBrowserRuntime());
-  const scheduler = deps.scheduler || (() => { try { return require('./scheduler'); } catch { return null; } })();
   const createServer = deps.createServer || null;
   const listenServer = deps.listenServer || null;
   const port = deps.port != null ? deps.port : (process.env.PORT || 3000);
@@ -94,13 +85,9 @@ async function runBootstrap(deps = {}) {
   });
   resetStaleProjection(db);
 
-  // WMM-20261010-01 slice 1 (legacy automation freeze): the legacy
-  // resetStaleTasks touches legacy run_tasks, which no writer produces under
-  // the default freeze — there is nothing to reset. Gated behind the same
-  // env flag (default off); opt-in restores the old behavior.
-  const legacyAutomationEnabled = deps.legacyAutomationEnabled !== undefined
-    ? !!deps.legacyAutomationEnabled
-    : _isLegacyAutomationEnabled();
+  // WMM-20261010-04 slice 2: the legacy resetStaleTasks (run_tasks) and the
+  // legacy scheduler start gate are deleted — the legacy automation surface
+  // no longer exists. Automation reconcile/scheduling is v1-only below.
 
   // Automation executions cannot survive a process restart. Settle their
   // durable rows before this runtime is reported ready; no child is resumed.
@@ -111,15 +98,6 @@ async function runBootstrap(deps = {}) {
     });
   } catch (err) {
     logger.warn({ err: err.message }, 'Automation runtime reconciliation failed');
-  }
-
-  if (!deps.skipExecutorReset && legacyAutomationEnabled) {
-    try {
-      const { resetStaleTasks } = deps.executorModule || require('./executor');
-      resetStaleTasks(db);
-    } catch (err) {
-      logger.warn({ err: err.message }, 'Failed to reset stale run_tasks');
-    }
   }
 
   if (!deps.skipBackup) {
@@ -179,22 +157,14 @@ async function runBootstrap(deps = {}) {
   }
 
   // Start scheduler AFTER reconcile settles.
-  let schedulerStarted = false;
-  if (scheduler && typeof scheduler.start === 'function' && !deps.skipScheduler && legacyAutomationEnabled) {
-    try {
-      await scheduler.start();
-      schedulerStarted = true;
-    } catch (err) {
-      logger.error({ err: err.message }, 'Scheduler failed to start — automation disabled until restart');
-    }
-  } else if (scheduler && typeof scheduler.start === 'function' && !deps.skipScheduler && !legacyAutomationEnabled) {
-    logger.info('Legacy automation scheduler skipped (freeze slice 1)');
-  }
+  // WMM-20261010-04 slice 2: the legacy scheduler (src/scheduler/index.js,
+  // legacy run_tasks tables) is deleted. Only the v1 dispatch loop remains;
+  // deps.skipScheduler gates it (previously gated both).
 
-  // WMM-20261009-03: v1 dispatch loop. Legacy scheduler ведёт legacy-таблицы;
-  // v1 оживляет grant-gated dispatch (offer/grant/poll/executor). Fail-closed:
-  // вне runtime-контейнера env нет → v1 молча не стартует. Kill-switch
-  // WEBMM_SCHEDULER_V1_ENABLED=0/false выключает; deps.skipScheduler гасит оба.
+  // WMM-20261009-03: v1 dispatch loop (grant-gated dispatch:
+  // offer/grant/poll/executor). Fail-closed: вне runtime-контейнера env
+  // нет → v1 молча не стартует. Kill-switch WEBMM_SCHEDULER_V1_ENABLED=0/
+  // false выключает; deps.skipScheduler гасит единственный scheduler.
   let runtimeSchedulerV1 = null;
   if (!deps.skipScheduler) {
     const v1Enabled = deps.runtimeSchedulerV1Enabled !== undefined
@@ -283,7 +253,7 @@ async function runBootstrap(deps = {}) {
     });
   }
 
-  return { server, schedulerStarted, composition, runtime, runtimeSchedulerV1 };
+  return { server, composition, runtime, runtimeSchedulerV1 };
 }
 
 /**
@@ -295,10 +265,8 @@ async function runBootstrap(deps = {}) {
  */
 function createShutdownHandler(deps = {}) {
   const logger = deps.logger || _defaultLogger();
-  const getScheduler = deps.getScheduler || (() => { try { return require('./scheduler'); } catch { return null; } });
-  // WMM-20261009-03: handle v1 останавливается в shutdown рядом с legacy.
-  // Инжектится из index.js (результат runBootstrap); дефолт — прямой require
-  // для симметрии с getScheduler, когда handle не передан явно.
+  // WMM-20261009-03: handle v1 останавливается в shutdown. Инжектится из
+  // index.js (результат runBootstrap); дефолт — null когда handle не передан.
   const getRuntimeSchedulerV1 = deps.getRuntimeSchedulerV1 || (() => null);
   const getRuntimeFn = deps.getRuntime
     || (() => require('./runtime').getBrowserRuntime());
@@ -317,15 +285,9 @@ function createShutdownHandler(deps = {}) {
     shutdownPromise = (async () => {
       logger.info(`${signal} received — starting coordinated shutdown`);
 
-      try {
-        const scheduler = getScheduler();
-        if (scheduler && typeof scheduler.stop === 'function') {
-          scheduler.stop();
-        }
-      } catch { /* ignore */ }
-
-      // WMM-20261009-03: остановить v1 dispatch loop рядом с legacy.
-      // Идемпотентно (тик проверяет stopped); ошибка stop не блокирует shutdown.
+      // WMM-20261010-04 slice 2: the legacy scheduler stop was removed with
+      // the legacy scheduler module. v1 dispatch loop stop below is the only
+      // scheduler shutdown step (idempotent; stop errors don't block shutdown).
       try {
         const runtimeSchedulerV1 = getRuntimeSchedulerV1();
         if (runtimeSchedulerV1 && typeof runtimeSchedulerV1.stop === 'function') {

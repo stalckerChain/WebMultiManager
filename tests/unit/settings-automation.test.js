@@ -5,60 +5,73 @@ import request from 'supertest';
 const { initDatabase, getDatabase } = require('../../src/db');
 initDatabase();
 
-const { createProjectQueries } = require('../../src/db/queries');
-const projects = createProjectQueries(getDatabase());
+const { createSystemConfigQueries } = require('../../src/db/queries');
 
 const app = express();
 app.use(express.json());
 app.use('/api/settings', require('../../src/api/settings'));
 
-// WMM-20261010-01 slice 1: legacy PUT/GET /api/settings/automation is
-// frozen — the router answers 410 LEGACY_GONE by default. The unit
-// coverage for the real router behavior stays in the router module; this
-// legacy API contract test is skipped until slice 2 removes the surface.
-describe.skip('PUT /api/settings/automation — no auto-sync [LEGACY-FREEZE: 410 LEGACY_GONE, slice 1]', () => {
-  const TEST_PROJECTS = ['__test_save_1', '__test_save_2'];
+// WMM-20261010-04 slice 2: the stAuto0 settings shoulder is deleted. The
+// live /api/settings/automation surface is limits-only (parallelLimit /
+// globalParallelLimit) with queue-notify on PUT. Limit cases below; the
+// stAuto0-path cases were removed with the legacy surface.
+describe('GET /api/settings/automation — limits only (WMM-20261010-04)', () => {
+  it('returns parallelLimit/globalParallelLimit without stAuto0 fields', async () => {
+    const res = await request(app).get('/api/settings/automation');
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({
+      parallelLimit: expect.any(Number),
+      globalParallelLimit: expect.any(Number),
+    });
+    expect(res.body.stAuto0Path).toBeUndefined();
+    expect(res.body.pythonPath).toBeUndefined();
+    expect(res.body.availableProjects).toBeUndefined();
+  });
+});
+
+describe('PUT /api/settings/automation — limits (WMM-20261010-04)', () => {
+  let systemConfig;
 
   beforeAll(() => {
-    // Clean up any leftover test projects from previous runs
-    TEST_PROJECTS.forEach(name => {
-      try { projects.delete(name); } catch {}
-    });
-    // Create test projects
-    projects.sync(TEST_PROJECTS.map(name => ({ name, display_name: name })));
+    const db = getDatabase();
+    systemConfig = createSystemConfigQueries(db);
   });
 
   afterAll(() => {
-    // Clean up
-    TEST_PROJECTS.forEach(name => {
-      try { projects.delete(name); } catch {}
-    });
+    try { systemConfig.set('global_parallel_limit', '2'); } catch { /* ignore */ }
+    try { systemConfig.set('parallel_limit', '2'); } catch { /* ignore */ }
   });
 
-  it('returns 200 with zero syncResult', async () => {
+  it('accepts a valid global_parallel_limit and persists it', async () => {
     const res = await request(app)
       .put('/api/settings/automation')
-      .send({ stAuto0Path: 'C:\\fake\\stAuto0', pythonPath: 'C:\\fake\\python.exe' });
-
+      .send({ global_parallel_limit: 5 });
     expect(res.status).toBe(200);
     expect(res.body.status).toBe('success');
-    expect(res.body.syncResult).toEqual({ added: 0, removed: 0, total: 0 });
+    expect(systemConfig.get('global_parallel_limit')).toBe('5');
   });
 
-  it('does not re-create deleted projects after save', async () => {
-    expect(projects.getByName('__test_save_1')).toBeTruthy();
-    expect(projects.getByName('__test_save_2')).toBeTruthy();
-
-    projects.delete('__test_save_2');
-    expect(projects.getByName('__test_save_2')).toBeUndefined();
-
-    await request(app)
+  it('accepts the parallelLimit alias (same naming convention as before)', async () => {
+    const res = await request(app)
       .put('/api/settings/automation')
-      .send({ stAuto0Path: 'C:\\fake\\stAuto0', pythonPath: 'C:\\fake\\python.exe', parallelLimit: 2 })
-      .expect(200);
+      .send({ parallelLimit: 7 });
+    expect(res.status).toBe(200);
+    expect(systemConfig.get('global_parallel_limit')).toBe('7');
+  });
 
-    // Deleted project should stay deleted
-    expect(projects.getByName('__test_save_2')).toBeUndefined();
-    expect(projects.getByName('__test_save_1')).toBeTruthy();
+  it('rejects out-of-range limits with 400', async () => {
+    for (const bad of [0, 21, 'abc']) {
+      const res = await request(app)
+        .put('/api/settings/automation')
+        .send({ global_parallel_limit: bad });
+      expect(res.status, `bad=${bad}`).toBe(400);
+    }
+  });
+
+  it('GET reflects the persisted limit after PUT', async () => {
+    await request(app).put('/api/settings/automation').send({ global_parallel_limit: 3 });
+    const res = await request(app).get('/api/settings/automation');
+    expect(res.body.parallelLimit).toBe(3);
+    expect(res.body.globalParallelLimit).toBe(3);
   });
 });

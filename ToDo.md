@@ -35,9 +35,13 @@ COMPLETED 2026-10-10 (CP 404/409-матрица, runtime 404/409, tick failed б
 re-proof лично) и **WMM-20261010-03 offer-time policy-check**
 COMPLETED 2026-10-10 (offer 400/404/409 до upsert, тик маппит отказ, live
 disable→failed→re-enable→completed, миграция аддитивна; review re-proof
-лично). Кандидаты на следующие срезы: legacy slice 2
-(дроп кода/схемы), полный cron UI,
-унификация control-plane тегов.
+лично). Кандидаты на следующие срезы: полный cron UI,
+унификация control-plane тегов. **WMM-20261010-04 legacy slice 2
+(дроп кода/схемы)** COMPLETED 2026-10-10/11 (split queue-модуля
+побайтово, дроп кода/GUI/схемы с backup-гейтом и FK-safe порядком,
+live-стенд: legacy-таблицы ушли, 404-матрица, reservation acquire/release,
+schedule→completed + disabled→failed без гранта; 1081/5 pre-existing,
+lint 0, build PASS; review re-proof + стендовое evidence).
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))
@@ -159,8 +163,23 @@ disable→failed→re-enable→completed, миграция аддитивна; r
 - Monitoring и alerting
 - Security review
 
-## Отложенные архитектурные решения
+## Наблюдения (не acceptance, кандидаты отдельных срезов)
 
+- **Migration-order quirk scheduler-v1**: `automation_schedules_v1` /
+  `automation_schedule_occurrences_v1` создаются внутри
+  `migrateAutomationV1Statuses` (`src/db/schema.js`), которая запускается
+  только когда `automation_runs_v1` уже существует — на свежей БД таблицы
+  появляются лишь со второго `migrateTables`-прохода. Pre-existing (не
+  slice 2); кандидат на вынос scheduler-v1 DDL в начало `migrateTables`.
+- **Smoke-сценарии и offer-gate env**: `scheduler-runtime-loop-smoke` и
+  `scheduler-v1-handoff-smoke` требовали `WEBMM_CATALOGUE_ROOT` +
+  `WEBMM_CP_POLICY_PATH` фикстуры (10-03 gate читает каталог оттуда);
+  восстановлено в slice 2 env-фикстурой — при будущих правках gate'а
+  сценарии следует держать синхронно.
+- **profile-path.test.js** — 5 pre-existing FAIL (Windows-пути `C:\...`
+  на Linux); отдельная задача порта/удаления тестов.
+
+## Отложенные архитектурные решения
 Направления развития согласно [TS.md](TS.md):
 
 - WebRTC streaming (вместо noVNC)

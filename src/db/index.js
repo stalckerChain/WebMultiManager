@@ -10,12 +10,6 @@ const {
   createCookieQueries,
   createLogQueries,
   createSystemConfigQueries,
-  createProjectQueries,
-  createMatrixQueries,
-  createRunQueries,
-  createRunTaskQueries,
-  createScheduleQueries,
-  createScheduledRunQueries,
 } = require('./queries');
 const { createBrowserLifecycleQueries } = require('./browser-instances');
 const { createAutomationV1Queries } = require('./automation-v1');
@@ -81,12 +75,6 @@ module.exports = {
   createCookieQueries,
   createLogQueries,
   createSystemConfigQueries,
-  createProjectQueries,
-  createMatrixQueries,
-  createRunQueries,
-  createRunTaskQueries,
-  createScheduleQueries,
-  createScheduledRunQueries,
   createBrowserLifecycleQueries,
   createAutomationV1Queries,
   createSchedulerV1Queries,

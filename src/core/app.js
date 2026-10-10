@@ -20,15 +20,7 @@ const logsRouter = require('../api/logs');
 const fingerprintRouter = require('../api/fingerprint');
 const { router: internalRouter } = require('../api/internal');
 const settingsRouter = require('../api/settings');
-const accountSetupRouter = require('../api/account-setup');
-const { createProjectsRouter } = require('../api/projects');
-const { createMatrixRouter } = require('../api/matrix');
-const { createRunsRouter } = require('../api/runs');
-const { createInternalRunsRouter } = require('../api/internal-runs');
-const { createSchedulesRouter } = require('../api/schedules');
 const { createAutomationRuntimeRouter } = require('../api/automation-runtime');
-const { isLegacyAutomationEnabled } = require('./legacy-automation-flag');
-const { legacyGoneStub } = require('./legacy-gone-stub');
 const { setupWebSocket } = require('./websocket');
 
 const app = express();
@@ -78,34 +70,11 @@ app.use('/api/fingerprint', fingerprintRouter);
 app.use('/api/internal', internalRouter);
 app.use('/api/settings', settingsRouter);
 
-// WMM-20261010-01 slice 1 (legacy automation freeze):
-// Every legacy automation prefix lives behind WEBMM_LEGACY_AUTOMATION_ENABLED.
-// Default (unset/'0'/'false') = freeze: the same paths answer 410 LEGACY_GONE
-// through the tiny stub; no business logic, no mutation. Opt-in ('1'/'true')
-// re-mounts the real routers for rollback without an image rebuild.
-// settings.js gates its own legacy '/automation' shoulder (both GET and PUT);
-// 'cloakbrowser-version' and 'api-token/regenerate' stay outside the flag.
-// account-setup writes stAuto0 journals — the whole router is legacy.
-const legacyEnabled = isLegacyAutomationEnabled();
-if (legacyEnabled) {
-  app.use('/api/account-setup', accountSetupRouter);
-  app.use('/api/projects', createProjectsRouter());
-  app.use('/api/matrix', createMatrixRouter());
-  app.use('/api/runs', createRunsRouter());
-  app.use('/api/internal/runs', createInternalRunsRouter());
-  app.use('/api/schedules', createSchedulesRouter());
-} else {
-  for (const prefix of [
-    '/api/account-setup',
-    '/api/projects',
-    '/api/matrix',
-    '/api/runs',
-    '/api/internal/runs',
-    '/api/schedules',
-  ]) {
-    app.use(prefix, legacyGoneStub);
-  }
-}
+// WMM-20261010-04 slice 2: the legacy automation surface (account-setup,
+// projects, matrix, runs, internal/runs, schedules routers + the 410 stub +
+// the freeze env flag) was deleted. Legacy prefixes now fall through to the
+// default Express 404. The live v1 surface is /api/automation-runtime below
+// and the control-plane scheduler API.
 
 app.use('/api/automation-runtime', createAutomationRuntimeRouter());
 

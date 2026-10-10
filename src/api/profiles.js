@@ -257,7 +257,7 @@ router.delete('/:id', (req, res) => {
   try {
     queries.delete(req.params.id);
     try {
-      const { removeQueuedGroupsForProfile } = require('../executor');
+      const { removeQueuedGroupsForProfile } = require('../services/profile-slot-queue');
       removeQueuedGroupsForProfile(req.params.id);
     } catch (_e) { /* ignore */ }
   } catch (err) {
