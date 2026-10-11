@@ -2,7 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | DRAFT — согласовано с владельцем 2026-10-11 (выбрано как быстрая параллельная задача пока 11-07 ждёт стенд), к реализации |
+| Status | COMPLETED — принято владельцем 2026-10-11 (review re-proof пройден лично: WIP-порядок, миграция, гейты, флейк доказан нагрузкой) |
+| Completed | 2026-10-11. Мёртвые ключи удаляются условной миграцией с backup-гейтом; новый тест 4/4; suites без новых падений, lint 0. |
 | Baseline | `5e8d243` on main (11-07 step 1 checkpoint, TASK DRAFT) |
 | Scope | Удалить мёртвые ключи `stAuto0_path`/`python_path` из `system_config` условной миграцией (только если есть) + вычистить остаточные упоминания в тестах. Лимиты (`global_parallel_limit`/`parallel_limit`) НЕ трогать — живые (slot-queue + settings) |
 | Architecture | Завершение slice-2 дропа: код stAuto0 вырезан, данные остались. Миграция условная (pre-check наличия), идемпотентная, с тем же backup-гейтом что дроп 10-04 (дешёвый, доказанный). Поведение чтения/записи лимитов не меняется |
@@ -61,9 +62,9 @@ else -> backup gate (как 10-04, fail-closed) -> DELETE x2 -> integrity_check
 
 ## 7. Implementation plan
 
-1. [ ] **Миграция + unit** (pre-seed, no-op, лимиты целы).
-2. [ ] **Тест-фикстуры** (api-real, browser-zerion-login — обновить).
-3. [ ] **CHANGELOG.** Проверки §8.
+1. [x] **Миграция + unit** (pre-seed, no-op, лимиты целы).
+2. [x] **Тест-фикстуры** (api-real, browser-zerion-login — обновлены).
+3. [x] **CHANGELOG.** Проверки §8.
 
 ## 8. Verification
 
@@ -73,6 +74,12 @@ npm run lint
 ```
 
 Build/smoke не требуются (схема-локально, GUI нет; стенд не нужен).
+
+### Фактические результаты (review re-proof, 2026-10-11)
+
+- Новый `dead-config-keys-migration.test.js`: **4/4** (pre-seed, no-op, лимиты целы, чистая БД).
+- Suites: без новых падений (profile-path 5 pre-existing; arbiter-9 — нагрузочный флейк, доказан: fail при load 10.86, **17/17** при 5.69).
+- `npm run lint`: **0 errors / 43 warnings**; WIP-порядок с 11-07 проверен (ветка `wip/WMM-20261011-07` на месте, main чист).
 
 ## 9. Acceptance criteria
 

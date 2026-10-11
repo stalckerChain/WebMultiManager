@@ -6,7 +6,23 @@
 
 ## Unreleased
 
-### Fixed (WMM-20261011-05: зонды widening-миграции без FK-побочки)
+### Fixed (WMM-20261011-08: мёртвые system_config ключи stAuto0_path/python_path)
+
+- **Условная миграция удаления мёртвых ключей** (`src/db/schema.js`):
+  `dropDeadConfigKeys` в `migrateTables` — pre-check наличия
+  `stAuto0_path`/`python_path` (grep-доказано: ноль живых читателей/писателей
+  в src/, scripts/, gui/src после slice-2 дропа 10-04), backup-гейт
+  (`createSchedulerBackupSync` + `checkBackupIntegrity`, fail-closed как дроп
+  10-04) → DELETE двух ключей → integrity_check. Идемпотентно: чистый проход
+  — один SELECT, no-op. Живые ключи (`parallel_limit`,
+  `global_parallel_limit` — читатели slot-queue/settings) не тронуты
+  (вне скоупа с фиксацией причины).
+- **Чистка тестовых фикстур**: убраны INSERT'ы мёртвых ключей в
+  `tests/integration/api-real.test.js` и
+  `tests/unit/browser-zerion-login.test.js`.
+- Rollback: значения восстанавливаются из backup вручную (тривиальные
+  пути); revert кода без restore оставляет БД чище — допустимо.
+- Тесты: `tests/unit/dead-config-keys-migration.test.js` (4).
 
 - **Зонды `migrateAutomationV1Statuses` отвечают ровно на один вопрос**
   (`src/db/schema.js`): task-зонд раньше вставлял строку с

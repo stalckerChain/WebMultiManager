@@ -59,7 +59,10 @@ profiles 4/4 pre-existing доказаны лично, lint 0, build PASS; revie
 re-proof лично) и **WMM-20261011-05 чистка зондов** COMPLETED 2026-10-11
 (savepoint + родитель, ноль мусора, красный/зелёный stash-тестом; 1111/5
 pre-existing, provisioner 17/17, lint 0; review re-proof лично;
-§8-phantom-путь исправлен на реальный arbiter-файл).
+§8-phantom-путь исправлен на реальный arbiter-файл) и
+**WMM-20261011-08 чистка мёртвых ключей** COMPLETED 2026-10-11
+(pre-check + backup-гейт + DELETE + integrity, лимиты не тронуты; новый
+тест 4/4, suites без новых падений, lint 0; review re-proof лично).
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))

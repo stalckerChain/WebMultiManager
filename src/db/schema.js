@@ -398,6 +398,12 @@ function migrateTables(db) {
   // (backup -> drop -> integrity/foreign-key checks). Idempotent.
   dropLegacyAutomationTables(db);
 
+  // WMM-20261011-08: drop dead system_config keys (stAuto0_path,
+  // python_path) left over from the slice-2 stAuto0 cut-down. Conditional
+  // (pre-check), idempotent, same backup gate as the 10-04 drop. Live
+  // keys (parallel_limit / global_parallel_limit) are NOT touched.
+  dropDeadConfigKeys(db);
+
   // Manual browser lifecycle tables (WMM-20260922-03 §4): per-runtime SQLite
   // persistence for browser instances + profile leases. Leases keep only
   // non-terminal rows (PRIMARY KEY on profile_id is the transaction-safe
@@ -585,6 +591,58 @@ function dropLegacyAutomationTables(db) {
   }
 
   try { require('../logger').logger.info({ backupPath: backupPath || 'memory', dropped: present }, 'Legacy automation tables dropped (slice 2)'); } catch (_e) { /* ignore */ }
+}
+
+// WMM-20261011-08: dead system_config keys from the slice-2 stAuto0
+// cut-down. Grep-proven zero live readers/writers in src/, scripts/,
+// gui/src/ (PUT /automation stopped writing them in 10-04; resolvePaths/
+// launcher were removed). Conditional (pre-check), idempotent, same
+// backup gate as the 10-04 legacy drop. Live keys (parallel_limit /
+// global_parallel_limit) are deliberately NOT in this list.
+const DEAD_CONFIG_KEYS = ['stAuto0_path', 'python_path'];
+
+function dropDeadConfigKeys(db) {
+  // system_config may not exist on the most minimal fixtures; then there
+  // is nothing to do.
+  if (db.pragma('table_info(system_config)').length === 0) return;
+  const present = db.prepare(
+    `SELECT key FROM system_config WHERE key IN (${DEAD_CONFIG_KEYS.map(() => '?').join(',')})`
+  ).pluck().all(...DEAD_CONFIG_KEYS);
+  if (present.length === 0) return; // clean DB — no-op, single SELECT
+
+  // Step 1: hot backup BEFORE the destructive delete (file DBs only),
+  // fail-closed exactly like the 10-04 legacy drop.
+  let backupPath = null;
+  try {
+    const list = db.pragma('database_list');
+    const main = list.find(r => r.name === 'main');
+    const isMemoryDb = !main || !main.file || main.file === '' || main.file === ':memory:';
+    if (!isMemoryDb) {
+      backupPath = createSchedulerBackupSync(db);
+      const integrity = checkBackupIntegrity(backupPath);
+      if (integrity !== 'ok') {
+        throw new Error(`Dead config keys backup integrity check failed: ${integrity}`);
+      }
+    }
+  } catch (err) {
+    throw new Error(`Dead config keys drop blocked (backup failed): ${err.message}`);
+  }
+
+  // Step 2: delete the two dead keys in one transaction.
+  const migration = db.transaction(() => {
+    db.prepare(
+      `DELETE FROM system_config WHERE key IN (${DEAD_CONFIG_KEYS.map(() => '?').join(',')})`
+    ).run(...DEAD_CONFIG_KEYS);
+  });
+  migration();
+
+  // Step 3: integrity check after the delete.
+  const integrityCheck = db.prepare('PRAGMA integrity_check').pluck().get();
+  if (integrityCheck !== 'ok') {
+    throw new Error(`Working DB integrity check failed after dead config keys drop: ${integrityCheck}`);
+  }
+
+  try { require('../logger').logger.info({ backupPath: backupPath || 'memory', dropped: present }, 'Dead system_config keys dropped (WMM-20261011-08)'); } catch { /* ignore */ }
 }
 
 function createSchedulerBackupSync(db) {

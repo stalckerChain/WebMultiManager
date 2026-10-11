@@ -33,8 +33,6 @@ describe('POST /api/browser/:id/zerion-login — negative branches (HTTP)', () =
   beforeAll(() => {
     // Setup DB and runtime state
     const db = getDatabase();
-    db.prepare("INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES ('stAuto0_path', ?, CURRENT_TIMESTAMP)").run(process.cwd());
-    db.prepare("INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES ('python_path', ?, CURRENT_TIMESTAMP)").run(process.platform === 'win32' ? 'cmd.exe' : 'echo');
     db.prepare(
       `INSERT OR REPLACE INTO profiles (id, name, number, fingerprint_seed, platform, user_agent, screen_resolution, hardware_cores, hardware_memory, status, extensions, wallet_password, created_at)
        VALUES ('z1', 'ZerionTest', 1, 'seed1', 'windows', 'test-ua', '1920x1080', 8, 16, 'running', '[]', NULL, CURRENT_TIMESTAMP)`
