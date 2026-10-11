@@ -1,120 +1,126 @@
-# TASK — WMM-20261011-03: cronExpr:null на create = отсутствие ключа (микрофикс)
+# TASK — WMM-20261011-04: Унификация CP-тегов (коды ошибок, fallback, audit-имя, каталог)
 
 | Field | Value |
 |---|---|
-| Status | COMPLETED — принято владельцем 2026-10-11 (review re-proof пройден лично: бывший 503 доказан закрытым живьём) |
-| Completed | 2026-10-11. `null` мёртв как значение режима везде: матрица 2×2 на двух слоях, suites 1124/5 pre-existing, lint 0. |
-| Baseline | `4f61a1b` on main (close WMM-20261011-02 full cron UI) |
-| Scope | Одна строка семантики ×2 слоя + тесты: `cronExpr: null` в create трактуется как отсутствие ключа (weekly-режим по `timeOfDay/daysOfWeek`; без них — 400). PATCH/preview не меняются (там `null` уже корректен) |
-| Architecture | Выравнивание create-контракта с PATCH (`null` = clear/сброс) и preview (`hasCron` уже исключает `null`, `routes.js:1741`): `null` — не значение режима, а отсутствие значения. Публичный CP-путь и так отвечал 400 на голый `null`; меняется только прямой runtime-путь (503 → детерминированный 201/400) и CP-кейс `null`+weekly (400 → 201) |
+| Status | DRAFT — согласовано с владельцем 2026-10-11 (выбрано вместо probe-чистки, account-setup и hardening — точечная консистентность), к реализации |
+| Baseline | `3714639` on main (close WMM-20261011-03 cronExpr-null microfix) |
+| Scope | Четыре точечные унификации control-plane без смены успешных путей: generic `INVALID_INPUT` → `INVALID_USER_INPUT` (4 места), unknown-fallback 503 → 500 (кроме upstream), смутное `audit('profile')` → `profile_target_unavailable`, центральный каталог кодов в `docs/API.md` |
+| Architecture | Контракт ошибок CP уже системный (`INVALID_<RESOURCE>_INPUT`, envelope `{error:{code,message}}`, границы 503 только для unavailable) — срез убирает последние исключения из правил, а не переизобретает контракт. Публичных успешных DTO не касается; GUI на кодах не завязан (generic display — проверено grep'ом) |
 | Persistent Goal | §15 ниже, активировать до реализации |
 
 ## 1. Context and goal
 
-Замечание ревью 11-02 (ToDo «Наблюдения»): прямой `POST /api/automation-runtime/schedules` с `{cronExpr: null}` (+валидный проект) падает **503** — `computeNextFromTimeOfDay(undefined)` бросает TypeError, маппится в `RUNTIME_UNAVAILABLE`. Причины: runtime create-ветка (`automation-runtime.js:257`) считает режим по наличию ключа (`keys.includes('cronExpr')`), а обработчик — по значению (`isCron`, строка 306+ уже null-safe). Публичный CP-путь страдает иначе: `{cronExpr: null, timeOfDay, daysOfWeek}` отвечает 400 (`hasCron` по наличию ключа, `routes.js:1627`), хотя по смыслу это обычное weekly-создание.
+Аудит `src/control-plane/*.js` (подготовка среза) показал: контракт в целом соблюдается, но есть четыре класса исключений:
 
-Расхождение в одном условии в двух местах. Цель: `null` везде = «ключа нет».
+1. **Generic `INVALID_INPUT`** в 4 местах против конвенции `INVALID_<RESOURCE>_INPUT` везде: `routes.js:220` (PATCH /auth/me — nothing to update), `:1997` (operator enable/disable — userId required), `:2020` (operator PATCH user — nothing to update), `users.js:298` (`setLimits` — nothing to update; плюс catch-список `:2046`).
+2. **Unknown-fallback 503**: `sendRunError`/`sendScheduleError` маппят genuinely unknown локальные коды в `503 RUNTIME_UNAVAILABLE` (`map[code] || [503, ...]`). Неизвестный баг — не «runtime недоступен», а 500. (Upstream-неизвестное остаётся 503 — апстрим действительно недоступен/непонятен.)
+3. **Смутное audit-имя**: `audit('profile', ...)` (`routes.js:534`, profileTarget упал) — единственное одноглавое имя среди `profile_create/get/update/...`. Audit свободный (allowlist нет, `routes.js:101-105`), переименование безопасно.
+4. **Нет каталога кодов**: полный список CP-кодов живёт только в коде; `docs/API.md` фиксирует коды точечно. Дрейф контракта отследить нечем.
+
+Цель: контракт без исключений + каталог как регресс-якорь. Поведение успешных путей и всех известных ошибок — 1:1.
 
 ## 2. Scope
 
 In scope:
 
-- Runtime (`automation-runtime.js:257-261`): эффективное присутствие `cronExpr` = `keys.includes('cronExpr') && body.cronExpr !== undefined && body.cronExpr !== null`. Следствия без нового кода: `{cronExpr: null, timeOfDay, daysOfWeek}` → weekly 201; голый `{cronExpr: null}` → ветка «neither» → 400. Обработчик `:306+` уже null-safe (`isCron` по строке) — не трогать.
-- CP create (`routes.js:1627`): `hasCron = b.cronExpr !== undefined && b.cronExpr !== null` (байт-в-байт как preview `:1741`). Следствия: `{cronExpr: null, timeOfDay, daysOfWeek}` → weekly-валидация → 201 passthrough; голый `{cronExpr: null}` → weekly-required → 400. Остальные ветки create не меняются.
-- Тесты: матрица 2×2 (null+weekly → 201; null alone → 400) на CP-слое и runtime-слое (минимум через gateway e2e + прямой runtime-вызов — бывшие 503-кейсы).
-- `CHANGELOG.md` (одна строка в Unreleased). Доки/DTO/GUI не меняются (снаружи контракт стабилен: CP и так отвечал 400 на голый null; меняется только ранее-503 прямой вызов и ранее-400 null+weekly).
+- `INVALID_USER_INPUT` (новый код, 400, текст как раньше — «Nothing to update» / «userId is required»): `routes.js:220`, `:1997`, `:2020`, `users.js:298` + catch-список `:2046` (`INVALID_INPUT` → `INVALID_USER_INPUT`). Других `INVALID_INPUT` в CP нет (проверено grep'ом при подготовке; перепроверить при реализации — ноль совпадений после).
+- Fallback: `sendRunError`/`sendScheduleError` — неизвестный **локальный** код → `500 { code: INTERNAL_ERROR, message: 'Internal error' }` (текст зафиксировать при реализации, английский диагностический как у соседей). Ветка `RUNTIME_UPSTREAM`-неизвестное → 503 как сейчас (не трогать). Явные карты кодов/статусов не меняются.
+- `audit('profile', ...)` `:534` → `audit('profile_target_unavailable', ...)` (тот же payload).
+- `docs/API.md`: центральная таблица кодов (код → статус → значение) по всем публичным CP-ответам + пометка internal flat-shape границы (`{error, code}` внутри `/internal/*` — осознанно, не унифицировать).
+- Тесты: 4 переименованные точки по HTTP (статус+код+текст), fallback 500 на синтетическом unknown-коде (оба sender'а), audit-имя (лог-шпион или grep-assert — на усмотрение), каталог-консистентность spot-check (коды из таблицы отвечают заявленными статусами — минимум изменённые + fallback).
 
-Out of scope: PATCH (`null` = clear уже верен), preview (уже верен), weekly/tick/парсер, любые другие коды, GUI.
+Out of scope (строго):
 
-## 3. Confirmed current state
+- browser-маппинг (`sendBrowserError`, `BROWSER_START_FAILED` 503 — системен, не трогать);
+- internal flat-envelope (`{error, code}` в `/internal/*` — осознанная граница, зафиксировать в доках);
+- остальные audit-имена; provisioner-маппинг (`mapProvisionerError`, 502 — системен);
+- тексты message (не переписывать, только коды и один fallback-текст);
+- GUI (совпадений по кодам нет — изменений не требует; проверить grep'ом при реализации);
+- cron/арбитр/БД/тик-механика.
 
-- Runtime: `:257` (`keys.includes('cronExpr')` → cron-ветка), `:261` (weekly-required), `:273` (partial-mixed только для non-null — уже верен), `:306+` (`isCron` по непустой строке — null-safe).
-- CP: create `:1627` (`hasCron` по наличию ключа), patch (`null` = clear — верен), preview `:1741` (`null` исключён — верен).
-- Проверено ревьюером живьём: прямой вызов с валидным проектом → 503 `RUNTIME_UNAVAILABLE`; публичный CP-путь → 400.
+## 3. Confirmed current state (code references — проверять на baseline перед правками)
+
+- `routes.js:220` (`INVALID_INPUT`, auth/me), `:1997` (enable/disable), `:2020` (operator PATCH), `:2046` (catch-список с `INVALID_INPUT`), `users.js:298` (`setLimits`).
+- `sendRunError` (`routes.js:1348-1374`): карта + `|| [503, 'Runtime service is unavailable']`; `sendScheduleError` (`:1574-1591`) падает в `sendRunError` для прочего.
+- `audit('profile', ...)` `:534` (profileContext catch); `audit()` `:101-105` (свободная форма).
+- 503-употребления `:153-2110` — все genuine unavailable (CONTROL_PLANE_/RUNTIME_/CATALOGUE_/BROWSER_START/DISPATCH_PAUSED) — не трогать (перепроверить diff'ом при реализации: fallback-правка не должна коснуться ни одного).
+- GUI: `grep RUNTIME_UNAVAILABLE|INTERNAL_ERROR|INVALID_INPUT gui/src` — пусто (проверить снова при реализации).
+- Тесты-опоры: integration control-plane-* (матчат `RUNTIME_UNAVAILABLE` на genuine-путях — должны остаться green).
 
 ## 4. Required design
 
 ```text
-presence(cronExpr) := key present && value !== undefined && value !== null
-create: presence ? cron-mode : weekly-mode (weekly требует оба поля, иначе 400)
+INVALID_INPUT (4 места) -> INVALID_USER_INPUT, 400, тексты 1:1
+unknown local code      -> 500 INTERNAL_ERROR (оба sender'а)
+unknown upstream code   -> 503 как раньше
+audit('profile')        -> audit('profile_target_unavailable')
+docs/API.md             -> таблица кодов (полная по публичному CP)
 ```
 
-- Никаких новых кодов/текстов/DTO: используются существующие `INVALID_SCHEDULE_INPUT` 400 и weekly-путь.
-- `undefined` ведёт себя как раньше (ключа нет — его и не было); меняется только явный `null`.
+- Новый код добавляется в обе карты (`sendRunError`-стиль мест — проверить, где `INVALID_*_INPUT` перечислены; если карты кода не содержат input-коды в явном виде — только тесты + каталог).
+- Fallback-текст 500: `'Internal error'` (английский диагностический, UI локализует сам — конвенция TS §18.1).
+- Каталог в доках: код, статус, односложное значение, пометка internal-границы. Каталог — часть acceptance (spot-check тестом).
 
-## 5. Requirements
+## 5. Functional / non-functional requirements
 
-- `{cronExpr: null, timeOfDay: '09:00', daysOfWeek: [1]}` → 201 weekly на CP и runtime (на runtime — бывшие 503).
-- `{cronExpr: null}` без weekly → 400 оба слоя.
-- `{cronExpr: '  '}`/невалидный cron → 400 как раньше (не тронуто).
-- PATCH `{cronExpr: null, timeOfDay, daysOfWeek}` → по-прежнему weekly-переключение (регрессионный кейс 11-02 green).
+- PATCH /auth/me `{}` → 400 `INVALID_USER_INPUT` (был `INVALID_INPUT`); operator enable без userId → 400 `INVALID_USER_INPUT`; operator PATCH `{}` → 400 `INVALID_USER_INPUT`; `setLimits` без лимитов → 400 `INVALID_USER_INPUT` (через `:2046`).
+- Синтетический unknown-код через оба sender'а → 500 `INTERNAL_ERROR` (было 503).
+- Все genuine-503/400/404/409 пути — байт-в-байт как раньше (diff ревью + suites).
+- Логи: audit-имя новое только в `:534`; уровни/форматы не меняются.
+- Ноль новых секретов; envelope не меняется.
 
 ## 6. Migration and rollback
 
-Нет (валидация в памяти). Rollback = revert.
+Нет (строки кода). Rollback = revert. Совместимость клиентов: GUI кодов не читает; внешние интеграции, матчившие `INVALID_INPUT`, получат `INVALID_USER_INPUT` — зафиксировано как breaking-нота в CHANGELOG (риск минимальный: код был generic-мусором).
 
-## 7. Implementation plan
+## 7. Implementation plan (пошагово, порядок обязателен)
 
-1. [x] **Runtime**: условие присутствия + тесты 2×2 (прямой вызов).
-2. [x] **CP**: `hasCron` + тесты 2×2 (gateway e2e).
-3. [x] **CHANGELOG.** Проверки §8 — см. §16.
+1. [ ] **Переименование.** 4 места + catch-список + тесты HTTP-матрицы.
+2. [ ] **Fallback 500.** Оба sender'а + тесты синтетики + genuine-пути green.
+3. [ ] **Audit-имя + каталог доков** (+ spot-check тест).
+4. [ ] **Проверки §8.** `ToDo.md` только после acceptance.
 
 ## 8. Verification
 
 ```bash
 npx vitest run tests/unit tests/integration/control-plane-scheduler-arbiter.test.js tests/integration/control-plane-provisioner.test.js
 npm run lint
+npm run build --prefix gui
 ```
 
-Build GUI не требуется (GUI не меняется), живой smoke не требуется (валидация в памяти, покрыта e2e; стенд не нужен).
-
-### Фактические результаты (review re-proof, 2026-10-11)
-
-- Бывший 503-кейс закрыт живьём (прямой runtime-вызов с фикстурным каталогом): `null+weekly → 201` (weekly, `cronExpr:null` в DTO), `null alone → 400 INVALID_SCHEDULE_INPUT`.
-- Suites: **1124 passed / 5 failed** (все 5 — `profile-path` pre-existing), фокус затронутых suite **45/45**, lint **0 errors / 43 warnings**.
+Build формально не затронут (GUI не меняется), но прогон обязателен как no-op gate. Живой smoke не требуется (строки ответов, покрыты HTTP-тестами; стенд не нужен).
 
 ## 9. Acceptance criteria
 
-1. Матрица §5 green на обоих слоях (бывший 503-кейс → 201/400 детерминированно).
-2. Регрессии 11-02 отсутствуют (PATCH/preview/weekly кейсы green).
-3. Suites PASS (кроме pre-existing), lint 0 errors.
+1. 4 точки отвечают `INVALID_USER_INPUT` 400; `INVALID_INPUT` отсутствует в `src/control-plane` (grep-proof).
+2. Unknown-local → 500 оба sender'а; genuine-пути без изменений (diff + suites).
+3. Audit-имя заменено; каталог в доках + spot-check green.
+4. Suites PASS (кроме pre-existing), lint 0 errors, build PASS.
 
 ## 10. Risks and stop conditions
 
-Риск минимален (два условия). Стоп: тесты 11-02 краснеют от правки не по причине alpha (разбираться, не давить).
+- Тесты, завязанные на `INVALID_INPUT` (найти grep'ом — при подготовке в src совпадений кроме 4 мест нет; тесты проверить при реализации; обновить, не ослабляя).
+- Fallback 500 может вскрыть места, молча глотавшие баги под 503 (это и есть цель — каждый такой кейс разобрать, не маскировать).
+- GUI-матчинг перепроверить (подготовка показала пустоту).
+- Стоп: требование менять browser/internal/provisioner-маппинги или тексты.
 
 ## 11. Documentation requirements
 
-`CHANGELOG.md` одной строкой. SLO нет.
+`docs/API.md` (таблица кодов + internal-граница), `CHANGELOG.md` (entry + breaking-нота `INVALID_INPUT`→`INVALID_USER_INPUT`). SLO нет.
 
 ## 12. Definition of Done
 
-Критерии §9 с evidence. `null` мёртв как значение режима везде.
+Все критерии §9 с evidence (HTTP-матрица, grep-proofs, suites/lint/build). Исключений из контракта не осталось.
 
 ## 13. Follow-ups (не входят)
 
-Остальные «Наблюдения»: probe-чистка, profile-path baseline, system_config-ключи; CP-теги; cron UI доработки.
+- Task-probe побочка; account-setup редизайн; deploy hardening; capacity-тест; profile-path baseline; system_config-ключи; WS-push; revoke гранта; periodic revalidation.
 
-## 14. Open questions
+## 14. Open questions (закрыть до/во время реализации, решения — в evidence)
 
-Нет (семантика `null` = отсутствие зафиксирована PATCH/preview как прецедент).
+1. Точный английский текст fallback-500 (`'Internal error'` — подтвердить).
+2. Формат таблицы каталога (код/статус/значение — достаточно).
 
 ## 15. Persistent Goal
 
-Довести WMM-20261011-03 до green одной точечной правкой с матрицей 2×2 на двух слоях. После failure — конкретный шаг, не отчёт. Стоп только при красной регрессии 11-02.
-
-## 16. Verification results (девелопер, 2026-10-11)
-
-Команды (одна сессия shell, без спец-env — фикстуры тестов самим выставляют tmpdir):
-
-- `npx vitest run tests/unit tests/integration/control-plane-scheduler-arbiter.test.js tests/integration/control-plane-provisioner.test.js` → exit 0; **Test Files 1 failed | 103 passed (104); Tests 5 failed | 1124 passed (1129)**. Единственная failed suite — `tests/unit/profile-path.test.js` (5 fails, Windows-пути, `profile_path must be an absolute path`). Baseline-проверка `git stash -u` + rerun на чистом дереве: **5 failed | 17 passed** — pre-existing, моей правки не касается.
-- `npm run lint` → exit 0; **0 errors, 43 warnings** (pre-existing `no-unused-vars` в `src/services/profile-slot-queue.js` и др.).
-- Точечный rerun трёх затронутых файлов (до полного прогона): `npx vitest run tests/unit/scheduler-runtime-api.test.js tests/unit/scheduler-cron-tick.test.js tests/integration/control-plane-automation-v1.test.js` → **3 passed (3), 50 passed (50)**.
-
-Новые тесты (все green):
-
-- runtime: `create with cronExpr:null -> key-absent semantics` — null+weekly → 201 (weekly DTO, `cronExpr: null`, `nextFireAt` непустой), голый null → 400 `INVALID_SCHEDULE_INPUT`.
-- CP: `cronExpr:null + weekly -> 201` (passthrough, upstream body несёт `cronExpr: null` + weekly), `голый cronExpr:null -> 400` (upstream не вызван), `cronExpr:"  " -> 400` (cron-ветка не тронута).
-- Регрессии 11-02 в затронутых suite: PATCH weekly↔cron, PATCH mixed 400, preview 400-кейсы, cron grammar — green.
-
-Build GUI не требовался (GUI не менялась), живой smoke не требовался (валидация в памяти, покрыта e2e). Git: ветка `main`, 4 файла изменено (2 src + 2 tests + CHANGELOG + TASK.md checklist), коммит не создавался (нет прямой команды).
+Довести WMM-20261011-04 до green: четыре унификации с HTTP/grep-proofs, genuine-пути 1:1, каталог как якорь. После failure — конкретный шаг, не отчёт. Стоп только при требовании лезть в browser/internal/provisioner-контракты.
