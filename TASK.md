@@ -2,7 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | DRAFT — согласовано с владельцем 2026-10-11 (замечание ревью 11-02 из «Наблюдений»; контекст свеж, правка точечная), к реализации |
+| Status | COMPLETED — принято владельцем 2026-10-11 (review re-proof пройден лично: бывший 503 доказан закрытым живьём) |
+| Completed | 2026-10-11. `null` мёртв как значение режима везде: матрица 2×2 на двух слоях, suites 1124/5 pre-existing, lint 0. |
 | Baseline | `4f61a1b` on main (close WMM-20261011-02 full cron UI) |
 | Scope | Одна строка семантики ×2 слоя + тесты: `cronExpr: null` в create трактуется как отсутствие ключа (weekly-режим по `timeOfDay/daysOfWeek`; без них — 400). PATCH/preview не меняются (там `null` уже корректен) |
 | Architecture | Выравнивание create-контракта с PATCH (`null` = clear/сброс) и preview (`hasCron` уже исключает `null`, `routes.js:1741`): `null` — не значение режима, а отсутствие значения. Публичный CP-путь и так отвечал 400 на голый `null`; меняется только прямой runtime-путь (503 → детерминированный 201/400) и CP-кейс `null`+weekly (400 → 201) |
@@ -54,9 +55,9 @@ create: presence ? cron-mode : weekly-mode (weekly требует оба пол�
 
 ## 7. Implementation plan
 
-1. [ ] **Runtime**: условие присутствия + тесты 2×2 (прямой вызов).
-2. [ ] **CP**: `hasCron` + тесты 2×2 (gateway e2e).
-3. [ ] **CHANGELOG.** Проверки §8.
+1. [x] **Runtime**: условие присутствия + тесты 2×2 (прямой вызов).
+2. [x] **CP**: `hasCron` + тесты 2×2 (gateway e2e).
+3. [x] **CHANGELOG.** Проверки §8 — см. §16.
 
 ## 8. Verification
 
@@ -66,6 +67,11 @@ npm run lint
 ```
 
 Build GUI не требуется (GUI не меняется), живой smoke не требуется (валидация в памяти, покрыта e2e; стенд не нужен).
+
+### Фактические результаты (review re-proof, 2026-10-11)
+
+- Бывший 503-кейс закрыт живьём (прямой runtime-вызов с фикстурным каталогом): `null+weekly → 201` (weekly, `cronExpr:null` в DTO), `null alone → 400 INVALID_SCHEDULE_INPUT`.
+- Suites: **1124 passed / 5 failed** (все 5 — `profile-path` pre-existing), фокус затронутых suite **45/45**, lint **0 errors / 43 warnings**.
 
 ## 9. Acceptance criteria
 
@@ -96,3 +102,19 @@ Build GUI не требуется (GUI не меняется), живой smoke 
 ## 15. Persistent Goal
 
 Довести WMM-20261011-03 до green одной точечной правкой с матрицей 2×2 на двух слоях. После failure — конкретный шаг, не отчёт. Стоп только при красной регрессии 11-02.
+
+## 16. Verification results (девелопер, 2026-10-11)
+
+Команды (одна сессия shell, без спец-env — фикстуры тестов самим выставляют tmpdir):
+
+- `npx vitest run tests/unit tests/integration/control-plane-scheduler-arbiter.test.js tests/integration/control-plane-provisioner.test.js` → exit 0; **Test Files 1 failed | 103 passed (104); Tests 5 failed | 1124 passed (1129)**. Единственная failed suite — `tests/unit/profile-path.test.js` (5 fails, Windows-пути, `profile_path must be an absolute path`). Baseline-проверка `git stash -u` + rerun на чистом дереве: **5 failed | 17 passed** — pre-existing, моей правки не касается.
+- `npm run lint` → exit 0; **0 errors, 43 warnings** (pre-existing `no-unused-vars` в `src/services/profile-slot-queue.js` и др.).
+- Точечный rerun трёх затронутых файлов (до полного прогона): `npx vitest run tests/unit/scheduler-runtime-api.test.js tests/unit/scheduler-cron-tick.test.js tests/integration/control-plane-automation-v1.test.js` → **3 passed (3), 50 passed (50)**.
+
+Новые тесты (все green):
+
+- runtime: `create with cronExpr:null -> key-absent semantics` — null+weekly → 201 (weekly DTO, `cronExpr: null`, `nextFireAt` непустой), голый null → 400 `INVALID_SCHEDULE_INPUT`.
+- CP: `cronExpr:null + weekly -> 201` (passthrough, upstream body несёт `cronExpr: null` + weekly), `голый cronExpr:null -> 400` (upstream не вызван), `cronExpr:"  " -> 400` (cron-ветка не тронута).
+- Регрессии 11-02 в затронутых suite: PATCH weekly↔cron, PATCH mixed 400, preview 400-кейсы, cron grammar — green.
+
+Build GUI не требовался (GUI не менялась), живой smoke не требовался (валидация в памяти, покрыта e2e). Git: ветка `main`, 4 файла изменено (2 src + 2 tests + CHANGELOG + TASK.md checklist), коммит не создавался (нет прямой команды).

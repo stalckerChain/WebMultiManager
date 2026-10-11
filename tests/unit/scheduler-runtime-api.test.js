@@ -251,6 +251,23 @@ describe('runtime scheduler v1 cron mode (WMM-20261011-02)', () => {
     }
   });
 
+  it('create with cronExpr:null -> key-absent semantics (WMM-20261011-03): null+weekly -> 201 weekly, null alone -> 400', async () => {
+    const app = buildApp();
+    // null + weekly = ordinary weekly create (бывший 503 на runtime).
+    const created = await request(app).post('/api/automation-runtime/schedules')
+      .send({ projectName: FIXTURE_PROJECT, profileId: PID, cronExpr: null, timeOfDay: '09:00', daysOfWeek: [1], timezone: 'UTC', isActive: true })
+      .expect(201);
+    expect(created.body.cronExpr).toBeNull();
+    expect(created.body.timeOfDay).toBe('09:00');
+    expect(created.body.daysOfWeek).toEqual([1]);
+    expect(created.body.nextFireAt).toBeTruthy();
+    // голый null (без weekly) -> ветка "neither" -> 400.
+    const res = await request(app).post('/api/automation-runtime/schedules')
+      .send({ projectName: FIXTURE_PROJECT, profileId: PID, cronExpr: null, timezone: 'UTC', isActive: true });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('INVALID_SCHEDULE_INPUT');
+  });
+
   it('PATCH switches weekly -> cron and cron -> weekly, nextFireAt recomputed', async () => {
     const app = buildApp();
     const created = await request(app).post('/api/automation-runtime/schedules').send(schedBody()).expect(201);

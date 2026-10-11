@@ -561,6 +561,59 @@ describe('control-plane schedule create-time project gate (WMM-20261010-02 §4.1
   });
 });
 
+// WMM-20261011-03 §2: create cronExpr:null = key absent (null мёртв как
+// значение режима — parity с PATCH/preview). Обе ячейки матрицы 2×2.
+describe('control-plane schedule create cronExpr:null (WMM-20261011-03)', () => {
+  async function nullAuth() {
+    const created = users.createUser(database, { login: 'sched-null-shared', password: 'sched-null-shared-pw-01' });
+    registry.ensureRow(database, created.userId);
+    registry.setState(database, created.userId, 'running');
+    const session = createSession(database, { userId: created.userId });
+    return { cookie: `webmm_session=${session.rawId}`, csrf: session.csrfToken };
+  }
+
+  it('cronExpr:null + weekly -> 201 weekly passthrough (бывший 400)', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    const seen = [];
+    const { cookie, csrf } = await nullAuth();
+    const app = buildApp({ schedulerRequest: async (args) => { seen.push(args); return scheduleUpstreamOk(); } });
+    const res = await request(app).post('/api/v1/schedules').set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send(scheduleBody({ cronExpr: null }));
+    expect(res.status).toBe(201);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].op).toBe('createSchedule');
+    expect(seen[0].body.cronExpr).toBeNull();
+    expect(seen[0].body.timeOfDay).toBe('09:30');
+  });
+
+  it('голый cronExpr:null (без weekly) -> 400, no upstream call', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    let upstreamCalls = 0;
+    const { cookie, csrf } = await nullAuth();
+    const app = buildApp({ schedulerRequest: async () => { upstreamCalls += 1; return scheduleUpstreamOk(); } });
+    const res = await request(app).post('/api/v1/schedules').set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send({ projectName: PROJECT_ID, profileId: SCHED_UUID, cronExpr: null, timezone: 'UTC', isActive: true });
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('INVALID_SCHEDULE_INPUT');
+    expect(upstreamCalls).toBe(0);
+  });
+
+  it('cronExpr:"  " остаётся cron-веткой -> 400 (не тронуто)', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    let upstreamCalls = 0;
+    const { cookie, csrf } = await nullAuth();
+    const app = buildApp({ schedulerRequest: async () => { upstreamCalls += 1; return scheduleUpstreamOk(); } });
+    const res = await request(app).post('/api/v1/schedules').set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send(scheduleBody({ cronExpr: '   ' }));
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('INVALID_SCHEDULE_INPUT');
+    expect(upstreamCalls).toBe(0);
+  });
+});
+
 // Multi-profile run body factory.
 function runBodyMulti(overrides = {}) {
   return {

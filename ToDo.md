@@ -49,7 +49,10 @@ lint 0, build PASS; review re-proof + стендовое evidence) и
 ranges/steps + Vixie OR + стена-зона с DST, cronExpr в API со строгим
 режимом, preview endpoint, GUI toggle + i18n; live: ICU-in-image,
 completed с пинами, disabled→failed без гранта; 1123/5 pre-existing,
-lint 0, build PASS; review re-proof лично).
+lint 0, build PASS; review re-proof лично) и
+**WMM-20261011-03 cronExpr-null микрофикс** COMPLETED 2026-10-11 (`null` =
+отсутствие ключа на обоих слоях, бывший 503 закрыт живьём; 1124/5
+pre-existing, lint 0; review re-proof лично).
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))
@@ -184,11 +187,9 @@ lint 0, build PASS; review re-proof лично).
   сценарии следует держать синхронно.
 - **profile-path.test.js** — 5 pre-existing FAIL (Windows-пути `C:\...`
   на Linux); отдельная задача порта/удаления тестов.
-- **cronExpr:null на прямом runtime-create** (замечание ревью 11-02):
-  `POST /api/automation-runtime/schedules` с `cronExpr: null` даёт 503
-  вместо 400 (публичный CP-путь корректно отвечает 400; край недостижим
-  в проде — runtime за HMAC, единственный caller — CP). Кандидат микрофикса:
-  трактовать `null` на create как отсутствие ключа.
+- **cronExpr:null на прямом runtime-create** — ~~исправлено в WMM-20261011-03~~
+  (`null` = отсутствие ключа на обоих слоях; бывший 503 доказан закрытым
+  живьём; suites 1124/5 pre-existing, lint 0).
 
 ## Отложенные архитектурные решения
 Направления развития согласно [TS.md](TS.md):

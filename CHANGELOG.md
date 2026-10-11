@@ -49,6 +49,21 @@
   `nextFireAt` пересчитывается только при смене определяющих полей
   (isActive-only хранит прежнее, как до среза — тест закрыт).
 
+### Fixed (WMM-20261011-03: cronExpr:null в create = отсутствие ключа)
+
+- **Семантика `null` в create выровнена с PATCH/preview**: `cronExpr: null`
+  трактуется как отсутствие ключа, а не как значение режима
+  (`automation-runtime.js` `schedInputError` + `routes.js` CP-create:
+  эффективное присутствие = ключ есть && `!== undefined` && `!== null`).
+  Бывшие кейсы: прямой runtime create `{cronExpr: null}` с валидным
+  проектом — 503 `RUNTIME_UNAVAILABLE` (TypeError в
+  `computeNextFromTimeOfDay`) → детерминированный 400; CP
+  `{cronExpr: null, timeOfDay, daysOfWeek}` — 400 → 201 weekly
+  passthrough. `undefined`, PATCH (`null` = clear) и preview (`hasCron`)
+  не тронуты. Тесты: матрица 2×2 на runtime-слое
+  (`scheduler-runtime-api`) и CP gateway e2e
+  (`control-plane-automation-v1`).
+
 ### Fixed (WMM-20261011-01: scheduler-v1 таблицы создаются с первого прохода)
 
 - **Migration-order quirk закрыт** (`src/db/schema.js`): создание

@@ -1624,7 +1624,10 @@ function createControlPlaneRouter(options = {}) {
         // WMM-20261011-02: single-mode contract (cron XOR weekly) — CP holds
         // its own copy of validation (fail-fast before proxying; runtime
         // re-validates as defense, like projectName in 10-02).
-        const hasCron = b.cronExpr !== undefined;
+        // WMM-20261011-03: cronExpr:null is NOT a mode value — it means the
+        // key is absent (null = clear/reset, same as PATCH and preview).
+        // Effective cron presence: key present && value !== undefined && value !== null.
+        const hasCron = b.cronExpr !== undefined && b.cronExpr !== null;
         if (hasCron) {
           if (b.timeOfDay !== undefined || b.daysOfWeek !== undefined) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
           if (typeof b.cronExpr !== 'string' || !b.cronExpr.trim() || b.cronExpr.length > 64) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });

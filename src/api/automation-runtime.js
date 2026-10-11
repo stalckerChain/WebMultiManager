@@ -254,11 +254,15 @@ function createAutomationRuntimeRouter(deps = {}) {
       if (typeof body.projectName !== 'string' || !body.projectName.trim() || body.projectName.length > 128) return 'Invalid schedule input';
       if (typeof body.profileId !== 'string' || !SCHED_PROFILE_RE.test(body.profileId)) return 'Invalid schedule input';
       if (body.missedPolicy !== undefined && body.missedPolicy !== 'skip' && body.missedPolicy !== 'run_once') return 'Invalid schedule input';
-      if (!partial && keys.includes('cronExpr')) {
+      // WMM-20261011-03: cronExpr:null is NOT a mode value — it means the key
+      // is absent (null = clear/reset, same as PATCH and preview). Effective
+      // cron presence: key present && value !== undefined && value !== null.
+      const hasCron = keys.includes('cronExpr') && body.cronExpr !== undefined && body.cronExpr !== null;
+      if (hasCron) {
         // cron-mode create: weekly fields must be absent (mode is exclusive).
         if (keys.includes('timeOfDay') || keys.includes('daysOfWeek')) return 'Invalid schedule input';
       }
-      if (!keys.includes('cronExpr')) {
+      if (!hasCron) {
         // weekly-mode create: both weekly fields required.
         if (body.timeOfDay === undefined || body.daysOfWeek === undefined) return 'Invalid schedule input';
       }
