@@ -356,6 +356,23 @@ function migrateTables(db) {
   const existing = db.pragma('table_info(profiles)').map(r => r.name);
   const missing = NEW_PROFILE_COLUMNS.filter(c => !existing.includes(c));
 
+  // WMM-20261011-07: UNIQUE name inside the batch-auto allocator namespace
+  // only (partial index on the canonical auto_[0-9][0-9][0-9] pattern).
+  // Concurrent batches are protected by this index — a duplicate
+  // auto_NNN aborts the batch transaction instead of silently creating
+  // two profiles with the same name. Manual/legacy names are untouched:
+  // a partial index leaves pre-existing DBs with duplicate manual names
+  // fully loadable. Idempotent (IF NOT EXISTS).
+  try {
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS uq_profiles_name_auto ON profiles(name) WHERE name GLOB 'auto_[0-9][0-9][0-9]'");
+  } catch (err) {
+    // Only reachable when the auto_ namespace itself is corrupted
+    // (duplicate auto_NNN rows) — fail closed rather than leaving the
+    // allocator unprotected. Manual-name duplicates never get here.
+    throw new Error(`Cannot enforce UNIQUE auto_NNN profile names: ${err.message}. ` +
+      'Resolve duplicate auto_* profile names manually before starting the server.');
+  }
+
   if (missing.length > 0) {
     const mig = db.transaction(() => {
       for (const col of missing) {

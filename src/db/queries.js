@@ -24,6 +24,13 @@ function createProfileQueries(db) {
     WHERE email IS NOT NULL AND LOWER(TRIM(email)) = ?
     ORDER BY number, id LIMIT 1
   `);
+  // WMM-20261011-07: canonical auto_NNN name max — GLOB pins the exact
+  // 3-digit format so non-canonical names never inflate the counter.
+  const maxAutoNumber = db.prepare(`
+    SELECT max(CAST(substr(name, 6) AS INT)) AS max_num
+    FROM profiles
+    WHERE name GLOB 'auto_[0-9][0-9][0-9]'
+  `);
   const assignEmail = db.prepare('UPDATE profiles SET email = ? WHERE id = ? AND (email IS NULL OR TRIM(email) = \'\')');
 
   const update = db.prepare(`
@@ -97,6 +104,54 @@ function createProfileQueries(db) {
         data.profile_path || null
       );
       return getById.get(id);
+    },
+
+    // WMM-20261011-07 §7.1: batch-create N profiles with canonical
+    // auto_%03d names allocated from the current max, inside ONE
+    // transaction. Allocation + inserts are atomic, so concurrent runs
+    // cannot produce duplicate names — a UNIQUE violation aborts the
+    // transaction instead of silently renaming. Names continue from the
+    // max canonical auto number; gaps are never backfilled.
+    createBatchAuto(items) {
+      if (!Array.isArray(items) || items.length === 0) throw new Error('createBatchAuto requires at least one item');
+      const tx = db.transaction((batch) => {
+        const row = maxAutoNumber.get();
+        let next = (row && Number.isInteger(row.max_num) ? row.max_num : 0) + 1;
+        let num = count.get().count + 1;
+        const created = [];
+        for (const data of batch) {
+          const id = uuidv4();
+          const name = `auto_${String(next).padStart(3, '0')}`;
+          insert.run(
+            id,
+            num,
+            name,
+            data.proxy_id || null,
+            data.fingerprint_seed,
+            data.platform,
+            data.user_agent,
+            data.screen_resolution,
+            data.hardware_cores,
+            data.hardware_memory,
+            JSON.stringify(data.extensions || []),
+            JSON.stringify(data.tags || []),
+            data.notes || '',
+            data.timezone || null,
+            null, // email — out of scope for this wizard (WMM-20261011-07)
+            null,
+            null, null, null, null, null, null, null, null,
+            data.wallet_evm_address || null,
+            data.wallet_sol_address || null,
+            data.wallet_password || null,
+            data.profile_path || null
+          );
+          created.push(getById.get(id));
+          next += 1;
+          num += 1;
+        }
+        return created;
+      });
+      return tx(items);
     },
 
     getById(id) {

@@ -2,9 +2,10 @@ const express = require('express');
 const { getDatabase, createProfileQueries, createSystemConfigQueries } = require('../db');
 const { generateFingerprint } = require('../fingerprint');
 const { getCloakBrowserVersion } = require('../core/cloakbrowser-version');
-const { validate, profileCreateSchema, profileUpdateSchema, profileBatchSchema } = require('./validate');
-const { notFound, conflict, serverError, badRequest } = require('./errors');
+const { validate, profileCreateSchema, profileUpdateSchema, profileBatchSchema, batchAutoCreateSchema } = require('./validate');
+const { notFound, conflict, serverError, badRequest, asyncHandler } = require('./errors');
 const { logger } = require('../logger');
+const { ExtensionCatalogue } = require('../services/extension-catalogue');
 
 function getChromeVersion(db) {
   const configQueries = createSystemConfigQueries(db);
@@ -94,6 +95,67 @@ router.post('/batch', validate(profileBatchSchema), (req, res) => {
     throw serverError('Ошибка массового импорта', err.message);
   }
 });
+
+// WMM-20261011-07 §7.1: batch auto-create wizard. Allocates canonical
+// auto_%03d names from the current max and creates N profiles in ONE
+// transaction (duplicate name = transaction abort, never silent rename).
+// The Zerion gate runs BEFORE any write: a disabled/absent extension
+// returns 400 with zero profiles created. Email is never accepted here.
+router.post('/batch-auto', validate(batchAutoCreateSchema), asyncHandler(async (req, res) => {
+  const db = getDatabase();
+  const queries = createProfileQueries(db);
+  const chromeVersion = getChromeVersion(db);
+  const { count, timezone, extension_id, wallet_password } = req.body;
+
+  // Zerion must be a valid AND enabled extension (owner verdict §1.5).
+  const catalogue = new ExtensionCatalogue({ db });
+  await catalogue.init();
+  const ext = catalogue.list().find((e) => e.id === extension_id);
+  if (!ext || ext.state !== 'valid' || !ext.enabled) {
+    throw badRequest('Zerion-расширение не найдено или отключено');
+  }
+
+  let created;
+  try {
+    // One fingerprint PER profile (same contract as single-create): a
+    // shared fingerprint across the batch would make N accounts with
+    // identical seed/UA/screen — an anti-detect defect.
+    created = queries.createBatchAuto(Array.from({ length: count }, () => {
+      const fp = generateFingerprint('windows', chromeVersion);
+      return {
+        fingerprint_seed: fp.fingerprint_seed,
+        platform: fp.platform,
+        user_agent: fp.user_agent,
+        screen_resolution: fp.screen_resolution,
+        hardware_cores: fp.hardware_cores,
+        hardware_memory: fp.hardware_memory,
+        extensions: [extension_id],
+        timezone,
+        wallet_password,
+      };
+    }));
+  } catch (err) {
+    logger.error({ err: err.message, count }, 'Batch auto-create failed');
+    // Concurrent batch claimed the same auto_NNN name: UNIQUE violation
+    // inside the allocator namespace → 409 (conflict), not a 500.
+    if (/UNIQUE/i.test(String(err.message))) {
+      throw conflict('Имя профиля уже занято конкурентной пачкой');
+    }
+    throw serverError('Ошибка пакетного создания профилей', err.message);
+  }
+
+  // Response never carries wallet_password (serializeProfile drops it),
+  // only the presence flag.
+  res.status(201).json(created.map((p) => ({
+    id: p.id,
+    number: p.number,
+    name: p.name,
+    platform: p.platform,
+    timezone: p.timezone,
+    extensions: JSON.parse(p.extensions || '[]'),
+    has_wallet_password: !!p.wallet_password,
+  })));
+}));
 
 router.post('/', validate(profileCreateSchema), (req, res) => {
   const db = getDatabase();

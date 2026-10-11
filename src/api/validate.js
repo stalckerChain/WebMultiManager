@@ -190,6 +190,17 @@ const runCreateSchema = z.object({
   parallel_limit: z.number().int().min(1).max(50).optional(),
 });
 
+// --- Batch auto-create wizard (WMM-20261011-07) ---
+// Count 1..500 (owner verdict), one timezone, one Zerion extension id and
+// one wallet password shared by the batch. Zerion must be an enabled
+// extension (gate lives in the router); email is never accepted here.
+const batchAutoCreateSchema = z.object({
+  count: z.number().int().min(1).max(500),
+  timezone: z.string().min(1).max(100),
+  extension_id: z.string().min(1).max(200),
+  wallet_password: z.string().min(1).max(500),
+}).strict();
+
 // --- Cookies ---
 
 const cookieImportSchema = z.object({
@@ -202,6 +213,7 @@ module.exports = {
   profileCreateSchema,
   profileUpdateSchema,
   profileBatchSchema,
+  batchAutoCreateSchema,
   assignEmailSchema,
   accountSetupSchema,
   proxyCreateSchema,
