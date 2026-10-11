@@ -1,128 +1,107 @@
-# TASK — WMM-20261011-07: Batch-создание профилей с кошельком (create без почты)
+# TASK — WMM-20261011-08: Чистка мёртвых system_config ключей (stAuto0_path, python_path)
 
 | Field | Value |
 |---|---|
-| Status | DRAFT — согласовано с владельцем 2026-10-11 (вердикт: только create, без почты пока; WMM-20261011-06 остаётся CANCELLED), к реализации |
-| Baseline | `e444318` on main (cancel WMM-20261011-06) |
-| Scope | Визард «создать N»: count + timezone + Zerion (must be enabled) + один пароль кошелька → N профилей `auto_MAX+1..` с `wallet_password` у каждого, сид сгенерирован и применён внутри процесса и нигде не сохранён, красное предупреждение в форме, итог «создано N с именами / упало M + текст в поддержку». Python-логика — операторским catalogue-проектом; платформа: аллокатор имён, контракт запуска, скелет, UI. Без почты, без distribute, без выбора индекса |
-| Architecture | v1-нативный путь без единой stAuto0-строки: сервер аллоцирует имена и создаёт профили обычной записью (тот же код, что single-create), доверенный процесс каталога открывает браузеры профилей, генерит сид, импортирует кошелёк, ставит пароль — сид живёт только в памяти процесса. Пароль — обычный секрет профиля (`profiles.wallet_password`, per-user SQLite, как proxy-креды). Почта — вне скоупа (колонки есть, дозаполнение через Profiles UI) |
+| Status | DRAFT — согласовано с владельцем 2026-10-11 (выбрано как быстрая параллельная задача пока 11-07 ждёт стенд), к реализации |
+| Baseline | `5e8d243` on main (11-07 step 1 checkpoint, TASK DRAFT) |
+| Scope | Удалить мёртвые ключи `stAuto0_path`/`python_path` из `system_config` условной миграцией (только если есть) + вычистить остаточные упоминания в тестах. Лимиты (`global_parallel_limit`/`parallel_limit`) НЕ трогать — живые (slot-queue + settings) |
+| Architecture | Завершение slice-2 дропа: код stAuto0 вырезан, данные остались. Миграция условная (pre-check наличия), идемпотентная, с тем же backup-гейтом что дроп 10-04 (дешёвый, доказанный). Поведение чтения/записи лимитов не меняется |
 | Persistent Goal | §15 ниже, активировать до реализации |
 
 ## 1. Context and goal
 
-Вердикты владельца 2026-10-11 (все зафиксированы, переспрашивать запрещено):
+После slice 2 в `system_config` остались ключи мёртвого мира: `stAuto0_path`, `python_path`. Проверено grep'ом при подготовке: **ноль читателей и писателей** в `src/`, `scripts/`, `gui/src/` (PUT `/automation` их больше не пишет с 10-04, `resolvePaths`/launcher удалены). В тестах упоминания есть (`api-real.test.js`, `browser-zerion-login.test.js` — фикстуры, проверить/обновить).
 
-- Пачка = только создание; почта в режиме отсутствует полностью (пока; колонки `email/email_password` есть — дозаполнение вручную через Profiles).
-- Сид генерируется, применяется к кошельку и **молча выбрасывается**: не сохраняется нигде (БД/логи/файлы/снапшоты), пользователю нигде не показывается. В форме — красный текст: «сид сгенерится автоматически, скопируйте его из кошелька сами — мы сид не знаем, не трогаем и восстановить не можем».
-- Пароль кошелька — один на всю пачку, хранится в `profiles.wallet_password` каждого созданного профиля (проверено в схеме: плейнтекст в per-user runtime SQLite — та же модель, что proxy `username/password` по TS §11/§20.5-исключению).
-- Нумерация — только от текущего максимума (`auto_001..003` + 3 → `auto_004, auto_005, auto_006`), дырки не затыкаем, выбора индекса нет.
-- Zerion (или выбранный кошелёк) обязан быть enabled — иначе отказ до старта.
-- Частичный итог: пользователю — сколько создалось (с именами) + сколько упало + текст «сообщите в поддержку» (поддержки пока нет — только текст).
+`parallel_limit`/`global_parallel_limit` — НЕ мёртвые: `getGlobalParallelLimit` (slot-queue, живой setup-reservation путь) и settings GET/PUT их читают/пишут. Их чистка меняла бы живое поведение ради нуля выгоды — явно вне скоупа с фиксацией причины.
+
+Цель: в БД не остаётся следов stAuto0; миграция тихая, условная, с backup-гейтом.
 
 ## 2. Scope
 
-In scope (порядок §7):
+In scope:
 
-- **A. Аллокатор имён** (сервер, транзакция): `max(auto_NNN)+1`, N имён за один проход, конкурентные запуски не дают дублей (UNIQUE name + транзакция; дубль = отказ, не тихое переименование). Формат `auto_%03d` (как старый modal).
-- **B. Запуск**: визард (count 1–500, timezone, extension_id, password) → валидация (Zerion enabled через extensions allowlist, иначе 400 до любых записей) → создание N профилей (timezone, `wallet_password`, расширение назначено) → submit v1-run доверенного catalogue-проекта со snapshot-pin (профили как `profileIds`, конфиг — только `operationKind: wallet-init`, БЕЗ пароля и сида в конфиге: пароль процесс не нужен — он уже в профиле и вводится через CDP? решение при реализации: пароль для unlock в браузере процессу нужен — передать через 0600-контекст как Neptune-конфиг? Нет: пароль уже лежит в профиле; процесс читает его из... у процесса нет чтения профилей. Значит: пароль — в валидированном run-конфиге → 0600 context-файл → shred в finally (паттерн TS §14), redaction-гейт на лог).
-- **C. Процесс проекта** (операторский контент, платформа даёт скелет D): открыть браузер профиля (lease — обычный v1), сгенерить сид в памяти, импорт в Zerion, установка пароля, verify (адрес появился) → stage-строки в task-лог → сид никуда не пишется (assert код-ревью скелета + запрет в API: процесс не имеет записи никуда, кроме стадий).
-- **D. Скелет в доках**: `project.json` + `main.py`-скелет (контекст, стадии, запрет persist сида, коды выхода) — оператор пишет финал сам.
-- **E. UI**: визард с красным предупреждением про сид + монитор (создано с именами / упало + текст в поддержку, cancel mid-run) + i18n ru/en/zh.
-- Тесты: unit (аллокатор-конкуренция, Zerion-гейт, redaction пароля в логе/API/WS, сид-отсутствие grep-assert по проекту-скелету? — нет, скелет дока; redaction — да), integration (create N=3 живьём: имена max+1.., пароль в профилях, сида нигде, lease, cancel), live smoke.
-- Доки: `docs/API.md`, операторская дока скелета, `CHANGELOG.md`.
+- `migrateTables`: если `SELECT ... WHERE key IN ('stAuto0_path','python_path')` непуст → backup-гейт (`createSchedulerBackupSync` + `checkBackupIntegrity`, как дроп 10-04) → `DELETE` двух ключей → `integrity_check`. Ключей нет → no-op (один SELECT).
+- Тесты: обновить/удалить stAuto0-фикстуры (`api-real`, `browser-zerion-login` — проверить нужность; если тесты мёртво завязаны на удалённые пути — чинить, не удалять молча); новый unit: pre-seed ключей → migrate → ключей нет + лимиты целы + второй проход no-op.
+- `CHANGELOG.md` одной строкой.
 
-Out of scope (строго, вердикты):
+Out of scope (строго, с причинами):
 
-- Почта любая (назначение/раздача/ввод) — нет; distribute-режима нет.
-- Показ сида пользователю где-либо (сервер его не знает после процесса — показывать нечего и нельзя).
-- Seed/private-key хранение (запрет абсолютный, TS §10.5).
-- Выбор индекса/start_number, assign_emails-флаг.
-- setFields-whitelist (не нужен — полей не назначаем).
-- Cron/арбитр/БД-механика сверх аллокатора, WS-push, revoke.
+- `parallel_limit`/`global_parallel_limit` (живые читатели — slot-queue/settings);
+- `api_token`, `cloakbrowser_version` и остальные ключи;
+- любые изменения чтения лимитов/PUT-логики;
+- GUI/build/smoke (не затрагиваются).
 
-## 3. Confirmed current state (проверено при подготовке)
+## 3. Confirmed current state
 
-- `profiles`: `email`, `email_password`, `wallet_evm/sol_address`, `wallet_password` — колонки есть (`schema.js:104-119`, `NEW_PROFILE_COLUMNS`); `wallet_password` пишется single/profile-create (`queries.js:10,55,96`, `profiles.js:103,134,210`).
-- Extensions allowlist (valid+enabled) жив; `acquireProfileSlot`/reservation живы; v1 executor (submit/log/cancel/timeout/lease/pins) жив; setup-пути удалены slice 2.
-- Старый modal (ориентир UX, не код): count/start_number/timezone/extension/password; suggested-start и assign_emails — выкинуть.
+- `grep stAuto0_path|python_path src/ scripts/ gui/src` (без tests): пусто.
+- `settings.js:44-69`: только лимиты; PUT пишет оба лимита (оставить).
+- `profile-slot-queue.js`: `getGlobalParallelLimit` читает оба лимита (оставить).
+- Миграционный паттерн: `dropLegacyAutomationTables` (pre-check + backup-гейт + checks) — переиспользовать структуру.
 
 ## 4. Required design
 
 ```text
-UI: count, timezone, extension, password + КРАСНЫЙ текст про сид
-  -> validate (count 1-500, tz, Zerion enabled, password 1-500) -> 400 иначе, ДО записей
-  -> txn: allocate auto_MAX+1..N + INSERT profiles (timezone, wallet_password, extension)
-  -> v1 submit (snapshot catalogue-проекта, profileIds, config без секретов кроме password->0600-context)
-  -> процесс: на каждый профиль: lease -> открыть -> сгенерить сид (память) -> импорт -> пароль -> verify -> stage-лог; сид никуда
-  -> shred контекста (finally); лог redacted; итог: created[N names] / failed[M] + support-текст
+keys = SELECT value FROM system_config WHERE key IN ('stAuto0_path','python_path')
+if empty -> return (no-op, один SELECT к старту)
+else -> backup gate (как 10-04, fail-closed) -> DELETE x2 -> integrity_check
 ```
 
-- Пароль: UI (TLS) → run-конфиг → 0600 context → shred; в run.log/API/WS/снапшоте — redacted/отсутствует (grep-assert); в `profiles.wallet_password` — хранится (вердикт).
-- Сид: генерирует и держит только процесс; серверного API для его сохранения не существует (архитектурно, не флагом); скелет D с явным запретом.
-- Аллокатор: `SELECT max(CAST(substr(name,6) AS INT)) WHERE name GLOB 'auto_[0-9][0-9][0-9]'` + INSERT в одной транзакции (детали при реализации; GLOB-строгость — только канонический формат, чтобы `auto_x` не ломал счёт).
-- Cancel mid-run: существующий graceful→kill; созданные профили остаются (не откатывать — итог покажет), слоты/lease чистятся.
+- Fail-closed как дроп: backup не верифицирован → throw, ключи на месте.
+- Идемпотентность: повторный проход — пустой SELECT.
 
 ## 5. Requirements
 
-- N=3 при max=003 → `auto_004,005,006`, пароль во всех трёх профилях, кошельки инициализированы (адрес есть), сида нет нигде (grep по логу/БД/API-выдаче), lease held, heartbeat alive, грант released.
-- Zerion disabled → 400 до первой записи (профилей создано 0).
-- Частичный фейл (убить 1 из 3 — fixture): итог «создано 2: имена; упало 1» + support-текст; cancel работает.
-- Красный текст про сид виден до старта (assert на строку в UI-тесте).
-- Perf: аллокатор — одна транзакция; audit best-effort.
+- БД с обоими ключами: после прохода ключей нет, остальные ключи (включая лимиты) целы, integrity ok; второй проход no-op.
+- Чистая БД: проход без backup-побочек (backupPath=null/memory-путь — без создания файлов? дроп на memory пропускал backup; здесь тоже: memory/file-по-пути; на file-БД С ключами backup обязателен).
+- Suites без новых падений; pre-existing как были.
 
 ## 6. Migration and rollback
 
-Схема: только парциальный UNIQUE-индекс `uq_profiles_name_auto` на auto-неймспейс (аддитивен, ручные имена и старые БД не тронуты; принят re-review вместо полного UNIQUE — см. историю шагов). Rollback = revert. Downgrade поведения: визард исчезает, профили остаются.
+Сама задача — миграция данных (DELETE 2 ключей). Rollback = значения восстанавливаются из backup вручную (пути/значения тривиальны; процедуру одной строкой в CHANGELOG/доку). Revert кода без restore оставляет БД чище — допустимо.
 
 ## 7. Implementation plan
 
-1. [x] **Аллокатор + валидация + создание профилей** (транзакция, Zerion-гейт) + unit.
-2. [ ] **Run-контракт + секреты** (0600-context пароля, shred, redaction-гейты).
-3. [ ] **Скелет D + процесс-стадии** (сид-только-в-памяти, запрет persist).
-4. [ ] **UI E** (визард с красным текстом, монитор, i18n).
-5. [ ] **Smoke live + доки + CHANGELOG.**
-6. [ ] **Проверки §8.**
+1. [ ] **Миграция + unit** (pre-seed, no-op, лимиты целы).
+2. [ ] **Тест-фикстуры** (api-real, browser-zerion-login — обновить).
+3. [ ] **CHANGELOG.** Проверки §8.
 
 ## 8. Verification
 
 ```bash
 npx vitest run tests/unit tests/unit/scheduler-arbiter.test.js tests/integration/control-plane-provisioner.test.js
 npm run lint
-npm run build --prefix gui
 ```
 
-Живой smoke на approved host (образ с пересборкой): N=3 §5 + пароль-grep + сид-grep + cancel + Zerion-disabled-400.
+Build/smoke не требуются (схема-локально, GUI нет; стенд не нужен).
 
 ## 9. Acceptance criteria
 
-1. Имена строго max+1.., конкурентные запуски без дублей.
-2. Пароль в профилях, отсутствует в логе/API/WS/снапшоте; сида нет нигде.
-3. Zerion-гейт до записей; частичный итог с именами + support-текст; красный текст в форме.
-4. Suites PASS (кроме pre-existing), lint 0, build PASS, живой smoke PASS.
+1. Pre-seed БД → ключей нет, лимиты и остальное целы, integrity ok, второй проход no-op.
+2. Фикстуры обновлены, suites без новых падений.
+3. Suites PASS (кроме pre-existing), lint 0 errors.
 
 ## 10. Risks and stop conditions
 
-- Сид в любом персистентном месте = блокер; пароль вне профиля/контекста-времени = блокер.
-- Дубль имени при конкуренции = блокер.
-- Скелет обязан быть исполняемо-точным (версия контекста) — smoke фикстурным main.py.
-- Стоп: требование сохранить сид, seed-ключи в whitelist, токен процессу, схема.
+- Если при реализации найдётся живой читатель ключей (grep пропустил динамику — `cfg.get(var)`): стоп, пересмотреть scope, не удалять.
+- Backup-инфра сломана → стоп (гейт, как в 10-04).
+- Стоп: требование трогать лимиты.
 
 ## 11. Documentation requirements
 
-`docs/API.md` (визард-контракт, секреты, сид-политика), операторская дока скелета, `CHANGELOG.md`. SLO нет.
+`CHANGELOG.md` одной строкой (+rollback-строка). SLO нет.
 
 ## 12. Definition of Done
 
-§9 с evidence. Пачка создаётся одной кнопкой; сид знает только кошелёк и пользователь.
+§9 с evidence. `stAuto0_*` в БД не встречается.
 
 ## 13. Follow-ups (не входят)
 
-Почта (назначение/ввод/раздача); distribute; показ сида (запрещён вердиктом); revoke; WS-push; probe/profile-path/ключи; capacity; hardening.
+Лимиты; 11-07 stand smoke (параллельный трек, не этот срез); остальное из «Наблюдений».
 
 ## 14. Open questions
 
-Нет — все вердикты вынесены владельцем 2026-10-11 (§1). Красный текст формулируется при реализации (смысл зафиксирован).
+Нет.
 
 ## 15. Persistent Goal
 
-Довести WMM-20261011-07 до green: аллокатор, секреты, скелет, UI, живой N=3 с grep-доказательствами. После failure — конкретный шаг. Стоп только при сиде/пароле в персистентности, дубле имён или требовании сохранить сид.
+Довести WMM-20261011-08 до green малой условной миграцией с backup-гейтом. После failure — конкретный шаг. Стоп только при живом читателе или сломанном backup.
