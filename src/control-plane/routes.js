@@ -217,7 +217,7 @@ function createControlPlaneRouter(options = {}) {
     const userId = req.cpUser.user_id;
     const { loginDisplay, password } = req.body || {};
     if (loginDisplay === undefined && password === undefined) {
-      return res.status(400).json({ error: { code: 'INVALID_INPUT', message: 'Nothing to update' } });
+      return res.status(400).json({ error: { code: 'INVALID_USER_INPUT', message: 'Nothing to update' } });
     }
     let database;
     try { database = db(); } catch {
@@ -533,7 +533,7 @@ function createControlPlaneRouter(options = {}) {
     try {
       target = profileTarget(userId);
     } catch {
-      audit('profile', { userId, correlation, result: 'unavailable' });
+      audit('profile_target_unavailable', { userId, correlation, result: 'unavailable' });
       res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
       return null;
     }
@@ -1369,8 +1369,16 @@ function createControlPlaneRouter(options = {}) {
       RUN_CONFLICT: [409, 'Run conflict'], RUNTIME_NOT_READY: [409, 'Runtime is not running'],
       RUN_LOG_UNAVAILABLE: [503, 'Run log is unavailable'],
     };
-    const result = map[code] || [503, 'Runtime service is unavailable'];
-    return res.status(result[0]).json({ error: { code: code && map[code] ? code : 'RUNTIME_UNAVAILABLE', message: result[1] } });
+    // WMM-20261011-04: genuinely unknown upstream failures stay 503 — the
+    // upstream is truly unreachable/undecodable from CP. Unknown LOCAL codes
+    // are server bugs and map to 500, not 503.
+    if (code === 'RUNTIME_UPSTREAM') {
+      return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+    }
+    const result = map[code] || (code === 'RUNTIME_UNAVAILABLE'
+      ? [503, 'Runtime service is unavailable']
+      : [500, 'Internal error']);
+    return res.status(result[0]).json({ error: { code: code && map[code] ? code : (result[0] === 503 ? 'RUNTIME_UNAVAILABLE' : 'INTERNAL_ERROR'), message: result[1] } });
   }
 
   function runContext(req, res) {
@@ -1994,7 +2002,7 @@ function createControlPlaneRouter(options = {}) {
       }
       if (action === 'enable') {
         if (!userId || typeof userId !== 'string') {
-          return res.status(400).json({ error: { code: 'INVALID_INPUT', message: 'userId is required' } });
+          return res.status(400).json({ error: { code: 'INVALID_USER_INPUT', message: 'userId is required' } });
         }
         const enabled = users.enableUser(database, { userId });
         return res.json({ user: enabled });
@@ -2017,7 +2025,7 @@ function createControlPlaneRouter(options = {}) {
     const targetId = String(req.params.userId || '');
     const { loginDisplay, password, maxProfiles, manualLimit, scheduledLimit } = req.body || {};
     if (loginDisplay === undefined && password === undefined && maxProfiles === undefined && manualLimit === undefined && scheduledLimit === undefined) {
-      return res.status(400).json({ error: { code: 'INVALID_INPUT', message: 'Nothing to update' } });
+      return res.status(400).json({ error: { code: 'INVALID_USER_INPUT', message: 'Nothing to update' } });
     }
     let database;
     try { database = db(); } catch {
@@ -2043,7 +2051,7 @@ function createControlPlaneRouter(options = {}) {
       return res.json({ user: updated });
     } catch (err) {
       if (err.code === 'USER_NOT_FOUND') return res.status(404).json({ error: { code: 'USER_NOT_FOUND', message: 'User not found' } });
-      if (err.code === 'INVALID_DISPLAY_NAME' || err.code === 'UNSAFE_PASSWORD' || err.code === 'INVALID_MAX_PROFILES' || err.code === 'INVALID_RUN_LIMIT' || err.code === 'INVALID_INPUT') {
+      if (err.code === 'INVALID_DISPLAY_NAME' || err.code === 'UNSAFE_PASSWORD' || err.code === 'INVALID_MAX_PROFILES' || err.code === 'INVALID_RUN_LIMIT' || err.code === 'INVALID_USER_INPUT') {
         return res.status(400).json({ error: { code: err.code, message: err.message } });
       }
       return res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Operator action failed' } });

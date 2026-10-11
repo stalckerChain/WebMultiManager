@@ -35,8 +35,8 @@ COMPLETED 2026-10-10 (CP 404/409-матрица, runtime 404/409, tick failed б
 re-proof лично) и **WMM-20261010-03 offer-time policy-check**
 COMPLETED 2026-10-10 (offer 400/404/409 до upsert, тик маппит отказ, live
 disable→failed→re-enable→completed, миграция аддитивна; review re-proof
-лично). Кандидаты на следующие срезы:
-унификация control-plane тегов. **WMM-20261010-04 legacy slice 2
+лично). Кандидаты на следующие срезы: task-probe побочка, account-setup
+редизайн, deploy hardening. **WMM-20261010-04 legacy slice 2
 (дроп кода/схемы)** COMPLETED 2026-10-10/11 (split queue-модуля
 побайтово, дроп кода/GUI/схемы с backup-гейтом и FK-safe порядком,
 live-стенд: legacy-таблицы ушли, 404-матрица, reservation acquire/release,
@@ -52,7 +52,11 @@ completed с пинами, disabled→failed без гранта; 1123/5 pre-exi
 lint 0, build PASS; review re-proof лично) и
 **WMM-20261011-03 cronExpr-null микрофикс** COMPLETED 2026-10-11 (`null` =
 отсутствие ключа на обоих слоях, бывший 503 закрыт живьём; 1124/5
-pre-existing, lint 0; review re-proof лично).
+pre-existing, lint 0; review re-proof лично) и
+**WMM-20261011-04 унификация CP-тегов** COMPLETED 2026-10-11
+(INVALID_USER_INPUT ×4, fallback 500, audit-имя, каталог кодов; 1124/5 +
+profiles 4/4 pre-existing доказаны лично, lint 0, build PASS; review
+re-proof лично).
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))

@@ -659,6 +659,114 @@ running-рантаймах (терминал ничего не держит, с�
 - Scheduler CRUD UI не входит (только API+dispatch); Admin Users UI показывает
   лимиты и блок dispatch N.
 
+## Каталог кодов ошибок control-plane (WMM-20261011-04)
+
+Единая таблица публичных кодов control-plane. Коды вне таблицы — либо
+internal-граница (см. ниже), либо неизвестный локальный код, попадающий
+в fallback `500 INTERNAL_ERROR` (WMM-20261011-04: неизвестный баг — не
+«runtime недоступен»).
+
+### Auth / session
+
+| Код | Статус | Значение |
+|---|---|---|
+| `UNAUTHORIZED` | 401 | Сессия отсутствует, невалидна или истекла |
+| `USER_DISABLED` | 403 | Пользователь отключён оператором |
+| `INVALID_CREDENTIALS` | 401 | Неверный логин или пароль |
+| `LOGIN_CONFLICT` | 409 | Логин уже занят |
+| `CSRF_FAILED` | 403 | Origin/CSRF-проверка не пройдена |
+| `RATE_LIMITED` | 429 | Слишком много login-попыток (20 / 15 мин / IP) |
+
+### Users / operator
+
+| Код | Статус | Значение |
+|---|---|---|
+| `USER_NOT_FOUND` | 404 | Пользователь не найден |
+| `INVALID_USER_INPUT` | 400 | Некорректный пользовательский ввод (WMM-20261011-04: заменяет generic `INVALID_INPUT`) |
+| `INVALID_LOGIN` | 400 | Невалидный логин |
+| `UNSAFE_PASSWORD` | 400 | Пароль не соответствует политике |
+| `INVALID_ROLE` | 400 | Недопустимая роль |
+| `INVALID_DISPLAY_NAME` | 400 | Невалидное отображаемое имя |
+| `INVALID_MAX_PROFILES` | 400 | Невалидный лимит профилей |
+| `INVALID_RUN_LIMIT` | 400 | Невалидный лимит запусков |
+| `INVALID_ACTION` | 400 | Неизвестное действие оператора |
+| `PROFILE_QUOTA_EXCEEDED` | 409 | Превышена квота профилей |
+
+### Profiles / browser
+
+| Код | Статус | Значение |
+|---|---|---|
+| `PROFILE_NOT_FOUND` | 404 | Профиль не найден |
+| `PROFILE_REFERENCE_NOT_FOUND` | 404 | Связанная сущность профиля не найдена |
+| `PROFILE_CONFLICT` | 409 | Конфликт состояния профиля |
+| `PROFILE_BUSY` | 409 | Профиль занят активным lease |
+| `INVALID_PROFILE_INPUT` | 400 | Невалидный ввод профиля |
+| `BROWSER_NOT_RUNNING` | 409 | Браузер профиля не запущен |
+| `BROWSER_START_REJECTED` | 409 | Запуск браузера отклонён (lease/лимит) |
+| `BROWSER_START_FAILED` | 503 | Запуск браузера не удался (системный маппинг, вне задачи WMM-20261011-04) |
+
+### Proxies / cookies / extensions
+
+| Код | Статус | Значение |
+|---|---|---|
+| `PROXY_NOT_FOUND` | 404 | Прокси не найден |
+| `PROXY_DUPLICATE` | 409 | Дубликат прокси |
+| `PROXY_IN_USE` | 409 | Прокси используется профилем |
+| `INVALID_PROXY_INPUT` | 400 | Невалидный ввод прокси |
+| `INVALID_COOKIE_INPUT` | 400 | Невалидный ввод cookies |
+| `INVALID_EXTENSION_INPUT` | 400 | Невалидный ввод расширения |
+| `INVALID_BROWSER_INPUT` | 400 | Невалидный ввод browser-операции |
+
+### Projects / runs / schedules
+
+| Код | Статус | Значение |
+|---|---|---|
+| `PROJECT_NOT_FOUND` | 404 | Проект каталога не найден |
+| `UNKNOWN_PROJECT` | 404 | Проект каталога неизвестен (scan-gate) |
+| `PROJECT_UNAVAILABLE` | 409 | Источник проекта недоступен/изменён |
+| `POLICY_CONFLICT` | 409 | Конфликт политики каталога |
+| `INVALID_PROJECT_NAME` | 400 | Невалидное имя проекта |
+| `INVALID_RUN_INPUT` | 400 | Невалидный ввод запуска |
+| `RUN_NOT_FOUND` | 404 | Запуск не найден |
+| `RUN_LOG_UNAVAILABLE` | 503 | Лог запуска недоступен |
+| `INVALID_SCHEDULE_INPUT` | 400 | Невалидный ввод расписания |
+| `SCHEDULE_NOT_FOUND` | 404 | Расписание не найдено |
+| `SCHEDULE_CONFLICT` | 409 | Конфликт расписания |
+| `DISPATCH_BUSY` | 429 | Нет свободных dispatch-слотов |
+| `DISPATCH_PAUSED_OVERLOAD` | 503 | Dispatch приостановлен: перегрузка хоста |
+| `MANUAL_QUOTA_EXCEEDED` | 409 | Превышена квота ручных запусков |
+| `SCHEDULED_QUOTA_EXCEEDED` | 409 | Превышена квота scheduled-запусков |
+
+### Runtime / infrastructure
+
+| Код | Статус | Значение |
+|---|---|---|
+| `RUNTIME_NOT_READY` | 409 | Runtime пользователя не запущен |
+| `RUNTIME_NOT_FOUND` | 404 | Runtime не найден в registry |
+| `RUNTIME_CONFLICT` | 409 | Конфликт состояния runtime |
+| `RUNTIME_UNAVAILABLE` | 503 | Runtime недоступен (единственный публичный 503 для runtime-сбоев) |
+| `CONTROL_PLANE_UNAVAILABLE` | 503 | Control plane не инициализирован |
+| `CATALOGUE_UNAVAILABLE` | 503 | Каталог автоматизации недоступен |
+| `PROVISIONER_UNAVAILABLE` | 503 | Provisioner (host-side) недоступен |
+| `PROVISIONING_FAILED` | 503 | Provisioning runtime не удался |
+| `INTERNAL_ERROR` | 500 | Неизвестная локальная ошибка (fallback WMM-20261011-04) |
+| `REQUEST_TOO_LARGE` | 413 | Тело запроса превышает лимит |
+
+### Internal-граница (осознанно не унифицирована)
+
+Внутренние endpoint'ы (`/internal/*`, scheduler runtime API) возвращают
+плоский envelope `{ error, code }` (без вложенного `error`-объекта) —
+это внутренний контракт между control-plane и runtime внутри приватной
+Docker-сети, а не публичный API. Унификация с публичным envelope не
+требуется и не выполняется (решение зафиксировано в WMM-20261011-04).
+Коды этих путей (`INTERNAL_ERROR`, `RUNTIME_UNAVAILABLE` и другие)
+используются в внутреннем виде и не входят в таблицу выше как
+гарантированный публичный контракт.
+
+Регресс-якорь: spot-check тест `tests/integration/control-plane-error-contract.test.js`
+проверяет, что изменённые коды (INVALID_USER_INPUT, fallback 500) и
+genuine-пути отвечают заявленными статусами.
+
 ## Legacy automation removed (WMM-20261010-04, slice 2)
 
 С 2026-10-10 legacy desktop-автоматизация удалена полностью (slice 2,

@@ -295,7 +295,7 @@ function setLimits(database, { userId, manualLimit, scheduledLimit }) {
   }
   if (manualLimit === undefined && scheduledLimit === undefined) {
     const err = new Error('Nothing to update');
-    err.code = 'INVALID_INPUT';
+    err.code = 'INVALID_USER_INPUT';
     throw err;
   }
   const ml = manualLimit !== undefined ? validateRunLimit(manualLimit) : row.manual_limit;

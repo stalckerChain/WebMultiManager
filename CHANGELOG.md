@@ -49,6 +49,39 @@
   `nextFireAt` пересчитывается только при смене определяющих полей
   (isActive-only хранит прежнее, как до среза — тест закрыт).
 
+### Changed (WMM-20261011-04: унификация CP-тегов ошибок, каталог кодов)
+
+- **`INVALID_INPUT` → `INVALID_USER_INPUT` (breaking для внешних интеграций,
+  контрактная чистка)**: четыре HTTP-точки control-plane — PATCH `/auth/me`
+  (nothing to update), operator enable (userId required), operator PATCH user
+  (nothing to update) и `users.setLimits` (nothing to update, через
+  catch-список operator PATCH) — отвечают `400 INVALID_USER_INPUT`
+  вместо generic-`INVALID_INPUT`, нарушавшего конвенцию
+  `INVALID_<RESOURCE>_INPUT`. Тексты message 1:1. Внешние интеграции,
+  матчившие `INVALID_INPUT`, получат новый код (GUI на кодах не завязан —
+  generic display, проверено grep'ом).
+- **Fallback неизвестного локального кода: 503 → 500** (`sendRunError` /
+  `sendScheduleError`, `src/control-plane/routes.js`): ранее любой
+  неизвестный код маппился в `503 RUNTIME_UNAVAILABLE` — баг выглядел как
+  «runtime недоступен». Теперь неизвестный локальный код даёт
+  `500 { code: INTERNAL_ERROR, message: 'Internal error' }` (оба sender'а);
+  genuine `RUNTIME_UNAVAILABLE` остаётся 503, неизвестный upstream
+  (`RUNTIME_UPSTREAM`, непонятный статус) — 503 как раньше (апстрим
+  действительно недоступен). Явные карты кодов/статусов не тронуты.
+- **Audit-имя**: `audit('profile', ...)` (`routes.js`, profileTarget упал)
+  → `audit('profile_target_unavailable', ...)` — согласовано с
+  `profile_create/get/update/...`; allowlist нет, payload тот же.
+- **Каталог кодов ошибок control-plane** в `docs/API.md`: единая таблица
+  код → статус → значение по всем публичным CP-ответам + фиксация
+  internal flat-shape границы (`{error, code}` в `/internal/*` —
+  осознанно не унифицируется). Регресс-якорь для дрейфа контракта.
+- Тесты: `tests/integration/control-plane-error-contract.test.js` —
+  HTTP-матрица 4 переименованных точек, fallback-синтетика 500 (оба
+  sender'а), genuine-паритет (503 upstream / explicit RUNTIME_UNAVAILABLE /
+  map spot-check). Проверки §8: vitest (9 failed vs 33 на baseline —
+  только pre-existing profile-path/control-plane-profiles), lint 0 errors,
+  gui build PASS.
+
 ### Fixed (WMM-20261011-03: cronExpr:null в create = отсутствие ключа)
 
 - **Семантика `null` в create выровнена с PATCH/preview**: `cronExpr: null`

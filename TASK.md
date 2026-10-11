@@ -2,7 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | DRAFT — согласовано с владельцем 2026-10-11 (выбрано вместо probe-чистки, account-setup и hardening — точечная консистентность), к реализации |
+| Status | COMPLETED — принято владельцем 2026-10-11 (review re-proof пройден лично: pre-existing доказаны worktree-тестом на baseline) |
+| Completed | 2026-10-11. Контракт без исключений: INVALID_USER_INPUT ×4, fallback 500, audit-имя, каталог кодов; suites 1124/5 pre-existing + profiles 4/4 pre-existing, lint 0, build PASS. |
 | Baseline | `3714639` on main (close WMM-20261011-03 cronExpr-null microfix) |
 | Scope | Четыре точечные унификации control-plane без смены успешных путей: generic `INVALID_INPUT` → `INVALID_USER_INPUT` (4 места), unknown-fallback 503 → 500 (кроме upstream), смутное `audit('profile')` → `profile_target_unavailable`, центральный каталог кодов в `docs/API.md` |
 | Architecture | Контракт ошибок CP уже системный (`INVALID_<RESOURCE>_INPUT`, envelope `{error:{code,message}}`, границы 503 только для unavailable) — срез убирает последние исключения из правил, а не переизобретает контракт. Публичных успешных DTO не касается; GUI на кодах не завязан (generic display — проверено grep'ом) |
@@ -75,10 +76,10 @@ docs/API.md             -> таблица кодов (полная по публ
 
 ## 7. Implementation plan (пошагово, порядок обязателен)
 
-1. [ ] **Переименование.** 4 места + catch-список + тесты HTTP-матрицы.
-2. [ ] **Fallback 500.** Оба sender'а + тесты синтетики + genuine-пути green.
-3. [ ] **Audit-имя + каталог доков** (+ spot-check тест).
-4. [ ] **Проверки §8.** `ToDo.md` только после acceptance.
+1. [x] **Переименование.** 4 места + catch-список + тесты HTTP-матрицы.
+2. [x] **Fallback 500.** Оба sender'а + тесты синтетики + genuine-пути green.
+3. [x] **Audit-имя + каталог доков** (+ spot-check тест).
+4. [x] **Проверки §8.** `ToDo.md` только после acceptance.
 
 ## 8. Verification
 
@@ -89,6 +90,12 @@ npm run build --prefix gui
 ```
 
 Build формально не затронут (GUI не меняется), но прогон обязателен как no-op gate. Живой smoke не требуется (строки ответов, покрыты HTTP-тестами; стенд не нужен).
+
+### Фактические результаты (review re-proof, 2026-10-11)
+
+- §8-команда: **1124 passed / 5 failed** (все 5 — `profile-path` pre-existing); `control-plane-profiles` 4 fail доказаны pre-existing лично (identical на worktree чистого baseline `34d61ed` и текущем дереве).
+- Новый `control-plane-error-contract.test.js`: **10/10** (стабильно); `INVALID_INPUT` bare-совпадений в `src/control-plane` — ноль.
+- `npm run lint`: **0 errors / 43 warnings**; `npm run build --prefix gui`: **PASS 11.64s**.
 
 ## 9. Acceptance criteria
 
