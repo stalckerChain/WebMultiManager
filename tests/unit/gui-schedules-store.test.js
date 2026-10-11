@@ -69,6 +69,48 @@ describe('Schedules store contract (WMM-20261007-02)', () => {
     expect(client.get).toHaveBeenCalledWith('/api/v1/schedules');
   });
 
+  it('createSchedule cron mode sends cronExpr only, no weekly fields (WMM-20261011-02)', async () => {
+    client.post.mockResolvedValue({ data: { ...SCHED, cronExpr: '30 9 * * 1-5' } });
+    client.get.mockResolvedValue({ data: { items: [SCHED] } });
+    const store = useSchedulesStore();
+    await store.createSchedule({
+      projectName: 'projA',
+      profileId: SCHED.profileId,
+      cronExpr: '30 9 * * 1-5',
+      timezone: 'Europe/Berlin',
+      isActive: true,
+    });
+    expect(client.post).toHaveBeenCalledWith('/api/v1/schedules', {
+      projectName: 'projA',
+      profileId: SCHED.profileId,
+      cronExpr: '30 9 * * 1-5',
+      timezone: 'Europe/Berlin',
+      isActive: true,
+    });
+  });
+
+  it('previewSchedule POSTs cron body to /schedules/preview and returns fires (WMM-20261011-02)', async () => {
+    client.post.mockResolvedValue({ data: { fires: ['2026-10-12T07:30:00.000Z'], truncated: true } });
+    const store = useSchedulesStore();
+    const res = await store.previewSchedule({ cronExpr: '30 9 * * 1-5', timezone: 'Europe/Berlin' });
+    expect(client.post).toHaveBeenCalledWith('/api/v1/schedules/preview', {
+      cronExpr: '30 9 * * 1-5',
+      timezone: 'Europe/Berlin',
+    });
+    expect(res.fires).toHaveLength(1);
+  });
+
+  it('previewSchedule weekly mode sends timeOfDay/daysOfWeek', async () => {
+    client.post.mockResolvedValue({ data: { fires: [], truncated: false } });
+    const store = useSchedulesStore();
+    await store.previewSchedule({ timeOfDay: '08:15', daysOfWeek: [2, 4], timezone: 'UTC' });
+    expect(client.post).toHaveBeenCalledWith('/api/v1/schedules/preview', {
+      timeOfDay: '08:15',
+      daysOfWeek: [2, 4],
+      timezone: 'UTC',
+    });
+  });
+
   it('patchSchedule PATCHes by id and deleteSchedule DELETEs by id', async () => {
     client.patch.mockResolvedValue({ data: { ...SCHED, isActive: false } });
     client.get.mockResolvedValue({ data: { items: [] } });

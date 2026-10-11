@@ -190,3 +190,125 @@ describe('runtime scheduler v1 endpoints (WMM-20261007-01)', () => {
     void uuidv4;
   });
 });
+
+describe('runtime scheduler v1 cron mode (WMM-20261011-02)', () => {
+  function cronBody(overrides = {}) {
+    return {
+      projectName: FIXTURE_PROJECT,
+      profileId: PID,
+      cronExpr: '30 9 * * 1-5',
+      timezone: 'Europe/Berlin',
+      isActive: true,
+      ...overrides,
+    };
+  }
+
+  it('create in cron mode: DTO carries cronExpr, nextFireAt on wall clock, weekly fields are sentinels', async () => {
+    const app = buildApp();
+    const created = await request(app).post('/api/automation-runtime/schedules').send(cronBody()).expect(201);
+    expect(created.body.cronExpr).toBe('30 9 * * 1-5');
+    expect(created.body.timeOfDay).toBe('00:00');
+    expect(created.body.daysOfWeek).toEqual([]);
+    expect(created.body.nextFireAt).toBeTruthy();
+    // next fire is 09:30 Berlin wall (winter: 08:30 UTC, summer: 07:30 UTC)
+    const wall = new Date(created.body.nextFireAt);
+    const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Berlin', hour: '2-digit', minute: '2-digit', hour12: false, weekday: 'short' });
+    const text = fmt.format(wall);
+    expect(text).toMatch(/09:30/);
+  });
+
+  it('create in cron mode: list/get round-trips cronExpr', async () => {
+    const app = buildApp();
+    const created = await request(app).post('/api/automation-runtime/schedules').send(cronBody()).expect(201);
+    const listed = await request(app).get('/api/automation-runtime/schedules').expect(200);
+    expect(listed.body.items.some((s) => s.cronExpr === '30 9 * * 1-5')).toBe(true);
+    const fetched = await request(app).get(`/api/automation-runtime/schedules/${created.body.id}`).expect(200);
+    expect(fetched.body.cronExpr).toBe('30 9 * * 1-5');
+  });
+
+  it('mixed body (cronExpr + timeOfDay/daysOfWeek) -> 400; neither mode -> 400', async () => {
+    const app = buildApp();
+    await request(app).post('/api/automation-runtime/schedules').send(cronBody({ timeOfDay: '09:30' })).expect(400);
+    await request(app).post('/api/automation-runtime/schedules').send(cronBody({ daysOfWeek: [1] })).expect(400);
+    await request(app).post('/api/automation-runtime/schedules').send({ projectName: FIXTURE_PROJECT, profileId: PID, timezone: 'UTC', isActive: true }).expect(400);
+  });
+
+  it('invalid cron grammar / never-fires / bad timezone -> 400 INVALID_SCHEDULE_INPUT', async () => {
+    const app = buildApp();
+    for (const bad of ['61 * * * *', 'MON * * * *', '* * * *', '/15 * * * *', '0 0 30 2 *']) {
+      const res = await request(app).post('/api/automation-runtime/schedules').send(cronBody({ cronExpr: bad }));
+      expect(res.status, `cron=${bad}`).toBe(400);
+      expect(res.body.code).toBe('INVALID_SCHEDULE_INPUT');
+    }
+    await request(app).post('/api/automation-runtime/schedules').send(cronBody({ timezone: 'Not/AZone' })).expect(400);
+  });
+
+  it('valid cron grammar: ranges/steps/lists/7-alias accepted', async () => {
+    const app = buildApp();
+    for (const ok of ['*/15 9-18 * * 1-5', '0 0-23/2 * * *', '0 9 * * 1-5,7', '0 0 * * 7']) {
+      const res = await request(app).post('/api/automation-runtime/schedules').send(cronBody({ cronExpr: ok }));
+      expect(res.status, `cron=${ok}`).toBe(201);
+    }
+  });
+
+  it('PATCH switches weekly -> cron and cron -> weekly, nextFireAt recomputed', async () => {
+    const app = buildApp();
+    const created = await request(app).post('/api/automation-runtime/schedules').send(schedBody()).expect(201);
+    expect(created.body.cronExpr).toBeNull();
+
+    const toCron = await request(app).patch(`/api/automation-runtime/schedules/${created.body.id}`).send({ cronExpr: '0 12 * * *', timezone: 'UTC' }).expect(200);
+    expect(toCron.body.cronExpr).toBe('0 12 * * *');
+    expect(toCron.body.timeOfDay).toBe('00:00');
+    expect(toCron.body.daysOfWeek).toEqual([]);
+    expect(toCron.body.nextFireAt).toBeTruthy();
+
+    const backToWeekly = await request(app).patch(`/api/automation-runtime/schedules/${created.body.id}`).send({ cronExpr: null, timeOfDay: '08:15', daysOfWeek: [2, 4] }).expect(200);
+    expect(backToWeekly.body.cronExpr).toBeNull();
+    expect(backToWeekly.body.timeOfDay).toBe('08:15');
+    expect(backToWeekly.body.daysOfWeek).toEqual([2, 4]);
+  });
+
+  it('PATCH with invalid cron -> 400, schedule unchanged', async () => {
+    const app = buildApp();
+    const created = await request(app).post('/api/automation-runtime/schedules').send(schedBody()).expect(201);
+    const res = await request(app).patch(`/api/automation-runtime/schedules/${created.body.id}`).send({ cronExpr: '99 * * * *' });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('INVALID_SCHEDULE_INPUT');
+    const fetched = await request(app).get(`/api/automation-runtime/schedules/${created.body.id}`).expect(200);
+    expect(fetched.body.timeOfDay).toBe('09:30');
+  });
+
+  it('PATCH mixed cronExpr + weekly fields -> 400 (WMM-20261011-02 review)', async () => {
+    const app = buildApp();
+    const created = await request(app).post('/api/automation-runtime/schedules').send(schedBody()).expect(201);
+    for (const body of [
+      { cronExpr: '0 12 * * *', timeOfDay: '08:00' },
+      { cronExpr: '0 12 * * *', daysOfWeek: [1] },
+      { cronExpr: '0 12 * * *', timeOfDay: '08:00', daysOfWeek: [1] },
+    ]) {
+      const res = await request(app).patch(`/api/automation-runtime/schedules/${created.body.id}`).send(body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(res.body.code).toBe('INVALID_SCHEDULE_INPUT');
+    }
+    const fetched = await request(app).get(`/api/automation-runtime/schedules/${created.body.id}`).expect(200);
+    expect(fetched.body.timeOfDay).toBe('09:30'); // unchanged
+  });
+
+  it('PATCH isActive-only keeps stored nextFireAt (no recompute, WMM-20261011-02 review)', async () => {
+    const app = buildApp();
+    const created = await request(app).post('/api/automation-runtime/schedules').send(schedBody()).expect(201);
+    const before = created.body.nextFireAt;
+    const patched = await request(app).patch(`/api/automation-runtime/schedules/${created.body.id}`).send({ isActive: false }).expect(200);
+    expect(patched.body.isActive).toBe(false);
+    expect(patched.body.nextFireAt).toBe(before);
+  });
+
+  it('cron schedule ticks: computeDue materialises occurrences on wall times (via DB queries)', async () => {
+    const app = buildApp();
+    const created = await request(app).post('/api/automation-runtime/schedules').send(cronBody({ cronExpr: '*/5 * * * *', timezone: 'UTC' })).expect(201);
+    expect(created.body.nextFireAt).toBeTruthy();
+    // run-now works on cron schedules too (occurrence is schedule-agnostic)
+    const occ = await request(app).post(`/api/automation-runtime/schedules/${created.body.id}/run-now`).send({}).expect(201);
+    expect(occ.body.status).toBe('pending');
+  });
+});

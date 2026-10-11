@@ -6,6 +6,49 @@
 
 ## Unreleased
 
+### Added (WMM-20261011-02: cron-режим расписаний end-to-end)
+
+- **Парсер cron** (`src/scheduler/scheduler-v1.js`): полная грамматика —
+  диапазоны (`1-5`), шаги (`*/15`, `0-23/2`, `1-10/3`), списки и
+  комбинации (`1-5,7`), `7` как алиас воскресенья; Vixie-семантика
+  dom/dow (OR при обоих ограниченных полях). Границы полей, инверсии,
+  `*/0`, шаг без базы, имена (`MON`), 4/6 полей и >64 символов
+  отклоняются с прежним контрактом ошибок (`invalid cron expression`).
+- **Wall-clock timezone**: новый хелпер `getWallParts` (stdlib `Intl`,
+  новых зависимостей нет) — cron матчится против стены IANA-зоны
+  расписания; DST-gap пропускается, DST-overlap даёт оба инстанта
+  (детерминировано). `nextCronMatch` — day-coarse скан (≤367 проверок
+  дня + минутный скан внутри дня) вместо минутного на 31 день.
+- **API**: `cronExpr` в runtime create/patch/DTO и CP
+  `safeScheduleDto`; строго один режим (cron XOR `timeOfDay`+
+  `daysOfWeek`), never-fires ≤366д → `400 INVALID_SCHEDULE_INPUT`;
+  валидация дублируется CP (fail-fast) и runtime (defense in depth).
+  NOT NULL weekly-полей решён sentinel'ами без миграции
+  (`cron_expr IS NOT NULL` — источник истины). PATCH переключает режим в
+  обе стороны и пересчитывает `nextFireAt`.
+- **CP-local preview**: `POST /api/v1/schedules/preview` → 5 ближайших
+  срабатываний (ISO) без БД/каталога/рантайма, та же `requireSession`.
+- **GUI**: toggle week/cron в create+edit, cron-поле с примером-плейсхолдером
+  и подсказкой, живой debounced preview (400мс) с серверной валидацией,
+  колонка таблицы показывает cron или время/дни; i18n ru/en/zh.
+- Тесты: грамматика/семантика/DST-матрица (`scheduler-cron-grammar`),
+  тик-покрытие cron-цепочки (`scheduler-cron-tick`), API-матрица
+  (`scheduler-runtime-api`), preview (`control-plane-automation-v1`),
+  store (`gui-schedules-store`).
+- **Живой smoke (docker, свежий образ `webmm/user-runtime:wmm-20261011-02-072308`,
+  пересборка обязательна — runtime печёт код парсера)**: ICU-in-image
+  `77.1` full (Europe/Berlin wall верна); cron `30 9 * * 1-5` Berlin →
+  run-now → completed (snapshot pins = sha256 каталога, legacy-таблицы
+  отсутствуют, грант released, heartbeat alive); disabled-project create
+  → 409; preview: 5 дат (truncated) + пустой Feb-29. Evidence:
+  `.smoke-reports/wmm-20261011-02-final.log`, скрипт
+  `scripts/smoke-20261011-02.sh`.
+- Review-фиксы: семантика флага `truncated` в доке/комменте приведена к
+  коду (список достиг PREVIEW_MAX, окно не исчерпано); смешанный PATCH
+  (`cronExpr` + weekly) → 400 (CP fail-fast + runtime defense, тестами);
+  `nextFireAt` пересчитывается только при смене определяющих полей
+  (isActive-only хранит прежнее, как до среза — тест закрыт).
+
 ### Fixed (WMM-20261011-01: scheduler-v1 таблицы создаются с первого прохода)
 
 - **Migration-order quirk закрыт** (`src/db/schema.js`): создание

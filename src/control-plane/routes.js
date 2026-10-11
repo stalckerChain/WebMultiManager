@@ -1551,13 +1551,15 @@ function createControlPlaneRouter(options = {}) {
   const SCHED_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
   function safeScheduleDto(body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
-    const keys = ['id', 'projectName', 'profileId', 'timeOfDay', 'daysOfWeek', 'timezone', 'isActive', 'nextFireAt', 'lastFireAt', 'createdAt', 'updatedAt'];
+    const keys = ['id', 'projectName', 'profileId', 'timeOfDay', 'daysOfWeek', 'timezone', 'isActive', 'nextFireAt', 'lastFireAt', 'createdAt', 'updatedAt', 'cronExpr'];
     if (Object.keys(body).some((k) => !keys.includes(k))) return null;
     if (typeof body.id !== 'string' || !SCHED_UUID_RE.test(body.id)) return null;
     if (typeof body.projectName !== 'string' || !body.projectName) return null;
     if (body.profileId !== null && body.profileId !== undefined && (typeof body.profileId !== 'string' || !SCHED_UUID_RE.test(body.profileId))) return null;
+    if (body.cronExpr !== undefined && body.cronExpr !== null && typeof body.cronExpr !== 'string') return null;
     return {
       id: body.id, projectName: body.projectName, profileId: body.profileId || null,
+      cronExpr: body.cronExpr || null,
       timeOfDay: body.timeOfDay, daysOfWeek: body.daysOfWeek, timezone: body.timezone || 'UTC',
       isActive: !!body.isActive, nextFireAt: body.nextFireAt || null, lastFireAt: body.lastFireAt || null,
       createdAt: body.createdAt || null, updatedAt: body.updatedAt || null,
@@ -1614,13 +1616,36 @@ function createControlPlaneRouter(options = {}) {
       }
       if (op === 'createSchedule') {
         const b = req.body || {};
-        const allowed = ['projectName', 'profileId', 'timeOfDay', 'daysOfWeek', 'timezone', 'isActive', 'missedPolicy'];
+        const allowed = ['projectName', 'profileId', 'timeOfDay', 'daysOfWeek', 'timezone', 'isActive', 'cronExpr', 'missedPolicy'];
         if (typeof b !== 'object' || Array.isArray(b) || Object.keys(b).some((k) => !allowed.includes(k))) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
         if (typeof b.projectName !== 'string' || !b.projectName.trim() || b.projectName.length > 128) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
         if (typeof b.profileId !== 'string' || !SCHED_UUID_RE.test(b.profileId)) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
-        if (typeof b.timeOfDay !== 'string' || !/^([01]\d|2[0-3]):([0-5]\d)$/.test(b.timeOfDay)) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
-        if (!Array.isArray(b.daysOfWeek) || !b.daysOfWeek.length) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
         if (b.missedPolicy !== undefined && b.missedPolicy !== 'skip' && b.missedPolicy !== 'run_once') throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+        // WMM-20261011-02: single-mode contract (cron XOR weekly) — CP holds
+        // its own copy of validation (fail-fast before proxying; runtime
+        // re-validates as defense, like projectName in 10-02).
+        const hasCron = b.cronExpr !== undefined;
+        if (hasCron) {
+          if (b.timeOfDay !== undefined || b.daysOfWeek !== undefined) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+          if (typeof b.cronExpr !== 'string' || !b.cronExpr.trim() || b.cronExpr.length > 64) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+        } else {
+          if (typeof b.timeOfDay !== 'string' || !/^([01]\d|2[0-3]):([0-5]\d)$/.test(b.timeOfDay)) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+          if (!Array.isArray(b.daysOfWeek) || !b.daysOfWeek.length) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+        }
+        if (b.timezone !== undefined && (typeof b.timezone !== 'string' || !b.timezone.length || b.timezone.length > 64)) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+        if (hasCron) {
+          // Grammar + never-fires (<=366d) in the schedule's wall clock —
+          // same engine check as the runtime (fail-fast without the round trip).
+          try {
+            const { parseCron, nextCronMatch } = require('../scheduler/scheduler-v1');
+            const tz = typeof b.timezone === 'string' && b.timezone ? b.timezone : 'UTC';
+            const cron = parseCron(b.cronExpr.trim(), tz);
+            if (!nextCronMatch(cron, new Date(), 366)) throw Object.assign(new Error('never fires'), { code: 'INVALID_SCHEDULE_INPUT' });
+          } catch (e) {
+            if (e.code === 'INVALID_SCHEDULE_INPUT') throw e;
+            throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+          }
+        }
         // WMM-20261010-02: create-time project gate — same policy-gated
         // snapshot resolution as the manual path (:1458-1462), so the
         // scheduled path gets byte-identical codes (PROJECT_NOT_FOUND 404,
@@ -1645,8 +1670,27 @@ function createControlPlaneRouter(options = {}) {
       }
       if (op === 'patchSchedule') {
         const b = req.body || {};
-        const allowed = ['timeOfDay', 'daysOfWeek', 'timezone', 'isActive'];
+        const allowed = ['timeOfDay', 'daysOfWeek', 'timezone', 'isActive', 'cronExpr'];
         if (typeof b !== 'object' || Array.isArray(b) || !Object.keys(b).length || Object.keys(b).some((k) => !allowed.includes(k))) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+        // WMM-20261011-02: cronExpr in patch — string (set/switch) or null
+        // (clear back to weekly). Same grammar + never-fires fail-fast.
+        if (b.cronExpr !== undefined && b.cronExpr !== null) {
+          if (typeof b.cronExpr !== 'string' || !b.cronExpr.trim() || b.cronExpr.length > 64) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+          // WMM-20261011-02 review: mixed patch (cron expr + weekly fields)
+          // is ambiguous — 400. Legal switch: cronExpr:null + weekly (to
+          // weekly) or cronExpr alone (to cron).
+          if (b.timeOfDay !== undefined || b.daysOfWeek !== undefined) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+          try {
+            const { parseCron, nextCronMatch } = require('../scheduler/scheduler-v1');
+            const tz = typeof b.timezone === 'string' && b.timezone ? b.timezone : 'UTC';
+            const cron = parseCron(b.cronExpr.trim(), tz);
+            if (!nextCronMatch(cron, new Date(), 366)) throw Object.assign(new Error('never fires'), { code: 'INVALID_SCHEDULE_INPUT' });
+          } catch (e) {
+            if (e.code === 'INVALID_SCHEDULE_INPUT') throw e;
+            throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+          }
+        }
+        if (b.timezone !== undefined && (typeof b.timezone !== 'string' || !b.timezone.length || b.timezone.length > 64)) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
         upstream = await invoke({ ...ctx.target, op, scheduleId, body: b });
         const dto = safeScheduleDto(upstream.body); if (!dto) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
         return res.json(dto);
@@ -1680,6 +1724,64 @@ function createControlPlaneRouter(options = {}) {
   router.delete('/schedules/:scheduleId', requireSession, requireCsrf, (req, res) => proxySchedule(req, res, 'deleteSchedule'));
   router.get('/schedules/:scheduleId/occurrences', requireSession, (req, res) => proxySchedule(req, res, 'listOccurrences'));
   router.post('/schedules/:scheduleId/run-now', requireSession, requireCsrf, (req, res) => proxySchedule(req, res, 'runNow'));
+
+  // WMM-20261011-02 §4.3: CP-local schedule preview — the next fire
+  // instants for a not-yet-saved schedule, computed by the same engine the
+  // runtime uses. No DB, catalogue, grants or runtime contact: pure
+  // function of (mode, timezone). Same requireSession as the rest of the
+  // scheduler API (no auth model change).
+  router.post('/schedules/preview', requireSession, requireCsrf, async (req, res) => {
+    const ctx = runContext(req, res); if (!ctx) return;
+    try {
+      if (req.query && Object.keys(req.query).length) throw Object.assign(new Error('query'), { code: 'INVALID_SCHEDULE_INPUT' });
+      const b = req.body || {};
+      if (typeof b !== 'object' || Array.isArray(b)) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+      if (b.timezone !== undefined && (typeof b.timezone !== 'string' || !b.timezone.length || b.timezone.length > 64)) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+      const tz = typeof b.timezone === 'string' && b.timezone ? b.timezone : 'UTC';
+      const hasCron = b.cronExpr !== undefined && b.cronExpr !== null;
+      const hasWeekly = b.timeOfDay !== undefined || b.daysOfWeek !== undefined;
+      if (hasCron === hasWeekly) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+      const { parseCron, nextCronMatch, computeNextFromTimeOfDay } = require('../scheduler/scheduler-v1');
+      const fires = [];
+      const PREVIEW_MAX = 5;
+      const PREVIEW_WINDOW_DAYS = 366;
+      if (hasCron) {
+        if (typeof b.cronExpr !== 'string' || !b.cronExpr.trim() || b.cronExpr.length > 64) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+        let cron;
+        try {
+          cron = parseCron(b.cronExpr.trim(), tz);
+        } catch {
+          throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+        }
+        let cursor = new Date();
+        for (let i = 0; i < PREVIEW_MAX; i++) {
+          const next = nextCronMatch(cron, cursor, PREVIEW_WINDOW_DAYS);
+          if (!next) break;
+          fires.push(next.toISOString());
+          cursor = new Date(next.getTime() + 1000);
+        }
+      } else {
+        if (typeof b.timeOfDay !== 'string' || !/^([01]\d|2[0-3]):([0-5]\d)$/.test(b.timeOfDay)) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+        if (!Array.isArray(b.daysOfWeek) || !b.daysOfWeek.length || b.daysOfWeek.length > 7
+          || new Set(b.daysOfWeek).size !== b.daysOfWeek.length
+          || b.daysOfWeek.some((x) => !Number.isInteger(x) || x < 0 || x > 6)) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+        let cursor = new Date();
+        for (let i = 0; i < PREVIEW_MAX; i++) {
+          const next = computeNextFromTimeOfDay(cursor, b.timeOfDay, b.daysOfWeek, tz);
+          if (!next) break;
+          fires.push(next.toISOString());
+          cursor = new Date(next.getTime() + 60000);
+        }
+      }
+      // WMM-20261011-02 §14 open question 2: single flag choice — fires is
+      // empty for rare-but-valid schedules (e.g. Feb 29 outside the window);
+      // truncated=true means the list was capped at PREVIEW_MAX (there are
+      // at least PREVIEW_MAX fires; the window is NOT exhausted).
+      return res.json({ fires, truncated: fires.length === PREVIEW_MAX });
+    } catch (err) {
+      return sendScheduleError(res, err);
+    }
+  });
   router.post('/occurrences/:occurrenceId/cancel', requireSession, requireCsrf, async (req, res) => {
     const ctx = runContext(req, res); if (!ctx) return;
     try {

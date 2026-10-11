@@ -379,7 +379,17 @@
     "grant": "Grant",
     "run": "Run",
     "attempts": "Attempts",
-    "queue": "Queue"
+    "queue": "Queue",
+    "modeWeek": "Weekdays",
+    "modeCron": "Cron expression",
+    "cronExpr": "Cron expression",
+    "cronPlaceholder": "*/15 9-18 * * 1-5",
+    "cronHint": "5 fields: minute hour day-of-month month day-of-week. Supports ranges (1-5), steps (*/15) and lists (1-5,7).",
+    "preview": "Upcoming runs",
+    "previewEmpty": "No runs within the next year.",
+    "previewError": "Invalid expression",
+    "previewLoading": "Computing...",
+    "scheduleCron": "Schedule (cron)"
   },
   "dispatch": {
     "hold": "Hold",

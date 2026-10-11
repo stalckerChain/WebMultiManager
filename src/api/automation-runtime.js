@@ -223,6 +223,7 @@ function createAutomationRuntimeRouter(deps = {}) {
     if (!row || typeof row !== 'object') return null;
     return {
       id: row.id, projectName: row.project_name, profileId: row.profile_id || null,
+      cronExpr: row.cron_expr || null,
       timeOfDay: row.time_of_day, daysOfWeek: JSON.parse(row.days_of_week || '[]'),
       timezone: row.timezone || 'UTC', isActive: !!row.is_active,
       nextFireAt: row.next_fire_at || null, lastFireAt: row.last_fire_at || null,
@@ -243,14 +244,24 @@ function createAutomationRuntimeRouter(deps = {}) {
   function schedInputError(body, partial) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return 'Invalid schedule input';
     const keys = Object.keys(body);
+    // WMM-20261011-02: cronExpr joins the single-mode contract — a schedule
+    // is either (timeOfDay+daysOfWeek) or cronExpr, never both/neither.
     const allowed = partial
-      ? ['timeOfDay', 'daysOfWeek', 'timezone', 'isActive']
-      : ['projectName', 'profileId', 'timeOfDay', 'daysOfWeek', 'timezone', 'isActive', 'missedPolicy'];
+      ? ['timeOfDay', 'daysOfWeek', 'timezone', 'isActive', 'cronExpr']
+      : ['projectName', 'profileId', 'timeOfDay', 'daysOfWeek', 'timezone', 'isActive', 'cronExpr', 'missedPolicy'];
     if (keys.some((k) => !allowed.includes(k))) return 'Invalid schedule input';
     if (!partial) {
       if (typeof body.projectName !== 'string' || !body.projectName.trim() || body.projectName.length > 128) return 'Invalid schedule input';
       if (typeof body.profileId !== 'string' || !SCHED_PROFILE_RE.test(body.profileId)) return 'Invalid schedule input';
       if (body.missedPolicy !== undefined && body.missedPolicy !== 'skip' && body.missedPolicy !== 'run_once') return 'Invalid schedule input';
+      if (!partial && keys.includes('cronExpr')) {
+        // cron-mode create: weekly fields must be absent (mode is exclusive).
+        if (keys.includes('timeOfDay') || keys.includes('daysOfWeek')) return 'Invalid schedule input';
+      }
+      if (!keys.includes('cronExpr')) {
+        // weekly-mode create: both weekly fields required.
+        if (body.timeOfDay === undefined || body.daysOfWeek === undefined) return 'Invalid schedule input';
+      }
     }
     if (body.timeOfDay !== undefined && !/^([01]\d|2[0-3]):([0-5]\d)$/.test(body.timeOfDay)) return 'Invalid schedule input';
     if (body.daysOfWeek !== undefined) {
@@ -259,6 +270,24 @@ function createAutomationRuntimeRouter(deps = {}) {
     }
     if (body.timezone !== undefined && (typeof body.timezone !== 'string' || !body.timezone.length || body.timezone.length > 64)) return 'Invalid schedule input';
     if (body.isActive !== undefined && typeof body.isActive !== 'boolean') return 'Invalid schedule input';
+    if (partial && body.cronExpr !== undefined && body.cronExpr !== null) {
+      // WMM-20261011-02 review: mixed patch (cron expr + weekly fields) is
+      // ambiguous — reject. The legal mode switch is cronExpr:null +
+      // weekly fields (to weekly) or cronExpr alone (to cron).
+      if (body.timeOfDay !== undefined || body.daysOfWeek !== undefined) return 'Invalid schedule input';
+    }
+    if (body.cronExpr !== undefined && body.cronExpr !== null) {
+      if (typeof body.cronExpr !== 'string' || !body.cronExpr.trim() || body.cronExpr.length > 64) return 'Invalid schedule input';
+      // Grammar + never-fires (≤366d) validated against the wall clock.
+      const { parseCron, nextCronMatch } = require('../scheduler/scheduler-v1');
+      const tz = typeof body.timezone === 'string' && body.timezone ? body.timezone : 'UTC';
+      try {
+        const cron = parseCron(body.cronExpr.trim(), tz);
+        if (!nextCronMatch(cron, new Date(), 366)) return 'Invalid schedule input';
+      } catch {
+        return 'Invalid schedule input';
+      }
+    }
     return null;
   }
   router.get('/schedules', asyncHandler(async (req, res) => {
@@ -280,15 +309,22 @@ function createAutomationRuntimeRouter(deps = {}) {
     if (!record) throw stable(404, 'PROJECT_NOT_FOUND', 'Project not found');
     if (!record.valid) throw stable(409, 'PROJECT_UNAVAILABLE', 'Automation source is unavailable');
     const { v4: uuidv4 } = require('uuid');
-    const { computeNextFromTimeOfDay } = require('../scheduler/scheduler-v1');
+    const { computeNextFromTimeOfDay, computeNextFromCron } = require('../scheduler/scheduler-v1');
     const b = req.body;
-    const next = computeNextFromTimeOfDay(new Date(), b.timeOfDay, b.daysOfWeek, b.timezone || 'UTC');
+    // WMM-20261011-02: single-mode storage. cron_expr IS NOT NULL is the
+    // source of truth for cron mode (no migration); weekly rows keep
+    // sentinel values (00:00 / []) in the NOT NULL columns.
+    const isCron = typeof b.cronExpr === 'string' && b.cronExpr.trim();
+    const tz = b.timezone || 'UTC';
+    const next = isCron
+      ? computeNextFromCron(new Date(), b.cronExpr.trim(), tz)
+      : computeNextFromTimeOfDay(new Date(), b.timeOfDay, b.daysOfWeek, tz);
     const sq = schedQueries();
     const created = sq.create({
       id: uuidv4(), userId: 'runtime-owner', projectName: b.projectName.trim(),
-      profileId: b.profileId, templateRunId: uuidv4(), cronExpr: null,
-      timeOfDay: b.timeOfDay, daysOfWeek: JSON.stringify(b.daysOfWeek),
-      timezone: b.timezone || 'UTC', isActive: b.isActive === false ? 0 : 1,
+      profileId: b.profileId, templateRunId: uuidv4(), cronExpr: isCron ? b.cronExpr.trim() : null,
+      timeOfDay: isCron ? '00:00' : b.timeOfDay, daysOfWeek: isCron ? '[]' : JSON.stringify(b.daysOfWeek),
+      timezone: tz, isActive: b.isActive === false ? 0 : 1,
       nextFireAt: next ? next.toISOString() : null, lastFireAt: null,
     });
     res.status(201).json(schedDto(created));
@@ -311,18 +347,38 @@ function createAutomationRuntimeRouter(deps = {}) {
     const row = sq.getSchedule(req.params.id);
     if (!row) throw stable(404, 'SCHEDULE_NOT_FOUND', 'Schedule not found');
     const b = req.body;
-    const { computeNextFromTimeOfDay: nextFn } = require('../scheduler/scheduler-v1');
+    const { computeNextFromTimeOfDay: nextFn, computeNextFromCron: cronNextFn } = require('../scheduler/scheduler-v1');
+    const tz = b.timezone !== undefined ? b.timezone : (row.timezone || 'UTC');
+    // WMM-20261011-02: patch may switch modes (cronExpr set/cleared). Effective
+    // mode after this patch: cronExpr wins when present (patch or stored),
+    // unless the patch explicitly clears it (cronExpr: null) — mirroring the
+    // single-mode storage rule (cron_expr IS NOT NULL is the source of truth).
+    let cronExpr = row.cron_expr;
+    if (b.cronExpr !== undefined) cronExpr = b.cronExpr ? b.cronExpr.trim() : null;
+    let timeOfDay = row.time_of_day;
+    let daysOfWeek = JSON.parse(row.days_of_week || '[]');
+    if (b.timeOfDay !== undefined) timeOfDay = b.timeOfDay;
+    if (b.daysOfWeek !== undefined) daysOfWeek = b.daysOfWeek;
+    // Mode-switch housekeeping: weekly fields reset when moving to cron and
+    // vice versa, so the NOT NULL sentinels stay consistent with the mode.
+    if (cronExpr) { timeOfDay = '00:00'; daysOfWeek = []; }
+    // WMM-20261011-02 review: nextFireAt is recomputed only when a
+    // schedule-determining field changed (mode/expression/tz) — an
+    // isActive-only toggle keeps the stored nextFireAt, as before this
+    // slice. Recompute happens per the effective mode after the patch.
+    const modeChanged = b.cronExpr !== undefined || b.timeOfDay !== undefined
+      || b.daysOfWeek !== undefined || b.timezone !== undefined;
     let nextFire = row.next_fire_at;
-    if (b.timeOfDay !== undefined || b.daysOfWeek !== undefined) {
-      const tod = b.timeOfDay !== undefined ? b.timeOfDay : row.time_of_day;
-      const dow = b.daysOfWeek !== undefined ? b.daysOfWeek : JSON.parse(row.days_of_week || '[]');
-      const nx = nextFn(new Date(), tod, dow, b.timezone !== undefined ? b.timezone : (row.timezone || 'UTC'));
-      nextFire = nx ? nx.toISOString() : null;
+    if (modeChanged) {
+      nextFire = cronExpr
+        ? (() => { const nx = cronNextFn(new Date(), cronExpr, tz); return nx ? nx.toISOString() : null; })()
+        : (() => { const nx = nextFn(new Date(), timeOfDay, daysOfWeek, tz); return nx ? nx.toISOString() : null; })();
     }
-    getDatabase().prepare('UPDATE automation_schedules_v1 SET time_of_day = ?, days_of_week = ?, timezone = ?, is_active = ?, next_fire_at = ?, updated_at = ? WHERE id = ?').run(
-      b.timeOfDay !== undefined ? b.timeOfDay : row.time_of_day,
-      JSON.stringify(b.daysOfWeek !== undefined ? b.daysOfWeek : JSON.parse(row.days_of_week || '[]')),
-      b.timezone !== undefined ? b.timezone : (row.timezone || 'UTC'),
+    getDatabase().prepare('UPDATE automation_schedules_v1 SET cron_expr = ?, time_of_day = ?, days_of_week = ?, timezone = ?, is_active = ?, next_fire_at = ?, updated_at = ? WHERE id = ?').run(
+      cronExpr,
+      timeOfDay,
+      JSON.stringify(daysOfWeek),
+      tz,
       b.isActive !== undefined ? (b.isActive ? 1 : 0) : row.is_active,
       nextFire, new Date().toISOString(), req.params.id,
     );

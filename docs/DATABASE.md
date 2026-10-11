@@ -219,6 +219,18 @@ scan-гейт, tick pre-offer scan-гейт до `acquireGrant`). Схема н�
 естественным тиком (gate переводит в `failed`, `error_code` пишется в уже
 существующую колонку).
 
+Cron-режим расписаний (WMM-20261011-02, схемы без изменений): колонка
+`automation_schedules_v1.cron_expr TEXT` (nullable) стала источником
+истины режима cron — миграции NULLability НЕ потребовалось. Решение по
+NOT NULL `time_of_day`/`days_of_week`: без миграции, sentinel-значения
+(`time_of_day='00:00'`, `days_of_week='[]'`) в cron-строках; режим
+определяется по `cron_expr IS NOT NULL`. PATCH переключения режима
+поддерживает обе стороны (`cronExpr: string` ↔ `cronExpr: null` +
+недельные поля), weekly-поля сбрасываются в тот же sentinel при переводе
+в cron. Данных для миграции нет: прод-строк с `cron_expr` не существовало
+(API всегда писал `null`). Rollback = revert кода; downgrade-поведение
+как до среза (создать невалидированную cron-строку было нечем).
+
 Offer-time policy-гейт (WMM-20261010-03): аддитивная колонка
 `cp_schedule_offers.project_name TEXT NULL` (`migrateControlPlaneTables`,
 PRAGMA+ALTER по образцу предыдущих миграций; `NULL` = offer до

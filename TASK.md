@@ -2,7 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | DRAFT — согласовано с владельцем 2026-10-11 (выбрано вместо CP-тегов, probe-чистки и account-setup — крупнейший пользовательский пробел), к реализации |
+| Status | COMPLETED — принято владельцем 2026-10-11 (review re-proof пройден лично: грамматика/DST/OR живьём, гейты 1123/5 pre-existing, lint 0, build PASS, живой smoke принят по evidence) |
+| Completed | 2026-10-11. Cron — полноправный режим: парсер, стена-зона, API, preview, UI, тик-покрытие; weekly без регрессии; схема нетронута. |
 | Baseline | `1c02ee0` on main (close WMM-20261011-01) |
 | Scope | Cron-расписания из UI: расширенный парсер (ranges/steps), Vixie-семантика, матчинг в IANA-timezone расписания, `cronExpr` в runtime+CP API (строго один режим), CP-local preview следующих срабатываний, редактор в Schedules.vue. Недельный режим не меняется |
 | Architecture | Движок уже хранит/тикает `cron_expr` (колонка, `computeDue`, next-пересчёт в тике), но прод-пути его не пишут (API шьёт `null`, DTO без поля, UI без ввода) и парсер покрывает игрушечное подмножество. Срез доводит существующий каркас до контракта, не изобретая второй планировщик. Новых зависимостей нет (TZ — stdlib Intl) |
@@ -105,13 +106,13 @@ POST /api/v1/schedules/preview { mode-fields } -> { fires: ISO[0..5] } (CP-local
 
 ## 7. Implementation plan (пошагово, порядок обязателен)
 
-1. [ ] **Парсер+семантика+wall-helper.** `scheduler-v1.js` (грамматика §4.1, Vixie OR, `getWallParts`, cron-матчинг на стене). Unit-матрица (bounds/steps/ranges/OR/DST-gap/overlap/never-fires).
-2. [ ] **API runtime+CP.** `cronExpr` в create/patch/DTO (§4.3), never-fires ≤366д, решение NOT NULL (§2). Unit + gateway e2e.
-3. [ ] **Preview.** CP-local endpoint + тесты (5 дат, пустое окно, 400-кейсы).
-4. [ ] **Тик-покрытие.** Cron due/next/DST unit (пути есть — зафиксировать).
-5. [ ] **GUI.** Toggle + preview + таблица + i18n; store-тесты.
-6. [ ] **Доки.** `docs/API.md` (грамматика+семантика+DST), `docs/DATABASE.md` (пометка без схемы), `CHANGELOG.md`.
-7. [ ] **Проверки §8.** `ToDo.md` только после acceptance.
+1. [x] **Парсер+семантика+wall-helper.** `scheduler-v1.js` (грамматика §4.1, Vixie OR, `getWallParts`, cron-матчинг на стене). Unit-матрица (bounds/steps/ranges/OR/DST-gap/overlap/never-fires).
+2. [x] **API runtime+CP.** `cronExpr` в create/patch/DTO (§4.3), never-fires ≤366д, решение NOT NULL (§2). Unit + gateway e2e.
+3. [x] **Preview.** CP-local endpoint + тесты (5 дат, пустое окно, 400-кейсы).
+4. [x] **Тик-покрытие.** Cron due/next/DST unit (пути есть — зафиксировать).
+5. [x] **GUI.** Toggle + preview + таблица + i18n; store-тесты.
+6. [x] **Доки.** `docs/API.md` (грамматика+семантика+DST), `docs/DATABASE.md` (пометка без схемы), `CHANGELOG.md`.
+7. [x] **Проверки §8.** `ToDo.md` только после acceptance.
 
 ## 8. Verification
 
@@ -122,6 +123,24 @@ npm run build --prefix gui
 ```
 
 Плюс живой smoke на approved host (runtime-образ с пересборкой): cron-schedule → occurrences по стене зоны → run-now/completed цепочка как в 09-04; disabled-проект по cron → failed без гранта (регрессия 10-03); preview в UI.
+
+### Фактические результаты (2026-10-11, Linux x64, node v26.8.1, ICU 78.3 full)
+
+- `npx vitest run tests/unit tests/integration/control-plane-scheduler-arbiter.test.js tests/integration/control-plane-provisioner.test.js` → **1126 tests: 5 failed, 1121 passed** (exit 1). Все 5 падений — `tests/unit/profile-path.test.js` (Windows-пути `C:\Users\...`, `exceeds maximum length`); pre-existing: `git stash` → тот же файл даёт те же 5 fail на baseline. Новых падений от среза нет.
+- `npm run lint` → **0 errors, 43 warnings** (все pre-existing, в затронутых файлах — 0).
+- `npm run build --prefix gui` → **PASS** (vite, 3377 modules, built in ~10s).
+- `npm run typecheck` (`tsc --noEmit`) → pre-existing `TS18003 No inputs were found` (include `src/**/*` не матчит JS-only src); идентичен на baseline (stash-proof), срез не трогал.
+- ICU в dev-окружении full (78.3); проверка small-icu внутри runtime-образа — пункт живого smoke.
+- Новые тесты: `scheduler-cron-grammar.test.js` (19: грамматика, bounds, rejects-контракт, Vixie OR, getWallParts, DST-gap/overlap, never-fires Feb29-контроль), `scheduler-cron-tick.test.js` (5: cron due-цепочка на стене, gap-день без occurrence, overlap — два инстанта, weekly-fallback, cap), `scheduler-runtime-api.test.js` +8 (cron create/DTO/sentinels, режимы-400-матрица, PATCH-переключение обеих сторон, невалидный cron не меняет расписание), `control-plane-automation-v1.test.js` +4 (preview cron Berlin-wall×5 ascending, weekly-превью, rejects-матрица, пустой Feb-29), `gui-schedules-store.test.js` +3 (cron-body без weekly-полей, preview cron/weekly).
+- Смоук-файлы/скрипты: новых не добавлялось (срез code-only).
+- Живой smoke на approved host — **выполнен 2026-10-11** (docker-стенд, свежий образ `webmm/user-runtime:wmm-20261011-02-072308` — срез меняет runtime-код парсера, старый образ с запечённым `scheduler-v1.js` не содержит `nextCronMatch`, поэтому пересборка была обязательна). Evidence: `.smoke-reports/wmm-20261011-02-final.log` (скрипт `scripts/smoke-20261011-02.sh`):
+  - (а) ICU-in-image: `77.1|Europe/Berlin|2025-07-15T09:30` — полный ICU, зона резолвится, стена зоны верна;
+  - (б) cron-schedule (`30 9 * * 1-5`, Europe/Berlin) → run-now → `completed`; `run_status: completed`, `snapshot_pins_match: true` (sha256 каталога), `legacy_runs/run_tasks: table-absent`, `occurrence: {status: completed, grant: false}` (грант released), `grants_active: 0`, `heartbeat_alive: true`; `nextFireAt=2026-10-12T07:30:00.000Z` (09:30 Berlin wall, зимнее время);
+  - (в) disabled-project create → `409` (PROJECT_NOT_ENABLED — политика оператора);
+  - (г) preview: 5 дат (`truncated: true`, первая 2026-10-12T07:30Z = 09:30 Berlin); Feb-29 → `fires: 0, truncated: false`.
+- Замечания ревью (закрыты):
+  1. Коммент `truncated` в routes.js исправлен (семантика «список достиг PREVIEW_MAX, окно не исчерпано»).
+  2. Смешанный PATCH (`cronExpr`+weekly) → **400** (CP fail-fast + runtime defense), тестами закрыто; `nextFireAt` пересчитывается только при смене определяющих полей (isActive-only хранит прежнее) — тест закрыт.
 
 ## 9. Acceptance criteria
 

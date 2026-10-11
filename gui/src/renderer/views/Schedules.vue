@@ -23,10 +23,7 @@
         <template #default="{ record }">{{ profileLabel(record.profileId) }}</template>
       </a-table-column>
       <a-table-column key="time" :title="t('schedules.time')">
-        <template #default="{ record }">{{ record.timeOfDay }}</template>
-      </a-table-column>
-      <a-table-column key="days" :title="t('schedules.days')">
-        <template #default="{ record }">{{ (record.daysOfWeek || []).join(', ') }}</template>
+        <template #default="{ record }">{{ scheduleText(record) }}</template>
       </a-table-column>
       <a-table-column key="next" :title="t('schedules.nextFire')">
         <template #default="{ record }">{{ record.nextFireAt || '—' }}</template>
@@ -66,11 +63,25 @@
             <a-select-option v-for="p in profilesStore.profiles" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
           </a-select>
         </a-form-item>
-        <a-form-item :label="t('schedules.time')"><a-input v-model:value="form.timeOfDay" placeholder="HH:MM" /></a-form-item>
-        <a-form-item :label="t('schedules.days')">
-          <a-checkbox-group v-model:value="form.daysOfWeek" :options="daysOptions" />
+        <a-form-item :label="t('schedules.time')">
+          <a-radio-group v-model:value="form.mode">
+            <a-radio-button value="week">{{ t('schedules.modeWeek') }}</a-radio-button>
+            <a-radio-button value="cron">{{ t('schedules.modeCron') }}</a-radio-button>
+          </a-radio-group>
         </a-form-item>
-        <a-form-item :label="t('schedules.timezone')"><a-input v-model:value="form.timezone" /></a-form-item>
+        <template v-if="form.mode === 'week'">
+          <a-form-item :label="t('schedules.time')"><a-input v-model:value="form.timeOfDay" placeholder="HH:MM" /></a-form-item>
+          <a-form-item :label="t('schedules.days')">
+            <a-checkbox-group v-model:value="form.daysOfWeek" :options="daysOptions" />
+          </a-form-item>
+        </template>
+        <template v-else>
+          <a-form-item :label="t('schedules.cronExpr')" :extra="t('schedules.cronHint')">
+            <a-input v-model:value="form.cronExpr" :placeholder="t('schedules.cronPlaceholder')" class="font-mono" @change="onCronInput" />
+          </a-form-item>
+          <preview-block :preview="preview" :loading="previewLoading" :error="previewError" />
+        </template>
+        <a-form-item :label="t('schedules.timezone')"><a-input v-model:value="form.timezone" @change="onCronInput" /></a-form-item>
         <a-form-item :label="t('schedules.missedPolicy')">
           <a-select v-model:value="form.missedPolicy">
             <a-select-option value="skip">{{ t('schedules.missedSkip') }}</a-select-option>
@@ -82,11 +93,25 @@
 
     <a-modal v-model:open="showEdit" :title="t('schedules.edit')" @ok="doSave" :confirm-loading="saving">
       <a-form layout="vertical" v-if="editing">
-        <a-form-item :label="t('schedules.time')"><a-input v-model:value="editForm.timeOfDay" placeholder="HH:MM" /></a-form-item>
-        <a-form-item :label="t('schedules.days')">
-          <a-checkbox-group v-model:value="editForm.daysOfWeek" :options="daysOptions" />
+        <a-form-item :label="t('schedules.time')">
+          <a-radio-group v-model:value="editForm.mode">
+            <a-radio-button value="week">{{ t('schedules.modeWeek') }}</a-radio-button>
+            <a-radio-button value="cron">{{ t('schedules.modeCron') }}</a-radio-button>
+          </a-radio-group>
         </a-form-item>
-        <a-form-item :label="t('schedules.timezone')"><a-input v-model:value="editForm.timezone" /></a-form-item>
+        <template v-if="editForm.mode === 'week'">
+          <a-form-item :label="t('schedules.time')"><a-input v-model:value="editForm.timeOfDay" placeholder="HH:MM" /></a-form-item>
+          <a-form-item :label="t('schedules.days')">
+            <a-checkbox-group v-model:value="editForm.daysOfWeek" :options="daysOptions" />
+          </a-form-item>
+        </template>
+        <template v-else>
+          <a-form-item :label="t('schedules.cronExpr')" :extra="t('schedules.cronHint')">
+            <a-input v-model:value="editForm.cronExpr" :placeholder="t('schedules.cronPlaceholder')" class="font-mono" @change="onEditCronInput" />
+          </a-form-item>
+          <preview-block :preview="preview" :loading="previewLoading" :error="previewError" />
+        </template>
+        <a-form-item :label="t('schedules.timezone')"><a-input v-model:value="editForm.timezone" @change="onEditCronInput" /></a-form-item>
         <a-form-item :label="t('schedules.active')"><a-switch v-model:checked="editForm.isActive" /></a-form-item>
       </a-form>
     </a-modal>
@@ -122,7 +147,7 @@
   </div>
 </template>
 <script setup>
-import { ref, reactive, computed, onUnmounted } from 'vue';
+import { ref, reactive, computed, watch, onUnmounted } from 'vue';
 import { message } from 'ant-design-vue';
 import { useTranslation } from 'i18next-vue';
 import { useSchedulesStore } from '../stores/schedules.js';
@@ -130,6 +155,7 @@ import { useDispatchStore } from '../stores/dispatch.js';
 import { occStatusMeta, shortId, formatHold } from '../utils/schedule-status.js';
 import { useCatalogueStore } from '../stores/catalogue.js';
 import { useProfilesStore } from '../stores/profiles.js';
+import SchedulePreview from '../components/SchedulePreview.vue';
 
 const { t } = useTranslation();
 const store = useSchedulesStore();
@@ -145,9 +171,66 @@ const occSaving = ref(false);
 const editing = ref(null);
 const occSchedule = ref(null);
 
-const form = reactive({ projectName: '', profileId: '', timeOfDay: '', daysOfWeek: [], timezone: 'UTC', missedPolicy: 'skip' });
-const editForm = reactive({ timeOfDay: '', daysOfWeek: [], timezone: 'UTC', isActive: true });
+const form = reactive({ mode: 'week', projectName: '', profileId: '', timeOfDay: '', daysOfWeek: [], timezone: 'UTC', missedPolicy: 'skip', cronExpr: '' });
+const editForm = reactive({ mode: 'week', timeOfDay: '', daysOfWeek: [], timezone: 'UTC', isActive: true, cronExpr: '' });
 const daysOptions = [0, 1, 2, 3, 4, 5, 6].map((d) => ({ label: String(d), value: d }));
+
+// WMM-20261011-02 §4.4: live preview (debounced 400ms) — one shared preview
+// state for both create and edit modals; errors carry the server's stable
+// code (INVALID_SCHEDULE_INPUT) so the user sees precise validation text.
+const preview = ref([]);
+const previewLoading = ref(false);
+const previewError = ref('');
+let previewTimer = null;
+
+function scheduleText(record) {
+  return record.cronExpr ? record.cronExpr : `${record.timeOfDay} · [${(record.daysOfWeek || []).join(', ')}]`;
+}
+
+function currentPreviewInput() {
+  if (showEdit.value && editing.value) {
+    return editForm.mode === 'cron'
+      ? { cronExpr: editForm.cronExpr, timezone: editForm.timezone }
+      : { timeOfDay: editForm.timeOfDay, daysOfWeek: editForm.daysOfWeek, timezone: editForm.timezone };
+  }
+  return form.mode === 'cron'
+    ? { cronExpr: form.cronExpr, timezone: form.timezone }
+    : { timeOfDay: form.timeOfDay, daysOfWeek: form.daysOfWeek, timezone: form.timezone };
+}
+
+async function runPreview() {
+  const input = currentPreviewInput();
+  // Nothing to preview yet (empty cron field or empty weekly selection)
+  if (input.cronExpr !== undefined ? !String(input.cronExpr || '').trim() : !(input.timeOfDay && (input.daysOfWeek || []).length)) {
+    preview.value = [];
+    previewError.value = '';
+    return;
+  }
+  previewLoading.value = true;
+  previewError.value = '';
+  try {
+    const res = await store.previewSchedule(input);
+    preview.value = res.fires || [];
+  } catch (e) {
+    preview.value = [];
+    previewError.value = t('schedules.previewError');
+  } finally {
+    previewLoading.value = false;
+  }
+}
+
+function schedulePreviewSoon() {
+  if (previewTimer) clearTimeout(previewTimer);
+  previewTimer = setTimeout(runPreview, 400);
+}
+
+function onCronInput() { if (form.mode === 'cron') schedulePreviewSoon(); }
+function onEditCronInput() { if (editForm.mode === 'cron') schedulePreviewSoon(); }
+
+watch(() => [form.mode, form.timezone], () => { if (showCreate.value) schedulePreviewSoon(); });
+watch(() => [editForm.mode, editForm.timezone], () => { if (showEdit.value) schedulePreviewSoon(); });
+
+onUnmounted(() => { if (previewTimer) clearTimeout(previewTimer); });
 
 const canCreate = computed(() => catalogue.projects.length > 0 && profilesStore.profiles.length > 0);
 
@@ -226,12 +309,26 @@ load();
 async function doCreate() {
   saving.value = true;
   try {
-    await store.createSchedule({ ...form, isActive: true });
+    if (form.mode === 'cron') {
+      await store.createSchedule({
+        projectName: form.projectName,
+        profileId: form.profileId,
+        cronExpr: form.cronExpr,
+        timezone: form.timezone,
+        isActive: true,
+        missedPolicy: form.missedPolicy,
+      });
+    } else {
+      await store.createSchedule({ ...form, isActive: true });
+    }
     showCreate.value = false;
     form.projectName = '';
     form.profileId = '';
     form.timeOfDay = '';
     form.daysOfWeek = [];
+    form.cronExpr = '';
+    preview.value = [];
+    previewError.value = '';
   } catch (e) {
     message.error(errText(e));
   } finally {
@@ -241,10 +338,14 @@ async function doCreate() {
 
 function openEdit(record) {
   editing.value = record;
+  editForm.mode = record.cronExpr ? 'cron' : 'week';
   editForm.timeOfDay = record.timeOfDay;
   editForm.daysOfWeek = [...(record.daysOfWeek || [])];
   editForm.timezone = record.timezone || 'UTC';
   editForm.isActive = !!record.isActive;
+  editForm.cronExpr = record.cronExpr || '';
+  preview.value = [];
+  previewError.value = '';
   showEdit.value = true;
 }
 
@@ -252,7 +353,21 @@ async function doSave() {
   if (!editing.value) return;
   saving.value = true;
   try {
-    await store.patchSchedule(editing.value.id, { ...editForm });
+    if (editForm.mode === 'cron') {
+      await store.patchSchedule(editing.value.id, {
+        cronExpr: editForm.cronExpr,
+        timezone: editForm.timezone,
+        isActive: editForm.isActive,
+      });
+    } else {
+      await store.patchSchedule(editing.value.id, {
+        cronExpr: null,
+        timeOfDay: editForm.timeOfDay,
+        daysOfWeek: editForm.daysOfWeek,
+        timezone: editForm.timezone,
+        isActive: editForm.isActive,
+      });
+    }
     showEdit.value = false;
   } catch (e) {
     message.error(errText(e));

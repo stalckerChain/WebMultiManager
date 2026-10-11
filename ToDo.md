@@ -35,7 +35,7 @@ COMPLETED 2026-10-10 (CP 404/409-матрица, runtime 404/409, tick failed б
 re-proof лично) и **WMM-20261010-03 offer-time policy-check**
 COMPLETED 2026-10-10 (offer 400/404/409 до upsert, тик маппит отказ, live
 disable→failed→re-enable→completed, миграция аддитивна; review re-proof
-лично). Кандидаты на следующие срезы: полный cron UI,
+лично). Кандидаты на следующие срезы:
 унификация control-plane тегов. **WMM-20261010-04 legacy slice 2
 (дроп кода/схемы)** COMPLETED 2026-10-10/11 (split queue-модуля
 побайтово, дроп кода/GUI/схемы с backup-гейтом и FK-safe порядком,
@@ -44,7 +44,12 @@ schedule→completed + disabled→failed без гранта; 1081/5 pre-existin
 lint 0, build PASS; review re-proof + стендовое evidence) и
 **WMM-20261011-01 scheduler first-pass ensure** COMPLETED 2026-10-11
 (quirk доказан stash-тестом до/после, no-op второго прохода, widening цел;
-1086/5 pre-existing, lint 0; review re-proof лично).
+1086/5 pre-existing, lint 0; review re-proof лично) и
+**WMM-20261011-02 полный cron UI** COMPLETED 2026-10-11 (грамматика
+ranges/steps + Vixie OR + стена-зона с DST, cronExpr в API со строгим
+режимом, preview endpoint, GUI toggle + i18n; live: ICU-in-image,
+completed с пинами, disabled→failed без гранта; 1123/5 pre-existing,
+lint 0, build PASS; review re-proof лично).
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))
@@ -179,6 +184,11 @@ lint 0, build PASS; review re-proof + стендовое evidence) и
   сценарии следует держать синхронно.
 - **profile-path.test.js** — 5 pre-existing FAIL (Windows-пути `C:\...`
   на Linux); отдельная задача порта/удаления тестов.
+- **cronExpr:null на прямом runtime-create** (замечание ревью 11-02):
+  `POST /api/automation-runtime/schedules` с `cronExpr: null` даёт 503
+  вместо 400 (публичный CP-путь корректно отвечает 400; край недостижим
+  в проде — runtime за HMAC, единственный caller — CP). Кандидат микрофикса:
+  трактовать `null` на create как отсутствие ключа.
 
 ## Отложенные архитектурные решения
 Направления развития согласно [TS.md](TS.md):

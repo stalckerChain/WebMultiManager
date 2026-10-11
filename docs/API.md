@@ -563,9 +563,55 @@ running-рантаймах (терминал ничего не держит, с�
   (`POST /api/automation-runtime/schedules`) защищён scan-гейтом
   (`404 PROJECT_NOT_FOUND` / `409 PROJECT_UNAVAILABLE`) как defense in depth
   против дрейфа каталогов CP↔runtime.
+- **Cron-режим (WMM-20261011-02)** — расписание задаётся либо недельной
+  парой (`timeOfDay` + `daysOfWeek`), либо cron-выражением (`cronExpr`),
+  строго один режим: оба поля одновременно или ни одного → `400
+  INVALID_SCHEDULE_INPUT`. `POST /api/v1/schedules { projectName,
+  profileId, cronExpr, timezone?, isActive? }` — `cronExpr` (≤64 символа)
+  парсится и проверяется на «хотя бы одно срабатывание в пределах 366
+  дней» в wall-clock зоны `timezone`; провал любой проверки → тот же
+  `400 INVALID_SCHEDULE_INPUT`. Ответ-схема (и `schedDto`, и CP
+  `safeScheduleDto`) несёт `cronExpr: string|null`; `nextFireAt` считается
+  по cron-курсору в зоне расписания. Валидация дублируется на CP
+  (fail-fast) и runtime (defense in depth) — как `projectName` в 10-02.
+- **Грамматика cron**: 5 полей `минута час день-месяца месяц день-недели`
+  (границы: минута 0-59, час 0-23, день 1-31, месяц 1-12, день-недели 0-6;
+  `7` — алиас воскресенья, нормализуется в 0). Каждое поле: `*`, число,
+  диапазон `a-b`, шаг `*/n` или `a-b/n`, списки через запятую, комбинации
+  (`1-5,7`). Отклоняются: 4 или 6 полей, имена (`MON`), `L/W/#`,
+  секундное поле, шаг без базы (`/15`), `*/0`, инверсия (`5-1`), выход за
+  границы поля, пустые сегменты, выражение длиннее 64 символов.
+- **Семантика dom/dow (Vixie)**: если оба поля ограничены (не `*`),
+  день подходит при совпадении ЛЮБОГО из них (OR); если одно `*` — решает
+  другое. Прод-строк с `cron_expr` до этого среза не существовало
+  (API всегда писал `null`), смена семантики безопасна.
+- **Timezone и DST**: cron матчится против wall-clock в IANA-зоне
+  расписания (`timezone`, stdlib `Intl`, без зависимостей). DST-gap
+  (несуществующее wall-время при переводе стрелок вперёд) — запуск
+  пропускается (нет failed); DST-overlap (повторяющееся wall-время при
+  переводе назад) — срабатывают оба инстанта (разные UTC, детерминированно).
+  Недельный режим на wall-матчинг НЕ переведён (ограничение, отдельный
+  срез).
 - `GET /api/v1/schedules` → `{ items[] }`; `GET /api/v1/schedules/:id`,
-  `PATCH /api/v1/schedules/:id { timeOfDay?, daysOfWeek?, timezone?, isActive? }`,
-  `DELETE /api/v1/schedules/:id` → `{ status: 'deleted' }`.
+  `PATCH /api/v1/schedules/:id { timeOfDay?, daysOfWeek?, timezone?, isActive?, cronExpr? }`,
+  `DELETE /api/v1/schedules/:id` → `{ status: 'deleted' }`. PATCH умеет
+  переключать режим: `cronExpr: string` — перевод в cron (недельные поля
+  сбрасываются в sentinel), `cronExpr: null` + `timeOfDay`/`daysOfWeek` —
+  возврат в недельный; `nextFireAt` пересчитывается зеркально create.
+- `POST /api/v1/schedules/preview { cronExpr | timeOfDay+daysOfWeek, timezone? }`
+  → `{ fires: ISO[0..5], truncated: boolean }` — CP-local превью следующих
+  срабатываний до сохранения (без БД, каталога и рантайма; та же
+  `requireSession`, без изменений auth-модели). `fires` пуст для редких
+  валидных расписаний (напр. 29 февраля вне окна); `truncated=true` —
+  список достиг предела 5 (окно НЕ исчерпано; false — срабатываний
+  меньше пяти или ни одного).
+- PATCH-семантика (WMM-20261011-02 review): смешанный body
+  (`cronExpr`-строка + `timeOfDay`/`daysOfWeek`) — неоднозначен, `400
+  INVALID_SCHEDULE_INPUT`; легальные переключения режима —
+  `{ cronExpr }` (в cron) и `{ cronExpr: null, timeOfDay, daysOfWeek }`
+  (в недельный). `nextFireAt` пересчитывается только при смене
+  определяющих полей (режим/выражение/`timezone`); `isActive`-toggle
+  хранит прежнее значение (как до среза).
 - `GET /api/v1/schedules/:id/occurrences` → `{ items[] }` (статусы
   `pending→offered→granted→executing→completed|failed|cancelled`).
 - `POST /api/v1/schedules/:id/run-now` → `201` occurrence (идемпотентность

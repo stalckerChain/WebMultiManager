@@ -576,3 +576,87 @@ function runBodyMulti(overrides = {}) {
     ...overrides,
   };
 }
+
+// WMM-20261011-02 §4.3: CP-local schedule preview endpoint. Pure function of
+// (mode, timezone) — no DB, catalogue, grants or runtime contact; the stub
+// schedulerRequest is intentionally never called by the preview route.
+describe('control-plane schedule preview (WMM-20261011-02)', () => {
+  async function previewAuth() {
+    const created = users.createUser(database, { login: 'preview-user', password: 'preview-user-pw-01' });
+    registry.ensureRow(database, created.userId);
+    registry.setState(database, created.userId, 'running');
+    const session = createSession(database, { userId: created.userId });
+    return { cookie: `webmm_session=${session.rawId}`, csrf: session.csrfToken };
+  }
+
+  function wallAt(iso, timeZone) {
+    const p = new Intl.DateTimeFormat('en-CA', { timeZone, hour: '2-digit', minute: '2-digit', weekday: 'short', hour12: false, timeZoneName: 'short' }).formatToParts(new Date(iso));
+    const get = (t) => p.find((x) => x.type === t).value;
+    return { hour: get('hour'), minute: get('minute'), weekday: get('weekday') };
+  }
+
+  it('cron preview: 5 ISO fires at the Berlin wall time, ascending', async () => {
+    let upstreamCalls = 0;
+    const { cookie, csrf } = await previewAuth();
+    const app = buildApp({ schedulerRequest: async () => { upstreamCalls += 1; throw new Error('preview must not reach the runtime'); } });
+    const res = await request(app).post('/api/v1/schedules/preview').set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send({ cronExpr: '30 9 * * 1-5', timezone: 'Europe/Berlin' });
+    expect(res.status).toBe(200);
+    expect(Array.isArray(res.body.fires)).toBe(true);
+    expect(res.body.fires).toHaveLength(5);
+    expect(res.body.truncated).toBe(true);
+    for (let i = 1; i < res.body.fires.length; i++) {
+      expect(new Date(res.body.fires[i]).getTime()).toBeGreaterThan(new Date(res.body.fires[i - 1]).getTime());
+    }
+    for (const iso of res.body.fires) {
+      const w = wallAt(iso, 'Europe/Berlin');
+      expect(w.hour).toBe('09');
+      expect(w.minute).toBe('30');
+      expect(['Mon', 'Tue', 'Wed', 'Thu', 'Fri']).toContain(w.weekday);
+    }
+    expect(upstreamCalls).toBe(0);
+  });
+
+  it('weekly preview still works (no regression), 5 fires at timeOfDay', async () => {
+    const { cookie, csrf } = await previewAuth();
+    const app = buildApp();
+    const res = await request(app).post('/api/v1/schedules/preview').set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send({ timeOfDay: '08:15', daysOfWeek: [1, 3, 5], timezone: 'UTC' });
+    expect(res.status).toBe(200);
+    expect(res.body.fires).toHaveLength(5);
+    for (const iso of res.body.fires) {
+      expect(new Date(iso).toISOString().slice(11, 16)).toBe('08:15');
+    }
+  });
+
+  it('rejects: both modes, neither mode, bad grammar, never-fires, bad timezone', async () => {
+    const { cookie, csrf } = await previewAuth();
+    const app = buildApp();
+    const H = { Cookie: cookie, 'X-CSRF-Token': csrf };
+    const cases = [
+      { cronExpr: '0 9 * * 1', timeOfDay: '09:00', daysOfWeek: [1] }, // both
+      { timezone: 'UTC' },                                            // neither
+      { cronExpr: '61 * * * *' },                                     // grammar
+      { cronExpr: '0 9 * * *', timezone: 'Not/AZone' },               // bad tz
+      { timeOfDay: '99:99', daysOfWeek: [1] },                        // weekly bad time
+      { cronExpr: 'x'.repeat(65) },                                   // too long
+      { cronExpr: 42 },                                               // wrong type
+      { cronExpr: '   ' },                                            // blank
+    ];
+    for (const body of cases) {
+      const res = await request(app).post('/api/v1/schedules/preview').set(H).send(body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(res.body.error.code).toBe('INVALID_SCHEDULE_INPUT');
+    }
+  });
+
+  it('rare-but-valid: Feb 29 in a non-leap window returns empty fires', async () => {
+    const { cookie, csrf } = await previewAuth();
+    const app = buildApp();
+    const res = await request(app).post('/api/v1/schedules/preview').set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send({ cronExpr: '0 0 29 2 *', timezone: 'UTC' });
+    expect(res.status).toBe(200);
+    expect(res.body.fires).toEqual([]);
+    expect(res.body.truncated).toBe(false);
+  });
+});

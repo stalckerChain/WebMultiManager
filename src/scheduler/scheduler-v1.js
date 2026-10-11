@@ -100,34 +100,191 @@ function assertOccurrenceState(status) {
   }
 }
 
+const CRON_MAX_LENGTH = 64;
+
+/** Per-field bounds. dow allows 7 as Sunday alias (normalised to 0). */
+const CRON_FIELD_BOUNDS = [
+  { name: 'minute', min: 0, max: 59 },
+  { name: 'hour', min: 0, max: 23 },
+  { name: 'dom', min: 1, max: 31 },
+  { name: 'month', min: 1, max: 12 },
+  { name: 'dow', min: 0, max: 7 },
+];
+
+const CRON_FIELD_RE = [
+  /^\*$/,                 // *
+  /^\*\/[1-9]\d*$/,       // */step
+  /^\d+-\d+$/,            // a-b
+  /^\d+-\d+\/[1-9]\d*$/,  // a-b/step
+  /^\d+$/,                // number
+];
+
 /**
- * Parse a cron-like expression of the form: minute hour dom month dow
- * Only 5-field cron is supported (no seconds, no names). Returns an object
- * with match(now) -> boolean suitable for computing the next fire time.
+ * Parse one cron field into { star, set }.
+ * Grammar (TASK §4.1): field := item (comma item) star;
+ *   item := star | star slash step | a dash b | a dash b slash step | number.
+ * Bare step ('/15'), zero step, out-of-range, inverted range, empty items
+ * and any non-numeric token are rejected. dow value 7 normalises to 0.
  */
-function parseCron(expr) {
+function parseCronField(raw, bounds, expr) {
+  const { name, min, max } = bounds;
+  const set = new Set();
+  let star = false;
+  const items = String(raw).split(',');
+  if (items.some((it) => !it.trim())) throw new Error(`invalid cron expression: ${expr}`);
+  for (const itemRaw of items) {
+    const item = itemRaw.trim();
+    const kind = CRON_FIELD_RE.findIndex((re) => re.test(item));
+    if (kind === -1) throw new Error(`invalid cron expression: ${expr}`);
+    if (kind === 0) {
+      star = true;
+      for (let v = min; v <= max; v++) set.add(v);
+      continue;
+    }
+    if (kind === 1) {
+      const step = Number(item.split('/')[1]);
+      for (let v = min; v <= max; v += step) set.add(v === 7 && name === 'dow' ? 0 : v);
+      continue;
+    }
+    let lo, hi, step = 1;
+    if (kind === 2 || kind === 3) {
+      const [rangeRaw, stepRaw] = item.split('/');
+      const [aRaw, bRaw] = rangeRaw.split('-');
+      lo = Number(aRaw); hi = Number(bRaw);
+      if (kind === 3) step = Number(stepRaw);
+    } else {
+      lo = Number(item); hi = lo;
+    }
+    if (lo < min || hi > max || lo > hi) throw new Error(`invalid cron expression: ${expr}`);
+    for (let v = lo; v <= hi; v += step) set.add(v === 7 && name === 'dow' ? 0 : v);
+  }
+  if (!set.size) throw new Error(`invalid cron expression: ${expr}`);
+  return { name, star, set };
+}
+
+const wallFormatterCache = new Map();
+
+/**
+ * Wall-clock parts of an instant in an IANA timezone (stdlib Intl only).
+ * Throws on invalid timezone — callers (API) map that to 400.
+ */
+function getWallParts(instant, timeZone) {
+  let fmt = wallFormatterCache.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone, hourCycle: 'h23',
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit',
+    });
+    if (wallFormatterCache.size > 128) wallFormatterCache.clear();
+    wallFormatterCache.set(timeZone, fmt);
+  }
+  const parts = fmt.formatToParts(instant);
+  const get = (type) => Number(parts.find((p) => p.type === type).value);
+  const year = get('year');
+  const month = get('month');
+  const day = get('day');
+  // Weekday of the wall date itself (not of the instant's UTC date).
+  const dow = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  return { minute: get('minute'), hour: get('hour'), day, month, dow, year };
+}
+
+/**
+ * Instant of a wall-clock time in a timezone (inverse of getWallParts).
+ */
+function wallClockInstant(year, month, day, hour, minute, timeZone) {
+  // Offset of the wall time treated as if it were UTC (nominal), not of a
+  // real instant — a DST-gap wall time (e.g. 02:30 on spring-forward day)
+  // has no valid instant, and this convention keeps it consistently mapped
+  // instead of picking either side of the gap.
+  const nominal = Date.UTC(year, month - 1, day, hour, minute);
+  const base = new Date(nominal);
+  const p = getWallParts(base, timeZone);
+  const offset = nominal - Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute);
+  return new Date(base.getTime() + offset);
+}
+
+/**
+ * Parse a 5-field cron expression (WMM-20261011-02 §4.1). Returns an object
+ * with match(date) -> boolean, dayMatches(y,m,d) and minute/hour/dom/dow
+ * sets for day-coarse scanning. Matching is against wall-clock parts in
+ * `timeZone` (default UTC) — DST-gap wall times never match (skipped),
+ * overlap times match both instants (deterministic).
+ */
+function parseCron(expr, timeZone = 'UTC') {
+  if (typeof expr !== 'string' || !expr.length || expr.length > CRON_MAX_LENGTH) {
+    throw new Error(`invalid cron expression: ${expr}`);
+  }
+  const tz = timeZone || 'UTC';
+  // Validate timezone eagerly (Intl is the authority) — lazy validation would
+  // let match() throw much later, away from the API's 400 mapping.
+  getWallParts(new Date(), tz);
   const parts = expr.trim().split(/\s+/);
   if (parts.length !== 5) {
     throw new Error(`invalid cron expression: ${expr}`);
   }
-  const [min, hour, dom, month, dow] = parts.map((p) => p.split(',').map((v) => v.trim()));
-  function inList(v, list) {
-    return list.some((item) => {
-      if (item === '*') return true;
-      return String(v) === item;
-    });
+  const [minF, hourF, domF, monthF, dowF] = CRON_FIELD_BOUNDS.map(
+    (b, i) => parseCronField(parts[i], b, expr),
+  );
+  // Vixie dom/dow semantics: when both restricted (not '*'), a day matches
+  // when EITHER field matches; when one is '*', the other decides.
+  function domDow(day, dow) {
+    if (domF.star && dowF.star) return true;
+    if (domF.star) return dowF.set.has(dow);
+    if (dowF.star) return domF.set.has(day);
+    return domF.set.has(day) || dowF.set.has(dow);
   }
   return {
-    match: (d) => {
-      const m = d.getUTCMinutes();
-      const h = d.getUTCHours();
-      const day = d.getUTCDate();
-      const mo = d.getUTCMonth() + 1;
-      const wd = d.getUTCDay();
-      return inList(m, min) && inList(h, hour) && inList(day, dom)
-        && inList(mo, month) && inList(wd, dow);
+    timeZone: tz,
+    minuteSet: minF.set,
+    hourSet: hourF.set,
+    monthSet: monthF.set,
+    domDow,
+    dayMatches(year, month, day) {
+      // day is a real calendar date here (nextCronMatch only feeds valid
+      // wall dates), so dom matching decides — never-fires comes out of the
+      // scan finding no valid day, not from a phantom Feb 30.
+      if (!monthF.set.has(month)) return false;
+      const dow = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+      return domDow(day, dow);
+    },
+    match(d) {
+      const p = d instanceof Date ? getWallParts(d, tz) : d;
+      return minF.set.has(p.minute) && hourF.set.has(p.hour)
+        && monthF.set.has(p.month) && domDow(p.day, p.dow);
     },
   };
+}
+
+function shiftWallDay(parts, days) {
+  const d = new Date(Date.UTC(parts.year, parts.month - 1, parts.day + days));
+  return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate() };
+}
+
+/**
+ * Next fire strictly after `from`, scanning wall days (day-coarse: at most
+ * maxDays+1 day checks, then minute scan inside a matching day) in the
+ * cron's timezone. Returns null when no fire within maxDays.
+ */
+function nextCronMatch(cron, from, maxDays) {
+  const tz = cron.timeZone;
+  const startParts = getWallParts(from, tz);
+  for (let d = 0; d <= maxDays; d++) {
+    const ymd = shiftWallDay(startParts, d);
+    if (!cron.dayMatches(ymd.year, ymd.month, ymd.day)) continue;
+    const dayStart = wallClockInstant(ymd.year, ymd.month, ymd.day, 0, 0, tz);
+    let t = Math.floor(Math.max(from.getTime(), dayStart.getTime()) / 60000) * 60000;
+    if (t <= from.getTime()) t += 60000;
+    const dayEnd = dayStart.getTime() + 26 * 3600000; // covers DST overlap days
+    for (; t < dayEnd; t += 60000) {
+      const p = getWallParts(new Date(t), tz);
+      if (p.day !== ymd.day || p.month !== ymd.month || p.year !== ymd.year) break;
+      if (cron.minuteSet.has(p.minute) && cron.hourSet.has(p.hour) && cron.domDow(p.day, p.dow)) {
+        return new Date(t);
+      }
+    }
+  }
+  return null;
 }
 
 /**
@@ -150,16 +307,13 @@ function computeNextFromTimeOfDay(from, timeOfDay, daysOfWeek, _tz) {
 }
 
 /**
- * Compute the next fire time after `from` using a cron expression.
- * Falls back to scanning minutes up to 31 days ahead.
+ * Compute the next fire time after `from` using a cron expression, in the
+ * cron's timezone (default UTC). Day-coarse scan up to 31 days ahead
+ * (matching the never-fires window semantics of the API layer).
  */
-function computeNextFromCron(from, cronExpr) {
-  const cron = parseCron(cronExpr);
-  for (let i = 1; i <= 31 * 24 * 60; i++) {
-    const c = new Date(from.getTime() + i * 60000);
-    if (cron.match(c)) return c;
-  }
-  return null;
+function computeNextFromCron(from, cronExpr, timeZone) {
+  const cron = parseCron(cronExpr, timeZone);
+  return nextCronMatch(cron, from, 31);
 }
 
 function getProp(obj, snakeKey, camelKey) {
@@ -223,7 +377,8 @@ function computeDue(schedule, now = new Date()) {
 
     // Advance cursor to next fire time
     if (cronExpr) {
-      cursor = computeNextFromCron(cursor, cronExpr);
+      const tz = getProp(schedule, 'timezone', 'timezone');
+      cursor = computeNextFromCron(cursor, cronExpr, tz);
     } else {
       const daysOfWeekRaw = getProp(schedule, 'days_of_week', 'daysOfWeek');
       const daysOfWeek = daysOfWeekRaw ? JSON.parse(daysOfWeekRaw) : [];
@@ -420,6 +575,9 @@ module.exports = {
   createSchedulerV1Queries,
   computeDue,
   parseCron,
+  getWallParts,
+  nextCronMatch,
   computeNextFromTimeOfDay,
   computeNextFromCron,
+  CRON_MAX_LENGTH,
 };

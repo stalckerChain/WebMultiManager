@@ -25,13 +25,34 @@ export const useSchedulesStore = defineStore('schedules', () => {
     }
   }
 
-  async function createSchedule({ projectName, profileId, timeOfDay, daysOfWeek, timezone, isActive, missedPolicy }) {
-    const body = { projectName, profileId, timeOfDay, daysOfWeek };
+  async function createSchedule({ projectName, profileId, timeOfDay, daysOfWeek, timezone, isActive, missedPolicy, cronExpr }) {
+    const body = { projectName, profileId };
+    if (cronExpr !== undefined && cronExpr !== null) {
+      // WMM-20261011-02: cron mode — weekly fields must be absent (server
+      // enforces the single-mode contract; never send both).
+      body.cronExpr = cronExpr;
+    } else {
+      body.timeOfDay = timeOfDay;
+      body.daysOfWeek = daysOfWeek;
+    }
     if (timezone !== undefined) body.timezone = timezone;
     if (isActive !== undefined) body.isActive = isActive;
     if (missedPolicy !== undefined) body.missedPolicy = missedPolicy;
     const { data } = await client.post('/api/v1/schedules', body);
     await fetchSchedules();
+    return data;
+  }
+
+  async function previewSchedule(input) {
+    const body = {};
+    if (input.cronExpr !== undefined && input.cronExpr !== null) {
+      body.cronExpr = input.cronExpr;
+    } else {
+      body.timeOfDay = input.timeOfDay;
+      body.daysOfWeek = input.daysOfWeek;
+    }
+    if (input.timezone !== undefined) body.timezone = input.timezone;
+    const { data } = await client.post('/api/v1/schedules/preview', body);
     return data;
   }
 
@@ -85,5 +106,6 @@ export const useSchedulesStore = defineStore('schedules', () => {
     schedules, occurrences, occCounts, loading,
     fetchSchedules, createSchedule, patchSchedule, deleteSchedule,
     fetchOccurrences, fetchOccCounts, runNow, cancelOccurrence,
+    previewSchedule,
   };
 });

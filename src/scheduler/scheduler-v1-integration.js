@@ -117,7 +117,7 @@ function createRuntimeScheduler(opts) {
         // Update next_fire_at for the schedule
         const daysOfWeekRaw = schedule.days_of_week ? JSON.parse(schedule.days_of_week) : [];
         if (schedule.cron_expr) {
-          const next = computeNextFromCron(new Date(), schedule.cron_expr);
+          const next = computeNextFromCron(new Date(), schedule.cron_expr, schedule.timezone);
           sq.updateNextFire(schedule.id, next ? next.toISOString() : null, schedule.last_fire_at);
         } else {
           const next = computeNextFromTimeOfDay(new Date(), schedule.time_of_day, daysOfWeekRaw || [], schedule.timezone);
