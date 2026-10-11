@@ -1,133 +1,115 @@
-# TASK — WMM-20261011-04: Унификация CP-тегов (коды ошибок, fallback, audit-имя, каталог)
+# TASK — WMM-20261011-05: Зонды widening-миграции без FK-побочки
 
 | Field | Value |
 |---|---|
-| Status | COMPLETED — принято владельцем 2026-10-11 (review re-proof пройден лично: pre-existing доказаны worktree-тестом на baseline) |
-| Completed | 2026-10-11. Контракт без исключений: INVALID_USER_INPUT ×4, fallback 500, audit-имя, каталог кодов; suites 1124/5 pre-existing + profiles 4/4 pre-existing, lint 0, build PASS. |
-| Baseline | `3714639` on main (close WMM-20261011-03 cronExpr-null microfix) |
-| Scope | Четыре точечные унификации control-plane без смены успешных путей: generic `INVALID_INPUT` → `INVALID_USER_INPUT` (4 места), unknown-fallback 503 → 500 (кроме upstream), смутное `audit('profile')` → `profile_target_unavailable`, центральный каталог кодов в `docs/API.md` |
-| Architecture | Контракт ошибок CP уже системный (`INVALID_<RESOURCE>_INPUT`, envelope `{error:{code,message}}`, границы 503 только для unavailable) — срез убирает последние исключения из правил, а не переизобретает контракт. Публичных успешных DTO не касается; GUI на кодах не завязан (generic display — проверено grep'ом) |
+| Status | DRAFT — согласовано с владельцем 2026-10-11 (выбрано вместо account-setup и hardening — точечная чистка, контекст свеж), к реализации |
+| Baseline | `4497fc2` on main (close WMM-20261011-04 CP tags unification) |
+| Scope | Починить task-probe в `migrateAutomationV1Statuses` (`schema.js:243-246`): детектить CHECK-форму, а не отсутствие FK-родителя; зонды — в savepoint с rollback (без мусорных строк при крахе). Больше ничего |
+| Architecture | Зонд должен отвечать ровно на один вопрос («CHECK уже широкая?»). Сейчас task-зонд отвечает на два (CHECK + «есть ли родитель»), поэтому на пустой БД с включённым FK всегда врёт `needsTaskWidening=true` и каждый проход перестраивает таблицу вхолостую. Фикс изолирует зонд от FK и от коммита |
 | Persistent Goal | §15 ниже, активировать до реализации |
 
 ## 1. Context and goal
 
-Аудит `src/control-plane/*.js` (подготовка среза) показал: контракт в целом соблюдается, но есть четыре класса исключений:
+Механика бага (`schema.js:232-248`):
 
-1. **Generic `INVALID_INPUT`** в 4 местах против конвенции `INVALID_<RESOURCE>_INPUT` везде: `routes.js:220` (PATCH /auth/me — nothing to update), `:1997` (operator enable/disable — userId required), `:2020` (operator PATCH user — nothing to update), `users.js:298` (`setLimits` — nothing to update; плюс catch-список `:2046`).
-2. **Unknown-fallback 503**: `sendRunError`/`sendScheduleError` маппят genuinely unknown локальные коды в `503 RUNTIME_UNAVAILABLE` (`map[code] || [503, ...]`). Неизвестный баг — не «runtime недоступен», а 500. (Upstream-неизвестное остаётся 503 — апстрим действительно недоступен/непонятен.)
-3. **Смутное audit-имя**: `audit('profile', ...)` (`routes.js:534`, profileTarget упал) — единственное одноглавое имя среди `profile_create/get/update/...`. Audit свободный (allowlist нет, `routes.js:101-105`), переименование безопасно.
-4. **Нет каталога кодов**: полный список CP-кодов живёт только в коде; `docs/API.md` фиксирует коды точечно. Дрейф контракта отследить нечем.
+- Task-зонд вставляет строку с `run_id='__migrate_probe__'`, которого нет в `automation_runs_v1`. При `PRAGMA foreign_keys=ON` вставка падает **по FK**, а не по CHECK — `catch` ставит `needsTaskWidening=true` всегда, даже на уже-широкой таблице.
+- Следствие: каждый `migrateTables`-проход (каждый старт процесса) делает `DROP + CREATE + reindex` пустой tasks-таблицы вхолостую; с данными — полное копирование вхолостую. Корректно, но шумно, медленно на больших tasks и маскирует реальное состояние.
+- Вторая трещина: зонды пишут DELETE-ом, а не rollback'ом. Крах между INSERT и DELETE оставляет мусорные `__migrate_probe__` строки, видимые в обычных SELECT (а заодно ломают будущие зонды: родитель есть → FK-часть проходит).
 
-Цель: контракт без исключений + каталог как регресс-якорь. Поведение успешных путей и всех известных ошибок — 1:1.
+Цель: зонд детектит только CHECK; после зондов — ноль следов при любом исходе.
 
 ## 2. Scope
 
 In scope:
 
-- `INVALID_USER_INPUT` (новый код, 400, текст как раньше — «Nothing to update» / «userId is required»): `routes.js:220`, `:1997`, `:2020`, `users.js:298` + catch-список `:2046` (`INVALID_INPUT` → `INVALID_USER_INPUT`). Других `INVALID_INPUT` в CP нет (проверено grep'ом при подготовке; перепроверить при реализации — ноль совпадений после).
-- Fallback: `sendRunError`/`sendScheduleError` — неизвестный **локальный** код → `500 { code: INTERNAL_ERROR, message: 'Internal error' }` (текст зафиксировать при реализации, английский диагностический как у соседей). Ветка `RUNTIME_UPSTREAM`-неизвестное → 503 как сейчас (не трогать). Явные карты кодов/статусов не меняются.
-- `audit('profile', ...)` `:534` → `audit('profile_target_unavailable', ...)` (тот же payload).
-- `docs/API.md`: центральная таблица кодов (код → статус → значение) по всем публичным CP-ответам + пометка internal flat-shape границы (`{error, code}` внутри `/internal/*` — осознанно, не унифицировать).
-- Тесты: 4 переименованные точки по HTTP (статус+код+текст), fallback 500 на синтетическом unknown-коде (оба sender'а), audit-имя (лог-шпион или grep-assert — на усмотрение), каталог-консистентность spot-check (коды из таблицы отвечают заявленными статусами — минимум изменённые + fallback).
+- `migrateAutomationV1Statuses`: оба зонда обернуть в `SAVEPOINT probe; ... ROLLBACK TO probe; RELEASE probe` (вместо INSERT+DELETE). Task-зонд: сначала вставить родителя `__migrate_probe__` в runs (внутри того же savepoint), потом task-строку; CHECK-нарушение → `needsTaskWidening=true`, успех → false; затем rollback уносит обе строки.
+- Поведение при реально-узкой CHECK — 1:1 как сейчас (rebuild-путь, integrity-check, FK OFF/ON вокруг — не трогать).
+- Тесты: пустая БД (FK ON): второй проход — schema-SQL tasks идентичен первому (никакого rebuild), probe-строк нет; узкая CHECK БД — widening срабатывает как раньше; FK OFF — то же; краш-симуляция не нужна (rollback структурный), но тест «после migrateTables нет строк `__migrate_probe__`» обязателен.
+- `CHANGELOG.md` одной строкой.
 
 Out of scope (строго):
 
-- browser-маппинг (`sendBrowserError`, `BROWSER_START_FAILED` 503 — системен, не трогать);
-- internal flat-envelope (`{error, code}` в `/internal/*` — осознанная граница, зафиксировать в доках);
-- остальные audit-имена; provisioner-маппинг (`mapProvisionerError`, 502 — системен);
-- тексты message (не переписывать, только коды и один fallback-текст);
-- GUI (совпадений по кодам нет — изменений не требует; проверить grep'ом при реализации);
-- cron/арбитр/БД/тик-механика.
+- смена rebuild-паттерна, CHECK-наборов, max_parallel-ветки, integrity-чеков;
+- перенос ensure-блоков, трогание `migrateTables` порядка;
+- удаление `SAVEPOINT`-непонимающих путей (better-sqlite3 exec поддерживает — проверить при реализации);
+- GUI/build/smoke (не затрагиваются); доки кроме CHANGELOG.
 
 ## 3. Confirmed current state (code references — проверять на baseline перед правками)
 
-- `routes.js:220` (`INVALID_INPUT`, auth/me), `:1997` (enable/disable), `:2020` (operator PATCH), `:2046` (catch-список с `INVALID_INPUT`), `users.js:298` (`setLimits`).
-- `sendRunError` (`routes.js:1348-1374`): карта + `|| [503, 'Runtime service is unavailable']`; `sendScheduleError` (`:1574-1591`) падает в `sendRunError` для прочего.
-- `audit('profile', ...)` `:534` (profileContext catch); `audit()` `:101-105` (свободная форма).
-- 503-употребления `:153-2110` — все genuine unavailable (CONTROL_PLANE_/RUNTIME_/CATALOGUE_/BROWSER_START/DISPATCH_PAUSED) — не трогать (перепроверить diff'ом при реализации: fallback-правка не должна коснуться ни одного).
-- GUI: `grep RUNTIME_UNAVAILABLE|INTERNAL_ERROR|INVALID_INPUT gui/src` — пусто (проверить снова при реализации).
-- Тесты-опоры: integration control-plane-* (матчат `RUNTIME_UNAVAILABLE` на genuine-путях — должны остаться green).
+- Зонды `:240-246` (run без FK-проблем — у runs нет внешних ключей; task с `run_id='__migrate_probe__'` — FK-проблема), ранний return `:248`, rebuild `:255-308`, integrity `:320-323`.
+- FK tasks→runs: `AUTOMATION_V1_TABLES_SQL` (`:80`, `ON DELETE CASCADE`).
+- `initDatabase` ставит `foreign_keys=ON` (`db/index.js:43`) — путь по умолчанию всегда с FK.
+- Пустая БД сегодня: каждый проход `needsTaskWidening=true` → rebuild (доказать тестом «SQL изменился» до фикса — красный тест, затем зелёный).
 
 ## 4. Required design
 
-```text
-INVALID_INPUT (4 места) -> INVALID_USER_INPUT, 400, тексты 1:1
-unknown local code      -> 500 INTERNAL_ERROR (оба sender'а)
-unknown upstream code   -> 503 как раньше
-audit('profile')        -> audit('profile_target_unavailable')
-docs/API.md             -> таблица кодов (полная по публичному CP)
+```sql
+SAVEPOINT probe;
+INSERT INTO automation_runs_v1 (...) VALUES ('__migrate_probe__', ...);  -- родитель для task-зонда
+-- run-зонд и task-зонд как сейчас (CHECK решает исход);
+ROLLBACK TO probe;
+RELEASE probe;
 ```
 
-- Новый код добавляется в обе карты (`sendRunError`-стиль мест — проверить, где `INVALID_*_INPUT` перечислены; если карты кода не содержат input-коды в явном виде — только тесты + каталог).
-- Fallback-текст 500: `'Internal error'` (английский диагностический, UI локализует сам — конвенция TS §18.1).
-- Каталог в доках: код, статус, односложное значение, пометка internal-границы. Каталог — часть acceptance (spot-check тестом).
+- Run-зонд оставить как есть по смыслу, но тоже внутри savepoint (убрать DELETE-строки — rollback вместо них).
+- `catch` семантика та же (любая ошибка зонда → widening=true — fail-closed сохраняется).
+- SAVEPOINT внутри/вне внешней транзакции: `migrateTables` вызывает функцию вне транзакции (проверить при реализации; widening-транзакция `:255` стартует позже — savepoint до неё корректен).
 
 ## 5. Functional / non-functional requirements
 
-- PATCH /auth/me `{}` → 400 `INVALID_USER_INPUT` (был `INVALID_INPUT`); operator enable без userId → 400 `INVALID_USER_INPUT`; operator PATCH `{}` → 400 `INVALID_USER_INPUT`; `setLimits` без лимитов → 400 `INVALID_USER_INPUT` (через `:2046`).
-- Синтетический unknown-код через оба sender'а → 500 `INTERNAL_ERROR` (было 503).
-- Все genuine-503/400/404/409 пути — байт-в-байт как раньше (diff ревью + suites).
-- Логи: audit-имя новое только в `:534`; уровни/форматы не меняются.
-- Ноль новых секретов; envelope не меняется.
+- Пустая wide-БД, FK ON: два прохода подряд — `sqlite_master`-SQL обеих v1-таблиц идентичен (rebuild не было); строк `__migrate_probe__` нет.
+- Narrow-БД (старый CHECK): widening срабатывает, данные 1×1 целы (существующие кейсы green).
+- FK OFF: то же поведение (зонд не зависит от pragma).
+- Perf: пустой проход — два table_info + два savepoint-зонда, без DDL.
 
 ## 6. Migration and rollback
 
-Нет (строки кода). Rollback = revert. Совместимость клиентов: GUI кодов не читает; внешние интеграции, матчившие `INVALID_INPUT`, получат `INVALID_USER_INPUT` — зафиксировано как breaking-нота в CHANGELOG (риск минимальный: код был generic-мусором).
+Нет (внутренняя механика существующей миграции). Rollback = revert.
 
 ## 7. Implementation plan (пошагово, порядок обязателен)
 
-1. [x] **Переименование.** 4 места + catch-список + тесты HTTP-матрицы.
-2. [x] **Fallback 500.** Оба sender'а + тесты синтетики + genuine-пути green.
-3. [x] **Audit-имя + каталог доков** (+ spot-check тест).
-4. [x] **Проверки §8.** `ToDo.md` только после acceptance.
+1. [ ] **Зонды в savepoint + родитель.** `schema.js:240-246` + красный-then-зелёный тест «нет rebuild на пустой».
+2. [ ] **Тесты.** §5-матрица + регрессия widening + отсутствие probe-мусора.
+3. [ ] **CHANGELOG.** Проверки §8.
 
 ## 8. Verification
 
 ```bash
 npx vitest run tests/unit tests/integration/control-plane-scheduler-arbiter.test.js tests/integration/control-plane-provisioner.test.js
 npm run lint
-npm run build --prefix gui
 ```
 
-Build формально не затронут (GUI не меняется), но прогон обязателен как no-op gate. Живой smoke не требуется (строки ответов, покрыты HTTP-тестами; стенд не нужен).
-
-### Фактические результаты (review re-proof, 2026-10-11)
-
-- §8-команда: **1124 passed / 5 failed** (все 5 — `profile-path` pre-existing); `control-plane-profiles` 4 fail доказаны pre-existing лично (identical на worktree чистого baseline `34d61ed` и текущем дереве).
-- Новый `control-plane-error-contract.test.js`: **10/10** (стабильно); `INVALID_INPUT` bare-совпадений в `src/control-plane` — ноль.
-- `npm run lint`: **0 errors / 43 warnings**; `npm run build --prefix gui`: **PASS 11.64s**.
+Build GUI и живой smoke не требуются (схема-локально, покрыта unit; стенд не нужен).
 
 ## 9. Acceptance criteria
 
-1. 4 точки отвечают `INVALID_USER_INPUT` 400; `INVALID_INPUT` отсутствует в `src/control-plane` (grep-proof).
-2. Unknown-local → 500 оба sender'а; genuine-пути без изменений (diff + suites).
-3. Audit-имя заменено; каталог в доках + spot-check green.
-4. Suites PASS (кроме pre-existing), lint 0 errors, build PASS.
+1. Красный-до/зелёный-после тест rebuild-отсутствия на пустой БД (FK ON).
+2. Narrow-widening и данные — без регрессии.
+3. Ноль `__migrate_probe__` строк после любого прохода.
+4. Suites PASS (кроме pre-existing), lint 0 errors.
 
 ## 10. Risks and stop conditions
 
-- Тесты, завязанные на `INVALID_INPUT` (найти grep'ом — при подготовке в src совпадений кроме 4 мест нет; тесты проверить при реализации; обновить, не ослабляя).
-- Fallback 500 может вскрыть места, молча глотавшие баги под 503 (это и есть цель — каждый такой кейс разобрать, не маскировать).
-- GUI-матчинг перепроверить (подготовка показала пустоту).
-- Стоп: требование менять browser/internal/provisioner-маппинги или тексты.
+- SAVEPOINT внутри better-sqlite3 `db.transaction` запрещён как DDL? — нет, SAVEPOINT это не PRAGMA; но если `migrateTables` когда-либо вызовет функцию внутри своей транзакции — вложенный savepoint всё равно валиден в SQLite. Проверить отсутствие обёртки при реализации.
+- Probe-родитель с `id='__migrate_probe__'` при rollback не виден nikому — конкурентных писателей в migrate-фазе нет (single writer, старт процесса).
+- Стоп: требование менять rebuild/CHECK или порядок миграций.
 
 ## 11. Documentation requirements
 
-`docs/API.md` (таблица кодов + internal-граница), `CHANGELOG.md` (entry + breaking-нота `INVALID_INPUT`→`INVALID_USER_INPUT`). SLO нет.
+`CHANGELOG.md` одной строкой. SLO нет.
 
 ## 12. Definition of Done
 
-Все критерии §9 с evidence (HTTP-матрица, grep-proofs, suites/lint/build). Исключений из контракта не осталось.
+Критерии §9 с evidence. Пустой проход — тихий no-op.
 
 ## 13. Follow-ups (не входят)
 
-- Task-probe побочка; account-setup редизайн; deploy hardening; capacity-тест; profile-path baseline; system_config-ключи; WS-push; revoke гранта; periodic revalidation.
+Account-setup редизайн; deploy hardening; capacity; profile-path baseline; system_config-ключи; WS-push; revoke; periodic revalidation.
 
-## 14. Open questions (закрыть до/во время реализации, решения — в evidence)
+## 14. Open questions
 
-1. Точный английский текст fallback-500 (`'Internal error'` — подтвердить).
-2. Формат таблицы каталога (код/статус/значение — достаточно).
+Нет (savepoint-паттерн стандартный для better-sqlite3 через exec).
 
 ## 15. Persistent Goal
 
-Довести WMM-20261011-04 до green: четыре унификации с HTTP/grep-proofs, genuine-пути 1:1, каталог как якорь. После failure — конкретный шаг, не отчёт. Стоп только при требовании лезть в browser/internal/provisioner-контракты.
+Довести WMM-20261011-05 до green одной аккуратной правкой зондов с красный/зелёный-доказательством. После failure — конкретный шаг, не отчёт. Стоп только при требовании менять rebuild/CHECK/порядок.
