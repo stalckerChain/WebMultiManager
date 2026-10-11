@@ -35,8 +35,8 @@ COMPLETED 2026-10-10 (CP 404/409-матрица, runtime 404/409, tick failed б
 re-proof лично) и **WMM-20261010-03 offer-time policy-check**
 COMPLETED 2026-10-10 (offer 400/404/409 до upsert, тик маппит отказ, live
 disable→failed→re-enable→completed, миграция аддитивна; review re-proof
-лично). Кандидаты на следующие срезы: task-probe побочка, account-setup
-редизайн, deploy hardening. **WMM-20261010-04 legacy slice 2
+лично). Кандидаты на следующие срезы: task-probe побочка (закрыта в
+WMM-20261011-05), deploy hardening. **WMM-20261010-04 legacy slice 2
 (дроп кода/схемы)** COMPLETED 2026-10-10/11 (split queue-модуля
 побайтово, дроп кода/GUI/схемы с backup-гейтом и FK-safe порядком,
 live-стенд: legacy-таблицы ушли, 404-матрица, reservation acquire/release,

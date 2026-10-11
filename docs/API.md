@@ -783,7 +783,7 @@ genuine-пути отвечают заявленными статусами.
 | `GET/POST /api/runs/*` (включая `POST /:id/start`) | 404 (роутер удалён) |
 | `POST /api/internal/runs/:id/task-status` | 404 (роутер удалён) |
 | `GET/POST/PUT/DELETE /api/schedules/*` | 404 (роутер удалён) |
-| `*/api/account-setup/*` | 404 (роутер удалён; bulk account-setup мёртв с 10-01) |
+| `*/api/account-setup/*` | 404 (роутер удалён; bulk account-setup не восстанавливается — вердикт владельца 2026-10-11) |
 
 404 (не 410) — freeze-эпоха закончилась, префиксы больше не существуют;
 дефолтный Express 404. Тела ошибок нет.
