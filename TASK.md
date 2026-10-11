@@ -1,122 +1,152 @@
-# TASK — WMM-20261011-05: Зонды widening-миграции без FK-побочки
+# TASK — WMM-20261011-06: Account-setup как v1-catalogue проект (редизайн без stAuto0)
 
 | Field | Value |
 |---|---|
-| Status | COMPLETED — принято владельцем 2026-10-11 (review re-proof пройден лично: красный/зелёный stash-тестом) |
-| Completed | 2026-10-11. Зонды отвечают только на CHECK: savepoint + родитель, ноль мусора; suites 1111/5 pre-existing, provisioner 17/17, lint 0. |
-| Baseline | `4497fc2` on main (close WMM-20261011-04 CP tags unification) |
-| Scope | Починить task-probe в `migrateAutomationV1Statuses` (`schema.js:243-246`): детектить CHECK-форму, а не отсутствие FK-родителя; зонды — в savepoint с rollback (без мусорных строк при крахе). Больше ничего |
-| Architecture | Зонд должен отвечать ровно на один вопрос («CHECK уже широкая?»). Сейчас task-зонд отвечает на два (CHECK + «есть ли родитель»), поэтому на пустой БД с включённым FK всегда врёт `needsTaskWidening=true` и каждый проход перестраивает таблицу вхолостую. Фикс изолирует зонд от FK и от коммита |
+| Status | DRAFT — согласовано с владельцем 2026-10-11 (выбрано вместо hardening — восстановить убитую slice-2 фичу v1-нативно), к реализации |
+| Baseline | `dffbb32` on main (close WMM-20261011-05 probe isolation) |
+| Scope | Восстановить bulk account-setup (`create`, затем `distribute`) поверх v1-движка: привилегированный write-контракт доверенной автоматизации (создание профилей + назначение полей из процесса проекта), secret-гигиена пароля, прогресс через task-лог, визард в UI. Python-логика — операторским catalogue-проектом (контент вне репозитория); платформа даёт контракт, пример-скелет манифеста и UI |
+| Architecture | Инверсия старого пути: раньше сервер спавнил чужой stAuto0-скрипт (`cwd=~/AI/stAuto0`, `MM_TOKEN` в env, журналы на fs, операции в памяти). Теперь — обычный доверенный проект каталога (`main.py --webmm-context-file`, snapshot-pin, lease, лог, cancel/timeout даром), а сервер добавляет ровно недостающее: узкий привилегированный канал записи + политику секретов. Никакого spawn-from-server, журналов и токенов в env |
 | Persistent Goal | §15 ниже, активировать до реализации |
 
 ## 1. Context and goal
 
-Механика бага (`schema.js:232-248`):
+Что умерло в slice 2 (факты, восстановлены из `f9783f7~1`):
 
-- Task-зонд вставляет строку с `run_id='__migrate_probe__'`, которого нет в `automation_runs_v1`. При `PRAGMA foreign_keys=ON` вставка падает **по FK**, а не по CHECK — `catch` ставит `needsTaskWidening=true` всегда, даже на уже-широкой таблице.
-- Следствие: каждый `migrateTables`-проход (каждый старт процесса) делает `DROP + CREATE + reindex` пустой tasks-таблицы вхолостую; с данными — полное копирование вхолостую. Корректно, но шумно, медленно на больших tasks и маскирует реальное состояние.
-- Вторая трещина: зонды пишут DELETE-ом, а не rollback'ом. Крах между INSERT и DELETE оставляет мусорные `__migrate_probe__` строки, видимые в обычных SELECT (а заодно ломают будущие зонды: родитель есть → FK-часть проходит).
+- `POST /api/account-setup` (`mode: create` — count ≤500, start_number, timezone, Zerion `extension_id` + пароль + `assign_emails`; `mode: distribute` — до 500 `profile_ids`) → спавн `stAuto0/scripts/setup_accounts.py` (`python.exe`, `cwd=stAuto0`, `MM_TOKEN`/`MM_PORT` в env, payload в stdin, прогресс — stdout JSONL, журналы `stAuto0/config/account_setup/*.json`, операции — in-memory Map, `GET /:id` poll, `POST /:id/stop`).
+- GUI `AccountSetupModal.vue` (пикер расширения, suggested `start_number` по `auto_NNN`-максимуму, пароль, прогресс-пул).
+- Python через localhost-колбэки создавал профили и раздавал email (точный протокол Python-стороны — вне репозитория, невосстановим отсюда).
 
-Цель: зонд детектит только CHECK; после зондов — ноль следов при любом исходе.
+Что живо и переиспользуется: `acquireProfileSlot`/reservation (`internal.js`, slot-queue 10-04), extensions valid+enabled allowlist, v1 runs (submit/logs/cancel/timeout/lease/snapshot-pins), `Schedules/Projects` UI-паттерны.
+
+Разрыв: v1-автоматизации намеренно не дают серверных секретов и мутаций (TS §14: строго необходимый контекст). Bulk-создание без привилегированной записи невозможно — это и есть ядро среза: узкий, аудируемый write-контракт только для доверенных catalogue-проектов.
 
 ## 2. Scope
 
-In scope:
+In scope (порядок §7):
 
-- `migrateAutomationV1Statuses`: оба зонда обернуть в `SAVEPOINT probe; ... ROLLBACK TO probe; RELEASE probe` (вместо INSERT+DELETE). Task-зонд: сначала вставить родителя `__migrate_probe__` в runs (внутри того же savepoint), потом task-строку; CHECK-нарушение → `needsTaskWidening=true`, успех → false; затем rollback уносит обе строки.
-- Поведение при реально-узкой CHECK — 1:1 как сейчас (rebuild-путь, integrity-check, FK OFF/ON вокруг — не трогать).
-- Тесты: пустая БД (FK ON): второй проход — schema-SQL tasks идентичен первому (никакого rebuild), probe-строк нет; узкая CHECK БД — widening срабатывает как раньше; FK OFF — то же; краш-симуляция не нужна (rollback структурный), но тест «после migrateTables нет строк `__migrate_probe__`» обязателен.
-- `CHANGELOG.md` одной строкой.
+- **A. Write-контракт** (`automation-runtime` + executor): доверенный процесс проекта может запросить у рантайма строго: `profile.create` (name по `auto_NNN`-аллокатору сервера, timezone/locale из валидированного конфига), `profile.setFields` (whitelist полей: email/пароли-аккаунтов — список зафиксировать при реализации по TS §10.5, seed/private-key — никогда), `reservation.acquire/release` (существующий slot-механизм). Канал — тот же защищённый context/обратный вызов, что CDP-контекст (0600-файл/`--webmm-context-file` расширение, не env, не argv — решение при реализации, без новых секретов в `ps`). Каждый вызов — audit-запись (кто/что/когда, без значений). Всё остальное API процессу недоступно (нет токена — как сейчас).
+- **B. Secret-гигиена**: пароль unlock/аккаунтов идёт только через валидированный project-config → context-файл 0600 → стирается в `finally` (паттерн TS §14); запрет попадания в run.log (redaction-гейт тестом: `grep` лога после прогона), в snapshot-ответы API, в WS-events; в БД — только необходимость (решить: хранить ли вообще; предпочтительно нет — пароль живёт время операции).
+- **C. Прогресс**: per-account прогресс — через task-лог tail (существующий `log` endpoint) + парсинг `account_name/stage` строк executor'ом в task-метаданные? Решение при реализации: минимум — структурированные stage-строки в логе + UI-пул лога; без новых таблиц, если хватает.
+- **D. Catalogue-скелет**: `docs/`-пример `project.json` + `main.py`-скелет account-setup проекта (контракт контекста, стадии, коды выхода) — как операторская документация, НЕ исполняемый код в `/automation` (каталог — владение оператора).
+- **E. UI-визард**: модалка создания (`count/start_number/timezone/extension/password/assign_emails` — поля 1:1 со старым modal) → submit v1-run → монитор (стадии из лога, cancel) → финиш. Distribute-режим — вторым этапом внутри среза только если create закрыт и owner подтверждает (§14.1); иначе вынести.
+- Тесты: unit (контракт allow/deny-матрица, secret-redaction лога, audit-строки), integration (create N=3 живьём: профили созданы серверным аллокатором, пароль нигде, lease held, cancel mid-run чистит), live smoke на стенде.
+- Доки: `docs/API.md` (write-контракт + секреты), операторская дока проекта-скелета, `CHANGELOG.md`.
 
 Out of scope (строго):
 
-- смена rebuild-паттерна, CHECK-наборов, max_parallel-ветки, integrity-чеков;
-- перенос ensure-блоков, трогание `migrateTables` порядка;
-- удаление `SAVEPOINT`-непонимающих путей (better-sqlite3 exec поддерживает — проверить при реализации);
-- GUI/build/smoke (не затрагиваются); доки кроме CHANGELOG.
+- сам Python-контент `setup_accounts.py` (пишет оператор по скелету D — вне репозитория и приёмки);
+- произвольные серверные мутации из автоматизации (только whitelist A);
+- хранение seed-phrase/private keys (запрет TS §10.5 — без исключений);
+- distribute-режим — только после create + вердикт §14.1 (иначе follow-up);
+- перепроектирование setup-reservation (жив и достаточен);
+- cron/арбитр/БД-механика, WS-push, revoke.
 
 ## 3. Confirmed current state (code references — проверять на baseline перед правками)
 
-- Зонды `:240-246` (run без FK-проблем — у runs нет внешних ключей; task с `run_id='__migrate_probe__'` — FK-проблема), ранний return `:248`, rebuild `:255-308`, integrity `:320-323`.
-- FK tasks→runs: `AUTOMATION_V1_TABLES_SQL` (`:80`, `ON DELETE CASCADE`).
-- `initDatabase` ставит `foreign_keys=ON` (`db/index.js:43`) — путь по умолчанию всегда с FK.
-- Пустая БД сегодня: каждый проход `needsTaskWidening=true` → rebuild (доказать тестом «SQL изменился» до фикса — красный тест, затем зелёный).
+- Удалены slice 2: `api/account-setup.js` (spawn/journal/operations-Map), `AccountSetupModal.vue`, `api/internal-runs.js` (часть колбэков), `config/stauto0-config.js`.
+- Живо: `acquireProfileSlot` + `releaseSetupReservationsForOwner` (`api/internal.js:11-17,159-177`, экспортируется), slot-queue (`services/profile-slot-queue.js`), extensions allowlist, v1 executor (`submit/queries/cancel`, caps константами, lease), context-file паттерн (`--webmm-context-file`, 0600, `finally` — строки зафиксировать при реализации).
+- Старая валидация (ориентир полей, не код): `validate.js:130-141` (`accountSetupSchema`: create count 1-500/start_number/timezone 1-100/extension_id/password 1-500/assign_emails; distribute profile_ids UUID ≤500).
+- Старый modal (ориентир UX): suggested start по `auto_NNN`-max, Zerion-пикер по enabled, пароль очищается в UI после финиша (`form.password=''`).
+- TS границы: §10.5 (секреты), §14 (минимум контекста, 0600, finally), §11-12 (прокси/расширения), §17 (auth на каждый вызов — процесс без токена, авторизация = сам факт доверенного запуска + audit).
 
 ## 4. Required design
 
-```sql
-SAVEPOINT probe;
-INSERT INTO automation_runs_v1 (...) VALUES ('__migrate_probe__', ...);  -- родитель для task-зонда
--- run-зонд и task-зонд как сейчас (CHECK решает исход);
-ROLLBACK TO probe;
-RELEASE probe;
+### 4.1 Write-канал (сердце среза)
+
+```text
+trusted run --(context file 0600, рядом с CDP-контекстом)--> runtime broker:
+  profile.create { nameHint?, timezone, locale } -> { profileId } (имя аллоцирует СЕРВЕР: auto_NNN max+1, атомарно)
+  profile.setFields { profileId, fields⊂whitelist } -> ok (whitelist §2A; значения — только из валидированного конфига запуска)
+  reservation.acquire/release (существующий механизм, ownerId = runTaskId)
+любой иной вызов -> отказ + audit; audit каждого вызова (без значений полей)
 ```
 
-- Run-зонд оставить как есть по смыслу, но тоже внутри savepoint (убрать DELETE-строки — rollback вместо них).
-- `catch` семантика та же (любая ошибка зонда → widening=true — fail-closed сохраняется).
-- SAVEPOINT внутри/вне внешней транзакции: `migrateTables` вызывает функцию вне транзакции (проверить при реализации; widening-транзакция `:255` стартует позже — savepoint до неё корректен).
+- Никакого bearer-токена процессу (граница 07-01/09-03 не меняется); авторизация — «этот процесс = этот доверенный run» (контекст уже это доказывает для CDP).
+- Rate-limit/validator на каждый вызов (count ≤500 суммарно на run — анти-абуз аллокатором).
+- Whitelist полей фиксируется в коде константой + тест allow/deny; расширение — только код-ревью, не конфиг.
+
+### 4.2 Секреты
+
+```text
+UI password -> POST /runs config (TLS) -> валидация -> context-файл 0600
+  -> процесс читает -> finally: shred файла; run.log: redacted (***)
+  -> API/WS/БД: пароля нет нигде (assert'ы)
+```
+
+- `assign_emails`/аккаунтные пароли — та же труба. Seed/private keys — reject на валидации конфига.
+
+### 4.3 Прогресс и завершение
+
+- Стадии `queued → creating(N/M) → assigning → completed/partial/failed` — строками в task-лог (формат зафиксировать) + агрегация executor'ом в task.status/error_code по существующим правилам; cancel mid-run — существующий graceful→kill + cleanup слотов (проверить живьём).
+- UI пулит лог/status (паттерн Runs UI, без нового WS).
 
 ## 5. Functional / non-functional requirements
 
-- Пустая wide-БД, FK ON: два прохода подряд — `sqlite_master`-SQL обеих v1-таблиц идентичен (rebuild не было); строк `__migrate_probe__` нет.
-- Narrow-БД (старый CHECK): widening срабатывает, данные 1×1 целы (существующие кейсы green).
-- FK OFF: то же поведение (зонд не зависит от pragma).
-- Perf: пустой проход — два table_info + два savepoint-зонда, без DDL.
+- Create N=3 живьём: 3 профиля `auto_K..K+2` созданы серверным аллокатором (атомарно, без дублей при повторе), timezone/locale применены, Zerion-гейт (disabled → отказ до запуска), пароль отсутствует в логе/API/WS/БД (grep-assert), lease held весь run, heartbeat alive, грант released.
+- Distribute — только по §14.1 (иначе срез закрывается на create + follow-up).
+- Отрицательные: недоверенный/некаталог-процесс каналом не обладает (архитектурно — не вызывается); whitelistнарушение → отказ+audit; count>500 → 400; повтор submit (Idempotency-Key/тот же конфиг) не дублирует профили (аллокатор идемпотентен по runId — решение при реализации).
+- Perf: аллокатор — одна транзакция; audit — best-effort (не валит вызов).
 
 ## 6. Migration and rollback
 
-Нет (внутренняя механика существующей миграции). Rollback = revert.
+Схема: только если понадобится audit-таблица — предпочтительно БЕЗ неё (audit в лог, как сейчас `audit()`); если таблица — аддитивная миграция. Rollback = revert + удаление скелета из доков (каталог оператора не трогаем — его там и нет).
 
 ## 7. Implementation plan (пошагово, порядок обязателен)
 
-1. [x] **Зонды в savepoint + родитель.** `schema.js:240-246` + красный-then-зелёный тест «нет rebuild на пустой».
-2. [x] **Тесты.** §5-матрица + регрессия widening + отсутствие probe-мусора.
-3. [x] **CHANGELOG.** Проверки §8.
+1. [ ] **Вердикт §14.1** (create-only vs +distribute) — до кода, с владельцем.
+2. [ ] **Write-контракт A** (broker + allow/deny + audit) + unit-матрица.
+3. [ ] **Секреты B** (труба + redaction-гейты) + negative-тесты.
+4. [ ] **Прогресс C** (формат стадий + агрегация, без новых таблиц если хватает).
+5. [ ] **Скелет D + UI E** (визард + монитор + i18n).
+6. [ ] **Smoke live** (create N=3 + cancel + distribute-если-вердикт) + доки + CHANGELOG.
+7. [ ] **Проверки §8.**
 
 ## 8. Verification
 
 ```bash
 npx vitest run tests/unit tests/unit/scheduler-arbiter.test.js tests/integration/control-plane-provisioner.test.js
 npm run lint
+npm run build --prefix gui
 ```
 
-Build GUI и живой smoke не требуются (схема-локально, покрыта unit; стенд не нужен).
-
-### Фактические результаты (review re-proof, 2026-10-11)
-
-- Красный-до/зелёный-после: новый no-rebuild тест падает на старом `schema.js` (stash только src), зелёный на фиксе.
-- Suites: **1111 passed / 5 failed** (все 5 — `profile-path` pre-existing), provisioner **17/17**, scheduler-arbiter **17/17**, lint **0 errors / 43 warnings**.
-- Попутно найден и исправлен здесь же (§8): phantom-путь `tests/integration/control-plane-scheduler-arbiter.test.js` не существует — vitest его молча игнорил; §8 указывает реальный `tests/unit/scheduler-arbiter.test.js`. Прошлые TASKи с тем же путём фактически гоняли suites без arbiter-файла.
+Плюс живой smoke на approved host (образ с пересборкой): create-mode end-to-end §5 + secret-grep лога/БД + cancel-mid-run + (distribute по вердикту).
 
 ## 9. Acceptance criteria
 
-1. Красный-до/зелёный-после тест rebuild-отсутствия на пустой БД (FK ON).
-2. Narrow-widening и данные — без регрессии.
-3. Ноль `__migrate_probe__` строк после любого прохода.
-4. Suites PASS (кроме pre-existing), lint 0 errors.
+1. Write-allow/deny матрица green; вне-whitelist вызовы невозможны архитектурно (не флагом).
+2. Пароль нигде кроме 0600-контекста времени операции (grep-asserts по логу/API/WS/БД).
+3. Live create N=3 по §5 (аллокатор, Zerion-гейт, lease, cancel, audit без значений).
+4. Suites PASS (кроме pre-existing), lint 0, build PASS, живой smoke PASS.
+5. Distribute: либо закрыт живьём, либо вынесен follow-up вердиктом §14.1.
 
 ## 10. Risks and stop conditions
 
-- SAVEPOINT внутри better-sqlite3 `db.transaction` запрещён как DDL? — нет, SAVEPOINT это не PRAGMA; но если `migrateTables` когда-либо вызовет функцию внутри своей транзакции — вложенный savepoint всё равно валиден в SQLite. Проверить отсутствие обёртки при реализации.
-- Probe-родитель с `id='__migrate_probe__'` при rollback не виден nikому — конкурентных писателей в migrate-фазе нет (single writer, старт процесса).
-- Стоп: требование менять rebuild/CHECK или порядок миграций.
+- Привилегированная запись из автоматизации — самый чувствительный контракт проекта: любое расширение whitelist сверх §2A — стоп с security decision владельца, не молча.
+- Аллокатор `auto_NNN` при конкурентных runs — только транзакцией; дубль имени = блокер приёмки.
+- Пароль в любом персистентном месте (лог/снапшот/БД/WS) = блокер приёмки, чинить до green.
+- Python-контент пишет оператор: скелет D обязан быть исполняемо-точным (версия протокола контекста!), иначе acceptance висит — скелет тестируется фикстурным main.py в smoke.
+- Стоп: требование токена процессу, seed-ключи, схема сверх audit-аддитива, смена executor/grant-протокола.
 
 ## 11. Documentation requirements
 
-`CHANGELOG.md` одной строкой. SLO нет.
+`docs/API.md` (write-контракт, секреты, стадии), операторская дока скелета (контекст/коды выхода), `CHANGELOG.md`. SLO нет.
 
 ## 12. Definition of Done
 
-Критерии §9 с evidence. Пустой проход — тихий no-op.
+Все критерии §9 с evidence. Bulk-setup снова работает — без единой stAuto0-строки, с секретами чище, чем было.
 
 ## 13. Follow-ups (не входят)
 
-Account-setup редизайн; deploy hardening; capacity; profile-path baseline; system_config-ключи; WS-push; revoke; periodic revalidation.
+- Distribute (если вердикт create-only); periodic revalidation; revoke; WS-push; CP-теги-добивки; probe/profile-path/ключи; capacity; deploy hardening.
+- Удаление старого `profiles.setup.*` i18n (если orphan после E — проверить).
 
-## 14. Open questions
+## 14. Open questions (закрыть ДО кода, решения — в evidence)
 
-Нет (savepoint-паттерн стандартный для better-sqlite3 через exec).
+1. **Вердикт: create-only vs create+distribute в этом срезе** (рекомендация: create-only — distribute тянет email-политику).
+2. Точный whitelist `setFields` (старт: email, account-пароли, timezone/locale через create; остальное — нет).
+3. Идемпотентность аллокатора при повторе submit (ключ — runId; подтвердить).
+4. Хранить ли пароль где-либо после операции (рекомендация: нет).
 
 ## 15. Persistent Goal
 
-Довести WMM-20261011-05 до green одной аккуратной правкой зондов с красный/зелёный-доказательством. После failure — конкретный шаг, не отчёт. Стоп только при требовании менять rebuild/CHECK/порядок.
+Довести WMM-20261011-06 до green начиная с вердикта §14.1: узкий write-контракт, чистая secret-труба, живой create N=3 с grep-доказательствами, скелет для оператора. После failure — конкретный шаг, не отчёт. Стоп только при расширении whitelist, секрете в персистентности, требовании токена процессу или схеме сверх аддитива.
