@@ -231,19 +231,42 @@ function createTables(db) {
 // columns and status tokens already match the widened sets.
 function migrateAutomationV1Statuses(db, runColumns, _taskColumns) {
   const needsMaxParallel = !runColumns.includes('max_parallel');
-  // Probe widened CHECK by attempting an insert in a rolled-back transaction.
-  // If the old constraint rejects the token, SQLITE_CONSTRAINT is raised inside
-  // the savepoint; we roll back and widen. No real rows are written.
+  // WMM-20261011-05: probes detect ONLY the CHECK shape and leave zero rows.
+  //
+  // The task probe used to insert a task row with run_id='__migrate_probe__'
+  // whose parent run did not exist — with foreign_keys=ON (initDatabase always
+  // sets it, src/db/index.js:43) the insert failed on FK, not CHECK, so
+  // needsTaskWidening was true on every pass of an already-wide DB and each
+  // migrateTables pass rebuilt the tasks table for nothing. The probes used to
+  // clean up with DELETEs, so a crash between INSERT and DELETE left visible
+  // __migrate_probe__ garbage that also broke later probes (parent row present
+  // → FK passes, CHECK decides).
+  //
+  // Now both probes run inside one SAVEPOINT:
+  //   SAVEPOINT probe;
+  //   INSERT run probe row;            -- parent for the task probe
+  //   INSERT task probe row;           -- same id keeps (run_id, profile_id) UNIQUE safe
+  //   ROLLBACK TO probe; RELEASE probe;
+  // The run probe row acts as the task probe's parent: with a wide CHECK the
+  // task insert satisfies FK and succeeds; a narrow CHECK still raises
+  // SQLITE_CONSTRAINT. On either outcome ROLLBACK TO removes both rows — the
+  // savepoint is structural, so even a crash mid-probe leaves nothing behind
+  // (the transaction that owns the savepoint never commits probe rows).
+  // catch semantics unchanged: any probe error → widen (fail-closed).
+  // SAVEPOINT is not DDL/PRAGMA; better-sqlite3 exec supports it; migrateTables
+  // calls this outside any transaction (the widening transaction starts later),
+  // so the savepoint is top-level and always valid.
   let needsRunWidening = false;
   let needsTaskWidening = false;
+  db.exec('SAVEPOINT probe');
   try {
     db.prepare("INSERT INTO automation_runs_v1 (id,project_id,manifest_snapshot,profile_id,max_parallel,status,created_at,updated_at) VALUES ('__migrate_probe__','__probe__','{}','__probe__',2,'partial','__probe__','__probe__')").run();
-    db.prepare("DELETE FROM automation_runs_v1 WHERE id='__migrate_probe__'").run();
   } catch { needsRunWidening = true; }
   try {
-    db.prepare("INSERT INTO automation_run_tasks_v1 (id,run_id,profile_id,status,updated_at) VALUES ('__migrate_probe_task__','__migrate_probe__','__probe__','waiting_lease','__probe__')").run();
-    db.prepare("DELETE FROM automation_run_tasks_v1 WHERE id='__migrate_probe_task__'").run();
+    db.prepare("INSERT INTO automation_run_tasks_v1 (id,run_id,profile_id,status,updated_at) VALUES ('__migrate_probe__','__migrate_probe__','__probe__','waiting_lease','__probe__')").run();
   } catch { needsTaskWidening = true; }
+  db.exec('ROLLBACK TO probe');
+  db.exec('RELEASE probe');
 
   if (!needsMaxParallel && !needsRunWidening && !needsTaskWidening) return;
 

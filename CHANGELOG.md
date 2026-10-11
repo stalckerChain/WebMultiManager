@@ -6,6 +6,23 @@
 
 ## Unreleased
 
+### Fixed (WMM-20261011-05: зонды widening-миграции без FK-побочки)
+
+- **Зонды `migrateAutomationV1Statuses` отвечают ровно на один вопрос**
+  (`src/db/schema.js`): task-зонд раньше вставлял строку с
+  `run_id='__migrate_probe__'` без родителя — при `foreign_keys=ON`
+  (всегда, `src/db/index.js:43`) падал по FK, а не по CHECK, поэтому
+  `needsTaskWidening` был `true` на каждом проходе уже-широкой БД и каждый
+  старт процесса холосто перестраивал tasks-таблицу (`DROP + CREATE + reindex`;
+  с данными — полное копирование). Чистка шла DELETE-ом: краш между INSERT и
+  DELETE оставлял мусорные `__migrate_probe__` строки и ломал следующие зонды
+  (родитель есть → FK проходит). Теперь оба зонда идут в одном
+  `SAVEPOINT probe; ... ROLLBACK TO probe; RELEASE probe`, task-зонд
+  использует родительскую строку того же savepoint; при любом исходе —
+  ноль строк `__migrate_probe__`, rebuild-путь/semantics fail-closed не
+  изменены. Тесты: no-rebuild на пустой wide-БД (FK ON/OFF), 1:1 widening на
+  узкой CHECK, отсутствие probe-мусора (`migration-automation`).
+
 ### Added (WMM-20261011-02: cron-режим расписаний end-to-end)
 
 - **Парсер cron** (`src/scheduler/scheduler-v1.js`): полная грамматика —

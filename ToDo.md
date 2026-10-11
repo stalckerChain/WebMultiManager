@@ -56,7 +56,10 @@ pre-existing, lint 0; review re-proof лично) и
 **WMM-20261011-04 унификация CP-тегов** COMPLETED 2026-10-11
 (INVALID_USER_INPUT ×4, fallback 500, audit-имя, каталог кодов; 1124/5 +
 profiles 4/4 pre-existing доказаны лично, lint 0, build PASS; review
-re-proof лично).
+re-proof лично) и **WMM-20261011-05 чистка зондов** COMPLETED 2026-10-11
+(savepoint + родитель, ноль мусора, красный/зелёный stash-тестом; 1111/5
+pre-existing, provisioner 17/17, lint 0; review re-proof лично;
+§8-phantom-путь исправлен на реальный arbiter-файл).
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))

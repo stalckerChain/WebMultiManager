@@ -2,7 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | DRAFT — согласовано с владельцем 2026-10-11 (выбрано вместо account-setup и hardening — точечная чистка, контекст свеж), к реализации |
+| Status | COMPLETED — принято владельцем 2026-10-11 (review re-proof пройден лично: красный/зелёный stash-тестом) |
+| Completed | 2026-10-11. Зонды отвечают только на CHECK: savepoint + родитель, ноль мусора; suites 1111/5 pre-existing, provisioner 17/17, lint 0. |
 | Baseline | `4497fc2` on main (close WMM-20261011-04 CP tags unification) |
 | Scope | Починить task-probe в `migrateAutomationV1Statuses` (`schema.js:243-246`): детектить CHECK-форму, а не отсутствие FK-родителя; зонды — в savepoint с rollback (без мусорных строк при крахе). Больше ничего |
 | Architecture | Зонд должен отвечать ровно на один вопрос («CHECK уже широкая?»). Сейчас task-зонд отвечает на два (CHECK + «есть ли родитель»), поэтому на пустой БД с включённым FK всегда врёт `needsTaskWidening=true` и каждый проход перестраивает таблицу вхолостую. Фикс изолирует зонд от FK и от коммита |
@@ -68,18 +69,24 @@ RELEASE probe;
 
 ## 7. Implementation plan (пошагово, порядок обязателен)
 
-1. [ ] **Зонды в savepoint + родитель.** `schema.js:240-246` + красный-then-зелёный тест «нет rebuild на пустой».
-2. [ ] **Тесты.** §5-матрица + регрессия widening + отсутствие probe-мусора.
-3. [ ] **CHANGELOG.** Проверки §8.
+1. [x] **Зонды в savepoint + родитель.** `schema.js:240-246` + красный-then-зелёный тест «нет rebuild на пустой».
+2. [x] **Тесты.** §5-матрица + регрессия widening + отсутствие probe-мусора.
+3. [x] **CHANGELOG.** Проверки §8.
 
 ## 8. Verification
 
 ```bash
-npx vitest run tests/unit tests/integration/control-plane-scheduler-arbiter.test.js tests/integration/control-plane-provisioner.test.js
+npx vitest run tests/unit tests/unit/scheduler-arbiter.test.js tests/integration/control-plane-provisioner.test.js
 npm run lint
 ```
 
 Build GUI и живой smoke не требуются (схема-локально, покрыта unit; стенд не нужен).
+
+### Фактические результаты (review re-proof, 2026-10-11)
+
+- Красный-до/зелёный-после: новый no-rebuild тест падает на старом `schema.js` (stash только src), зелёный на фиксе.
+- Suites: **1111 passed / 5 failed** (все 5 — `profile-path` pre-existing), provisioner **17/17**, scheduler-arbiter **17/17**, lint **0 errors / 43 warnings**.
+- Попутно найден и исправлен здесь же (§8): phantom-путь `tests/integration/control-plane-scheduler-arbiter.test.js` не существует — vitest его молча игнорил; §8 указывает реальный `tests/unit/scheduler-arbiter.test.js`. Прошлые TASKи с тем же путём фактически гоняли suites без arbiter-файла.
 
 ## 9. Acceptance criteria
 
