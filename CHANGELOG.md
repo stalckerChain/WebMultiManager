@@ -6,6 +6,27 @@
 
 ## Unreleased
 
+### Added (WMM-20261013-01: profile-data KV для automation-v1)
+
+- **KV-хранилище `profile_data`** в per-user runtime SQLite
+  (`profile_id PK FK → profiles ON DELETE CASCADE, value TEXT, updated_at`):
+  непрозрачный канонический JSON (лимит 262144 байт UTF-8), runtime не
+  интерпретирует. DDL в `createTables` + безусловный ensure
+  `ensureProfileDataTable` в `migrateTables` (аддитивно, идемпотентно,
+  `integrity_check`/`foreign_key_check` после ensure). Query-слой —
+  `src/db/profile-data.js` (`get/upsert/remove`).
+- **Три runtime-internal операции** `GET/PUT/DELETE /api/internal/profile-data/:profileId`
+  (глобальный Bearer; коды `NOT_FOUND`/`NO_DATA`/`BAD_REQUEST`/`VALUE_TOO_LARGE`;
+  PUT-ответ без значения, лог только `{profileId, size}`; листинга нет).
+- **Инжекция `profileData` в `context.json`** задачи automation-v1
+  (parsed JSON или `null`; fail-closed на невалидной строке —
+  `EXECUTION_SETUP_FAILED`). Дочернему Python-процессу Bearer не выдаётся.
+- Rollback: откат кода оставляет таблицу безвредной для старого кода;
+  ручной rollback данных — `DELETE FROM profile_data` / `DROP TABLE profile_data`
+  при остановленном writer.
+- Тесты: `tests/unit/profile-data.test.js` (16) + контекст executor в
+  `tests/unit/automation-v1.test.js` (3).
+
 ### Fixed (WMM-20261011-08: мёртвые system_config ключи stAuto0_path/python_path)
 
 - **Условная миграция удаления мёртвых ключей** (`src/db/schema.js`):

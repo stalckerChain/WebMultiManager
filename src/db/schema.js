@@ -85,6 +85,20 @@ const AUTOMATION_V1_TABLES_SQL = `
     CREATE INDEX IF NOT EXISTS idx_automation_run_tasks_v1_status ON automation_run_tasks_v1(status);
 `;
 
+// WMM-20261013-01: opaque per-profile KV for automation state.
+// value is a canonical JSON string written by the server after parse +
+// stringify; the runtime never interprets it (storage only). FK cascade
+// removes the row with its profile. updated_at is written explicitly by
+// upsert (TEXT ISO UTC, like automation-v1 tables — no trigger needed).
+const PROFILE_DATA_TABLE_SQL = `
+    CREATE TABLE IF NOT EXISTS profile_data (
+      profile_id TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+    );
+`;
+
 function createTables(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS profiles (
@@ -219,6 +233,7 @@ function createTables(db) {
 
     ${BROWSER_LIFECYCLE_TABLES_SQL}
     ${AUTOMATION_V1_TABLES_SQL}
+    ${PROFILE_DATA_TABLE_SQL}
   `);
 }
 
@@ -352,6 +367,20 @@ function ensureSchedulerV1Tables(db) {
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS uq_occurrences_v1_schedule_planned ON automation_schedule_occurrences_v1(schedule_id, planned_start_at)');
 }
 
+// WMM-20261013-01: profile-data KV ensure. Unconditional, idempotent
+// (IF NOT EXISTS); a pre-slice DB gets the table in one migrateTables pass
+// regardless of which branches ran. After ensure — integrity + FK checks
+// (TS §20.1 MUST).
+function ensureProfileDataTable(db) {
+  if (db.pragma('table_info(profile_data)').length === 0) {
+    db.exec(PROFILE_DATA_TABLE_SQL);
+    const integrity = db.prepare('PRAGMA integrity_check').pluck().get();
+    if (integrity !== 'ok' || db.prepare('PRAGMA foreign_key_check').all().length > 0) {
+      throw new Error('Profile data migration integrity check failed');
+    }
+  }
+}
+
 function migrateTables(db) {
   const existing = db.pragma('table_info(profiles)').map(r => r.name);
   const missing = NEW_PROFILE_COLUMNS.filter(c => !existing.includes(c));
@@ -446,6 +475,12 @@ function migrateTables(db) {
   // and before the extensions branch (its integrity checks see the final
   // schema). The widening branch no longer creates these tables.
   ensureSchedulerV1Tables(db);
+
+  // WMM-20261013-01: unconditional profile-data ensure — one migrateTables
+  // pass leaves the KV table on ANY input (pre-slice volumes, minimal
+  // fixtures). Additive + idempotent (IF NOT EXISTS); rollback = ignore.
+  // Existing profile rows are untouched.
+  ensureProfileDataTable(db);
 
   // WMM-20260927-01: additive per-runtime extension catalogue. Existing
   // profiles.extensions JSON remains untouched for rollback compatibility.
@@ -711,4 +746,4 @@ function checkBackupIntegrity(backupPath) {
   }
 }
 
-module.exports = { createTables, migrateTables, migrateAutomationV1Statuses, dropLegacyAutomationTables, createSchedulerBackupSync, checkBackupIntegrity, BROWSER_LIFECYCLE_TABLES_SQL, AUTOMATION_V1_TABLES_SQL, SCHEDULER_V1_TABLES_SQL: require('../scheduler/scheduler-v1').SCHEDULER_V1_TABLES_SQL };
+module.exports = { createTables, migrateTables, migrateAutomationV1Statuses, dropLegacyAutomationTables, createSchedulerBackupSync, checkBackupIntegrity, BROWSER_LIFECYCLE_TABLES_SQL, AUTOMATION_V1_TABLES_SQL, PROFILE_DATA_TABLE_SQL, SCHEDULER_V1_TABLES_SQL: require('../scheduler/scheduler-v1').SCHEDULER_V1_TABLES_SQL };

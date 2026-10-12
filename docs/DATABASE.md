@@ -133,6 +133,31 @@ v1-таблицы (`automation_runs_v1`, `automation_run_tasks_v1`,
 `automation_schedules_v1`, `automation_schedule_occurrences_v1`)
 не затронуты дропом и продолжают работать.
 
+## Profile data KV (WMM-20261013-01)
+
+Аддитивная таблица в per-user runtime SQLite (рядом с automation-v1):
+
+```
+profile_data(profile_id TEXT PRIMARY KEY, value TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE)
+```
+
+- `value` — непрозрачный канонический JSON (parse + `JSON.stringify`,
+  262144 байта UTF-8 лимит проверяется сервером), runtime не интерпретирует;
+- `updated_at` — TEXT ISO UTC, пишется явно upsert'ом (триггер не нужен);
+- индекс сверх PK не нужен (доступ только по PK);
+- создание: DDL в `createTables` (fresh) + безусловный ensure
+  `ensureProfileDataTable` в `migrateTables` (upgrade, pre-срез БД) —
+  аддитивно, идемпотентно (`IF NOT EXISTS`), после ensure `integrity_check`
+  + `foreign_key_check` (TS §20.1);
+- каскад удаления строки вместе с профилем опирается на
+  `PRAGMA foreign_keys = ON` (`src/db/index.js`);
+- rollback: откат кода без действий с БД оставляет пустую/заполненную
+  таблицу, безвредную для старого кода; rollback данных (при необходимости) —
+  `DELETE FROM profile_data` / `DROP TABLE profile_data` вручную при
+  остановленном writer (одной строкой в CHANGELOG).
+
 ## Правила изменения схемы
 
 - Обязательность migration versioning, backup, integrity и rollback

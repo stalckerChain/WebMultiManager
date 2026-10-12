@@ -6,6 +6,8 @@ const fs = require('fs');
 const path = require('path');
 const { getDataDir } = require('../core/data-dir');
 const { createAutomationV1Queries, createBrowserLifecycleQueries, getDatabase } = require('../db');
+const { createProfileDataQueries } = require('../db/profile-data');
+const { logger } = require('../logger');
 const { createBrowserLifecycleService } = require('../browser-composition');
 const { BROWSER_CDP_READY_TIMEOUT_MS } = require('../services/browser-lifecycle');
 
@@ -486,7 +488,21 @@ class AutomationV1Executor {
       fs.mkdirSync(outputDir, { recursive: true, mode: 0o700 });
       fs.chmodSync(outputDir, 0o700);
       contextPath = path.join(outputDir, 'context.json');
-      fs.writeFileSync(contextPath, JSON.stringify({ runId, runTaskId: task.id, profileId: task.profile_id, cdpEndpoint, outputDir }), { mode: 0o600 });
+      // WMM-20261013-01: inject opaque profile KV (parsed JSON or null when
+      // never written). Fail-closed on read errors: a KV read failure must
+      // not be silently downgraded to null (indistinguishable from "not
+      // written") — the task does not start (EXECUTION_SETUP_FAILED).
+      let profileData = null;
+      const kvRow = createProfileDataQueries(this.db).get(task.profile_id);
+      if (kvRow) {
+        try {
+          profileData = JSON.parse(kvRow.value);
+        } catch (err) {
+          logger.error({ err: err.message, profileId: task.profile_id }, '[AUTOMATION-V1] profile-data row is not valid JSON');
+          return { status: 'failed', code: null, failure: 'EXECUTION_SETUP_FAILED' };
+        }
+      }
+      fs.writeFileSync(contextPath, JSON.stringify({ runId, runTaskId: task.id, profileId: task.profile_id, cdpEndpoint, outputDir, profileData }), { mode: 0o600 });
       fs.chmodSync(contextPath, 0o600);
       return await this._spawnTask(runId, task, checked, contextPath, outputDir, cdpEndpoint);
     } catch {

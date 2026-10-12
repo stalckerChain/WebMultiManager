@@ -13,6 +13,7 @@ const {
 } = require('./queries');
 const { createBrowserLifecycleQueries } = require('./browser-instances');
 const { createAutomationV1Queries } = require('./automation-v1');
+const { createProfileDataQueries } = require('./profile-data');
 const { createSchedulerV1Queries } = require('../scheduler/scheduler-v1');
 
 let db = null;
@@ -77,5 +78,6 @@ module.exports = {
   createSystemConfigQueries,
   createBrowserLifecycleQueries,
   createAutomationV1Queries,
+  createProfileDataQueries,
   createSchedulerV1Queries,
 };

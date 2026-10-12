@@ -10,9 +10,14 @@ const { getDataDir } = require('../core/data-dir');
 const { randomUUID } = require('crypto');
 const { acquireProfileSlot } = require('../services/profile-slot-queue');
 const { stopProfile } = require('../runtime-provider');
+const { createProfileDataQueries } = require('../db/profile-data');
 
 const router = express.Router();
 const setupReservations = new Map();
+
+// WMM-20261013-01: canonical KV size limit (UTF-8 bytes after parse +
+// JSON.stringify — deterministic regardless of client formatting).
+const PROFILE_DATA_MAX_BYTES = 262144;
 
 async function releaseSetupReservationsForOwner(ownerId, closeOwnedBrowsers = false) {
   const reservations = [...setupReservations.entries()].filter(([, value]) => value.ownerId === ownerId);
@@ -173,5 +178,59 @@ router.get('/profile-storage', (req, res) => {
   logger.info({ profiles_dir: profilesDir }, '[INTERNAL] /api/internal/profile-storage');
   res.json({ profiles_dir: profilesDir });
 });
+
+// WMM-20261013-01: opaque per-profile KV for automation state. The runtime
+// stores the value byte-for-byte (canonical JSON) and never interprets it.
+// No listing; PUT response and logs carry no value (allowlist: profileId+size).
+function requireProfile(req) {
+  const profile = createProfileQueries(getDatabase()).getById(req.params.profileId);
+  if (!profile) throw notFound('Профиль');
+  return profile;
+}
+
+router.get('/profile-data/:profileId', asyncHandler(async (req, res) => {
+  requireProfile(req);
+  const row = createProfileDataQueries(getDatabase()).get(req.params.profileId);
+  if (!row) throw new ApiError(404, 'NO_DATA', 'Данные профиля отсутствуют');
+  // WMM-20261013-01 review fix: a manually corrupted row violates the
+  // server invariant (value is written canonical by upsert). Fail-closed
+  // with 500 INTERNAL_ERROR — a silent null/404 would claim "no data" for
+  // an existing row. Value never reaches the response or log; a PUT
+  // overwrite heals the row by re-canonicalizing.
+  let value;
+  try {
+    value = JSON.parse(row.value);
+  } catch {
+    logger.error({ profileId: req.params.profileId }, '[INTERNAL] profile-data row is not valid JSON');
+    throw serverError('Данные профиля повреждены');
+  }
+  logger.info({ profileId: req.params.profileId }, '[INTERNAL] /api/internal/profile-data GET');
+  res.json({ profile_id: row.profile_id, value, updated_at: row.updated_at });
+}));
+
+router.put('/profile-data/:profileId', asyncHandler(async (req, res) => {
+  requireProfile(req);
+  const body = req.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body) || !('value' in body)) {
+    throw badRequest('Тело запроса должно быть объектом с ключом value');
+  }
+  const canonical = JSON.stringify(body.value);
+  const size = Buffer.byteLength(canonical, 'utf8');
+  if (size > PROFILE_DATA_MAX_BYTES) {
+    throw new ApiError(400, 'VALUE_TOO_LARGE', 'Значение превышает 256 КБ');
+  }
+  const updatedAt = new Date().toISOString();
+  const row = createProfileDataQueries(getDatabase()).upsert(req.params.profileId, canonical, updatedAt);
+  logger.info({ profileId: req.params.profileId, size }, '[INTERNAL] /api/internal/profile-data PUT');
+  res.json({ profile_id: row.profile_id, updated_at: row.updated_at });
+}));
+
+router.delete('/profile-data/:profileId', asyncHandler(async (req, res) => {
+  requireProfile(req);
+  const removed = createProfileDataQueries(getDatabase()).remove(req.params.profileId);
+  if (!removed) throw new ApiError(404, 'NO_DATA', 'Данные профиля отсутствуют');
+  logger.info({ profileId: req.params.profileId }, '[INTERNAL] /api/internal/profile-data DELETE');
+  res.status(204).end();
+}));
 
 module.exports = { router, parseRange, releaseSetupReservationsForOwner };

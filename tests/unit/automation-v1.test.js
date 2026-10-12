@@ -10,9 +10,10 @@ import Database from 'better-sqlite3';
 // single Run/Task creation with automation lease, busy/no-python safety,
 // idempotent cancel, timeout and scoped spawn.
 const { AutomationV1Executor, validateManifestSnapshot } = require('../../src/services/automation-v1-executor');
-const { createTables } = require('../../src/db/schema');
-const { createAutomationV1Queries } = require('../../src/db/automation-v1');
-const { createBrowserLifecycleQueries } = require('../../src/db/browser-instances');
+const { createTables } = require('../../src/db/schema.js');
+const { createAutomationV1Queries } = require('../../src/db/automation-v1.js');
+const { createBrowserLifecycleQueries } = require('../../src/db/browser-instances.js');
+const { createProfileDataQueries } = require('../../src/db/profile-data.js');
 
 const PROFILE_ID = '11111111-1111-4111-8111-111111111111';
 const RUN_ID = '22222222-2222-4222-8222-222222222222';
@@ -82,6 +83,20 @@ function immediateChild(exitCode = 0) {
 function immediateSpawn(calls) {
   return vi.fn((...args) => {
     calls.push(args);
+    return immediateChild(0);
+  });
+}
+
+// Immediate-exit stub child that captures context.json contents during the
+// spawn call (WMM-20261013-01): reads the file synchronously before the
+// finally block can delete it.
+function immediateSpawnCapture(calls, captured) {
+  return vi.fn((...args) => {
+    calls.push(args);
+    const contextPath = args[1].find((a) => String(a).endsWith('context.json'));
+    if (contextPath && captured) {
+      captured.push(JSON.parse(fs.readFileSync(contextPath, 'utf8')));
+    }
     return immediateChild(0);
   });
 }
@@ -196,6 +211,110 @@ describe('automation v1 executor (WMM-20260930-01)', () => {
     expect(stops).toHaveLength(1);
     expect(stops[0]).toMatchObject({ profileId: PROFILE_ID, expectedOwnerType: 'automation' });
     expect(executor.lifecycleQueries.getLease(PROFILE_ID)).toBeNull();
+    db.close();
+  });
+
+  // WMM-20261013-01: opaque profile KV injected into context.json.
+  it('context.json carries profileData deep-equal to the stored KV row', async () => {
+    const fixture = projectFixture();
+    const db = makeDb();
+    const kvValue = { lastRun: '2026-10-13T09:00:00Z', flags: ['once'], nested: { n: 2 } };
+    createProfileDataQueries(db).upsert(PROFILE_ID, JSON.stringify(kvValue), new Date().toISOString());
+    const spawnCalls = [];
+    const captured = [];
+    const browser = {
+      start: vi.fn(async (args) => ({ browser_instance_id: args.browserInstanceId })),
+      runtime: { getCdpEndpoint: vi.fn(async () => 'http://127.0.0.1:19999') },
+      stop: vi.fn(async () => ({})),
+    };
+    const executor = new AutomationV1Executor({
+      db,
+      queries: createAutomationV1Queries(db),
+      lifecycleQueries: createBrowserLifecycleQueries(db),
+      automationRoot: fixture.root,
+      dataDir: tmpDir(),
+      python: '/bin/sh',
+      browserLifecycle: browser,
+      spawn: immediateSpawnCapture(spawnCalls, captured),
+    });
+    const run = executor.submit({ snapshot: fixture.snapshot, profileId: PROFILE_ID });
+    await waitFor(() => {
+      const current = executor.queries.getRun(run.id);
+      return ['completed', 'failed', 'cancelled', 'timed_out'].includes(current.status) ? current : null;
+    });
+    expect(spawnCalls).toHaveLength(1);
+    expect(captured).toHaveLength(1);
+    expect(captured[0].profileData).toEqual(kvValue);
+    // Context stays backward compatible: existing fields unchanged.
+    expect(captured[0].profileId).toBe(PROFILE_ID);
+    expect(captured[0].runId).toBe(run.id);
+    expect(captured[0].cdpEndpoint).toBe('http://127.0.0.1:19999');
+    expect(captured[0].outputDir).toContain(run.id);
+    db.close();
+  });
+
+  it('context.json carries profileData null when the KV row was never written', async () => {
+    const fixture = projectFixture();
+    const db = makeDb();
+    const spawnCalls = [];
+    const captured = [];
+    const browser = {
+      start: vi.fn(async (args) => ({ browser_instance_id: args.browserInstanceId })),
+      runtime: { getCdpEndpoint: vi.fn(async () => 'http://127.0.0.1:19999') },
+      stop: vi.fn(async () => ({})),
+    };
+    const executor = new AutomationV1Executor({
+      db,
+      queries: createAutomationV1Queries(db),
+      lifecycleQueries: createBrowserLifecycleQueries(db),
+      automationRoot: fixture.root,
+      dataDir: tmpDir(),
+      python: '/bin/sh',
+      browserLifecycle: browser,
+      spawn: immediateSpawnCapture(spawnCalls, captured),
+    });
+    const run = executor.submit({ snapshot: fixture.snapshot, profileId: PROFILE_ID });
+    await waitFor(() => {
+      const current = executor.queries.getRun(run.id);
+      return ['completed', 'failed', 'cancelled', 'timed_out'].includes(current.status) ? current : null;
+    });
+    expect(spawnCalls).toHaveLength(1);
+    expect(captured[0].profileData).toBeNull();
+    db.close();
+  });
+
+  it('corrupt KV row fails the task closed (EXECUTION_SETUP_FAILED), context never written', async () => {
+    const fixture = projectFixture();
+    const db = makeDb();
+    db.prepare('INSERT INTO profile_data (profile_id, value, updated_at) VALUES (?, ?, ?)')
+      .run(PROFILE_ID, 'not-json-at-all', new Date().toISOString());
+    const spawnCalls = [];
+    const browser = {
+      start: vi.fn(async (args) => ({ browser_instance_id: args.browserInstanceId })),
+      runtime: { getCdpEndpoint: vi.fn(async () => 'http://127.0.0.1:19999') },
+      stop: vi.fn(async () => ({})),
+    };
+    const executor = new AutomationV1Executor({
+      db,
+      queries: createAutomationV1Queries(db),
+      lifecycleQueries: createBrowserLifecycleQueries(db),
+      automationRoot: fixture.root,
+      dataDir: tmpDir(),
+      python: '/bin/sh',
+      browserLifecycle: browser,
+      spawn: immediateSpawnCapture(spawnCalls, null),
+    });
+    const run = executor.submit({ snapshot: fixture.snapshot, profileId: PROFILE_ID });
+    await waitFor(() => {
+      const current = executor.queries.getRun(run.id);
+      return ['completed', 'failed', 'cancelled', 'timed_out'].includes(current.status) ? current : null;
+    });
+    expect(spawnCalls).toHaveLength(0);
+    const tasks = executor.queries.getTasks(run.id);
+    const run2 = executor.queries.getRun(run.id);
+    expect(run2.status).toBe('failed');
+    expect(run2.error_code).toBe('EXECUTION_SETUP_FAILED');
+    expect(tasks[0].error_code).toBe('EXECUTION_SETUP_FAILED');
     db.close();
   });
 

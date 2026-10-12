@@ -513,6 +513,32 @@ manifest, runtime повторно сверяет его со своим `/autom
 `PROJECT_SOURCE_CHANGED` / `PROJECT_UNAVAILABLE` 409,
 `RUN_LOG_UNAVAILABLE` 503).
 
+### Profile data KV (WMM-20261013-01, implemented)
+
+Непрозрачное per-profile хранилище для automation state. Runtime хранит
+значение побайтово как канонический JSON (`parse` + `JSON.stringify`) и не
+интерпретирует его. Единственный потребитель — исполнитель automation-v1:
+чтение через инжекцию в `context.json` задачи (поле `profileData`, parsed
+JSON или `null`, если запись не создавалась), запись — только через Bearer
+API ниже. Только `/api/internal/*`; control-plane `/api/v1` не расширяется;
+GUI нет; листинга нет. Localhost-guard нет (осознанное отклонение от MM:
+все internal-роуты wmm используют только глобальный Bearer).
+
+| Метод/путь | Успех | Ошибки |
+|---|---|---|
+| `GET /api/internal/profile-data/:profileId` | 200 `{profile_id, value, updated_at}` | 401 без/с чужим Bearer; 404 `NOT_FOUND` нет профиля; 404 `NO_DATA` нет строки |
+| `PUT /api/internal/profile-data/:profileId` `{value}` | 200 `{profile_id, updated_at}` | 401; 404 `NOT_FOUND`; 400 `BAD_REQUEST` (нет ключа `value` / не-объектный body); 400 `VALUE_TOO_LARGE` |
+| `DELETE /api/internal/profile-data/:profileId` | 204 пусто | 401; 404 `NOT_FOUND`; 404 `NO_DATA` |
+
+- `value` — любой JSON-тип (объект/массив/строка/число/boolean/явный `null`);
+  отсутствие собственного ключа `value` → 400. Лимит 262144 байта UTF-8
+  канонического JSON → иначе `400 VALUE_TOO_LARGE` (проверка побайтовая).
+- PUT-ответ не содержит значения; лог PUT содержит только `{profileId, size}`.
+- Удаление профиля каскадом удаляет строку (`ON DELETE CASCADE`).
+- Секреты автоматизаций (wallet/токены) в значение класть запрещено
+  документационно (TS §10.5/§12). Дочернему Python-процессу Bearer не
+  выдаётся — чтение только через инжекцию в `context.json`.
+
 ## Legacy API
 
 Старый desktop API сохранён в
