@@ -166,6 +166,7 @@ async function runBootstrap(deps = {}) {
   // нет → v1 молча не стартует. Kill-switch WEBMM_SCHEDULER_V1_ENABLED=0/
   // false выключает; deps.skipScheduler гасит единственный scheduler.
   let runtimeSchedulerV1 = null;
+  let telegramNotifier = null;
   if (!deps.skipScheduler) {
     const v1Enabled = deps.runtimeSchedulerV1Enabled !== undefined
       ? !!deps.runtimeSchedulerV1Enabled
@@ -214,6 +215,20 @@ async function runBootstrap(deps = {}) {
         }
       }
     }
+
+    // WMM-20261014-01: start the telegram notifier (slice 1 — one-way
+    // sends). No-op when disabled or no token (zero subscriptions, zero
+    // egress); hot-reload happens on the settings PUT. The notifier is
+    // stopped on the shutdown path (createShutdownHandler). The whole
+    // block is best-effort: a notifier failure (e.g. no DB in a partial
+    // bootstrap) never blocks the scheduler or the server.
+    try {
+      telegramNotifier = deps.telegramNotifier || require('./notify/telegram').getTelegramNotifier();
+      telegramNotifier.start();
+    } catch (err) {
+      logger.error({ err: err.message }, 'Telegram notifier failed to start — notifications disabled');
+      telegramNotifier = null;
+    }
   }
 
   // Create/listen HTTP server AFTER reconcile and scheduler start.
@@ -253,7 +268,7 @@ async function runBootstrap(deps = {}) {
     });
   }
 
-  return { server, composition, runtime, runtimeSchedulerV1 };
+  return { server, composition, runtime, runtimeSchedulerV1, telegramNotifier };
 }
 
 /**
@@ -268,6 +283,9 @@ function createShutdownHandler(deps = {}) {
   // WMM-20261009-03: handle v1 останавливается в shutdown. Инжектится из
   // index.js (результат runBootstrap); дефолт — null когда handle не передан.
   const getRuntimeSchedulerV1 = deps.getRuntimeSchedulerV1 || (() => null);
+  // WMM-20261014-01: telegram notifier stop (unsubscribes from the event
+  // registry — sends cease). Injected from index.js alongside the v1 handle.
+  const getTelegramNotifier = deps.getTelegramNotifier || (() => null);
   const getRuntimeFn = deps.getRuntime
     || (() => require('./runtime').getBrowserRuntime());
   const getComposition = deps.getComposition || null;
@@ -293,6 +311,14 @@ function createShutdownHandler(deps = {}) {
         if (runtimeSchedulerV1 && typeof runtimeSchedulerV1.stop === 'function') {
           runtimeSchedulerV1.stop();
         }
+      } catch { /* ignore */ }
+
+      // WMM-20261014-01: stop the telegram notifier before the runtime
+      // teardown — no notification may be sent for anything that happens
+      // during shutdown.
+      try {
+        const notifier = getTelegramNotifier();
+        if (notifier && typeof notifier.stop === 'function') notifier.stop();
       } catch { /* ignore */ }
 
       // Stream bridges close before runtime teardown (WMM-20260925-02 §4.5):

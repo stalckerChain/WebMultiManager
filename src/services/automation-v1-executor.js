@@ -67,6 +67,10 @@ class AutomationV1Executor {
     this.browser = deps.browserLifecycle || createBrowserLifecycleService(deps);
     // running: Map<runId, { slots: number, active: Set<taskId>, children: Map<taskId, {child, cancel}> }>
     this.running = new Map();
+    // WMM-20261014-01: notify event registry (slice 1 — run.finished emits).
+    // Injectable for tests; default is the process-wide singleton so the
+    // scheduler tick catch reaches the same subscribers.
+    this.events = deps.events || require('../notify/events').getEventRegistry();
   }
 
   _python() {
@@ -204,6 +208,9 @@ class AutomationV1Executor {
         this.queries.markTask(task.id, 'failed', null, err.code || 'EXECUTOR_UNAVAILABLE');
       }
       this.queries.markRun(runId, 'failed', err.code || 'EXECUTOR_UNAVAILABLE');
+      // WMM-20261014-01: terminal branch — emit like every other finalize
+      // path (§5 п.1: every run finish notifies).
+      this._emitRunFinished(runId, 'failed');
       return;
     }
     this.queries.markRun(runId, 'running');
@@ -212,12 +219,19 @@ class AutomationV1Executor {
       try { this.lifecycleQueries.settleTerminal(task.browser_instance_id, { state: 'stopped' }); } catch { /* release is best effort */ }
       this.queries.markTask(task.id, 'cancelled');
       this.queries.markRun(runId, 'cancelled');
+      // WMM-20261014-01: terminal branch — emit (dedup by runId+status).
+      this._emitRunFinished(runId, 'cancelled');
       return;
     }
     this.queries.markTask(task.id, 'running');
     const result = await this._runTask(runId, task, checked);
     this.queries.markTask(task.id, result.status, result.code, result.failure);
     this.queries.markRun(runId, result.status, result.failure);
+    // WMM-20261014-01: single-task legacy path finalizes directly (no
+    // _finalizeRun call) — emit run.finished here for its terminal run.
+    // The registry + telegram dedup make a double emit from any other path
+    // a no-op, and markTask above is the only terminal transition here.
+    this._emitRunFinished(runId, result.status);
   }
 
   // --- Executor: multi-profile worker pool ---
@@ -432,6 +446,8 @@ class AutomationV1Executor {
     if (!run) { this.running.delete(runId); return; }
     // Never re-aggregate a terminal run: late finalization must not flip
     // 'cancelled' (or any terminal state) back to 'partial'. Just release.
+    // WMM-20261014-01: this early exit is also the idempotency gate for the
+    // run.finished notification — an already-terminal run emits nothing.
     if (['completed', 'partial', 'failed', 'cancelled', 'timed_out'].includes(run.status)) {
       this._drainChildren(runId, this.running.get(runId));
       this.running.delete(runId);
@@ -445,6 +461,7 @@ class AutomationV1Executor {
       const tasks = this.queries.getTasks(runId);
       if (tasks.length && tasks.every((t) => ['completed', 'failed', 'timed_out', 'cancelled'].includes(t.status))) {
         this.queries.markRun(runId, 'cancelled');
+        this._emitRunFinished(runId, 'cancelled');
         this._drainChildren(runId, this.running.get(runId));
         this.running.delete(runId);
         return;
@@ -458,11 +475,48 @@ class AutomationV1Executor {
     if (status && ['completed', 'partial', 'failed', 'cancelled', 'timed_out'].includes(status)) {
       const code = status === 'partial' ? 'PARTIAL_FAILURE' : null;
       this.queries.markRun(runId, status, code);
+      this._emitRunFinished(runId, status);
       this._drainChildren(runId, this.running.get(runId));
       this.running.delete(runId);
     }
     // Non-terminal aggregate: leave the running entry — polls/dispatchers
     // still own the remaining tasks.
+  }
+
+  /**
+   * WMM-20261014-01: emit run.finished for a run that just entered a
+   * terminal state. Payload is an allowlisted summary — status, ids and
+   * counters only: never tokens, CDP endpoints, cookies, env, proxy
+   * credentials or profile paths (grep-gated in tests).
+   *
+   * `timed_out` tasks are counted under `failed` — they are the failure
+   * class from the notification consumer's point of view.
+   */
+  _emitRunFinished(runId, status) {
+    try {
+      const run = this.queries.getRun(runId);
+      const tasks = this.queries.getTasks(runId);
+      const failedTasks = tasks
+        .filter((t) => ['failed', 'timed_out'].includes(t.status))
+        .map((t) => ({ taskId: t.id, profileId: t.profile_id, errorCode: t.error_code || null }));
+      this.events.emit('run.finished', {
+        runId,
+        projectId: run ? run.project_id : null,
+        profileId: run ? run.profile_id : null,
+        status,
+        totals: {
+          total: tasks.length,
+          completed: tasks.filter((t) => t.status === 'completed').length,
+          failed: failedTasks.length,
+          cancelled: tasks.filter((t) => t.status === 'cancelled').length,
+        },
+        failedTasks,
+      });
+    } catch (err) {
+      // Notifications are best-effort: an emit failure must never change
+      // run state or break finalization.
+      logger.error({ err: err && err.message, runId, component: 'automation-v1-executor' }, 'run.finished emit failed');
+    }
   }
 
   _drainChildren(runId, entry) {

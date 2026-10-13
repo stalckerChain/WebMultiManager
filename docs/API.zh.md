@@ -93,3 +93,53 @@ apply 确认。
 仍为通用 `PROFILE_CONFLICT`。后端未改动（runtime 原本就返回带 details
 的 409）；仅改动控制面 `sendProfileError` 与 GUI 错误辅助函数
 （`gui/src/renderer/utils/profile-errors.js`）。
+
+## Telegram 通知（WMM-20261014-01，切片 1，已实现）
+
+基于 raw Bot API 的单向 Telegram 通知（无 npm 依赖）。切片 1：仅
+`sendMessage`。长轮询接收、聊天命令和按钮为切片 2-3；missed-слот
+通知为独立的策略切片。GUI/CP 未改动——配置为操作员设置，通过
+runtime settings API。
+
+`GET/PUT /api/settings/automation` 新增字段（snake-only，与
+`proxy_check_parallel` 相同约定）：
+
+- GET 暴露 `telegram_enabled`（bool）、`telegram_has_token`（bool——
+  令牌 **永不** 返回，仅有存在标志）、`telegram_chat_ids`（字符串
+  chat id 数组）。
+- PUT 接受 `telegram_enabled`（bool）、`telegram_bot_token`（字符串
+  ≤500 字符，只写；**空字符串为显式令牌重置**，已记录）、
+  `telegram_chat_ids`（CSV 字符串或数字 chat id 数组，最多 20 个，
+  格式 `^-?\d{5,20}$`，去重）。验证错误返回 400 及文本原因。
+- 成功写入后设置层调用 `telegram.reload()`（best-effort try/catch，
+  与 `notifyQueueConfigChanged` 相同模式）：配置无需重启进程即生效。
+
+行为：
+
+- 启用 + 令牌 + 聊天：每次运行完成（任何终态）向每个 chat_id 发送
+  恰好一条消息（按 `runId+status` 去重，cap 1000 FIFO）；每次调度
+  tick 失败发送一条带截断错误的消息（≤200 字符）。
+- 禁用 / 无令牌 / 空聊天——零网络调用（fetch mock 计数测试）。
+- 消息仅包含 allowlist：状态、projectId、runId、计数器、失败任务及
+  错误码。绝不包含：令牌、CDP、cookies、env、代理凭据、配置文件路径
+  （grep 测试）。
+- 令牌以明文存储在 `system_config`——与 `api_token` 相同的边界
+  （对 TS §20.4 的有记录偏离，直至外部生产访问，记录于 TASK.md）。
+- 端点为模块常量 `https://api.telegram.org`，绝不来自配置或输入
+  （SSRF 防护）。src/ 中唯一出口点
+  （`grep -rn "api.telegram.org" src/ | grep -v notify/telegram` 为空）。
+- 通知为 best-effort：发送失败以截断形式记录，绝不改变运行状态或
+  破坏 executor/scheduler。
+- 生命周期：`start()` 从 bootstrap（调度器旁边；禁用或无令牌时
+  no-op），`stop()` 在 shutdown 路径——发送停止。
+- DB 模式未变（kv 键 `telegram_enabled`、`telegram_bot_token`、
+  `telegram_chat_ids` 首次写入时出现）。回滚：键无害；手动清除令牌
+  （`DELETE FROM system_config WHERE key='telegram_bot_token'`）。
+
+进程内事件（非 WS——WS 契约未扩展）：`run.finished {runId,
+projectId, profileId?, status, totals:{total, completed, failed,
+cancelled}, failedTasks:[{taskId, profileId, errorCode}]}` 来自
+`_finalizeRun` 的终态分支（对已终态的提前退出不发送——幂等），
+`scheduler.tick_failed {error}` 来自 tick catch。注册表
+`src/notify/events.js`：同步扇出、订阅者异常隔离（外来 throw 既不
+破坏发送也不影响其他订阅者）、无历史记录。

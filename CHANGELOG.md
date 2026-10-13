@@ -6,6 +6,49 @@
 
 ## Unreleased
 
+### Added (WMM-20261014-01: Telegram-уведомления one-way, порт MM P-4, срез 1)
+
+- **In-process реестр событий** `src/notify/events.js`: `on/emit/off`,
+  синхронный fan-out, изоляция исключений подписчиков (чужой throw не
+  роняет эмит и других подписчиков), без хранения истории; process-wide
+  singleton `getEventRegistry()` для эмиттеров без инъекции (tick-catch).
+- **Две эмиссии**: `run.finished` из терминальной ветки `_finalizeRun`
+  (`automation-v1-executor.js`, после `markRun`, до `_drainChildren`;
+  ранний выход для уже-терминальных не эмитит — идемпотентность; single
+  legacy-путь эмитит после своего `markRun`) и `scheduler.tick_failed`
+  из catch тика (`scheduler-v1-integration.js`, рядом с существующим
+  logger.error — поведение лога сохранено).
+- **`src/notify/telegram.js`**: raw Bot API (ноль npm-зависимостей),
+  только `sendMessage` (long polling/команды/кнопки — срезы 2–3);
+  `start()/stop()/reload()`; endpoint — константа `https://api.telegram.org`
+  (единственная точка выхода в src/, SSRF-guard); allowlist chat_ids из
+  серверного конфига; дедуп `Set(runId+status)` cap 1000 FIFO; ошибки
+  сети/API обрезаются (≤200 символов) и никогда не содержат токена;
+  уведомления best-effort — сбой не роняет executor/scheduler.
+- **Settings**: `GET/PUT /api/settings/automation` += `telegram_enabled`,
+  `telegram_has_token` (токен write-only, в GET никогда), `telegram_chat_ids`
+  (CSV/массив, ≤20, `^-?\d{5,20}$`); пустая строка токена в PUT = явный
+  сброс (задокументировано); после записи best-effort `telegram.reload()`
+  (паттерн `notifyQueueConfigChanged`). Без токена/выключено — ноль
+  сетевых вызовов.
+- **Lifecycle**: `start()` из `bootstrap.js` рядом со стартом шедулера
+  (no-op при выключенном/без токена), `stop()` на shutdown-пути
+  (`createShutdownHandler`, перед teardown рантайма).
+- **Bugfix рядом (в scope)**: `createSystemConfigQueries` экспортирует
+  `delete`, а не `del` — PUT cloakbrowser-version и новый сброс токена
+  роняли 500 при удалении ключа; исправлено в обеих точках.
+- **Схема БД без изменений** (kv-ключи `telegram_enabled`,
+  `telegram_bot_token`, `telegram_chat_ids`). Rollback: модуль не
+  стартует, ключи безвредны; токен стереть вручную
+  (`DELETE FROM system_config WHERE key='telegram_bot_token'`).
+- Тесты: `tests/unit/notify-events.test.js` (9),
+  `tests/unit/notify-emission.test.js` (5),
+  `tests/unit/notify-telegram.test.js` (16 — ноль-вызовов, allowlist,
+  grep-секреты в сообщениях и логах, дедуп, reload, stop),
+  `tests/unit/settings-telegram.test.js` (12),
+  `tests/unit/notify-tick-emission.test.js` (3). Живой Telegram в тестах
+  не используется (только мок fetch).
+
 ### Added (WMM-20261013-03: внятные ошибки сохранения профиля, порт MM P-3)
 
 - **CP-проброс `EMAIL_ALREADY_ASSIGNED`**: ветка в `sendProfileError`

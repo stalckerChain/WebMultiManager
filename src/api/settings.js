@@ -8,6 +8,11 @@ const { setToken, notifyToken } = require('./auth');
 const { closeAllWebSocketClients } = require('../core/websocket');
 const { logger } = require('../logger');
 
+// WMM-20261014-01: chat_id allowlist parsing lives in notify/telegram.js
+// (single source — same regex/cap as the notifier; no cycle: telegram
+// never requires settings).
+const { parseChatIds: parseTelegramChatIds } = require('../notify/telegram');
+
 function resolvePath(p) {
   if (!p || typeof p !== 'string') return '';
   p = p.trim();
@@ -57,13 +62,31 @@ router.get('/automation', (req, res) => {
     ? 5
     : proxyCheckParallelRaw;
 
-  res.json({ parallelLimit, globalParallelLimit, proxy_check_parallel: proxyCheckParallel, proxyCheckParallel });
+  // WMM-20261014-01: telegram notify settings (slice 1 — one-way sends).
+  // GET is secret-free by contract: the bot token is write-only, GET
+  // exposes only the boolean has_token plus the allowlist chat_ids.
+  const telegramToken = configQueries.get('telegram_bot_token') || '';
+  const telegramChatIds = parseTelegramChatIds(configQueries.get('telegram_chat_ids') || '') || [];
+  const telegramEnabled = configQueries.get('telegram_enabled') === '1';
+
+  res.json({
+    parallelLimit,
+    globalParallelLimit,
+    proxy_check_parallel: proxyCheckParallel,
+    proxyCheckParallel,
+    telegram_enabled: telegramEnabled,
+    telegram_has_token: telegramToken.length > 0,
+    telegram_chat_ids: telegramChatIds,
+  });
 });
 
 router.put('/automation', (req, res) => {
   let { parallelLimit, global_parallel_limit, proxy_check_parallel, proxyCheckParallel } = req.body;
   // support both naming conventions
   if (global_parallel_limit === undefined && parallelLimit !== undefined) global_parallel_limit = parallelLimit;
+
+  // WMM-20261014-01: telegram notify fields (write-only token semantics).
+  const { telegram_enabled, telegram_bot_token, telegram_chat_ids } = req.body;
 
   const db = getDatabase();
   const configQueries = createSystemConfigQueries(db);
@@ -98,6 +121,40 @@ router.put('/automation', (req, res) => {
     newProxyParallel = n;
   }
 
+  // WMM-20261014-01: telegram notify settings (slice 1). Token is
+  // write-only: an empty string is an explicit reset (documented), a
+  // non-empty string (≤500 chars) persists; GET never returns it. Chat ids
+  // accept a CSV string or an array of numeric ids (≤20). All writes land
+  // in system_config kv — no schema migration.
+  let telegramChanged = false;
+  if (telegram_enabled !== undefined) {
+    if (typeof telegram_enabled !== 'boolean') {
+      return res.status(400).json({ error: 'telegram_enabled must be a boolean' });
+    }
+    configQueries.set('telegram_enabled', telegram_enabled ? '1' : '0');
+    telegramChanged = true;
+  }
+  if (telegram_bot_token !== undefined) {
+    if (typeof telegram_bot_token !== 'string' || telegram_bot_token.length > 500) {
+      return res.status(400).json({ error: 'telegram_bot_token must be a string up to 500 chars' });
+    }
+    if (telegram_bot_token.length === 0) {
+      // Explicit reset: empty string clears the stored token.
+      configQueries.delete('telegram_bot_token');
+    } else {
+      configQueries.set('telegram_bot_token', telegram_bot_token);
+    }
+    telegramChanged = true;
+  }
+  if (telegram_chat_ids !== undefined) {
+    const parsed = parseTelegramChatIds(telegram_chat_ids);
+    if (parsed === null) {
+      return res.status(400).json({ error: 'telegram_chat_ids must be a CSV string or array of numeric chat ids (max 20)' });
+    }
+    configQueries.set('telegram_chat_ids', parsed.join(','));
+    telegramChanged = true;
+  }
+
   if (newLimit !== null) {
     try {
       const { notifyQueueConfigChanged, processQueue } = require('../services/profile-slot-queue');
@@ -106,7 +163,19 @@ router.put('/automation', (req, res) => {
     } catch (_e) { /* ignore */ }
   }
 
-  logger.info({ parallelLimit: newLimit, proxyCheckParallel: newProxyParallel }, 'Настройки автоматизации сохранены');
+  // WMM-20261014-01: hot-reload the notifier after a settings write — the
+  // same best-effort pattern as notifyQueueConfigChanged above (the
+  // notifier must never fail the request). reload() re-reads system_config
+  // and (un)subscribes without a process restart.
+  if (telegramChanged) {
+    try {
+      const { getTelegramNotifier } = require('../notify/telegram');
+      const notifier = getTelegramNotifier && getTelegramNotifier();
+      if (notifier && typeof notifier.reload === 'function') notifier.reload();
+    } catch { /* notifications are best-effort; nothing to log */ }
+  }
+
+  logger.info({ parallelLimit: newLimit, proxyCheckParallel: newProxyParallel, telegramChanged }, 'Настройки автоматизации сохранены');
   res.json({ status: 'success' });
 });
 
@@ -143,7 +212,7 @@ router.put('/cloakbrowser-version', (req, res) => {
   if (version) {
     configQueries.set('cloakbrowser_version', version);
   } else {
-    configQueries.del('cloakbrowser_version');
+    configQueries.delete('cloakbrowser_version');
   }
 
   const current = getCloakBrowserVersion((key) => configQueries.get(key));

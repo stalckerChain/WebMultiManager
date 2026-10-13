@@ -103,7 +103,7 @@ re-proof лично) и
 **WMM-20261013-03 внятные ошибки сохранения профиля (порт MM P-3)** COMPLETED 2026-10-13
 (CP-проброс EMAIL_ALREADY_ASSIGNED + details, интерсептор, хелпер, обёртки
 трёх путей сохранения; backend без изменений; suites без новых падений,
-lint 0 errors, build PASS; review re-proof лично). Остаётся кандидат P-4.
+lint 0 errors, build PASS; review re-proof лично). Остаётся кандидат P-4 (срез 1 — one-way Telegram-уведомления — COMPLETED 2026-10-14: реестр событий + финиш рана/сбой тика + settings + lifecycle; 84/84, lint 0 errors; review re-proof лично; срезы 2–3 — входящие/команды/кнопки).
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))

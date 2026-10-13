@@ -254,6 +254,14 @@ function createRuntimeScheduler(opts) {
       }
     } catch (err) {
       logger.error({ err: err.message, component: 'scheduler-v1' }, 'Scheduler v1 tick failed');
+      // WMM-20261014-01: emit scheduler.tick_failed alongside the existing
+      // log (behaviour unchanged). Payload is the error message only,
+      // truncated; the registry isolates subscriber throws so a broken
+      // notifier can never stop the tick loop.
+      try {
+        const { getEventRegistry } = require('../notify/events');
+        getEventRegistry().emit('scheduler.tick_failed', { error: String(err && err.message || err).slice(0, 200) });
+      } catch { /* notifications are best-effort */ }
     } finally {
       processing = false;
       // WMM-20261009-03 §4.3: heartbeat каденс тика. submit был → running,

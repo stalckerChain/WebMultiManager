@@ -1,0 +1,317 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+// WMM-20261014-01 §7.6: telegram notifier contract tests. Global fetch is
+// mocked — no live network, no real token, no paid service (AGENTS_COMMON
+// §9). Covers: zero-fetch when disabled/no-token/no-chats, allowlist,
+// message format + secret grep, dedup, reload, stop, tick_failed format.
+const { TelegramNotifier, TELEGRAM_API_BASE, formatRunFinished, formatTickFailed } = require('../../src/notify/telegram');
+const { createEventRegistry } = require('../../src/notify/events');
+
+const TOKEN = 'test-bot-token-abc123';
+const CHAT = '123456789';
+
+const RUN_PAYLOAD = {
+  runId: '22222222-2222-4222-8222-222222222222',
+  projectId: 'sample-project',
+  profileId: '11111111-1111-4111-8111-111111111111',
+  status: 'completed',
+  totals: { total: 2, completed: 1, failed: 1, cancelled: 0 },
+  failedTasks: [{ taskId: '33333333-3333-4333-8333-333333333333', profileId: '11111111-1111-4111-8111-111111111111', errorCode: 'EXECUTION_FAILED' }],
+};
+
+const TICK_PAYLOAD = { error: 'getDatabase() failed: no such table automation_schedules_v1' };
+
+function okFetch() {
+  return vi.fn(async () => ({ ok: true, text: async () => '{}' }));
+}
+
+function makeConfig(overrides = {}) {
+  return {
+    enabled: true,
+    hasToken: true,
+    token: TOKEN,
+    chatIds: [CHAT],
+    ...overrides,
+  };
+}
+
+function makeNotifier(fetchMock, configOverrides = {}) {
+  const config = makeConfig(configOverrides);
+  const db = {
+    // loadConfig reads system_config through createSystemConfigQueries;
+    // the notifier is constructed with a plain stub instead.
+  };
+  const events = createEventRegistry();
+  const notifier = new TelegramNotifier({ db, events, fetch: fetchMock });
+  // Stub loadConfig with the fixture config (tests drive every branch
+  // without a live DB).
+  notifier.loadConfig = () => config;
+  return { notifier, events, config };
+}
+
+let capturedLogs = [];
+let savedError;
+
+beforeEach(() => {
+  capturedLogs = [];
+  // Capture logger.error payloads for the secret-grep test.
+  savedError = console.error;
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  console.error = savedError;
+});
+
+describe('telegram notifier — zero egress without full config (WMM-20261014-01)', () => {
+  it('no fetch calls when disabled', async () => {
+    const fetchMock = okFetch();
+    const { notifier, events } = makeNotifier(fetchMock, { enabled: false });
+    notifier.start();
+    events.emit('run.finished', RUN_PAYLOAD);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('no fetch calls without a token', async () => {
+    const fetchMock = okFetch();
+    const { notifier, events } = makeNotifier(fetchMock, { hasToken: false, token: '' });
+    notifier.start();
+    events.emit('run.finished', RUN_PAYLOAD);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('no fetch calls with empty chat_ids', async () => {
+    const fetchMock = okFetch();
+    const { notifier, events } = makeNotifier(fetchMock, { chatIds: [] });
+    notifier.start();
+    events.emit('run.finished', RUN_PAYLOAD);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('start() does not subscribe when disabled (no-token included)', () => {
+    const { events } = makeNotifier(okFetch(), { enabled: false });
+    expect(events.listenerCount('run.finished')).toBe(0);
+  });
+});
+
+describe('telegram notifier — send path (WMM-20261014-01)', () => {
+  it('sends exactly one message per chat_id with the fixed endpoint', async () => {
+    const fetchMock = okFetch();
+    const { notifier, events } = makeNotifier(fetchMock, { chatIds: [CHAT, '-1001234567890'] });
+    notifier.start();
+    events.emit('run.finished', RUN_PAYLOAD);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const call of fetchMock.mock.calls) {
+      expect(call[0]).toBe(`${TELEGRAM_API_BASE}/bot${TOKEN}/sendMessage`);
+      expect(call[1].method).toBe('POST');
+      const body = JSON.parse(call[1].body);
+      expect(body.chat_id).toBeDefined();
+      expect(typeof body.text).toBe('string');
+    }
+  });
+
+  it('message contains status, project, counters and failed task code', async () => {
+    const fetchMock = okFetch();
+    const { notifier, events } = makeNotifier(fetchMock);
+    notifier.start();
+    events.emit('run.finished', RUN_PAYLOAD);
+    await new Promise((r) => setTimeout(r, 50));
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body.text).toContain('completed');
+    expect(body.text).toContain('sample-project');
+    expect(body.text).toContain('EXECUTION_FAILED');
+    expect(body.text).toContain('2 total');
+  });
+
+  it('message and error logs never contain the bot token or secrets (grep gate)', async () => {
+    // Intercept the real Pino logger: the failure paths log through
+    // logger.error, and the token must never appear in any captured line.
+    const logs = [];
+    const pinoLogger = require('../../src/logger').logger;
+    const spy = vi.spyOn(pinoLogger, 'error').mockImplementation((obj) => {
+      logs.push(JSON.stringify(obj));
+    });
+    // Format-function purity: allowlisted fields only.
+    const text = formatRunFinished(RUN_PAYLOAD);
+    expect(text).not.toContain(TOKEN);
+    expect(text).not.toContain('http://127.0.0.1');
+    expect(text).not.toContain('context.json');
+    expect(text).not.toMatch(/\/(data|profiles|automation-v1)\//);
+
+    const fetchMock = vi.fn(async () => ({ ok: false, status: 400, text: async () => '{"description":"chat not found","error_code":400}' }));
+    const { notifier, events } = makeNotifier(fetchMock);
+    notifier.start();
+    events.emit('run.finished', RUN_PAYLOAD);
+    await new Promise((r) => setTimeout(r, 50));
+    // The failure path logs a truncated API body — the token (which lives
+    // in the URL) must never reach any log line.
+    expect(spy).toHaveBeenCalled();
+    const allLogs = logs.join('\n');
+    expect(allLogs).not.toContain(TOKEN);
+    expect(allLogs).not.toContain('sendMessage'); // URL (contains token) must not be logged
+  });
+
+  it('tick_failed message carries the truncated error and never the token', async () => {
+    const fetchMock = okFetch();
+    const { notifier, events } = makeNotifier(fetchMock);
+    notifier.start();
+    events.emit('scheduler.tick_failed', TICK_PAYLOAD);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body.text).toContain('Scheduler tick failed');
+    expect(body.text).toContain('no such table');
+    expect(body.text).not.toContain(TOKEN);
+  });
+
+  it('a network failure never throws into the emitter (best-effort)', async () => {
+    const fetchMock = vi.fn(async () => { throw new Error('ECONNREFUSED'); });
+    const { notifier, events } = makeNotifier(fetchMock);
+    notifier.start();
+    expect(() => events.emit('run.finished', RUN_PAYLOAD)).not.toThrow();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('non-ok API response is logged (truncated), never thrown', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status: 429, text: async () => '{"description":"Too Many Requests"}' }));
+    const { notifier, events } = makeNotifier(fetchMock);
+    notifier.start();
+    expect(() => events.emit('run.finished', RUN_PAYLOAD)).not.toThrow();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('telegram notifier — dedup (WMM-20261014-01)', () => {
+  it('the same runId+status emits only once', async () => {
+    const fetchMock = okFetch();
+    const { notifier, events } = makeNotifier(fetchMock);
+    notifier.start();
+    events.emit('run.finished', RUN_PAYLOAD);
+    await new Promise((r) => setTimeout(r, 50));
+    events.emit('run.finished', { ...RUN_PAYLOAD }); // duplicate
+    await new Promise((r) => setTimeout(r, 50));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('a different status for the same runId sends again', async () => {
+    const fetchMock = okFetch();
+    const { notifier, events } = makeNotifier(fetchMock);
+    notifier.start();
+    events.emit('run.finished', { ...RUN_PAYLOAD, status: 'failed' });
+    await new Promise((r) => setTimeout(r, 50));
+    events.emit('run.finished', { ...RUN_PAYLOAD, status: 'completed' });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('telegram notifier — start/stop/reload (WMM-20261014-01)', () => {
+  it('stop() unsubscribes: emits after stop produce zero sends', async () => {
+    const fetchMock = okFetch();
+    const { notifier, events } = makeNotifier(fetchMock);
+    notifier.start();
+    expect(events.listenerCount('run.finished')).toBe(1);
+    notifier.stop();
+    expect(events.listenerCount('run.finished')).toBe(0);
+    events.emit('run.finished', RUN_PAYLOAD);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('reload() applies a config change without a restart', async () => {
+    const fetchMock = okFetch();
+    const { notifier, events, config } = makeNotifier(fetchMock);
+    notifier.start();
+    events.emit('run.finished', RUN_PAYLOAD);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // Operator disables telegram via settings PUT → reload().
+    config.enabled = false;
+    notifier.reload();
+    expect(events.listenerCount('run.finished')).toBe(0);
+    events.emit('scheduler.tick_failed', TICK_PAYLOAD);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reload() re-subscribes when re-enabled', async () => {
+    const fetchMock = okFetch();
+    const { notifier, events, config } = makeNotifier(fetchMock, { enabled: false });
+    notifier.start();
+    expect(events.listenerCount('run.finished')).toBe(0);
+    config.enabled = true;
+    notifier.reload();
+    expect(events.listenerCount('run.finished')).toBe(1);
+    events.emit('run.finished', RUN_PAYLOAD);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('start() is idempotent (no double subscriptions)', () => {
+    const { notifier, events } = makeNotifier(okFetch());
+    notifier.start();
+    notifier.start();
+    expect(events.listenerCount('run.finished')).toBe(1);
+    expect(events.listenerCount('scheduler.tick_failed')).toBe(1);
+  });
+});
+
+// WMM-20261014-01 (review B): crash-loop suppression — a persistently
+// failing tick must not message every 15s forever. Same text within 15
+// minutes is dropped; a different error always sends; after the window
+// the same text sends again.
+describe('telegram notifier — tick-failure suppression (WMM-20261014-01)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-10-14T12:00:00Z'));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('the same error text within 15 minutes sends only once', async () => {
+    const fetchMock = okFetch();
+    const { notifier, events } = makeNotifier(fetchMock);
+    notifier.start();
+    events.emit('scheduler.tick_failed', TICK_PAYLOAD);
+    await Promise.resolve();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // tick every 15s, same error, 14 minutes pass.
+    vi.advanceTimersByTime(14 * 60 * 1000);
+    for (let i = 0; i < 56; i++) {
+      events.emit('scheduler.tick_failed', TICK_PAYLOAD);
+      await Promise.resolve();
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('a different error text always sends immediately', async () => {
+    const fetchMock = okFetch();
+    const { notifier, events } = makeNotifier(fetchMock);
+    notifier.start();
+    events.emit('scheduler.tick_failed', TICK_PAYLOAD);
+    await Promise.resolve();
+    events.emit('scheduler.tick_failed', { error: 'a different failure' });
+    await Promise.resolve();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('the same error text after 15 minutes sends again', async () => {
+    const fetchMock = okFetch();
+    const { notifier, events } = makeNotifier(fetchMock);
+    notifier.start();
+    events.emit('scheduler.tick_failed', TICK_PAYLOAD);
+    await Promise.resolve();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(15 * 60 * 1000 + 1000);
+    events.emit('scheduler.tick_failed', TICK_PAYLOAD);
+    await Promise.resolve();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});

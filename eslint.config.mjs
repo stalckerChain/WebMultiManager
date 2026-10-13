@@ -25,6 +25,7 @@ export default [
         URLSearchParams: "readonly",
         fetch: "readonly",
         AbortSignal: "readonly",
+        AbortController: "readonly",
       },
     },
     rules: {

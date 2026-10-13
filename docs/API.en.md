@@ -108,3 +108,63 @@ omitted). The GUI shows "Email is already taken by account \"<name>\"
 with details); the control-plane `sendProfileError` and the GUI error helper
 (`gui/src/renderer/utils/profile-errors.js`) were the only layers touched.
 
+
+## Telegram notifications (WMM-20261014-01, slice 1, implemented)
+
+One-way Telegram notifications on the raw Bot API (no npm dependencies).
+Slice 1: `sendMessage` only. Long polling of inbound messages, chat
+commands and buttons are slices 2-3; missed-slot notifications are a
+separate policy slice. GUI/CP untouched — the configuration is operator
+settings via the runtime settings API.
+
+`GET/PUT /api/settings/automation` gained fields (snake-only, same
+convention as `proxy_check_parallel`):
+
+- GET exposes `telegram_enabled` (bool), `telegram_has_token` (bool — the
+  token is **never** returned, only the presence flag),
+  `telegram_chat_ids` (array of string chat ids).
+- PUT accepts `telegram_enabled` (bool), `telegram_bot_token` (string
+  ≤500 chars, write-only; **an empty string is an explicit token
+  reset**, documented), `telegram_chat_ids` (CSV string or array of
+  numeric chat ids, max 20 chats, format `^-?\d{5,20}$`, duplicates
+  collapsed). Validation errors return 400 with a text reason.
+- After a successful write the settings layer calls `telegram.reload()`
+  (best-effort try/catch, same pattern as `notifyQueueConfigChanged`):
+  the configuration applies without a process restart.
+
+Behavior:
+
+- Enabled + token + chats: exactly one message per chat_id for every run
+  finish (any terminal status; dedup by `runId+status`, cap 1000 FIFO);
+  one message per scheduler-tick failure with a truncated error
+  (≤200 chars).
+- Disabled / no token / empty chats — zero network calls (fetch-mock
+  count test).
+- Messages carry an allowlist only: status, projectId, runId, counters,
+  failed tasks with error codes. Never: token, CDP, cookies, env, proxy
+  credentials, profile paths (grep tests).
+- The token is stored in `system_config` plaintext — same boundary as
+  `api_token` (documented deviation from TS §20.4 until external
+  production access, recorded in TASK.md).
+- The endpoint is the module constant `https://api.telegram.org`, never
+  from config or input (SSRF guard). Single egress point in src/
+  (`grep -rn "api.telegram.org" src/ | grep -v notify/telegram` is
+  empty).
+- Notifications are best-effort: a send failure is logged truncated and
+  never changes run states or breaks the executor/scheduler.
+- Lifecycle: `start()` from bootstrap (next to the scheduler; no-op when
+  disabled or no token), `stop()` on the shutdown path — sends cease.
+- DB schema unchanged (kv keys `telegram_enabled`,
+  `telegram_bot_token`, `telegram_chat_ids` appear on first write).
+  Rollback: the keys are harmless; clear the token manually
+  (`DELETE FROM system_config WHERE key='telegram_bot_token'`).
+
+In-process events (not WS — the WS contract was not extended):
+`run.finished {runId, projectId, profileId?, status, totals:{total,
+completed, failed, cancelled}, failedTasks:[{taskId, profileId,
+errorCode}]}` from the terminal branch of `_finalizeRun` (the early exit
+for already-terminal runs emits nothing — idempotency) and
+`scheduler.tick_failed {error}` from the tick catch. Registry
+`src/notify/events.js`: synchronous fan-out, subscriber exception
+isolation (a foreign throw breaks neither the emit nor other
+subscribers), no history.

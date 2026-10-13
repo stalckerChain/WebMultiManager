@@ -899,3 +899,62 @@ setup-reservation` (живая reservation-очередь на выделенн�
 control-plane v1). v1 dispatch loop (`AutomationV1Executor`,
 scheduler-v1) работает без изменений.
 
+### Telegram-уведомления (WMM-20261014-01, срез 1, реализовано)
+
+One-way уведомления в Telegram на raw Bot API (без npm-зависимостей).
+Срез 1: только `sendMessage`. Long polling входящих, чат-команды и
+кнопки — срезы 2–3; missed-слоты отдельным срезом политики. GUI/CP
+не тронуты — настройка операторская, через runtime settings API.
+
+`GET/PUT /api/settings/automation` дополнились полями (оба нейминга не
+нужны — snake-only, как у `proxy_check_parallel`):
+
+- GET отдаёт `telegram_enabled` (bool), `telegram_has_token` (bool —
+  токен **никогда** не возвращается, только признак наличия),
+  `telegram_chat_ids` (массив строковых chat_id).
+- PUT принимает `telegram_enabled` (bool), `telegram_bot_token` (строка
+  ≤500 символов, write-only; **пустая строка = явный сброс** токена,
+  задокументировано), `telegram_chat_ids` (CSV-строка или массив
+  числовых chat_id, ≤20 чатов, формат `^-?\d{5,20}$`, дубли
+  схлопываются). Ошибки валидации — 400 с текстовой причиной.
+- После успешной записи вызывается `telegram.reload()` (best-effort
+  try/catch — как `notifyQueueConfigChanged`): настройки применяются
+  без рестарта процесса.
+
+Поведение:
+
+- Включено + токен + чаты: на каждый финиш рана (любой терминальный
+  статус) — ровно одно сообщение в каждый chat_id (дедуп по
+  `runId+status`, cap 1000 FIFO); на каждый сбой шедулер-тика — одно
+  сообщение с обрезанной ошибкой (≤200 символов).
+- Выключено / без токена / пустые чаты — ноль сетевых вызовов (тест на
+  моке fetch).
+- Сообщение содержит только allowlist: статус, projectId, runId,
+  счётчики, упавшие таски с кодами ошибок. Никогда: токен, CDP,
+  cookies, env, proxy-credentials, пути профилей (grep-тесты).
+- Токен хранится в `system_config` plaintext — та же граница, что
+  `api_token` (отклонение от TS §20.4 до внешнего production-доступа,
+  зафиксировано в TASK.md).
+- Endpoint — константа модуля `https://api.telegram.org`, не из
+  конфига/входящих (SSRF-guard). Единственная точка выхода в src/
+  (`grep -rn "api.telegram.org" src/ | grep -v notify/telegram` — пусто).
+- Уведомления best-effort: сбой отправки логируется обрезанно и не
+  меняет статусы ранов и не валит executor/scheduler.
+- Lifecycle: `start()` из bootstrap (рядом с шедулером; no-op при
+  выключенном/без токена), `stop()` на shutdown-пути — отправки
+  прекращаются.
+- Схема БД не менялась (kv-ключи `telegram_enabled`,
+  `telegram_bot_token`, `telegram_chat_ids` появляются первой записью).
+  Откат: ключи в `system_config` безвредны; токен при откате стереть
+  вручную (`DELETE FROM system_config WHERE key='telegram_bot_token'`).
+
+События in-process (не WS — контракт WS не расширялся):
+`run.finished {runId, projectId, profileId?, status, totals:{total,
+completed, failed, cancelled}, failedTasks:[{taskId, profileId,
+errorCode}]}` из терминальной ветки `_finalizeRun` (ранний выход для
+уже-терминальных не эмитит — идемпотентность) и
+`scheduler.tick_failed {error}` из catch тика. Реестр
+`src/notify/events.js`: синхронный fan-out, изоляция исключений
+подписчиков (чужой throw не роняет эмит и других подписчиков),
+без хранения истории.
+
