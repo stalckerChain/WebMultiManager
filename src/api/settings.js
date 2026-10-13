@@ -37,6 +37,10 @@ router.post('/api-token/regenerate', (req, res) => {
 // pythonPath/availableProjects) was deleted with the legacy automation
 // surface. Only the queue limits remain — the live profile slot queue
 // (services/profile-slot-queue.js) reads them from system_config.
+// WMM-20261013-02: proxy_check_parallel — ширина воркер-пула фоновой
+// операции распределения (src/services/proxy-distribute.js). Тот же
+// паттерн лимитов (оба нейминга), clamp 1..10, дефолт 5; чтение — на
+// старте операции (настройка со следующего preview).
 router.get('/automation', (req, res) => {
   const db = getDatabase();
   const configQueries = createSystemConfigQueries(db);
@@ -48,11 +52,16 @@ router.get('/automation', (req, res) => {
   }
   const globalParallelLimit = parallelLimit;
 
-  res.json({ parallelLimit, globalParallelLimit });
+  const proxyCheckParallelRaw = parseInt(configQueries.get('proxy_check_parallel'), 10);
+  const proxyCheckParallel = (!Number.isInteger(proxyCheckParallelRaw) || proxyCheckParallelRaw < 1 || proxyCheckParallelRaw > 10)
+    ? 5
+    : proxyCheckParallelRaw;
+
+  res.json({ parallelLimit, globalParallelLimit, proxy_check_parallel: proxyCheckParallel, proxyCheckParallel });
 });
 
 router.put('/automation', (req, res) => {
-  let { parallelLimit, global_parallel_limit } = req.body;
+  let { parallelLimit, global_parallel_limit, proxy_check_parallel, proxyCheckParallel } = req.body;
   // support both naming conventions
   if (global_parallel_limit === undefined && parallelLimit !== undefined) global_parallel_limit = parallelLimit;
 
@@ -78,6 +87,17 @@ router.put('/automation', (req, res) => {
     newLimit = n;
   }
 
+  let newProxyParallel = null;
+  if (proxy_check_parallel === undefined && proxyCheckParallel !== undefined) proxy_check_parallel = proxyCheckParallel;
+  if (proxy_check_parallel !== undefined) {
+    const n = parseInt(proxy_check_parallel, 10);
+    if (!Number.isInteger(n) || n < 1 || n > 10) {
+      return res.status(400).json({ error: 'proxy_check_parallel must be integer 1..10' });
+    }
+    configQueries.set('proxy_check_parallel', String(n));
+    newProxyParallel = n;
+  }
+
   if (newLimit !== null) {
     try {
       const { notifyQueueConfigChanged, processQueue } = require('../services/profile-slot-queue');
@@ -86,7 +106,7 @@ router.put('/automation', (req, res) => {
     } catch (_e) { /* ignore */ }
   }
 
-  logger.info({ parallelLimit: newLimit }, 'Настройки автоматизации сохранены');
+  logger.info({ parallelLimit: newLimit, proxyCheckParallel: newProxyParallel }, 'Настройки автоматизации сохранены');
   res.json({ status: 'success' });
 });
 

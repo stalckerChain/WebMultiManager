@@ -26,6 +26,12 @@
  *   POST   /api/v1/proxies
  *   PUT    /api/v1/proxies/:proxyId
  *   DELETE /api/v1/proxies/:proxyId
+ *   Proxy distribution (WMM-20261013-02, session-owner runtime only):
+ *   POST /api/v1/proxies/distribute/preview
+ *   GET  /api/v1/proxies/distribute/preview/active
+ *   GET  /api/v1/proxies/distribute/preview/:operationId
+ *   POST /api/v1/proxies/distribute/preview/:operationId/stop
+ *   POST /api/v1/proxies/distribute
  *   GET    /api/v1/extensions
  *   Browser lifecycle slice (WMM-20260922-03, session-owner runtime only):
  *   POST   /api/v1/profiles/:profileId/browser/start
@@ -75,6 +81,8 @@ const {
   RUNTIME_BROWSER_START_TIMEOUT_MS,
   RUNTIME_BROWSER_STOP_TIMEOUT_MS,
   RUNTIME_COOKIE_MAX_BODY_BYTES,
+  DISTRIBUTE_OP_MAX_BODY_BYTES,
+  DISTRIBUTE_OP_APPLY_TIMEOUT_MS,
 } = require('./runtime-gateway');
 const profileSerializers = require('./profile-serializers');
 const profileValidation = require('./profile-validation');
@@ -886,6 +894,175 @@ function createControlPlaneRouter(options = {}) {
       return res.status(204).send();
     } catch (err) {
       return sendProxyError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_delete' });
+    }
+  });
+
+  // --- Proxy distribution slice (WMM-20261013-02) ---------------------------
+  // Пять литеральных операций поверх runtime /api/internal/distribute
+  // (фоновая операция: POST -> 202, poll, stop, синхронный apply). Сессия
+  // + CSRF на мутациях; строгие zod-схемы; allowlist-сериализаторы;
+  // operation_id при 409 едет топ-полем (GUI не читает details).
+  const distributeRequest = options.distributeRequest || ((...args) => require('./runtime-gateway').requestDistributeRuntime(...args));
+  const distributeValidation = require('./distribute-validation');
+  const distributeSerializers = require('./distribute-serializers');
+
+  function sendDistributeError(res, err, { userId, correlation, action }) {
+    if (err && err.code === 'INVALID_PROXY_INPUT') {
+      audit(action, { userId, correlation, result: 'invalid_input' });
+      return res.status(400).json({ error: { code: 'INVALID_PROXY_INPUT', message: 'Invalid distribute input' } });
+    }
+    if (err && err.code === 'RUNTIME_UPSTREAM') {
+      const st = err.upstreamStatus;
+      const upstreamCode = err.upstreamBody && typeof err.upstreamBody === 'object'
+        ? err.upstreamBody.code || (err.upstreamBody.error && err.upstreamBody.error.code)
+        : null;
+      const upstreamOperationId = err.upstreamBody && typeof err.upstreamBody === 'object'
+        && distributeValidation.isOperationUuid(err.upstreamBody.operation_id)
+        ? err.upstreamBody.operation_id
+        : null;
+      if (st === 409 && (upstreamCode === 'ALREADY_RUNNING' || upstreamOperationId)) {
+        audit(action, { userId, correlation, result: 'already_running' });
+        const body = { error: { code: 'DISTRIBUTE_ALREADY_RUNNING', message: 'Proxy distribution is already running' } };
+        if (upstreamOperationId) body.operation_id = upstreamOperationId;
+        return res.status(409).json(body);
+      }
+      if (st === 404 || upstreamCode === 'NOT_FOUND' || upstreamCode === 'NO_DATA') {
+        audit(action, { userId, correlation, result: 'not_found' });
+        return res.status(404).json({ error: { code: 'DISTRIBUTE_NOT_FOUND', message: 'Distribution operation not found' } });
+      }
+      if (st === 400) {
+        audit(action, { userId, correlation, result: 'invalid_input' });
+        return res.status(400).json({ error: { code: 'INVALID_PROXY_INPUT', message: 'Invalid distribute input' } });
+      }
+      audit(action, { userId, correlation, result: 'unavailable' });
+      return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+    }
+    audit(action, { userId, correlation, result: 'unavailable' });
+    return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+  }
+
+  function rejectDistributeQuery(req) {
+    if (req.query && Object.keys(req.query).length > 0) throw distributeValidation.invalidDistributeInput('Query parameters are not accepted');
+  }
+
+  function checkDistributeBodyLimit(body) {
+    return profileValidation.bodyByteSize(body) <= DISTRIBUTE_OP_MAX_BODY_BYTES;
+  }
+
+  router.post('/proxies/distribute/preview', requireSession, requireCsrf, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    let data;
+    try {
+      rejectDistributeQuery(req);
+      if (!checkDistributeBodyLimit(req.body)) throw distributeValidation.invalidDistributeInput('Body too large');
+      data = distributeValidation.parseOrThrow(distributeValidation.previewSchema, req.body);
+    } catch (err) {
+      return sendDistributeError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'distribute_preview' });
+    }
+    try {
+      const upstream = await distributeRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'distributePreviewStart', body: { mode: data.mode } });
+      const dto = distributeSerializers.serializePreviewStart(upstream.body);
+      if (!dto) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('distribute_preview', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.status(upstream.status === 202 ? 202 : 200).json(dto);
+    } catch (err) {
+      return sendDistributeError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'distribute_preview' });
+    }
+  });
+
+  router.get('/proxies/distribute/preview/active', requireSession, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    try {
+      rejectDistributeQuery(req);
+    } catch (err) {
+      return sendDistributeError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'distribute_preview_active' });
+    }
+    try {
+      const upstream = await distributeRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'distributePreviewActive' });
+      const dto = distributeSerializers.serializePreviewStatus(upstream.body);
+      if (!dto) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('distribute_preview_active', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.status(200).json(dto);
+    } catch (err) {
+      return sendDistributeError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'distribute_preview_active' });
+    }
+  });
+
+  router.get('/proxies/distribute/preview/:operationId', requireSession, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    let operationId;
+    try {
+      rejectDistributeQuery(req);
+      operationId = distributeValidation.parseOperationIdOrThrow(req.params.operationId);
+    } catch (err) {
+      return sendDistributeError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'distribute_preview_status' });
+    }
+    try {
+      const upstream = await distributeRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'distributePreviewStatus', operationId });
+      const dto = distributeSerializers.serializePreviewStatus(upstream.body);
+      if (!dto) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('distribute_preview_status', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.status(200).json(dto);
+    } catch (err) {
+      return sendDistributeError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'distribute_preview_status' });
+    }
+  });
+
+  router.post('/proxies/distribute/preview/:operationId/stop', requireSession, requireCsrf, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    let operationId;
+    try {
+      rejectDistributeQuery(req);
+      operationId = distributeValidation.parseOperationIdOrThrow(req.params.operationId);
+      if (req.body !== undefined && req.body !== null
+        && (typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length > 0)) {
+        throw distributeValidation.invalidDistributeInput('Body must be empty');
+      }
+    } catch (err) {
+      return sendDistributeError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'distribute_preview_stop' });
+    }
+    try {
+      const upstream = await distributeRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'distributePreviewStop', operationId, body: {} });
+      const dto = distributeSerializers.serializePreviewStatus(upstream.body);
+      if (!dto) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('distribute_preview_stop', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.status(200).json(dto);
+    } catch (err) {
+      return sendDistributeError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'distribute_preview_stop' });
+    }
+  });
+
+  router.post('/proxies/distribute', requireSession, requireCsrf, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    let data;
+    try {
+      rejectDistributeQuery(req);
+      if (!checkDistributeBodyLimit(req.body)) throw distributeValidation.invalidDistributeInput('Body too large');
+      data = distributeValidation.parseOrThrow(distributeValidation.applySchema, req.body);
+    } catch (err) {
+      return sendDistributeError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'distribute_apply' });
+    }
+    try {
+      const upstream = await distributeRequest({
+        bearerToken: ctx.target.bearerToken,
+        host: ctx.target.host,
+        op: 'distributeApply',
+        body: { mode: data.mode, working_proxy_ids: data.working_proxy_ids },
+        timeoutMs: DISTRIBUTE_OP_APPLY_TIMEOUT_MS,
+      });
+      const dto = distributeSerializers.serializeApplyResult(upstream.body);
+      // WMM-20261013-02 review D: fail-closed guard — как у четырёх
+      // остальных операций среза.
+      if (!dto) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('distribute_apply', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.status(200).json(dto);
+    } catch (err) {
+      return sendDistributeError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'distribute_apply' });
     }
   });
 

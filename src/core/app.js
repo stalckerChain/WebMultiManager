@@ -20,6 +20,7 @@ const logsRouter = require('../api/logs');
 const fingerprintRouter = require('../api/fingerprint');
 const { router: internalRouter } = require('../api/internal');
 const settingsRouter = require('../api/settings');
+const distributeRouter = require('../api/distribute').router;
 const { createAutomationRuntimeRouter } = require('../api/automation-runtime');
 const { setupWebSocket } = require('./websocket');
 
@@ -69,6 +70,7 @@ app.use('/api/logs', logsRouter);
 app.use('/api/fingerprint', fingerprintRouter);
 app.use('/api/internal', internalRouter);
 app.use('/api/settings', settingsRouter);
+app.use('/api/internal/distribute', distributeRouter);
 
 // WMM-20261010-04 slice 2: the legacy automation surface (account-setup,
 // projects, matrix, runs, internal/runs, schedules routers + the 410 stub +

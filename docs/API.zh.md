@@ -31,3 +31,54 @@ Bearer 认证）。
 - 删除 profile 会级联删除该行（`ON DELETE CASCADE`）。
 - 严禁在值中存放 automation 密钥（钱包/令牌）（文档化禁令，TS §10.5/§12）。
   子 Python 进程从不获得 Bearer 令牌 —— 读取仅通过 `context.json` 注入完成。
+
+## 代理分配（WMM-20261013-02）
+
+后台代理分配操作（移植 MM P-1）。preview 检查并行执行并驻留在进程内存中：
+`POST /preview` 在毫秒级返回 202，进度通过轮询获取，操作可以停止，
+apply 同步执行。检查使用相同的 SSRF 防护原语（`src/proxy/index.js`：
+rotate 10秒 + sleep 3秒 + check 10秒，固定目标 `api.ipify.org`，
+拒绝私有 URL/重定向/10MB）；preview 中从不调用 timezone。工作池宽度
+`proxy_check_parallel`（1..10，默认 5，`GET/PUT /api/settings/automation`，
+两种命名，clamp 方式与限制相同），截止预算 `ceil(N×10秒/parallel)+60秒` →
+部分结果为 `truncated:true`。
+
+Runtime（全局 Bearer，`/api/internal/distribute`）：
+
+- `POST /preview {mode: used|all[, operation_id: UUID]}` → 202
+  `{operation_id, mode, profiles_count, proxy_count, parallel, state}`；
+  已有活动操作 → 409 `{error, code:'ALREADY_RUNNING', operation_id}`
+  （operation_id 是顶层字段）。
+- `GET /preview/active` → 200 快照 | 404 `NO_DATA`。
+- `GET /preview/:operationId` → 200 快照；未知 → 404 `NOT_FOUND`。
+- `POST /preview/:operationId/stop` → 200 终止快照（幂等）；
+  未知 → 404。
+- `POST /apply {mode, working_proxy_ids}` → 200 `{assigned_profiles,
+  used_proxies}`；子集验证（外来 id / 空列表）→ 400 `BAD_REQUEST`。
+
+快照：`{operation_id, mode, state(running|completed|stopped),
+checked_count, working_count, failed_count, profiles_count, proxy_count,
+parallel, truncated, updated_at[, working_proxy_ids]}`。不变式：
+`checked_count == working_count + failed_count`。`working_proxy_ids`
+仅出现在终止状态。任何响应和日志都不包含凭据、代理字符串或
+`username/password/rotation_url`（仅 ids/计数；grep 回归）。
+
+控制面（`/api/v1`，会话用户，POST 需要 CSRF；五个镜像操作）：
+
+- `POST /proxies/distribute/preview {mode}` → 202 直通；409
+  `{error:{code:'DISTRIBUTE_ALREADY_RUNNING',...}, operation_id}`；
+- `GET /proxies/distribute/preview/active` → 200 | 404 `DISTRIBUTE_NOT_FOUND`；
+- `GET /proxies/distribute/preview/:id`（UUID）→ 200 | 404 `DISTRIBUTE_NOT_FOUND`；
+- `POST /proxies/distribute/preview/:id/stop` → 200 | 404；
+- `POST /proxies/distribute {mode, working_proxy_ids≤10000}` → 200 |
+  400 `INVALID_PROXY_INPUT`。
+
+严格验证（zod `.strict()`、枚举模式、UUID v4、64KiB 字节限制、最多
+10000 个 id）；每个响应都通过 allowlist 序列化器
+（`src/control-plane/distribute-serializers.js` — 仅 ids/计数）。
+上游的其他情况 → fallback 503 `RUNTIME_UNAVAILABLE`。操作注册表是内存中的：
+runtime 重启会丢失操作 → poll 404 → GUI 关闭模态框（已记录的 reconcile
+行为）。single-check、timezone、import/rotation、CP 设置界面和 axios
+超时更改不在范围内（独立切片）。GUI：\"分配\"按钮（used/all）、进度模态框
+（1.5秒轮询、计数、停止、截断通知、mount 时通过 `/active` 恢复）、
+apply 确认。

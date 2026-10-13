@@ -95,7 +95,11 @@ pre-existing, provisioner 17/17, lint 0; review re-proof лично;
 **WMM-20261013-01 profile-data KV (порт MM P-2)** COMPLETED 2026-10-13
 (таблица + 3 internal-операции + profileData в context.json automation-v1;
 18/18, соседи 56/56, lint 0 errors, CP/GUI не тронуты; review re-proof
-лично). P-1/P-3/P-4 остаются кандидатами.
+лично) и
+**WMM-20261013-02 фоновая проверка прокси (порт MM P-1)** COMPLETED 2026-10-13
+(runtime bg-op 202/poll/stop + apply + CP v1 + proxy_check_parallel + GUI
+модалка; suites без новых падений, lint 0 errors, build PASS; review
+re-proof лично). P-3/P-4 остаются кандидатами.
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))

@@ -1,199 +1,233 @@
-# TASK — WMM-20261013-01: KV-хранилище profile-data для automation-v1 (порт MM P-2)
+# TASK — WMM-20261013-02: Фоновая проверка прокси при распределении (порт MM P-1, всё с GUI)
 
 | Field | Value |
 |---|---|
-| Status | COMPLETED 2026-10-13 — реализовано разработчиком, проверено архитектором (re-proof лично: собственный прогон §9 + diff-review; ToDo P-2 закрыт, закоммичено) |
-| Baseline | `6177c38` on main (порт MM P-1..P-4 как кандидаты уже в ToDo) |
-| Scope | Таблица `profile_data` + 3 runtime-internal операции `GET/PUT/DELETE /api/internal/profile-data/:profileId` + инжекция значения в `context.json` automation-v1. Без CP, без GUI, без localhost-guard |
-| Architecture | Сервер хранит непрозрачный JSON побайтово, не интерпретирует. Исполнитель automation-v1 — единственный потребитель: чтение через инжекцию в контекст, запись — только через Bearer API. Дочернему Python-процессу новые credentials не выдаются |
+| Status | COMPLETED 2026-10-13 — реализовано разработчиком, проверено архитектором (re-proof лично: собственный прогон §9 + diff-review; ToDo P-1 закрыть при коммите) |
+| Baseline | `503fd4f` on main (WMM-20261013-01 COMPLETED) |
+| Scope | Runtime фоновая операция preview-check (202 + poll + stop) + синхронный apply + проброс CP `/api/v1` + `proxy_check_parallel` в runtime settings + GUI модалка прогресса. Без single-check, без timezone в preview, без смены axios-таймаута |
+| Architecture | Пула и операции в wmm нет — это возврат фичи, не фикс: воркер-пул без новых зависимостей, in-memory реестр операций (прецедент `setupReservations`), gateway строго allowlist-операциями, GUI polling 1.5с поверх существующих i18n-ключей |
 | Persistent Goal | §15 ниже, активировать до реализации |
 
 ## 1. Context and goal
 
-MM P-2 (порт ТЗ-3, релиз MM v1.7.2, зафиксировано в `ToDo.md:19-23`): внешний автоматизатор хранит в MM произвольный JSON на профиль (последние даты, флаги разовых функций). MM не интерпретирует значение, только хранит; три операции без листинга; лимит 256 КБ UTF-8 → `400 VALUE_TOO_LARGE`; различаются `404` «нет профиля» vs `404 NO_DATA` «не писали»; `PUT` возвращает только `{profile_id, updated_at}`; таблица `profile_data(profile_id PK FK → profiles ON DELETE CASCADE, value TEXT, updated_at)`; localhost-guard + auth; в логах только profileId+размер.
+MM P-1 (порт ТЗ-2, релиз MM v1.7.1, зафиксировано в `ToDo.md:13-17`): `POST /api/proxies/distribute/preview` был синхронным и последовательным (rotate 10с + sleep 3с + check до 20с + timezone 5с на прокси) — клиент рвал запрос через 30с уже при 50–200 прокси. Решение MM: фоновая операция `POST → 202 {id}` + polling `GET /:id` ~1.5с + `POST /:id/stop`, пул шириной `proxy_check_parallel` (1..10, дефолт 5), бюджет `ceil(N×10с/parallel)+60с` с `truncated:true`, повторный старт → `409 ALREADY_RUNNING + operation_id`, credentials ни в ответах, ни в логах.
 
-Согласованные отличия wmm (решения пользователя 2026-10-13):
+Состояние wmm (проверено grep/read 2026-10-13): медленного живого preview **нет** — legacy `src/api/proxies.js:57-135` (последовательный цикл, до ~38с/прокси) отключён от production (`src/core/app.js:9-13` монтирует `proxies-runtime` CRUD-only); тесты фиксируют 404 distribute-путей (`tests/unit/proxies-runtime.test.js:139-143`, `tests/integration/api-real.test.js:473`); GUI-кнопок нет, только i18n-остатки (`distribute*` в `ru/en/zh.json`); GUI axios-таймаут 30с (`gui/src/renderer/api/client.js:21`) — та же стена, что в MM. Примитивы с таймаутами и rotation-SSRF-guard уже есть (`src/proxy/index.js`: check 10с, rotate 10с, timezone 5с; reject private-URL/протокола/редиректов/10МБ).
 
-- Потребитель — исполнитель automation-v1 (доверенный Python-процесс), а не внешний stAuto0 (вырезан в slice 2, WMM-20261010-04). Привязка реальная, не декларативная: значение попадает в `context.json` задачи.
-- Лимит тот же: 262144 байт UTF-8, код `VALUE_TOO_LARGE`.
-- Только runtime `/api/internal`, без проброса через control-plane `/api/v1` (gateway-allowlist не расширяется).
-- Только Bearer-auth (глобальный `authMiddleware`), без localhost-guard: текущая internal-поверхность wmm guard не имеет (`src/api/internal.js` — ни одной IP-проверки), консистентность важнее побайтового портирования. Кейс MM `403 не-localhost` в wmm не применим — зафиксировано как осознанное отклонение.
+Согласованные решения пользователя 2026-10-13: срез целиком с GUI; персист `is_active/last_ip` + пропуск timezone (как MM); apply внутри среза; пул/бюджет как в MM.
 
-Цель среза: проверяемый vertical slice «хранение + один потребитель (чтение)» — запись значения через API, чтение напрямую и через контекст automation-задачи, каскад при удалении профиля.
+Цель: 200 прокси без клиентского таймаута — старт за миллисекунды (202), прогресс polling-ом, стоп и apply из GUI.
 
 ## 2. Scope
 
 In scope:
 
-- `profile_data` в per-user runtime SQLite: DDL в `createTables` + аддитивный ensure в `migrateTables`.
-- Новый query-модуль `src/db/profile-data.js`: `get/upsert/remove` (SQL только там, по `AGENTS_COMMON.md §5`).
-- Три роута в существующем `src/api/internal.js`: `GET/PUT/DELETE /profile-data/:profileId` (монтирование `/api/internal` уже есть в `src/core/app.js:70`, Bearer уже глобальный в `src/core/app.js:49`).
-- Инжекция `profileData` в `context.json` задачи automation-v1 (`src/services/automation-v1-executor.js`, район строк 476–491).
-- Новый unit-тест `tests/unit/profile-data.test.js` (~13 кейсов, образцом MM-приёмки) + расширение executor-теста контекстом.
-- Документация: `docs/API.md` (+ `.en`/`.zh`), `docs/DATABASE.md`, `CHANGELOG.md` (Unreleased).
+- Runtime: новый `src/services/proxy-distribute.js` (реестр операций + воркер-пул, инжектируемый checker-seam) и новый роутер `src/api/distribute.js`, монтируемый в `src/core/app.js` на `/api/internal/distribute` (Bearer глобальный, как у всего internal).
+- 5 runtime-операций: `POST /preview` (старт → 202), `GET /preview/active`, `GET /preview/:operationId` (poll), `POST /preview/:operationId/stop`, `POST /apply` (синхронный, логика legacy без сети).
+- `proxy_check_parallel` (1..10, дефолт 5) в runtime `GET/PUT /api/settings/automation` (оба нейминга, как лимиты); чтение — на старте операции («parallel из настроек со следующего preview»).
+- CP `/api/v1`: 5 зеркальных эндпоинтов `POST /proxies/distribute/preview`, `GET /proxies/distribute/preview/active`, `GET /proxies/distribute/preview/:id`, `POST /proxies/distribute/preview/:id/stop`, `POST /proxies/distribute` (сессия; CSRF на POST; строгая zod-валидация; allowlist-сериализатор; audit) + `requestDistributeRuntime` и `RUNTIME_DISTRIBUTE_OPS` в gateway + маппинг новых кодов в `sendProxyError` + расширение error-contract теста.
+- GUI: кнопка «Распределить» (режимы used/all) в `Proxies.vue`, модалка прогресса (poll 1.5с, счётчики, стоп, truncated-нотис, resume при mount через active), confirm apply (существующие i18n-ключи), store-акции, новые i18n-ключи ru/en/zh, правка `gui-proxies-store.test.js:79` и `gui-fixed-table-layout.test.js:85-92` (сейчас фиксируют отсутствие distribute).
+- SSRF/outbound-политика разделом (§6) + негативные тесты; доки `docs/API.md`+`.en`+`.zh`, `CHANGELOG.md` (Unreleased).
 
 Out of scope (строго, с причинами):
 
-- Проброс через control-plane gateway (`RUNTIME_*_OPS` не расширяются) — нет потребителя снаружи runtime; каждый новый op — отдельная security-поверхность (TS §6.1: не generic proxy).
-- GUI — internal API по определению без UI (как MM).
-- Localhost-guard — решение пользователя; единообразие с текущими internal-роутами.
-- Write-back из Python-процесса в KV (файл `profile_data.json` в output dir → коммит исполнителем) — follow-up, см. §14. Python-процессу не выдаются credentials (TS §14.3, инвариант минимального контекста).
-- Шифрование значений — это automation-state, не пароли/токены аккаунтов (TS §10.5/§20.4 не требуют); plaintext в isolated per-user runtime SQLite допустим как для `notes/tags`. Секреты автоматизаций в значение класть запрещено документационно (см. §12).
-- Листинг всех записей — запрещён дизайном MM (нет операции).
+- Single-check `/:id/check`, timezone-операции, import/rotation UI — отдельные SSRF-срезы; сюда входит только то, что нужно preview/apply (check-примитив переиспользуется, новых одиночных эндпоинтов нет).
+- Смена axios-таймаута 30с — запрещена: фоновая операция и есть фикс; таймаут остаётся как страховка.
+- CP settings-поверхность (`/api/v1/settings/...`) — её нет в продукте; parallel правится через runtime settings API оператора, GUI показывает effective `parallel` read-only из операции.
+- Удаление legacy `src/api/proxies.js` — файл остаётся (его покрывает `proxy-distribution.test.js`); legacy `/api/proxies/distribute/*` пути остаются 404.
+- `docs/DATABASE.md` — без изменений: схема не меняется (реестр in-memory), миграций нет.
+- Смена error-envelope (TS §18.1) и интерсептор `details` (проблема P-3): 409 несёт `operation_id` топ-полем (§4), details не используются.
 
 ## 3. Confirmed current state
 
-- `src/api/internal.js:1-177` — роутер без IP-guard; все ответы через `ApiError`/`asyncHandler` из `src/api/errors.js:1-31` (`toJSON` → `{error, code, details?}`); существующие коды `NOT_FOUND` (`notFound('Профиль')`), `BAD_REQUEST`. Кастомные коды возможны через `new ApiError(status, code, message)` — прецедентов `VALUE_TOO_LARGE`/`NO_DATA` в runtime нет (grep по `src/` пуст).
-- `src/core/app.js:28` — `express.json({limit:'1mb'})`: значение 256 КБ + конверт проходят; `src/core/app.js:49` — глобальный `authMiddleware` (401 без/с чужим Bearer, `src/api/auth.js:36-55`).
-- `src/db/schema.js:88-223` (`createTables`), `355-493` (`migrateTables`): прецедент аддитивного ensure — `ensureSchedulerV1Tables` (WMM-20261011-01); `PRAGMA foreign_keys = ON` выставляется в `src/db/index.js:43`. Отдельные query-модули — прецедент: `src/db/browser-instances.js`, `src/db/automation-v1.js`.
-- `src/services/automation-v1-executor.js:476-496` — `context.json` пишется `0600` (`{runId, runTaskId, profileId, cdpEndpoint, outputDir}`), удаляется в `finally`; env дочернего процесса зачищен (`PATH/LANG/LC_ALL`, строка 552) — Bearer туда передавать запрещено. Токен дочернему процессу сегодня не выдаётся никак (grep `API_TOKEN|getToken|Bearer` по executor пуст).
-- `src/control-plane/runtime-gateway.js` — конечный allowlist (`isAllowedRuntimePath/isAllowedRuntimeMethod`); `/api/internal/*` там отсутствует и не добавляется в этом срезе.
-- Тесты-образцы: `tests/unit/internal-profiles.test.js` (монтирование роутера через supertest, изоляция `MULTIMANAGER_DATA_DIR`+`APPDATA`, синглтон БД), FK-паттерн `db.pragma('foreign_keys = ON')` (прецеденты: `migration-automation.test.js:17`, `database.test.js:13`).
-- `docs/API*.md` существуют в трёх языках (`docs/API.md`, `docs/API.en.md`, `docs/API.zh.md`); internal-роуты документировались во всех трёх (прецедент legacy `profile-storage`).
-
-Расхождение с TS, зафиксированное явно: TS §18.1 задаёт aspirational error-envelope `{error:{code,message,details}, requestId}` — runtime фактически отвечает `{error, code}` через `ApiError.toJSON`. Срез следует фактическому runtime-контракту (как все существующие internal-роуты), а не переводит один endpoint на целевой envelope. Смена envelope — отдельная задача.
+- `src/api/proxies.js:8-26` — `performProxyCheck` (rotate + 3с sleep + check); `:57-93` — последовательный preview-цикл с персистом (`persistProxyCheckResult`, timezone внутри); `:95-135` — синхронный apply (subset-валидация, non-empty, random-no-repeat cycle, `updateProxyAssignments`).
+- `src/api/validate.js` — `distributePreviewSchema` (`mode: used|all`), `distributeSchema` (`mode` + `working_proxy_ids: positive int[]`) — переиспользовать в runtime-роутере как есть.
+- `src/db/queries.js` — `createProxyQueries`: `getUsedIds/getAll/getById/updateLastIp/updateActive/updateLocation`, `createProfileQueries.updateProxyAssignments` — переиспользовать (проверить имена геттеров при реализации по файлу, а не по памяти).
+- `src/api/internal.js:15` — прецедент in-memory реестра операций (`setupReservations` Map); `src/api/errors.js` — `ApiError` + хелперы, runtime-ответ `{error, code}`.
+- `src/api/settings.js:40-91` — прецедент лимитов (`global_parallel_limit`/`parallel_limit`, оба нейминга, clamp 1..20, GET возвращает оба) — новый ключ той же формой, clamp 1..10, дефолт 5.
+- `src/core/app.js:28` — `express.json 1mb`; `:30-37` — apiLimiter 500/мин (poll 1.5с проходит с запасом).
+- Gateway: `RUNTIME_PROFILE_OPS`/`isAllowedRuntimePath/isAllowedRuntimeMethod` (`runtime-gateway.js:44-62,199-249`), `requestSchedulerRuntime` (`:524-591`) — образец новой `requestDistributeRuntime` с `:operationId`-подстановкой; `normalizeUpstreamResult` пропускает 2xx включая 202 (`:890-919`).
+- CP: `sendProxyError` (`routes.js:757-788`) — маппинг по `upstreamStatus/upstreamCode`, неизвестное → 503; `proxyValidation` (zod, строгие схемы, `parseProxyIdOrThrow` — образец для `parseDistributeModeOrThrow/parseOperationIdOrThrow`); `requireSession/requireCsrf` на мутациях; `audit()` на действиях.
+- GUI: `stores/proxies.js` (pinia + `client`, только v1); `Proxies.vue` (Ant Design, `ProxyModal`/`ConfirmDeleteModal` — образец модалок); `client.js:37-60` — **интерсептор отбрасывает `details`** (поэтому §4 везёт `operation_id` топ-полем + `active`-эндпоинт вместо чтения details); i18n `distribute*` ключи живы в трёх языках.
+- Тесты-пины отсутствия: `proxies-runtime.test.js:139-143`, `api-real.test.js:473`, `gui-proxies-store.test.js:79`, `gui-fixed-table-layout.test.js:85-92`, `proxy.test.js` (примитивы с моками сокетов — образец стаббинга сети).
 
 ## 4. Required design
 
 ```text
-PUT /api/internal/profile-data/:profileId  { "value": <any JSON> }
-  -> 404 NOT_FOUND «Профиль» (профиля нет; проверяется первым)
-  -> 400 BAD_REQUEST (body не объект или нет собственного ключа "value")
-  -> 400 VALUE_TOO_LARGE (Buffer.byteLength(JSON.stringify(value),'utf8') > 262144)
-  -> upsert (INSERT ... ON CONFLICT(profile_id) DO UPDATE) + updated_at ISO UTC
-  -> 200 { "profile_id", "updated_at" } (значения в ответе НЕТ)
-  -> log: { profileId, size } — значения в логах НЕТ
+RUNTIME (/api/internal/distribute, Bearer):
+POST /preview {mode: used|all, operation_id?: UUID}
+  -> snapshot: sourceIds(mode), profiles_count; parallel = settings@start
+  -> active non-terminal exists -> 409 {error,code:'ALREADY_RUNNING',operation_id} (топ-поле!)
+  -> else create {id: client-or-random UUID, deadline: now+ceil(N*10s/parallel)+60s}
+  -> 202 {operation_id, mode, profiles_count, proxy_count, parallel, state:'running'}
+GET /preview/active -> 200 op | 404 NO_DATA
+GET /preview/:id -> 200 {operation_id,mode,state,checked_count,working_count,
+  failed_count,profiles_count,parallel,truncated,updated_at[,working_proxy_ids]} | 404
+  (working_proxy_ids — ТОЛЬКО в terminal states; никаких proxy-строк/credentials)
+POST /preview/:id/stop -> 200 terminal snapshot (идемпотентно; unknown -> 404)
+POST /apply {mode, working_proxy_ids} -> subset+non-empty валидация (legacy) -> 200 {assigned_profiles, used_proxies}
 
-GET /api/internal/profile-data/:profileId
-  -> 404 NOT_FOUND (профиля нет) / 404 NO_DATA (строки нет)
-  -> 200 { "profile_id", "value": <parsed JSON>, "updated_at" }
+Per-proxy step (worker): rotation_url? rotate(<=10s)+sleep 3s : skip;
+  check(<=10s http + fallback <=10s, timezone НЕ вызывается);
+  persist is_active/last_ip (+type fix-up как legacy); ok->working else failed.
+  checked_count == working+failed всегда. stop/deadline -> новых не брать;
+  in-flight добегает (ограничен таймаутами). Финал: completed | completed+truncated | stopped.
+  Логи: {operationId, mode, counts} — ни credentials, ни proxy-строк.
 
-DELETE /api/internal/profile-data/:profileId
-  -> 404 NOT_FOUND (профиля нет) / 404 NO_DATA (строки нет)
-  -> delete -> 204 (пусто)
+CP (/api/v1, session; CSRF на POST):
+POST /proxies/distribute/preview {mode} -> 202 passthrough (+audit)
+GET /proxies/distribute/preview/active -> 200 | 404 DISTRIBUTE_NOT_FOUND
+GET /proxies/distribute/preview/:id (UUID) -> 200 | 404 DISTRIBUTE_NOT_FOUND
+POST /proxies/distribute/preview/:id/stop -> 200 | 404
+POST /proxies/distribute {mode, working_proxy_ids<=10000} -> 200 | 400 INVALID_PROXY_INPUT
+409 upstream ALREADY_RUNNING -> 409 {error:{code:'DISTRIBUTE_ALREADY_RUNNING',...}, operation_id} (топ-поле! GUI аттачится через active, details не читает)
+Schemas: mode enum used|all strict; operationId UUID; apply-body byte-limit 64КБ.
 
-DDL (createTables + migrateTables-ensure, IF NOT EXISTS):
-  profile_data(profile_id TEXT PRIMARY KEY, value TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE)
-
-Executor (automation-v1-executor.js, точка создания context.json):
-  row = profileDataQueries.get(task.profile_id)  // parsed JSON или null
-  context = { ..., profileData: row ? row.value : null }
-  Ошибка чтения KV -> fail-closed: задача не стартует (существующий путь
-  EXECUTION_SETUP_FAILED), тихий null запрещён (иначе семантика «не писали»
-  неотличима от поломки БД).
+GUI (Proxies.vue + stores/proxies.js):
+Кнопка distribute (used/all) -> startPreview -> модалка прогресса (poll 1.5с;
+  checked/working/failed; Stop; truncated-нотис; 404 при poll -> закрыть + distributePreviewError) ->
+  terminal -> confirm apply (существующие ключи) -> applyDistribute -> success + fetchAll.
+409 при старте -> getActivePreview -> resume модалки. При mount -> active? показать resume-кнопку.
+Settings.vue НЕ трогать (parallel read-only из операции).
 ```
 
-Канонический размер измеряется сервером после parse+`JSON.stringify` — детерминированно независимо от форматирования, присланного клиентом. `value` — любой JSON-тип (объект/массив/строка/число/boolean/null), но ключ обязан присутствовать (`'value' in body`, т.е. явный `null` допустим, отсутствие ключа — 400). `updated_at` — TEXT ISO UTC (`new Date().toISOString()`), как в automation-v1/scheduler-таблицах (не `DATETIME`). `profileId` новой валидации формата не получает: достаточно lookup (`getById`), как у `setup-reservation` (`internal.js:146-161`); несуществующий → 404 в любом формате.
+Checker-seam (обязательно для тестов): движок принимает `checkFn` (дефолт — production `performProxyCheck`-эквивалент на примитивах `src/proxy/index.js`); тесты гоняют только стабы, живых вызовов `api.ipify.org` в тестах нет. Реестр in-memory: рестарт теряет операцию → poll 404 → GUI закрывает модалку (документировано, как reconcile-потеря).
 
 ## 5. Requirements
 
 Функциональные:
 
-1. PUT→GET round-trip: deep-equal значения, ответы содержат `updated_at`.
-2. PUT-перезапись заменяет значение и обновляет `updated_at`.
-3. Граница: значение ровно 262144 байт канонического UTF-8 → 200; 262145 → 400 `VALUE_TOO_LARGE` (включая мультибайтовый кейс — кириллица/эмодзи, чтобы доказать побайтовость, а не посимвольность).
-4. PUT без ключа `value` / с не-объектным body → 400.
-5. GET/DELETE несуществующего профиля → 404 `NOT_FOUND`; существующего без строки → 404 `NO_DATA`.
-6. DELETE существующей строки → 204; повторный DELETE/GET → 404 `NO_DATA`.
-7. Удаление профиля удаляет строку (каскад; `foreign_key_check` чист).
-8. Миграция: БД без таблицы (pre-срез) → таблица появляется, существующие строки профилей нетронуты; повторный проход — no-op.
-9. Контекст задачи automation-v1 содержит `profileData` (deep-equal записанному; null если не писали); формат `context.json` обратно совместим (новое опциональное поле).
-10. Ни один ответ/лог не содержит значения KV (PUT-ответ — только `{profile_id, updated_at}`; лог — только profileId+size).
+1. Старт 200 прокси отвечает 202 за миллисекунды (никаких сетевых ожиданий в хендлере).
+2. Poll показывает монотонные счётчики; инвариант `checked == working + failed` на каждом опросе.
+3. Медленный прокси (таймаут) → `failed`, операция завершается, счётчики сходятся.
+4. `parallel` effective равен настройке на момент старта; смена настройки mid-run не влияет на запущенную операцию, применяется со следующего preview.
+5. Повторный старт при активной → 409 + `operation_id` (топ-поле, CP и runtime); attach через `active` даёт ту же операцию.
+6. Stop: новых взятий нет (доказать: stopped-операция при живых стабах — взятые после stop отсутствуют), частичный результат appliable (working ids термального stopped).
+7. Дедлайн: при исчерпании — `completed + truncated:true` с частичным списком; необработанные остаются failed==0 и checked<proxy_count.
+8. Apply: subset-валидация (чужой id → 400), пустой список → 400, назначение покрывает все профили циклически без повторов внутри цикла (legacy-алгоритм).
+9. Ни один ответ/лог не содержит credentials, proxy-строк, `username/password/rotation_url` (ids/счётчики только).
+10. GUI: полный цикл старт→прогресс→стоп/завершение→apply→toast→refresh (component/store-тесты + build PASS).
 
 Нефункциональные:
 
-- Миграция аддитивна, без backup-гейта (не деструктивна; TS §20: `integrity_check` после — обязателен).
-- Без новых npm-зависимостей; модульная система CommonJS; SQL только в query-слое.
-- Rate-limit/global 1mb-конверт не меняются.
+- Без новых npm-зависимостей (пул — ~30 строк своего кода; UUID — `crypto.randomUUID`, как `internal.js:10`).
+- Миграций БД нет; better-sqlite3 sync-записи из воркеров сериализуются event loop (проверить тестом параллельности).
+- Poll-нагрузка: 1.5с/клиент под лимитом 500/мин с запасом 10×.
 
 ## 6. API/DB/security contracts
 
-API (runtime-internal, Bearer; префикс монтирования `/api/internal`):
+API — §4 (runtime коды: `ALREADY_RUNNING` 409, `NO_DATA` 404, `NOT_FOUND` 404 unknown id, `BAD_REQUEST` 400; CP коды: `DISTRIBUTE_ALREADY_RUNNING` 409 + топ-`operation_id`, `DISTRIBUTE_NOT_FOUND` 404, `INVALID_PROXY_INPUT` 400, остальное — существующий fallback).
 
-| Метод/путь | Успех | Ошибки |
-|---|---|---|
-| `GET /api/internal/profile-data/:profileId` | 200 `{profile_id, value, updated_at}` | 401 без Bearer (глобально); 404 `NOT_FOUND` нет профиля; 404 `NO_DATA` нет строки |
-| `PUT /api/internal/profile-data/:profileId` `{value}` | 200 `{profile_id, updated_at}` | 401; 404 `NOT_FOUND`; 400 `BAD_REQUEST` нет ключа/не объект; 400 `VALUE_TOO_LARGE` |
-| `DELETE /api/internal/profile-data/:profileId` | 204 пусто | 401; 404 `NOT_FOUND`; 404 `NO_DATA` |
+DB: изменений нет. Персист preview: `is_active/last_ip` (+`type` fix-up как legacy, `location` НЕ пишется в preview).
 
-Листинга нет. CP `/api/v1` не расширяется. GUI нет.
+Security — SSRF/outbound threat model среза (требование TS §11.1, закрыть здесь для preview/apply пути):
 
-DB: `profile_data` как в §4; индекс сверх PK не нужен (доступ только по PK); триггер `updated_at` не нужен (поле пишет upsert явно). FK-каскад опирается на `foreign_keys=ON` (`src/db/index.js:43`).
-
-Security (по `AGENTS_COMMON.md §7`, затрагивается secret-adjacent storage — описано до реализации):
-
-- Угрозы: (а) утечка automation-state в логи/ответы; (б) межпользовательский доступ; (в) хранение секретов автоматизацией в KV; (г) переполнение (DoS размером).
-- Решения: (а) allowlist логирования `{profileId, size}`, PUT-ответ без значения, листинга нет; (б) per-user runtime SQLite — чужая сессия физически не достигает чужой БД; CP-gateway не пробрасывает (allowlist не тронут); (в) документационный запрет класть секреты в KV (TS §10.5/§12: wallet/токены — никогда); redaction-тест на отсутствие значения в PUT-ответе; (г) жёсткий лимит 262144 + существующий 1mb JSON-конверт и rate-limit.
-- Bearer дочернему Python-процессу не выдаётся (намеренно): у процесса нет сетевого credential вообще; чтение — только через инжекцию исполнителя. Ослаблений auth/TLS/network binding срез не вводит.
+- Угрозы: (а) rotation_url на internal-адреса/перегруженный ответ; (б) check как SSRF-оружие; (в) утечка credentials в ответы/логи; (г) DoS пулом/размером.
+- Решения: (а) существующий guard `rotateProxy` (протокол http(s), reject private-hostname на каждом редиректе, ≤5 редиректов, 10МБ cap, 10с) + негативные тесты; (б) check ходит только через пользовательский прокси к фиксированному `api.ipify.org` (цель не из input), `getTimezoneByIp` в preview не вызывается; (в) allowlist-сериализаторы обоих слоёв (ids/счётчики; grep-регресс); (г) пул ≤10, бюджет-дедлайн, body-лимиты (64КБ), rate-limit существует.
+- Ослаблений auth/TLS/network binding нет; дочерним процессам ничего не выдаётся (пул in-process).
 
 ## 7. Implementation plan
 
-1. [x] **DB**: `src/db/schema.js` — DDL `profile_data` в `createTables` + ensure-ветка в `migrateTables` (`table_info` пуст → exec; затем `integrity_check`, по прецеденту scheduler-ensure). Новый `src/db/profile-data.js` — `createProfileDataQueries(db)`: `get` (сырая строка), `upsert(profileId, canonicalJson, updatedAt)` (один `INSERT ... ON CONFLICT DO UPDATE`), `remove`. Парсинг JSON — в роутере, не в query-слое (хранение — TEXT).
-2. [x] **Routes**: `src/api/internal.js` — три хендлера через `asyncHandler`; порядок проверок PUT: профиль → форма → размер → upsert; `logger.info({profileId, size})` в PUT (и никакой другой KV-лог). Коды: `notFound('Профиль')`, `new ApiError(404,'NO_DATA','Данные профиля отсутствуют')`, `badRequest(...)`, `new ApiError(400,'VALUE_TOO_LARGE','Значение превышает 256 КБ')`.
-3. [x] **Executor**: `src/services/automation-v1-executor.js` — загрузка значения в точке сборки `context.json` + поле `profileData` (parsed или null); fail-closed при ошибке чтения (§4). Env/запуск/очистка контекста не меняются.
-4. [x] **Tests**: новый `tests/unit/profile-data.test.js` (13 кейсов §8: round-trip, перезапись, 404×2, DELETE×2, граница 262144/262145 + мультибайт, 400 форма×2, каскад, миграция pre-схемы, форма PUT-ответа без значения, 401 на полном `app` без Bearer). Executor: seed строки → stub-spawn захватывает `context.json` во время вызова → assert `profileData`; без строки → null. FK-тесты с `db.pragma('foreign_keys = ON')`.
-5. [x] **Docs**: `docs/API.md`+`.en`+`.zh` (три операции, коды, лимит, отсутствие листинга/CP), `docs/DATABASE.md` (таблица, FK-каскад, аддитивная миграция), `CHANGELOG.md` (Unreleased одной строкой + rollback-строка «удалить таблицу/строки вручную» — кода отката не требуется).
+1. [x] **Engine**: `src/services/proxy-distribute.js` — реестр (Map, single-flight), `start({mode, operationId?, checkFn?})`, `get/getActive/stop`, воркер-пул, дедлайн, персист через `createProxyQueries`, логи без секретов. Чистая transaction-логика apply — рядом (`applyDistribution`, порт legacy-цикла).
+2. [x] **Runtime routes**: `src/api/distribute.js` (5 операций §4, `validate()` со схемами из `validate.js`, `asyncHandler`/`ApiError`), mount в `src/core/app.js` (`/api/internal/distribute`); settings GET/PUT `proxy_check_parallel` в `src/api/settings.js` (оба нейминга, clamp, дефолт в GET).
+3. [x] **Gateway**: `RUNTIME_DISTRIBUTE_OPS` + `requestDistributeRuntime` (+UUID-валидация, allowlist-пути/методы) в `src/control-plane/runtime-gateway.js`.
+4. [x] **CP routes**: 5 эндпоинтов + `src/control-plane/distribute-serializers.js` (allowlist) + ветки `sendDistributeError` (409 с топ-`operation_id`, 404) + audit + расширение `control-plane-error-contract.test.js`.
+5. [x] **GUI**: store-акции, кнопка + модалка прогресса + confirm apply в `Proxies.vue`, i18n-ключи ru/en/zh, правка `gui-proxies-store.test.js:79` и `gui-fixed-table-layout.test.js:85-92`, новые component/store-тесты.
+6. [x] **Tests backend**: engine-юнит со стаб-чекером (ширина пула ≤ parallel под замером concurrency, счётчики, stop, truncated, 409-матрица, apply-валидация); router-интеграция со стабом; CP-интеграция через `requestFn`-стаб (202 passthrough, 409/404 маппинг, CSRF); SSRF-негативы (private rotation URL, oversize, timeout→failed). Живой сети в тестах нет.
+7. [x] **Docs**: `docs/API.md`+`.en`+`.zh` (операции, коды, бюджет, SSRF-политика, «single-check вне скоупа»), `CHANGELOG.md` (Unreleased + rollback «операции in-memory, отката данных нет; персист is_active/last_ip правится обычными средствами»).
 
 ## 8. Migration and rollback
 
-Миграция аддитивна (`CREATE TABLE IF NOT EXISTS` на обоих путях: fresh через `createTables`, upgrade через `migrateTables`). Деструктивных шагов нет → backup-гейт не требуется (отличие от дроп-миграций 10-04/11-08). После ensure — `PRAGMA integrity_check` (MUST по TS §20.1). Rollback кода без действий с БД оставляет пустую/заполненную таблицу, безвредную для старого кода (старый код таблицы не знает). Rollback данных (при необходимости): `DELETE FROM profile_data` / `DROP TABLE profile_data` вручную при остановленном writer — одной строкой в CHANGELOG.
+Миграций нет. Rollback кода — полное удаление поверхности (реестр in-memory, следов в БД кроме `is_active/last_ip/location`-метаданных, которые продукт пишет и сегодня через browser Start). `system_config.proxy_check_parallel` после отката игнорируется старым кодом (безвреден). Backup-гейт не требуется (не деструктивно).
 
 ## 9. Verification
 
 ```bash
-npx vitest run tests/unit/profile-data.test.js
-npx vitest run tests/unit/automation-v1.test.js tests/unit/internal-profiles.test.js tests/unit/migration-automation.test.js
+npx vitest run tests/unit/proxy-distribute.test.js tests/unit/proxies-runtime.test.js tests/unit/proxy-distribution.test.js
+npx vitest run tests/integration/control-plane-proxy-api.test.js tests/integration/control-plane-error-contract.test.js
 npm run lint
+npm --prefix gui run build
 ```
 
-Полный `tests/unit` и Docker smoke не требуются (GUI/CP не затронуты; стенд не нужен). Допустимые pre-existing: `profile-path` 5 FAIL (Windows-пути на Linux, зафиксировано в ToDo «Наблюдения») — любое новое падение за пределами этого списка блокирует приёмку.
+### Фактические результаты (2026-10-13, Linux, node 26)
 
-### Фактические результаты (проверка архитектора, 2026-10-13, собственный прогон)
+Round 1:
 
-- `tests/unit/profile-data.test.js` — **18/18** (включая явный `null`, типы JSON, 401 без/с чужим Bearer на полном app, точную границу 262145 ASCII-кейсом 3c, fail-closed GET 10c).
-- `automation-v1 + internal-profiles + migration-automation` — **56/56** (прирост vs baseline +3 = новые контекст-тесты, новых падений нет).
-- `npm run lint` — **0 errors / 43 warnings**, все pre-existing; в затронутых файлах (`internal.js`, `profile-data.js`, `schema.js`, `executor`, тесты) предупреждений нет (промежуточный +1 за неиспользуемый `err` убран optional catch binding).
-- Grep-регресс §10 п.4 пройден лично по diff: три `logger.*` вызова — только `{profileId[, size]}` (+ `logger.error({profileId})` на битой строке, без значения — `err.message` не логируется сознательно: V8 включает фрагмент входа в текст ошибки парсинга); PUT-ответ — только `{profile_id, updated_at}`; `src/control-plane/` и `gui/src/` не затронуты.
-- Ревью-микрофиксы (все в scope, проверены собственным прогоном): точный 262145-кейс, fail-closed GET (500 `INTERNAL_ERROR`), optional catch binding.
+- `npx vitest run tests/unit/proxy-distribute.test.js tests/unit/proxies-runtime.test.js tests/unit/proxy-distribution.test.js` → 3 files, **52 passed** (новый engine/router: 23).
+- `npx vitest run tests/unit/control-plane-distribute-gateway.test.js tests/integration/control-plane-distribute.test.js` → 2 files, **17 passed** (gateway allowlist 9 + CP 8).
+- `npx vitest run tests/integration/control-plane-proxy-api.test.js tests/integration/control-plane-error-contract.test.js tests/integration/control-plane-distribute.test.js` → 3 files, **29 passed** (error-contract расширен блоком distribute-кодов: +4).
+- `npx vitest run tests/unit/gui-proxies-store.test.js tests/unit/gui-fixed-table-layout.test.js tests/unit/settings-automation.test.js` → 3 files, **43 passed** (store-акции +5, пины отсутствия переписаны).
+- `npm run lint` → **0 errors, 43 warnings** — идентично baseline (`git stash`: те же 43 warnings).
+- `npm --prefix gui run build` → **PASS** (vite build, 3378 modules).
+- `npm test` (полный suite): 28 failed | 1401 passed | 11 skipped. Baseline через `git stash` (дважды, файловый diff `FAIL`): те же pre-existing падения — profile-path (5), control-plane-profiles (4), control-plane-automation-v1 (6), error-contract map-spot-check (4), scheduler-arbiter (9), profile-launch (1). **Новых падений — ноль**; distribute-тесты на stash-прогоне падали артефактно (untracked не stash-ится), после `stash pop` — все зелёные.
+- Grep-регресс §10 п.4: `username|password|rotation` отсутствуют в `src/control-plane/distribute-serializers.js`, `src/api/distribute.js`; `api.ipify.org` не вызывается ни одним тестом среза (grep по новым тест-файлам пуст).
+
+Round 2 (ревью-правки A–G, 2026-10-13):
+
+- A: `operation_id: z.string().uuid().optional()` в `distributePreviewSchema` (`src/api/validate.js`) — zod strips unknown keys, клиентский идемпотентный старт теперь работает через HTTP. Тесты: `POST /preview` с `operation_id` → 202 с тем же id + poll; невалидный → 400.
+- B: `@click` перенесён с `a-dropdown` на `a-menu` в `Proxies.vue` — режим 'all' достижим (ant-design-vue v4 отдаёт клики меню через a-menu). Тест: контракт `gui-proxies-distribute.test.js` (5 кейсов: @click на a-menu, нормализация key, resume, Add рядом, контракт модалки).
+- C: кнопка «Добавить» теперь при любом размере каталога (`v-if canDistribute` + `v-else`); layout-тест: `showAddModal ≥ 2`.
+- D: `serializeApplyResult` fail-closed (`!src → null`) + `!dto`-guard в apply-роуте CP → битый upstream = 503, не «успех с нулями». Тест: `body: 'garbage'` → 503.
+- E: 409-эхо валидирует UUID (`isOperationUuid` в distribute-validation, единый источник) — невалидное поле дропается. Тест: `operation_id: 'not-a-uuid'` → поле отсутствует.
+- F: флейк не воспроизвёлся за 28 прогонов связки из 4 файлов (8 + 10 + 10, 59/59 каждый). Превентивный харденинг по прецеденту scheduler-arbiter: событийные барьеры вместо фиксированных снов (stop-тест: `taken===2`; concurrency-тест: барьер 3 воркеров, `max===3` детерминированно; truncated-тест: часы двигаются внутри checkFn, реальных снов нет).
+- G: resume при mount оставлен под `appStore.initialized` — воркер ниже сам фетчит каталог; дублировать проверку active в двух местах дороже, чем одна строка условий (одна активная операция на runtime, повторный `getActivePreview` при mount без initialized дал бы гонку с первичным fetchAll).
+
+Итоговые §9-гейты round 2 (все перепрогнаны):
+
+- `npx vitest run tests/unit/proxy-distribute.test.js tests/unit/proxies-runtime.test.js tests/unit/proxy-distribution.test.js` → **54 passed**.
+- `npx vitest run tests/integration/control-plane-proxy-api.test.js tests/integration/control-plane-error-contract.test.js tests/integration/control-plane-distribute.test.js` → **31 passed**.
+- `npx vitest run tests/unit/gui-proxies-store.test.js tests/unit/gui-fixed-table-layout.test.js tests/unit/gui-proxies-distribute.test.js tests/unit/settings-automation.test.js` → **48 passed**.
+- `npm run lint` → **0 errors, 43 warnings** (baseline).
+- `npm --prefix gui run build` → **PASS**.
+
+### Re-proof архитектора (2026-10-13, собственный прогон + diff-review)
+
+- 7 файлов одним прогоном (engine + proxies-runtime + proxy-distribution + gateway + CP distribute/error-contract/proxy-api) — **94/94**.
+- `npm run lint` — **0 errors / 43 warnings**; `gui build` — **PASS** (11.23с).
+- Правки A–E проверены в diff (validate-схема, `@click` на `a-menu`, Add всегда рядом, fail-closed apply, UUID-валидация 409-эха); G — решение разработчика принято (без гонки с fetchAll).
+- F: мой ранний сингл (2 failed, имён нет) после харденинга не воспроизводится; итого ≥36 стабильных прогонов связки (мои + разработчика) — закрыт.
+- Grep-регресс §10 п.4 сошёлся с отчётом (секреты только внутри production checkFn-вызова примитива, responses/logs чистые; живой сети в новых тестах нет).
+
+GUI unit-тесты новых экшенов/модалки — командой из `gui/package.json` (проверить `scripts` перед запуском, выполнять только существующие команды). Docker smoke — опционально, не блокер (живых 200 прокси в CI нет; live-доказательство — за владельцем отдельным прогоном). Pre-existing падения (profile-path 5 и др. из ToDo) — сверять с baseline через `git stash`, новых падений ноль.
 
 ## 10. Acceptance criteria
 
-1. §5 пп.1–10 — каждый покрыт тестом из §7 п.4, все зелёные.
-2. `migration-automation`, `automation-v1`, `internal-profiles` — без новых падений.
-3. `npm run lint` — 0 errors.
-4. Grep-регресс: `value` KV не встречается в `logger.*` вызовах profile-data путей и в PUT-ответе (ручная проверка ревьюером по diff).
-5. Документация §7 п.5 присутствует; ToDo P-2 остаётся кандидатом до приёмки (статус обновляет владелец).
+1. §5 пп.1–10 — каждый покрыт тестом §7 п.6/п.5, все зелёные.
+2. Пины отсутствия legacy-путей (`proxies-runtime` 404, `api-real` 404) — зелёные без правок (новые роуты на других путях).
+3. `npm run lint` — 0 errors; `gui build` — PASS.
+4. Grep-регресс лично: credentials/`rotation_url` отсутствуют в ответах/логах distribute-путей обоих слоёв; `api.ipify.org` не вызывается ни одним тестом (grep моков).
+5. Документация §7 п.7 присутствует; ToDo P-1 остаётся кандидатом до приёмки (статус обновляет владелец).
 
 ## 11. Risks and stop conditions
 
-- CP-gateway соблазн: любой запрос «а давайте и в v1» — стоп, отдельная задача с threat model (расширение allowlist).
-- Требование шифрования значений / хранения секретов автоматизации в KV — стоп, противоречит TS §10.5/§20.4 без отдельного security-решения.
-- Требование localhost-guard или смены error-envelope на TS §18.1 в рамках среза — стоп, меняет scope (зафиксировано в §3 как осознанные отклонения).
-- Живой читатель/писатель `profile_data` вне указанных файлов (grep перед стартом) — пересмотреть scope.
-- Стоп: GUI, листинг, CP, WebSocket-события по KV (событий нет по дизайну).
+- Требование одиночного check-endpoint/import/rotation UI в этом срезе — стоп, отдельные SSRF-срезы.
+- Требование CP settings-поверхности или смены axios-таймаута — стоп (решено §2).
+- Требование удалить legacy `src/api/proxies.js` — стоп (покрыт тестами, удаление отдельной задачей).
+- Живой читатель `proxy_check_parallel` вне settings/distribute или второй writer `is_active` с конфликтной семантикой — пересмотреть scope.
+- Реестр в памяти при multi-worker будущем — зафиксировано ограничение (один writer, TS §20.1); не чинить здесь.
+- Стоп: WebSocket-push прогресса вместо polling (polling — контракт MM и проще; push — отдельный срез).
 
 ## 12. Documentation requirements
 
-`docs/API.md` + `docs/API.en.md` + `docs/API.zh.md` (три операции с кодами и лимитом + явное «нет листинга, нет CP, потребитель — automation-v1 через context.json»); `docs/DATABASE.md` (DDL, каскад, аддитивность); `CHANGELOG.md` Unreleased (фича одной строкой + rollback-строка). Русский — основной (`AGENTS_COMMON.md §10`). SLO нет.
+`docs/API.md`+`.en`+`.zh` (5+5 операций обоих слоёв, коды, бюджет/пул, SSRF-политика, отклонения от MM если будут); `CHANGELOG.md` Unreleased (+rollback-строка §7 п.7). `DATABASE.md` не трогать (схема неизменна). Русский — основной. SLO нет.
 
 ## 13. Definition of Done
 
-§10 полностью с evidence (команды §9 + их вывод). `profile_data` недоступна ни через CP, ни через GUI (доказано отсутствием op/маршрутов в diff). Значения — только в per-user runtime SQLite и `context.json` 0600.
+§10 полностью с evidence (команды §9 + вывод). Живой цикл доказан моками предельных случаев (200 фейковых прокси со стаб-чекером: старт 202 immediate, счётчики сошлись, stop/truncated отработали). CP не отдаёт ничего, кроме allowlist-полей (доказано сериализатором + тестами). GUI-цикл кликабелен (build + тесты).
 
 ## 14. Follow-ups (не входят)
 
-- Write-back: `profile_data.json` в output dir задачи → валидация исполнителем (форма+лимит) → upsert после завершения (нужен протокол частичных/конфликтных записей).
-- Экспозиция в CP `/api/v1` отдельной задачей с threat model (если появится внешний потребитель).
-- TTL/eviction для KV (сейчас бессрочно до DELETE/удаления профиля).
+- Single-check `/:id/check` и timezone-операции отдельными SSRF-срезами.
+- WS-push прогресса вместо polling.
+- Удаление legacy `src/api/proxies.js` + orphan i18n-ключей, не вошедших в новый UI.
+- Расписание фоновых проверок (только ручной запуск в этом срезе).
 
 ## 15. Persistent Goal
 
-Довести WMM-20261013-01 до green: KV `profile_data` + 3 internal-операции + `profileData` в контексте automation-v1, §10 с evidence. После failure — конкретный следующий шаг из §7/§9, не status report. Стоп только по §11.
+Довести WMM-20261013-02 до green: bg-preview + apply + CP v1 + settings-ключ + GUI-цикл, §10 с evidence. После failure — конкретный следующий шаг из §7/§9, не status report. Стоп только по §11.
 
 ```text
 /goal
-Доведи WMM-20261013-01 (TASK.md) до green: profile_data KV + internal CRUD + profileData в context.json automation-v1. Evidence: команды §9 зелёные (§10 пп.1-3), grep-регресс §10 п.4, доки §7 п.5. Границы §2/§11 нерушимы (без CP/GUI/guard/envelope). После каждой неудачи — следующий конкретный шаг, не отчёт. Стоп только по §11 с доказательством и следующим безопасным действием. Перед первой правкой активируй этот goal.
+Доведи WMM-20261013-02 (TASK.md) до green: runtime bg-op preview + apply, CP v1 gateway, proxy_check_parallel, GUI-цикл с модалкой. Evidence: команды §9 зелёные (§10 пп.1-3), grep-регресс §10 п.4, доки §7 п.7. Границы §2/§11 нерушимы (без single-check/timezone-операций, без смены таймаута, без CP-settings, legacy-файл жив). Живой сети в тестах нет (только стаб-checker). После каждой неудачи — следующий конкретный шаг, не отчёт. Стоп только по §11 с доказательством и следующим безопасным действием. Перед первой правкой активируй этот goal.
 Девелопер: активируй этот блок до первой реализации.
 ```

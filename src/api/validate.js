@@ -160,6 +160,10 @@ const proxyImportSchema = z.object({
 
 const distributePreviewSchema = z.object({
   mode: z.enum(['used', 'all']),
+  // WMM-20261013-02 review A: zod strips unknown keys по умолчанию —
+  // без явного поля клиентский operation_id (идемпотентный старт)
+  // молча терялся. Optional UUID; legacy-роутер поле игнорирует.
+  operation_id: z.string().uuid().optional(),
 });
 
 const distributeSchema = z.object({

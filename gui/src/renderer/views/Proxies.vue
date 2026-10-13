@@ -5,7 +5,17 @@
         <h1 class="text-xl font-bold">{{ t('proxies.title') }}</h1>
         <div class="flex items-center gap-2">
           <a-button @click="handleRefresh" :loading="proxiesStore.loading">{{ t('common.refresh') }}</a-button>
-          <a-button type="primary" @click="showAddModal">{{ t('proxies.add') }}</a-button>
+          <a-button v-if="canDistribute" type="primary" @click="showAddModal">{{ t('proxies.add') }}</a-button>
+          <a-dropdown v-if="canDistribute">
+            <a-button type="primary">{{ t('proxies.distribute') }}</a-button>
+            <template #overlay>
+              <a-menu @click="onDistributeMenu">
+                <a-menu-item key="used">{{ t('proxies.distributeUsed') }}</a-menu-item>
+                <a-menu-item key="all">{{ t('proxies.distributeAll') }}</a-menu-item>
+              </a-menu>
+            </template>
+          </a-dropdown>
+          <a-button v-else type="primary" @click="showAddModal">{{ t('proxies.add') }}</a-button>
         </div>
       </div>
     </div>
@@ -44,13 +54,21 @@
 
     <ProxyModal v-model:open="proxyModalOpen" :proxy="editingProxy" @save="onProxySaved" />
 
+    <DistributeProgressModal
+      v-model:open="distributeModalOpen"
+      :mode="distributeMode"
+      :operation-id="distributeOperationId"
+      @applied="onDistributeApplied"
+      @error="onDistributeError"
+    />
+
     <ConfirmDeleteModal v-model:open="singleDeleteOpen" :title="t('proxies.deleteConfirmTitle')"
       :message="t('confirmDelete.warning')" :loading="singleDeleteLoading" @confirm="confirmSingleDelete" />
   </div>
 </template>
 
 <script setup>
-import { ref, computed, watch } from 'vue';
+import { ref, computed, watch, onMounted } from 'vue';
 import { message } from 'ant-design-vue';
 import { useTranslation } from 'i18next-vue';
 import { useProxiesStore } from '../stores/proxies.js';
@@ -59,12 +77,20 @@ import { useAppStore } from '../stores/app.js';
 import { useTableScroll } from '../composables/useTableScroll.js';
 import ProxyModal from './ProxyModal.vue';
 import ConfirmDeleteModal from '../components/ConfirmDeleteModal.vue';
+import DistributeProgressModal from './DistributeProgressModal.vue';
 import { createPageSizeStore } from '../utils/page-size.js';
 
 const { t } = useTranslation();
 const proxiesStore = useProxiesStore();
 const profilesStore = useProfilesStore();
 const appStore = useAppStore();
+
+// WMM-20261013-02: кнопка «Распределить» показывается только при наличии
+// прокси в каталоге (used/all режимы). «Добавить» остаётся рядом.
+const canDistribute = computed(() => proxiesStore.proxies.length > 0);
+const distributeModalOpen = ref(false);
+const distributeMode = ref('used');
+const distributeOperationId = ref(null);
 
 const proxyModalOpen = ref(false);
 const editingProxy = ref(null);
@@ -127,6 +153,42 @@ async function handleRefresh() {
   await proxiesStore.fetchAll();
 }
 
+// WMM-20261013-02: старт фоновой операции. 409 ALREADY_RUNNING — берём
+// активную операцию через /active (operation_id приходит деталями, но
+// интерсептор их отбрасывает) и возобновляем модалку.
+async function onDistributeMenu(key) {
+  distributeMode.value = key === 'all' ? 'all' : 'used';
+  try {
+    const started = await proxiesStore.startPreview(distributeMode.value);
+    distributeOperationId.value = started.operation_id;
+    distributeModalOpen.value = true;
+  } catch (err) {
+    if (err && err.code === 'DISTRIBUTE_ALREADY_RUNNING') {
+      try {
+        const active = await proxiesStore.getActivePreview();
+        if (active) {
+          distributeMode.value = active.mode;
+          distributeOperationId.value = active.operation_id;
+          distributeModalOpen.value = true;
+          return;
+        }
+      } catch { /* fallthrough */ }
+      message.error(t('proxies.distributeAlreadyRunning'));
+    } else {
+      message.error(t('proxies.distributePreviewError'));
+    }
+  }
+}
+
+function onDistributeApplied() {
+  proxiesStore.fetchAll();
+  profilesStore.fetchAll();
+}
+
+function onDistributeError() {
+  // Модалка уже закрыта обработчиком 404 внутри неё.
+}
+
 function openSingleDelete(record) {
   pendingDeleteProxy.value = record;
   singleDeleteOpen.value = true;
@@ -158,6 +220,21 @@ watch(() => appStore.initialized, (ready) => {
     profilesStore.fetchAll();
   }
 }, { immediate: true });
+
+// WMM-20261013-02: resume при mount — если в runtime уже есть активная
+// операция (например, после перезагрузки страницы), показываем resume
+// через общий механизм активного preview.
+onMounted(async () => {
+  if (!appStore.initialized) return;
+  try {
+    const active = await proxiesStore.getActivePreview();
+    if (active && active.state === 'running') {
+      distributeMode.value = active.mode;
+      distributeOperationId.value = active.operation_id;
+      distributeModalOpen.value = true;
+    }
+  } catch { /* нет активной операции — обычный режим */ }
+});
 </script>
 
 <style scoped>

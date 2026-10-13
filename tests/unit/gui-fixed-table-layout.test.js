@@ -81,15 +81,22 @@ describe('gui fixed table layout contract', () => {
       expect(content).toMatch(/@change="handleTableChange"/);
     }
     // Profiles keeps multi-select; the v1 proxy catalogue (WMM-20260926-02)
-    // is refresh/create/edit/guarded-single-delete only, so Proxies carries
-    // no row selection or bulk/check/distribute/import UI.
+    // is refresh/create/edit/guarded-single-delete only. WMM-20261013-02 adds
+    // the background distribute operation (preview/stop/apply) with its own
+    // progress modal — no row selection, no bulk import. Review C: Add
+    // stays visible next to the Distribute dropdown at any catalogue size.
     const profiles = read(profilesPath);
     expect(profiles).toMatch(/row-selection/);
     expect(profiles).toMatch(/:row-selection="rowSelection"/);
     const proxies = read(proxiesPath);
     expect(proxies).not.toMatch(/row-selection/);
     expect(proxies).not.toMatch(/selectedRowKeys/);
-    expect(proxies).not.toMatch(/distribute|bulkImport|importBulk|handleCheck|previewDistribution/);
+    expect(proxies).not.toMatch(/bulkImport|importBulk|handleCheck/);
+    expect(proxies).toMatch(/DistributeProgressModal/);
+    expect(proxies).toMatch(/onDistributeMenu/);
+    // Review C: showAddModal доступен и при v-if canDistribute, и в v-else —
+    // кнопка «Добавить» не пропадает при непустом каталоге.
+    expect((proxies.match(/showAddModal/g) || []).length).toBeGreaterThanOrEqual(2);
   });
 
   it('Layout.vue сохраняет внешний scroll для остальных routes', () => {

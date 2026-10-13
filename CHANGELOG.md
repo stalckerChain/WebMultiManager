@@ -6,6 +6,44 @@
 
 ## Unreleased
 
+### Added (WMM-20261013-02: фоновая проверка прокси при распределении, порт MM P-1)
+
+- **Фоновая операция preview-check** (`src/services/proxy-distribute.js`):
+  in-memory реестр операций (single-flight) + воркер-пул шириной
+  `proxy_check_parallel` без новых зависимостей. `POST /preview` → 202 за
+  миллисекунды, poll `GET /:id` с монотонными счётчиками
+  (инвариант `checked == working + failed`), `POST /:id/stop`
+  (идемпотентно), бюджет `ceil(N×10с/parallel)+60с` → `truncated:true`.
+  Инжектируемый checker-seam: тесты гоняют стабы, живых вызовов
+  `api.ipify.org` в тестах нет. Персист `is_active/last_ip` (+type fix-up),
+  timezone в preview не вызывается.
+- **Runtime-роутер** `/api/internal/distribute` (5 операций, Bearer
+  глобальный): 409 `ALREADY_RUNNING` несёт `operation_id` топ-полем
+  (GUI-интерсептор отбрасывает details), 404 `NO_DATA`/`NOT_FOUND`,
+  синхронный `apply` с subset-валидацией (порт legacy-цикла без сети).
+- **CP `/api/v1`** — пять зеркальных операций (сессия, CSRF на POST,
+  строгий zod, allowlist-сериализаторы): 202 passthrough, 409
+  `DISTRIBUTE_ALREADY_RUNNING` + топ-`operation_id`, 404
+  `DISTRIBUTE_NOT_FOUND`, 400 `INVALID_PROXY_INPUT`, fallback 503.
+  Gateway: `RUNTIME_DISTRIBUTE_OPS` + `requestDistributeRuntime`
+  (строгий UUID v4, allowlist путей/методов, bounded JSON).
+- **`proxy_check_parallel`** (1..10, дефолт 5) в runtime
+  `GET/PUT /api/settings/automation` (оба нейминга, clamp как у лимитов);
+  читается на старте операции.
+- **GUI**: кнопка «Распределить» (used/all), модалка прогресса
+  (`DistributeProgressModal.vue`: poll 1.5с, счётчики, стоп,
+  truncated-нотис, resume через `/active` при mount), confirm apply,
+  store-акции, i18n ru/en/zh.
+- Rollback: операции in-memory, отката данных нет; персист
+  `is_active/last_ip` правится обычными средствами. `system_config.
+  proxy_check_parallel` после отката игнорируется старым кодом (безвреден).
+- Тесты: `tests/unit/proxy-distribute.test.js` (23),
+  `tests/unit/control-plane-distribute-gateway.test.js` (9),
+  `tests/integration/control-plane-distribute.test.js` (8) + блок
+  distribute-кодов в `control-plane-error-contract.test.js` (4) + GUI
+  store-акции (5). Grep-регресс: credentials/rotation_url отсутствуют в
+  ответах/логах обоих слоёв; `api.ipify.org` не вызывается тестами.
+
 ### Added (WMM-20261013-01: profile-data KV для automation-v1)
 
 - **KV-хранилище `profile_data`** в per-user runtime SQLite

@@ -38,3 +38,60 @@ MM: all wmm internal routes rely on the global Bearer auth only).
 - Automation secrets (wallet/tokens) must never be stored in the value
   (documented ban, TS §10.5/§12). The child Python process never receives a
   Bearer token — reads happen only through the `context.json` injection.
+
+## Proxy distribution (WMM-20261013-02)
+
+Background proxy distribution operation (MM P-1 port). The preview check is
+parallel and lives in process memory: `POST /preview` answers 202 in
+milliseconds, progress is polled, the operation can be stopped, and apply
+runs synchronously. The check goes through the same SSRF-guarded primitive
+(`src/proxy/index.js`: rotate 10s + sleep 3s + check 10s, fixed target
+`api.ipify.org`, rejects private URLs/redirects/10MB); timezone is never
+called in preview. Worker pool width `proxy_check_parallel` (1..10, default
+5, `GET/PUT /api/settings/automation`, both namings, clamp like the limits),
+deadline budget `ceil(N×10s/parallel)+60s` → `truncated:true` on partial
+results.
+
+Runtime (global Bearer, `/api/internal/distribute`):
+
+- `POST /preview {mode: used|all[, operation_id: UUID]}` → 202
+  `{operation_id, mode, profiles_count, proxy_count, parallel, state}`;
+  an active operation → 409 `{error, code:'ALREADY_RUNNING', operation_id}`
+  (operation_id is a top-level field).
+- `GET /preview/active` → 200 snapshot | 404 `NO_DATA`.
+- `GET /preview/:operationId` → 200 snapshot; 404 `NOT_FOUND` unknown.
+- `POST /preview/:operationId/stop` → 200 terminal snapshot (idempotent);
+  404 unknown.
+- `POST /apply {mode, working_proxy_ids}` → 200 `{assigned_profiles,
+  used_proxies}`; subset validation (foreign id / empty list) → 400
+  `BAD_REQUEST`.
+
+Snapshot: `{operation_id, mode, state(running|completed|stopped),
+checked_count, working_count, failed_count, profiles_count, proxy_count,
+parallel, truncated, updated_at[, working_proxy_ids]}`. Invariant:
+`checked_count == working_count + failed_count`. `working_proxy_ids` only in
+terminal states. No response and no log ever contains credentials, proxy
+strings or `username/password/rotation_url` (ids/counters only; grep
+regression).
+
+Control plane (`/api/v1`, session user, CSRF on POST; five mirror
+operations):
+
+- `POST /proxies/distribute/preview {mode}` → 202 passthrough; 409
+  `{error:{code:'DISTRIBUTE_ALREADY_RUNNING',...}, operation_id}`;
+- `GET /proxies/distribute/preview/active` → 200 | 404 `DISTRIBUTE_NOT_FOUND`;
+- `GET /proxies/distribute/preview/:id` (UUID) → 200 | 404 `DISTRIBUTE_NOT_FOUND`;
+- `POST /proxies/distribute/preview/:id/stop` → 200 | 404;
+- `POST /proxies/distribute {mode, working_proxy_ids≤10000}` → 200 |
+  400 `INVALID_PROXY_INPUT`.
+
+Strict validation (zod `.strict()`, enum mode, UUID v4, 64KiB byte limit,
+max 10000 ids); every response passes the allowlist serializer
+(`src/control-plane/distribute-serializers.js` — ids/counters only).
+Anything else from upstream → fallback 503 `RUNTIME_UNAVAILABLE`. The
+operation registry is in-memory: a runtime restart loses the operation →
+poll 404 → the GUI closes the modal (documented reconcile behavior).
+Single-check, timezone, import/rotation, CP settings surface and the axios
+timeout change are out of scope (separate slices). GUI: "Distribute" button
+(used/all), progress modal (1.5s poll, counters, stop, truncated notice,
+resume via `/active` on mount), apply confirm.

@@ -148,6 +148,7 @@ const RUNTIME_SCHEDULER_OPS = Object.freeze({
 });
 
 const RUN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const OP_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function cookieTimeoutForOp(op) {
   if (op === 'importCookies') return RUNTIME_COOKIE_IMPORT_TIMEOUT_MS;
@@ -246,6 +247,187 @@ function isAllowedRuntimeMethod(method, path) {
   if (!suffix) return m === 'GET' || m === 'PUT' || m === 'DELETE';
   if (suffix === 'regenerate' || suffix === 'assign-email') return m === 'POST';
   return false;
+}
+
+// WMM-20261013-02: distribute slice — пять литеральных операций фоновой
+// операции распределения прокси (runtime src/api/distribute.js на
+// /api/internal/distribute). Операция стартует 202 и живёт в памяти
+// процесса: poll/stop укладываются в короткий таймаут; start тоже мгно-
+// венный. apply синхронный — короткий таймаут. operationId — строго
+// UUID, валидируется до контакта; body'ы — bounded JSON (mode / ids).
+const RUNTIME_DISTRIBUTE_OPS = Object.freeze({
+  distributePreviewStart: Object.freeze({ method: 'POST', path: '/api/internal/distribute/preview' }),
+  distributePreviewActive: Object.freeze({ method: 'GET', path: '/api/internal/distribute/preview/active' }),
+  distributePreviewStatus: Object.freeze({ method: 'GET', path: '/api/internal/distribute/preview/:operationId' }),
+  distributePreviewStop: Object.freeze({ method: 'POST', path: '/api/internal/distribute/preview/:operationId/stop' }),
+  distributeApply: Object.freeze({ method: 'POST', path: '/api/internal/distribute/apply' }),
+});
+
+const DISTRIBUTE_OP_TIMEOUT_MS = 5000;
+const DISTRIBUTE_OP_START_TIMEOUT_MS = 15000;
+const DISTRIBUTE_OP_APPLY_TIMEOUT_MS = 15000;
+const DISTRIBUTE_OP_MAX_BODY_BYTES = 64 * 1024;
+
+function isAllowedDistributePath(path) {
+  return (
+    path === '/api/internal/distribute/preview'
+    || path === '/api/internal/distribute/preview/active'
+    || path === '/api/internal/distribute/apply'
+    || /^\/api\/internal\/distribute\/preview\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(path)
+    || /^\/api\/internal\/distribute\/preview\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/stop$/i.test(path)
+  );
+}
+
+function isAllowedDistributeMethod(method, path) {
+  const m = String(method || '').toUpperCase();
+  if (path === '/api/internal/distribute/preview' || path === '/api/internal/distribute/apply') return m === 'POST';
+  if (path === '/api/internal/distribute/preview/active') return m === 'GET';
+  if (/\/stop$/.test(path)) return m === 'POST';
+  return m === 'GET';
+}
+
+/**
+ * Typed runtime request for the distribute slice (WMM-20261013-02).
+ * Op from RUNTIME_DISTRIBUTE_OPS; operationId — строгий UUID, подставля-
+ * ется server-side. Bodies: bounded JSON (preview {mode} / apply
+ * {mode, working_proxy_ids}); stop/active без тела. Фиксированные заго-
+ * ловки, без query/redirect/upgrade/WebSocket. Результат нормализуется
+ * через normalizeUpstreamResult (202 проходит как 2xx).
+ */
+function requestDistributeRuntime({
+  bearerToken,
+  host,
+  op,
+  operationId,
+  body,
+  timeoutMs,
+  responseLimit = RUNTIME_PROFILE_MAX_RESPONSE_BYTES,
+  requestFn,
+} = {}) {
+  if (!bearerToken || typeof bearerToken !== 'string') {
+    return Promise.reject(gatewayUnavailable('missing credential'));
+  }
+  try {
+    assertValidRuntimeAlias(host);
+  } catch {
+    return Promise.reject(gatewayUnavailable('invalid target'));
+  }
+  const def = RUNTIME_DISTRIBUTE_OPS[op];
+  if (!def) return Promise.reject(gatewayUnavailable('unknown operation'));
+  let path = def.path;
+  if (path.includes(':operationId')) {
+    if (typeof operationId !== 'string' || !OP_UUID_RE.test(operationId)) {
+      return Promise.reject(gatewayUnavailable('invalid operation id'));
+    }
+    path = path.replace(':operationId', encodeURIComponent(operationId.toLowerCase()));
+  } else if (operationId !== undefined) {
+    return Promise.reject(gatewayUnavailable('unexpected operation id'));
+  }
+  if (!isAllowedDistributePath(path) || !isAllowedDistributeMethod(def.method, path)) {
+    return Promise.reject(gatewayUnavailable('forbidden target'));
+  }
+  const effectiveTimeout = timeoutMs !== undefined
+    ? timeoutMs
+    : (op === 'distributePreviewStart' || op === 'distributeApply'
+      ? DISTRIBUTE_OP_START_TIMEOUT_MS
+      : DISTRIBUTE_OP_TIMEOUT_MS);
+  let payload = null;
+  if (op === 'distributePreviewStop' || op === 'distributePreviewActive') {
+    if (body !== undefined && body !== null) {
+      return Promise.reject(gatewayUnavailable('unexpected body'));
+    }
+  } else {
+    const effective = body === undefined || body === null ? {} : body;
+    if (typeof effective !== 'object' || Array.isArray(effective)) {
+      return Promise.reject(gatewayUnavailable('invalid body'));
+    }
+    try {
+      payload = JSON.stringify(effective);
+    } catch {
+      return Promise.reject(gatewayUnavailable('unserializable body'));
+    }
+    if (Buffer.byteLength(payload, 'utf8') > DISTRIBUTE_OP_MAX_BODY_BYTES) {
+      return Promise.reject(gatewayUnavailable('body too large'));
+    }
+  }
+  if (typeof requestFn === 'function') {
+    return requestFn({ bearerToken, host, op, operationId, method: def.method, path, body: payload ? JSON.parse(payload) : undefined }).then(
+      (res) => normalizeUpstreamResult(res, responseLimit),
+      () => { throw gatewayUpstreamError(503, null); },
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const headers = {
+      Authorization: `Bearer ${bearerToken}`,
+      Accept: 'application/json',
+      Connection: 'close',
+    };
+    if (payload !== null) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(payload, 'utf8');
+    }
+    const req = http.request(
+      {
+        host,
+        port: RUNTIME_GATEWAY_PORT,
+        path,
+        method: def.method,
+        headers,
+        timeout: effectiveTimeout,
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        let oversized = false;
+        res.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > responseLimit) {
+            oversized = true;
+            try { req.destroy(); } catch { /* ignore */ }
+            try { res.destroy(); } catch { /* ignore */ }
+          } else {
+            chunks.push(chunk);
+          }
+        });
+        res.on('end', () => {
+          if (oversized) {
+            reject(gatewayUnavailable('oversized upstream'));
+            return;
+          }
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          let parsed = true;
+          try {
+            json = text.length === 0 ? null : JSON.parse(text);
+          } catch {
+            parsed = false;
+          }
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            if (!parsed) {
+              reject(gatewayUnavailable('malformed upstream'));
+              return;
+            }
+            reject(gatewayUpstreamError(res.statusCode, json));
+            return;
+          }
+          if (!parsed) {
+            reject(gatewayUnavailable('malformed upstream'));
+            return;
+          }
+          resolve({ status: res.statusCode, body: json });
+        });
+      },
+    );
+    req.on('timeout', () => {
+      try { req.destroy(); } catch { /* ignore */ }
+      reject(gatewayUnavailable('upstream timeout'));
+    });
+    req.on('error', () => reject(gatewayUnavailable('upstream connection failed')));
+    req.setTimeout(effectiveTimeout);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
 }
 
 function fetchRuntimeHealth({ bearerToken, host, timeoutMs = RUNTIME_GATEWAY_TIMEOUT_MS, requestFn } = {}) {
@@ -978,4 +1160,12 @@ module.exports = {
   RUNTIME_SCHEDULER_MAX_BODY_BYTES,
   RUNTIME_SCHEDULER_OPS,
   requestSchedulerRuntime,
+  RUNTIME_DISTRIBUTE_OPS,
+  DISTRIBUTE_OP_TIMEOUT_MS,
+  DISTRIBUTE_OP_START_TIMEOUT_MS,
+  DISTRIBUTE_OP_APPLY_TIMEOUT_MS,
+  DISTRIBUTE_OP_MAX_BODY_BYTES,
+  isAllowedDistributePath,
+  isAllowedDistributeMethod,
+  requestDistributeRuntime,
 };

@@ -46,6 +46,33 @@ export const useProxiesStore = defineStore('proxies', () => {
     proxies.value = proxies.value.filter((p) => p.id !== id);
   }
 
+  // WMM-20261013-02: фоновая операция распределения (порт MM P-1).
+  // preview стартует 202, прогресс опрашивается; никаких credentials.
+  async function startPreview(mode) {
+    const { data } = await client.post('/api/v1/proxies/distribute/preview', { mode });
+    return data;
+  }
+
+  async function getActivePreview() {
+    const { data } = await client.get('/api/v1/proxies/distribute/preview/active');
+    return data;
+  }
+
+  async function getPreview(operationId) {
+    const { data } = await client.get(`/api/v1/proxies/distribute/preview/${operationId}`);
+    return data;
+  }
+
+  async function stopPreview(operationId) {
+    const { data } = await client.post(`/api/v1/proxies/distribute/preview/${operationId}/stop`);
+    return data;
+  }
+
+  async function applyDistribute(mode, workingProxyIds) {
+    const { data } = await client.post('/api/v1/proxies/distribute', { mode, working_proxy_ids: workingProxyIds });
+    return data;
+  }
+
   return {
     proxies,
     loading,
@@ -54,5 +81,10 @@ export const useProxiesStore = defineStore('proxies', () => {
     create,
     update,
     remove,
+    startPreview,
+    getActivePreview,
+    getPreview,
+    stopPreview,
+    applyDistribute,
   };
 });

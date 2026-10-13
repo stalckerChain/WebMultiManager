@@ -71,12 +71,15 @@ describe('proxies store (v1 only)', () => {
     expect(store.proxies[0].id).toBe(2);
   });
 
-  it('exposes no legacy import/check/distribution actions', async () => {
+  it('exposes no legacy import/check distribution actions (single-check остаётся вне среза)', async () => {
     const store = useProxiesStore();
     expect(store.importBulk).toBeUndefined();
     expect(store.check).toBeUndefined();
     expect(store.previewDistribution).toBeUndefined();
-    expect(store.distributeProxies).toBeUndefined();
+    // WMM-20261013-02: фоновая операция вместо синхронного preview.
+    expect(store.startPreview).toBeTypeOf('function');
+    expect(store.stopPreview).toBeTypeOf('function');
+    expect(store.applyDistribute).toBeTypeOf('function');
   });
 
   it('loading flag toggles around fetchAll', async () => {
@@ -87,5 +90,55 @@ describe('proxies store (v1 only)', () => {
     expect(store.loading).toBe(true);
     await promise;
     expect(store.loading).toBe(false);
+  });
+});
+
+// WMM-20261013-02: акции фоновой операции распределения. Проверки идут
+// только через /api/v1; credentials не участвуют.
+describe('proxies store: distribute actions (v1 only)', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    vi.clearAllMocks();
+  });
+
+  it('startPreview posts mode and returns the operation payload', async () => {
+    client.post.mockResolvedValue({
+      data: { operation_id: '11111111-1111-4111-8111-111111111111', mode: 'used', profiles_count: 2, proxy_count: 5, parallel: 5, state: 'running' },
+    });
+    const store = useProxiesStore();
+    const result = await store.startPreview('used');
+    expect(client.post).toHaveBeenCalledWith('/api/v1/proxies/distribute/preview', { mode: 'used' });
+    expect(result.operation_id).toBe('11111111-1111-4111-8111-111111111111');
+  });
+
+  it('getActivePreview polls the active endpoint', async () => {
+    client.get.mockResolvedValue({ data: { operation_id: '11111111-1111-4111-8111-111111111111', mode: 'used', state: 'running' } });
+    const store = useProxiesStore();
+    const result = await store.getActivePreview();
+    expect(client.get).toHaveBeenCalledWith('/api/v1/proxies/distribute/preview/active');
+    expect(result.state).toBe('running');
+  });
+
+  it('getPreview polls a specific operation', async () => {
+    client.get.mockResolvedValue({ data: { operation_id: 'abc', state: 'completed' } });
+    const store = useProxiesStore();
+    await store.getPreview('abc');
+    expect(client.get).toHaveBeenCalledWith('/api/v1/proxies/distribute/preview/abc');
+  });
+
+  it('stopPreview posts to the stop endpoint', async () => {
+    client.post.mockResolvedValue({ data: { operation_id: 'abc', state: 'stopped' } });
+    const store = useProxiesStore();
+    const result = await store.stopPreview('abc');
+    expect(client.post).toHaveBeenCalledWith('/api/v1/proxies/distribute/preview/abc/stop');
+    expect(result.state).toBe('stopped');
+  });
+
+  it('applyDistribute posts mode + working_proxy_ids', async () => {
+    client.post.mockResolvedValue({ data: { assigned_profiles: 3, used_proxies: 5 } });
+    const store = useProxiesStore();
+    const result = await store.applyDistribute('all', [1, 2, 3]);
+    expect(client.post).toHaveBeenCalledWith('/api/v1/proxies/distribute', { mode: 'all', working_proxy_ids: [1, 2, 3] });
+    expect(result.assigned_profiles).toBe(3);
   });
 });

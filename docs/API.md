@@ -539,6 +539,63 @@ GUI нет; листинга нет. Localhost-guard нет (осознанно�
   документационно (TS §10.5/§12). Дочернему Python-процессу Bearer не
   выдаётся — чтение только через инжекцию в `context.json`.
 
+### Proxy distribution (WMM-20261013-02, implemented)
+
+Фоновая операция распределения прокси (порт MM P-1). Preview-проверка
+распараллелена и живёт в памяти процесса: `POST /preview` отвечает 202 за
+миллисекунды, прогресс опрашивается, операция останавливается, применять
+(apply) — синхронно. Проверка ходит через тот же SSRF-guarded примитив
+(`src/proxy/index.js`: rotate 10с + sleep 3с + check 10с, фиксированная
+цель `api.ipify.org`, reject private-URL/редиректов/10МБ); timezone в
+preview не вызывается. Пула шириной `proxy_check_parallel` (1..10, дефолт
+5, `GET/PUT /api/settings/automation`, оба нейминга, clamp как у лимитов),
+бюджет дедлайна `ceil(N×10с/parallel)+60с` → `truncated:true` при
+частичном результате.
+
+Runtime (Bearer глобальный, `/api/internal/distribute`):
+
+- `POST /preview {mode: used|all[, operation_id: UUID]}` → 202
+  `{operation_id, mode, profiles_count, proxy_count, parallel, state}`;
+  активная операция → 409 `{error, code:'ALREADY_RUNNING', operation_id}`
+  (operation_id — топ-поле).
+- `GET /preview/active` → 200 снимок | 404 `NO_DATA`.
+- `GET /preview/:operationId` → 200 снимок; 404 `NOT_FOUND` для unknown.
+- `POST /preview/:operationId/stop` → 200 терминальный снимок
+  (идемпотентно); 404 unknown.
+- `POST /apply {mode, working_proxy_ids}` → 200 `{assigned_profiles,
+  used_proxies}`; subset-валидация (чужой id / пустой список) → 400
+  `BAD_REQUEST`.
+
+Снимок: `{operation_id, mode, state(running|completed|stopped),
+checked_count, working_count, failed_count, profiles_count, proxy_count,
+parallel, truncated, updated_at[, working_proxy_ids]}`. Инвариант:
+`checked_count == working_count + failed_count`. `working_proxy_ids`
+только в terminal states. Ни один ответ и ни один лог не содержат
+credentials, proxy-строк, `username/password/rotation_url` (только
+ids/счётчики; grep-регресс).
+
+Control-plane (`/api/v1`, session-пользователь, CSRF на POST; пять
+зеркальных операций):
+
+- `POST /proxies/distribute/preview {mode}` → 202 passthrough; 409
+  `{error:{code:'DISTRIBUTE_ALREADY_RUNNING',...}, operation_id}`;
+- `GET /proxies/distribute/preview/active` → 200 | 404 `DISTRIBUTE_NOT_FOUND`;
+- `GET /proxies/distribute/preview/:id` (UUID) → 200 | 404 `DISTRIBUTE_NOT_FOUND`;
+- `POST /proxies/distribute/preview/:id/stop` → 200 | 404;
+- `POST /proxies/distribute {mode, working_proxy_ids≤10000}` → 200 |
+  400 `INVALID_PROXY_INPUT`.
+
+Валидация строгая (zod `.strict()`, режим enum, UUID v4, byte-limit
+64КБ, max 10000 ids); каждый ответ проходит allowlist-сериализатор
+(`src/control-plane/distribute-serializers.js` — только ids/счётчики).
+Прочее из upstream — fallback 503 `RUNTIME_UNAVAILABLE`. Реестр операций
+in-memory: рестарт runtime теряет операцию → poll 404 → GUI закрывает
+модалку (документированное reconcile-поведение). Single-check, timezone,
+import/rotation, CP settings-поверхность и смена axios-таймаута — вне
+скоупа (отдельные срезы). GUI: кнопка «Распределить» (used/all), модалка
+прогресса (poll 1.5с, счётчики, стоп, truncated-нотис, resume через
+`/active` при mount), confirm apply.
+
 ## Legacy API
 
 Старый desktop API сохранён в

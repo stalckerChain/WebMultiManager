@@ -322,3 +322,63 @@ describe('WMM-20261011-04: genuine paths unchanged (map spot-check)', () => {
     }
   });
 });
+
+// WMM-20261013-02: новые коды distribute-среза в каталоге ошибок CP.
+// 409 несёт operation_id топ-полем (GUI не читает details); 404 и 400
+// маппятся в стабильные коды; прочее — fallback 503.
+describe('WMM-20261013-02: distribute error codes in the CP catalogue', () => {
+  const OP_ID = '11111111-1111-4111-8111-111111111111';
+
+  function buildDistributeApp(upstream) {
+    const app = express();
+    app.use(express.json({ limit: '1mb' }));
+    app.use('/api/v1', createControlPlaneRouter({
+      provisionerCall: async () => ({ runtimeId: 'rt-x', state: 'running' }),
+      runtimeAuthKey: MASTER_KEY,
+      runtimeRequest: async () => ({ status: 200, body: {} }),
+      distributeRequest: async () => {
+        if (typeof upstream === 'function') return upstream();
+        throw upstream;
+      },
+    }));
+    return app;
+  }
+
+  it('ALREADY_RUNNING (409) -> 409 DISTRIBUTE_ALREADY_RUNNING + top-level operation_id', async () => {
+    const app = buildDistributeApp(() => { throw upstreamError(409, { code: 'ALREADY_RUNNING', operation_id: OP_ID }); });
+    const { cookie, csrf } = await sessionFor('dist-busy', 'dist-busy-pw-01');
+    const res = await request(app).post('/api/v1/proxies/distribute/preview')
+      .set('Cookie', cookie).set('X-CSRF-Token', csrf).send({ mode: 'used' });
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('DISTRIBUTE_ALREADY_RUNNING');
+    expect(res.body.operation_id).toBe(OP_ID);
+  });
+
+  it('NOT_FOUND/NO_DATA (404) -> 404 DISTRIBUTE_NOT_FOUND', async () => {
+    for (const code of ['NOT_FOUND', 'NO_DATA']) {
+      const app = buildDistributeApp(() => { throw upstreamError(404, { code }); });
+      const { cookie } = await sessionFor(`dist-nf-${code}`, `dist-nf-${code}-pw-01`);
+      const res = await request(app).get(`/api/v1/proxies/distribute/preview/${OP_ID}`).set('Cookie', cookie);
+      expect(res.status).toBe(404);
+      expect(res.body.error.code).toBe('DISTRIBUTE_NOT_FOUND');
+    }
+  });
+
+  it('BAD_REQUEST (400) -> 400 INVALID_PROXY_INPUT', async () => {
+    const app = buildDistributeApp(() => { throw upstreamError(400, { code: 'BAD_REQUEST' }); });
+    const { cookie, csrf } = await sessionFor('dist-400', 'dist-400-pw-01');
+    const res = await request(app).post('/api/v1/proxies/distribute')
+      .set('Cookie', cookie).set('X-CSRF-Token', csrf).send({ mode: 'used', working_proxy_ids: [1] });
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('INVALID_PROXY_INPUT');
+  });
+
+  it('неизвестный upstream (500) -> 503 RUNTIME_UNAVAILABLE (fallback)', async () => {
+    const app = buildDistributeApp(() => { throw upstreamError(500, { error: 'boom' }); });
+    const { cookie, csrf } = await sessionFor('dist-500', 'dist-500-pw-01');
+    const res = await request(app).post('/api/v1/proxies/distribute/preview')
+      .set('Cookie', cookie).set('X-CSRF-Token', csrf).send({ mode: 'used' });
+    expect(res.status).toBe(503);
+    expect(res.body.error.code).toBe('RUNTIME_UNAVAILABLE');
+  });
+});
