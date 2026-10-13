@@ -95,3 +95,16 @@ Single-check, timezone, import/rotation, CP settings surface and the axios
 timeout change are out of scope (separate slices). GUI: "Distribute" button
 (used/all), progress modal (1.5s poll, counters, stop, truncated notice,
 resume via `/active` on mount), apply confirm.
+
+## Profile save errors (WMM-20261013-03)
+
+A duplicate email on another profile no longer fails silently. On create or
+update (`POST`/`PUT /api/v1/profiles...`) a duplicate email returns
+`409 EMAIL_ALREADY_ASSIGNED` with `details: { email, owner: { id, name } }`
+(allowlisted: non-empty strings only; anything else is dropped and the field
+omitted). The GUI shows "Email is already taken by account \"<name>\"
+(<email>)" and the modal stays open. Other 409s stay generic
+`PROFILE_CONFLICT`. Backend unchanged (the runtime already returned the 409
+with details); the control-plane `sendProfileError` and the GUI error helper
+(`gui/src/renderer/utils/profile-errors.js`) were the only layers touched.
+

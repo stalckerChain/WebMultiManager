@@ -382,3 +382,61 @@ describe('WMM-20261013-02: distribute error codes in the CP catalogue', () => {
     expect(res.body.error.code).toBe('RUNTIME_UNAVAILABLE');
   });
 });
+
+// WMM-20261013-03: код EMAIL_ALREADY_ASSIGNED в каталоге ошибок CP.
+// Маппинг целиком покрыт в control-plane-profiles.test.js; здесь — сторож
+// каталога: код и allowlist-details доезжают через gateway, кривые details
+// не проходят (поле дропается, код цел).
+describe('WMM-20261013-03: EMAIL_ALREADY_ASSIGNED in the CP catalogue', () => {
+  const OWNER_ID = '22222222-2222-4222-8222-222222222222';
+
+  function buildProfileApp(upstreamBody) {
+    const app = express();
+    app.use(express.json({ limit: '1mb' }));
+    app.use('/api/v1', createControlPlaneRouter({
+      provisionerCall: async () => ({ runtimeId: 'rt-x', state: 'running' }),
+      runtimeAuthKey: MASTER_KEY,
+      runtimeRequest: async (call) => {
+        if (call.op === 'listProfiles') return { status: 200, body: [] }; // quota: used=0
+        if (call.op === 'createProfile') throw upstreamError(409, upstreamBody);
+        return { status: 200, body: {} };
+      },
+    }));
+    return app;
+  }
+
+  it('409 + валидные details -> 409 EMAIL_ALREADY_ASSIGNED с allowlist-details', async () => {
+    const app = buildProfileApp({
+      error: {
+        code: 'EMAIL_ALREADY_ASSIGNED',
+        message: 'dup',
+        details: { email: 'dup@example.com', owner: { id: OWNER_ID, name: 'Owner Bob' } },
+      },
+    });
+    const { cookie, csrf } = await sessionFor('email-ok', 'email-ok-pw-01');
+    const res = await request(app).post('/api/v1/profiles')
+      .set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send({ name: 'P', platform: 'windows', timezone: 'UTC', email: 'dup@example.com' });
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('EMAIL_ALREADY_ASSIGNED');
+    expect(res.body.error.details).toEqual({ email: 'dup@example.com', owner: { id: OWNER_ID, name: 'Owner Bob' } });
+  });
+
+  it('409 + кривые details -> код цел, поле details дропнуто', async () => {
+    const app = buildProfileApp({
+      error: {
+        code: 'EMAIL_ALREADY_ASSIGNED',
+        message: 'dup',
+        details: { email: 42, owner: { id: ['x'], name: '  ' }, secret: 'leak' },
+      },
+    });
+    const { cookie, csrf } = await sessionFor('email-bad', 'email-bad-pw-01');
+    const res = await request(app).post('/api/v1/profiles')
+      .set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send({ name: 'P', platform: 'windows', timezone: 'UTC', email: 'dup@example.com' });
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('EMAIL_ALREADY_ASSIGNED');
+    expect(res.body.error.details).toBeUndefined();
+    expect(JSON.stringify(res.body)).not.toContain('secret');
+  });
+});

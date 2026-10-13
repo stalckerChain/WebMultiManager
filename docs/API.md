@@ -161,6 +161,10 @@ RUNTIME_NOT_READY` без upstream-вызова и без автостарта):
 - `POST /api/v1/profiles/:profileId/assign-email { email }` → `200`;
 - `DELETE /api/v1/profiles/:profileId` → `204` (удаление запущенного —
   `409 PROFILE_CONFLICT`, как в domain);
+- `POST/PUT /api/v1/profiles...` при дубле email → `409 EMAIL_ALREADY_ASSIGNED`
+  с `details: { email, owner: { id, name } }` (только непустые строки; GUI
+  показывает «Email уже занят аккаунтом "<name>" (<email>)», модалка остаётся
+  открытой);
 - `GET /api/v1/proxies` — reference-данные текущего runtime (без credentials).
 - `GET /api/v1/extensions` — owner-scoped каталог расширений;
   `POST /api/v1/extensions` принимает только raw `application/zip` до 20 MiB;
@@ -192,7 +196,9 @@ extension IDs, статус, безопасные fingerprint-поля) и оп�
 `RUNTIME_NOT_READY` (409), `INVALID_PROFILE_INPUT` (400: тело/UUID/лимит/
 неизвестное поле), `PROFILE_NOT_FOUND` / `PROFILE_REFERENCE_NOT_FOUND`
 (404: чужой UUID просто отсутствует в своём runtime), `PROFILE_CONFLICT`
-(409: running-delete, email-конфликты), `RUNTIME_UNAVAILABLE` (503:
+(409: running-delete, прочие конфликты), `EMAIL_ALREADY_ASSIGNED`
+(409: дубль email с `details: { email, owner: { id, name } }`),
+`RUNTIME_UNAVAILABLE` (503:
 timeout/disconnect/malformed/oversized/non-allowlisted ответ; без токена,
 URL, IP, container ID, raw body и stack).
 

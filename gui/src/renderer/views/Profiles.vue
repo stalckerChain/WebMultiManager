@@ -181,6 +181,7 @@ import ProfileModal from './ProfileModal.vue';
 import BatchImportModal from '../components/BatchImportModal.vue';
 import ConfirmDeleteModal from '../components/ConfirmDeleteModal.vue';
 import { createPageSizeStore } from '../utils/page-size.js';
+import { showProfileSaveError } from '../utils/profile-errors.js';
 
 const { t } = useTranslation();
 const profilesStore = useProfilesStore();
@@ -402,29 +403,41 @@ function showEditModal(profile) {
 }
 
 async function handleOneClick() {
-  await profilesStore.create({
-    name: `Profile ${Date.now()}`,
-    platform: 'windows',
-    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
-  });
+  // WMM-20261013-03 (MM P-3): a failed create must surface a readable
+  // message instead of an unhandled rejection.
+  try {
+    await profilesStore.create({
+      name: `Profile ${Date.now()}`,
+      platform: 'windows',
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+    });
+  } catch (err) {
+    showProfileSaveError(err, t);
+  }
 }
 
 async function handleSave(values) {
-  if (editingProfile.value) {
-    // WMM-20260926-02: proxy changes never auto-stop/start. When the running
-    // profile's proxy assignment changes, the active browser keeps its
-    // start-time snapshot; tell the user a restart is required.
-    const prevProxy = editingProfile.value.proxy_id === undefined ? null : editingProfile.value.proxy_id;
-    const nextProxy = values.proxy_id === undefined ? prevProxy : values.proxy_id;
-    const wasRunning = editingProfile.value.status === 'running' || editingProfile.value.status === 'starting';
-    await profilesStore.update(editingProfile.value.id, values);
-    if (wasRunning && nextProxy !== prevProxy) {
-      message.warning(t('profiles.modal.proxyRestartRequired'));
+  // WMM-20261013-03 (MM P-3): modal stays open and the entered data stays
+  // in place on failure — modalOpen=false only after a successful await.
+  try {
+    if (editingProfile.value) {
+      // WMM-20260926-02: proxy changes never auto-stop/start. When the running
+      // profile's proxy assignment changes, the active browser keeps its
+      // start-time snapshot; tell the user a restart is required.
+      const prevProxy = editingProfile.value.proxy_id === undefined ? null : editingProfile.value.proxy_id;
+      const nextProxy = values.proxy_id === undefined ? prevProxy : values.proxy_id;
+      const wasRunning = editingProfile.value.status === 'running' || editingProfile.value.status === 'starting';
+      await profilesStore.update(editingProfile.value.id, values);
+      if (wasRunning && nextProxy !== prevProxy) {
+        message.warning(t('profiles.modal.proxyRestartRequired'));
+      }
+    } else {
+      await profilesStore.create(values);
     }
-  } else {
-    await profilesStore.create(values);
+    modalOpen.value = false;
+  } catch (err) {
+    showProfileSaveError(err, t);
   }
-  modalOpen.value = false;
 }
 
 function handleContext({ key }, record) {

@@ -72,6 +72,8 @@
     },
     "clipboardSuccess": "已复制：{{value}}",
     "clipboardError": "复制失败",
+    "emailConflict": "邮箱已被账号 \"{{name}}\"（{{email}}）占用",
+    "saveErrorFallback": "保存配置文件失败",
     "edit": "编辑",
     "editProfile": "编辑配置文件",
     "editProfileTitle": "编辑配置文件：{{name}}",

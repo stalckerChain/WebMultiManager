@@ -15,6 +15,7 @@ import { ref, watch, computed } from 'vue';
 import { useTranslation } from 'i18next-vue';
 import { useProfilesStore } from '../stores/profiles.js';
 import { parseBatchAccounts } from '../utils/batch-accounts.js';
+import { formatProfileSaveError } from '../utils/profile-errors.js';
 
 const { t } = useTranslation();
 const profilesStore = useProfilesStore();
@@ -71,7 +72,9 @@ async function handleOk() {
     emit('imported');
     emit('update:open', false);
   } catch (err) {
-    error.value = err.message || t('profiles.batchImportInvalid');
+    // WMM-20261013-03 (MM P-3): readable rule — duplicate email names the
+    // owner inline (no toast; the modal already stays open).
+    error.value = formatProfileSaveError(err, t);
   } finally {
     loading.value = false;
   }

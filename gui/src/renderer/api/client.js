@@ -43,6 +43,10 @@ function extractError(payload, fallbackMessage) {
     return {
       message: nested.message || fallbackMessage,
       code: nested.code || payload?.code || 'ERR_UNKNOWN',
+      // WMM-20261013-03 (MM P-3): pass allowlisted conflict details through
+      // as-is; the profile save helper decides what to show. Undefined when
+      // the envelope has none — display behaviour elsewhere is unchanged.
+      details: nested.details !== undefined ? nested.details : undefined,
     };
   }
   return { message: fallbackMessage, code: payload?.code || 'ERR_UNKNOWN' };
@@ -51,11 +55,12 @@ function extractError(payload, fallbackMessage) {
 client.interceptors.response.use(
   (response) => response,
   (error) => {
-    const { message, code } = extractError(error.response?.data, error.message);
+    const { message, code, details } = extractError(error.response?.data, error.message);
     const status = error.response?.status;
     const err = new Error(message);
     err.code = code;
     err.status = status;
+    if (details !== undefined) err.details = details;
     return Promise.reject(err);
   }
 );

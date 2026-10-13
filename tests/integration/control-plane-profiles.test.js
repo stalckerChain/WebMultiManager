@@ -402,6 +402,85 @@ describe('control-plane profile slice', () => {
     expect(tooMany.status).toBe(400);
   });
 
+  it('email conflict on create/update keeps EMAIL_ALREADY_ASSIGNED with allowlisted details (WMM-20261013-03)', async () => {
+    const conflictBody = {
+      error: {
+        code: 'EMAIL_ALREADY_ASSIGNED',
+        message: 'Email уже назначен другому профилю',
+        details: { email: 'dup@example.com', owner: { id: BOB_UUID, name: 'Owner Bob' } },
+      },
+    };
+    const app = buildApp({
+      runtimeRequest: async (call) => {
+        if (call.op === 'listProfiles') return { status: 200, body: [] }; // quota: used=0
+        if (call.op === 'listProxies') return { status: 200, body: [] };
+        if (call.op === 'listExtensions') return { status: 200, body: [] };
+        if (call.op === 'createProfile' || call.op === 'updateProfile') throw upstreamError(409, conflictBody);
+        return { status: 200, body: runtimeRow() };
+      },
+    });
+    const alice = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const headers = { Cookie: alice.cookie, 'x-csrf-token': alice.csrf };
+    const created = await request(app).post('/api/v1/profiles').set(headers)
+      .send({ name: 'P', platform: 'windows', timezone: 'UTC', email: 'dup@example.com' });
+    expect(created.status).toBe(409);
+    expect(created.body.error.code).toBe('EMAIL_ALREADY_ASSIGNED');
+    expect(created.body.error.message).toBe('Email is already assigned to another profile');
+    expect(created.body.error.details).toEqual({ email: 'dup@example.com', owner: { id: BOB_UUID, name: 'Owner Bob' } });
+    const updated = await request(app).put(`/api/v1/profiles/${PROFILE_UUID}`).set(headers)
+      .send({ email: 'dup@example.com' });
+    expect(updated.status).toBe(409);
+    expect(updated.body.error.code).toBe('EMAIL_ALREADY_ASSIGNED');
+    expect(updated.body.error.details).toEqual({ email: 'dup@example.com', owner: { id: BOB_UUID, name: 'Owner Bob' } });
+  });
+
+  it('email conflict with malformed details keeps the code, drops the details field (WMM-20261013-03)', async () => {
+    const app = buildApp({
+      runtimeRequest: async (call) => {
+        if (call.op === 'listProfiles') return { status: 200, body: [] }; // quota: used=0
+        if (call.op === 'listProxies') return { status: 200, body: [] };
+        if (call.op === 'listExtensions') return { status: 200, body: [] };
+        if (call.op === 'createProfile') {
+          throw upstreamError(409, {
+            error: {
+              code: 'EMAIL_ALREADY_ASSIGNED',
+              message: 'dup',
+              details: { email: 42, owner: { id: ['x'], name: '  ' }, secret: 'leak' },
+            },
+          });
+        }
+        return { status: 200, body: runtimeRow() };
+      },
+    });
+    const alice = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const headers = { Cookie: alice.cookie, 'x-csrf-token': alice.csrf };
+    const res = await request(app).post('/api/v1/profiles').set(headers)
+      .send({ name: 'P', platform: 'windows', timezone: 'UTC', email: 'dup@example.com' });
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('EMAIL_ALREADY_ASSIGNED');
+    expect(res.body.error.details).toBeUndefined();
+    expect(JSON.stringify(res.body)).not.toContain('secret');
+  });
+
+  it('non-email 409 stays generic PROFILE_CONFLICT (regression, WMM-20261013-03)', async () => {
+    const app = buildApp({
+      runtimeRequest: async (call) => {
+        if (call.op === 'listProfiles') return { status: 200, body: [] }; // quota: used=0
+        if (call.op === 'listProxies') return { status: 200, body: [] };
+        if (call.op === 'listExtensions') return { status: 200, body: [] };
+        if (call.op === 'createProfile') throw upstreamError(409, { error: { code: 'SOMETHING_ELSE', message: 'other' } });
+        return { status: 200, body: runtimeRow() };
+      },
+    });
+    const alice = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const headers = { Cookie: alice.cookie, 'x-csrf-token': alice.csrf };
+    const res = await request(app).post('/api/v1/profiles').set(headers)
+      .send({ name: 'P', platform: 'windows', timezone: 'UTC' });
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('PROFILE_CONFLICT');
+    expect(res.body.error.details).toBeUndefined();
+  });
+
   it('upstream failure exposes only RUNTIME_UNAVAILABLE with no internals', async () => {
     const app = buildApp({ runtimeRequest: async () => { throw unavailable(); } });
     const alice = await createRunningUser(app, 'alice', 'alice-secure-pw-01');

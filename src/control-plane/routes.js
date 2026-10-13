@@ -400,6 +400,28 @@ function createControlPlaneRouter(options = {}) {
     return entry;
   }
 
+  // WMM-20261013-03 (MM P-3): closed allowlist for the upstream email-conflict
+  // details. Only non-empty strings for email and owner.id/owner.name survive;
+  // anything else (arrays, objects, numbers, blank strings) is dropped. When
+  // nothing survives, the details field is omitted entirely — never faked.
+  function emailConflictDetails(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const keep = (v) => (typeof v === 'string' && v.trim() !== '' ? v : null);
+    const out = {};
+    const email = keep(raw.email);
+    if (email) out.email = email;
+    const owner = raw.owner;
+    if (owner && typeof owner === 'object' && !Array.isArray(owner)) {
+      const o = {};
+      const id = keep(owner.id);
+      if (id) o.id = id;
+      const name = keep(owner.name);
+      if (name) o.name = name;
+      if (Object.keys(o).length > 0) out.owner = o;
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  }
+
   function sendProfileError(res, err, { userId, correlation, action }) {
     if (err && err.code === 'INVALID_PROFILE_INPUT') {
       audit(action, { userId, correlation, result: 'invalid_input' });
@@ -411,10 +433,27 @@ function createControlPlaneRouter(options = {}) {
     }
     if (err && err.code === 'RUNTIME_UPSTREAM') {
       const st = err.upstreamStatus;
+      const upstream = err.upstreamBody && typeof err.upstreamBody === 'object' ? err.upstreamBody : {};
+      const upstreamCode = upstream.code || (upstream.error && upstream.error.code) || null;
       const gateway = { operation: 'profile', upstreamStatus: Number.isInteger(st) ? st : null, errorClass: 'RUNTIME_UPSTREAM' };
       if (st === 404) {
         audit(action, { userId, correlation, result: 'not_found', gateway });
         return res.status(404).json({ error: { code: 'PROFILE_NOT_FOUND', message: 'Profile not found' } });
+      }
+      // WMM-20261013-03 (MM P-3): email assigned to another profile keeps its
+      // specific code and allowlisted details through the gateway so the GUI
+      // can name the owner. Any other 409 stays generic PROFILE_CONFLICT.
+      if (st === 409 && upstreamCode === 'EMAIL_ALREADY_ASSIGNED') {
+        const details = emailConflictDetails(upstream.details || (upstream.error && upstream.error.details));
+        const payload = {
+          error: {
+            code: 'EMAIL_ALREADY_ASSIGNED',
+            message: 'Email is already assigned to another profile',
+          },
+        };
+        if (details) payload.error.details = details;
+        audit(action, { userId, correlation, result: 'email_conflict', gateway });
+        return res.status(409).json(payload);
       }
       if (st === 409) {
         audit(action, { userId, correlation, result: 'conflict', gateway });

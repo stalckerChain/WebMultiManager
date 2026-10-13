@@ -6,6 +6,33 @@
 
 ## Unreleased
 
+### Added (WMM-20261013-03: внятные ошибки сохранения профиля, порт MM P-3)
+
+- **CP-проброс `EMAIL_ALREADY_ASSIGNED`**: ветка в `sendProfileError`
+  (`src/control-plane/routes.js`) до generic 409 — upstream-код сохраняется,
+  `details` проходят закрытый allowlist (`email`, `owner.id`, `owner.name` —
+  только непустые строки, иначе поле опускается; секретам неоткуда взяться),
+  audit `email_conflict`. Остальные 409 без изменений → `PROFILE_CONFLICT`.
+- **GUI-интерсептор**: `extractError` (`gui/src/renderer/api/client.js`)
+  аттачит `details` в нормализованную ошибку (опционально; поведение
+  остальных мест 1:1).
+- **Общий хелпер** `gui/src/renderer/utils/profile-errors.js`: чистая
+  `formatProfileSaveError` (дубль → «Email уже занят аккаунтом "<name>"
+  (<email>)», иначе текст сервера + первая 400-деталь; технические коды в UI
+  не попадают) + `showProfileSaveError` (message.error). Обёртки всех путей
+  сохранения: `handleSave`/`handleOneClick` (`Profiles.vue`, модалка
+  остаётся открытой, `modalOpen=false` только в try) и `BatchImportModal.vue`
+  (инлайн через `format`, без двойного показа). i18n `profiles.emailConflict`
+  + `saveErrorFallback` в ru/en/zh.
+- **Backend без изменений**: `src/db/`, `src/api/profiles.js`,
+  `profile-email.test.js` не тронуты (runtime 409 с details уже был).
+- Rollback: удаление ветки/хелпера/обёрток возвращает тишину дубля
+  (деградация к текущему, данные не затрагиваются).
+- Тесты: `tests/unit/profile-save-errors.test.js` (12),
+  `tests/unit/gui-profile-save-errors.test.js` (5, source-контракт),
+  3 интеграционных в `control-plane-profiles.test.js` (409+details,
+  кривые details, regression generic 409).
+
 ### Added (WMM-20261013-02: фоновая проверка прокси при распределении, порт MM P-1)
 
 - **Фоновая операция preview-check** (`src/services/proxy-distribute.js`):

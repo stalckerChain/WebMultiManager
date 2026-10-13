@@ -72,6 +72,8 @@
     },
     "clipboardSuccess": "Скопировано: {{value}}",
     "clipboardError": "Не удалось скопировать",
+    "emailConflict": "Email уже занят аккаунтом \"{{name}}\" ({{email}})",
+    "saveErrorFallback": "Не удалось сохранить профиль",
     "edit": "Редактировать",
     "editProfile": "Редактировать профиль",
     "editProfileTitle": "Редактировать профиль: {{name}}",

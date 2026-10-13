@@ -70,6 +70,8 @@
     },
     "clipboardSuccess": "Copied: {{value}}",
     "clipboardError": "Failed to copy",
+    "emailConflict": "Email is already taken by account \"{{name}}\" ({{email}})",
+    "saveErrorFallback": "Failed to save profile",
     "edit": "Edit",
     "editProfile": "Edit Profile",
     "editProfileTitle": "Edit Profile: {{name}}",

@@ -82,3 +82,14 @@ runtime 重启会丢失操作 → poll 404 → GUI 关闭模态框（已记录�
 超时更改不在范围内（独立切片）。GUI：\"分配\"按钮（used/all）、进度模态框
 （1.5秒轮询、计数、停止、截断通知、mount 时通过 `/active` 恢复）、
 apply 确认。
+
+## 配置文件保存错误（WMM-20261013-03）
+
+其他配置文件上的重复邮箱不再静默失败。创建或更新
+（`POST`/`PUT /api/v1/profiles...`）时，重复邮箱返回
+`409 EMAIL_ALREADY_ASSIGNED`，带 `details: { email, owner: { id, name } }`
+（allowlist：仅非空字符串；其余字段被丢弃并省略该字段）。GUI 显示
+「邮箱已被账号 \"<name>\"（<email>）占用」，模态框保持打开。其他 409
+仍为通用 `PROFILE_CONFLICT`。后端未改动（runtime 原本就返回带 details
+的 409）；仅改动控制面 `sendProfileError` 与 GUI 错误辅助函数
+（`gui/src/renderer/utils/profile-errors.js`）。
