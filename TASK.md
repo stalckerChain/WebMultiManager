@@ -1,200 +1,190 @@
-# TASK — WMM-20261014-06: Выгрузка бэкапов пользователем (runtime + CP)
+# TASK — WMM-20261014-07: Restore из выгруженного бэкапа (self-restore on boot)
 
 | Field | Value |
 |---|---|
-| Status | COMPLETED 2026-10-14 — реализовано разработчиком, проверено архитектором (re-proof лично: собственный прогон + diff-review; ToDo export закрыть при коммите) |
-| Baseline | `8d20ea8` on main (backup in-container COMPLETED, pushed) |
-| Scope | Runtime `GET list/download` + gateway binary-op + CP v1 user-endpoints + CP-local admin-endpoints + Settings-карточка. Без restore, без смены backup-демона, без новых writer-путей |
-| Architecture | Пользователь забирает СВОИ бэкапы сам через единую точку CP (сессия; извне к данным никто не касается). Runtime отдаёт стримом с диска (не грузит файл в память); CP ретранслирует bounded-буфером; CP-свои отдаёт локально только админу |
+| Status | COMPLETED 2026-10-14 — реализовано разработчиком, проверено архитектором (re-proof лично: собственный прогон + diff-review incl. оба блокера; ToDo restore закрыть при коммите) |
+| Baseline | `a893367` on main (backup export COMPLETED, pushed) |
+| Scope | Upload staged-файла (валидация: integrity + таблицы приложения) + применение при старте ДО initDatabase (pre-restore копия + verify + маркер) + stop/start-кнопки в карточке + CP-зеркало admin-only. Без хост-доступа, без живой замены |
+| Architecture | Ключевое решение: restore применяет сам процесс при старте, когда writer'а ещё нет (маркер + staged в volume). Живая замена запрещена конструктивно — негде: upload только stage'ит. Pre-restore копия страхует от отката не туда |
 | Persistent Goal | §15 ниже, активировать до реализации |
 
 ## 1. Context and goal
 
-Продолжение WMM-20261014-05 (бэкапы лежат в volume, наружу не выходят). Решение владельца: оба контура (runtime per-user + CP admin) и GUI — карточка в Settings.
+Продолжение WMM-20261014-05/06: бэкапы лежат в volume, пользователь их скачивает. Не хватает обратной дороги — restore (последний кусок MVP №19).
 
-Состояние (проверено 2026-10-14): бэкапы `app_<stamp>.db` + sidecar в `<volume>/backups`; прецедент экспорта — cookies (`cookies-runtime` → CP `proxyRun`-стиль, `text:true` для netscape, GET без CSRF, `rejectQuery`, allowlist-сериализаторы, audit); gateway умеет JSON и text, **бинарного ответа нет** (upload — `binary:true` только на request); расширение `.zip`-загрузки — тот же `binary`-паттерн для ориентира.
+Состояние (проверено 2026-10-14): raw-upload прецедент — extensions (`express.raw`, runtime `api/extensions.js:9`, CP `routes.js:1126`, gateway `binary:true` ≤20МБ); runtime `initDatabase()` в `bootstrap.js:60` (точка хука ДО); CP `initControlPlaneDb` в entry; CP `POST /runtime/stop` + `ensure` существуют; GUI умеет ensure, stop-кнопки нет; staged-механики нет нигде.
 
-Цель: пользователь скачивает свои бэкапы из UI; админ — бэкапы CP; всё остальное (restore) — следующий срез.
+Цель: пользователь заливает файл → останавливает/стартует runtime → стартует на восстановленной БД с pre-restore страховкой; битый staged никогда не ломает старт.
 
 ## 2. Scope
 
 In scope:
 
-- Shared `src/backup/export.js`: `listBackups(dir)` (только `app_*.db` + метаданные из sidecar при наличии: `filename,size,created_at,integrity`; путей и секретов нет) и `resolveBackupPath(dir, filename)` (строгий regex имени + realpath-containment, иначе 404/400 — без различия «нет/нельзя»).
-- Runtime `src/api/backups.js` → mount `/api/internal/backups`: `GET /` (JSON-список) и `GET /:filename` (стрим `fs.createReadStream` → `application/x-sqlite3` + `Content-Disposition: attachment`; файл в память целиком НЕ грузить; Bearer глобальный).
-- Gateway: новая binary-response операция (`RUNTIME_BACKUP_OPS`: list + download; Buffer до `BACKUP_DOWNLOAD_MAX_BYTES = 64 MiB`; timeout 30с; остальное — паттерн `requestCookieRuntime`).
-- CP user: `GET /api/v1/backups` (сессия; сериализатор allowlist) и `GET /api/v1/backups/:filename` (сессия; валидация имени сервером; релей Buffer → `application/x-sqlite3` + attachment + audit `backup_download`).
-- CP admin-local: `GET /api/v1/operator/backups` + `GET /api/v1/operator/backups/:filename` (admin-сессия; тот же shared-модуль поверх CP-каталога; те же guards).
-- GUI: карточка «Бэкапы» в `Settings.vue` (список + кнопки скачать; CP-карточка — только при admin? Settings не знает ролей? — проверить: если роли нет в store, показать обе секции по доступности (404 → скрыть). Решить кодом просто: пробовать оба, прятать неуспешное) + store-акции + i18n ru/en/zh.
-- Тесты (§7) + доки (`API.md`×3, `DEPLOY.md` how-to, `CHANGELOG`).
+- Upload: runtime `POST /api/internal/backups/restore-stage` (`express.raw application/x-sqlite3`, лимит 64МБ) + CP `POST /api/v1/backups/restore-stage` (сессия+CSRF, gateway binary-request ≤64МБ — новая оп по прецеденту `uploadExtension`) + CP-local `POST /api/v1/operator/backups/restore-stage` (admin). Валидация staged: размер>0, `integrity_check` ok, таблицы приложения есть (runtime: `profiles`; CP: `cp_users`) — иначе 400, файл не сохраняется. Имя staged генерирует сервер (`staged-<stamp>.db` в `<volume>/restore/`, НЕ из запроса) + маркер `restore.json` `{filename, requested_at}` (перезаливка заменяет; stale-маркер чистки — см. retention ниже).
+- Применение при старте (оба процесса, ДО init): маркер есть → verify staged → pre-restore копия живого (`<backups>/pre-restore-<stamp>.db` + sidecar) → замена → verify живого → съесть маркер → дальше обычный boot. Verify staged провал → error-лог, маркер съесть (не ретраить каждую загрузку!), staged-файл оставить для разбора, старт на живой БД. Маркера нет → ноль поведения.
+- Retention-проход чистит `restore/` старше 7 дней (staged без маркера тоже — мусор).
+- List: `+restore_pending: bool` (+ `pending_filename`?) в обоих list-ответах — GUI показывает состояние.
+- GUI: кнопка загрузки (file picker `.db`) + кнопки Стоп/Старт runtime в карточке + хинт последовательности + i18n×3; CP-секция — upload для админа.
+- Тесты (§7) + доки (`API.md`×3, `DEPLOY.md` процедура, `CHANGELOG`).
 
 Out of scope (строго, с причинами):
 
-- Restore (upload + stopped-writer хореография) — следующий срез (без файла в руках не строится; выгрузка — его предусловие).
-- Скачивание sidecar отдельно — мета уже в list; лишний endpoint не плодить.
-- Удаление бэкапов из UI — только retention-демон (явное удаление — отдельно, деструктивно).
-- CSRF на GET — safe-метод, как у cookies-export (не добавлять).
-- Стриминг без буфера через CP (chunked proxy) — буфер 64МиБ достаточен для БД метаданных; больше — follow-up.
+- Замена живой БД без рестарта — запрещена конструктивно (хендла writer'а на момент boot нет; в живую не лезем).
+- Скачивание/удаление sidecar, удаление staged из UI — staged управляется маркером и retention.
+- Шифрование/проверка «свой/чужой» бэкап (чужой валидный бэкап того же приложения технически применим — как физический доступ к volume; граница — auth upload + изоляция volume).
+- S3/offsite, systemd — как раньше.
 
 ## 3. Confirmed current state
 
-- Бэкапы: `<volume>/backups/app_<stamp>[-N].db` + `.sidecar.json` (`src/backup/index.js`: `BACKUP_PREFIX`, `sidecarPathFor`, 0700/0600).
-- Runtime app: Bearer до роутов (`app.js:49`), mount-паттерн (`:70-73`).
-- Gateway: `RUNTIME_COOKIE_OPS` + `requestCookieRuntime` с `text:true` (`runtime-gateway.js:105-123,741+`) — образец новой `requestBackupRuntime`; `normalizeUpstreamResult` (JSON) + `normalizeUpstreamTextResult` — нужен третий нормалайзер под Buffer (bounded).
-- CP cookies-export (`routes.js:1445-1471`): `rejectQuery`, allowlist-сериализатор, `malformed upstream → 503`, `Content-Type` + `res.send`, audit — копировать структуру.
-- CP admin: `requireAdmin`-стиль операторских роутов (`/api/v1/operator/*` — проверить имя guard при реализации, не выдумывать).
-- GUI Settings.vue — локальные карточки (прецедент добавления секции); store-паттерн pinia+client; скачивание бинарника — `responseType: 'blob'` + object URL (проверить client-обёртку: axios за client — `responseType` прокидывается конфигом запроса).
-- `express.json 1mb` на ответы не влияет (только парсинг тел).
+- Raw-паттерн: `express.raw({type, limit})` + строгий content-type-check + send/stable-маппинг (extensions оба слоя).
+- Gateway request-binary: `def.binary` (`runtime-gateway.js:595-624`: Buffer, bounds, Content-Type) — новая оп своим лимитом 64МиБ (`BACKUP_UPLOAD_MAX_BYTES`, симметрия download).
+- Boot-порядок: `initDatabase()` (`bootstrap.js:60`, deps-инжектится — seam для тестов!); CP entry `initControlPlaneDb` (seam аналогичный — проверить при реализации).
+- CP runtime stop/ensure: `POST /runtime/stop|ensure` (`routes.js:286,319`, сессия+CSRF); GUI store умеет ensure (`profiles.js:138`), stop-контрола нет.
+- Query-слой БД при restore не задействован (файловые операции до init — отдельный маленький модуль `src/backup/restore.js`: stage/apply/consume-marker/sweep).
+- `updateProxyAssignments`-подобных site-эффектов нет — чистая файловая механика + существующие init/migrate.
 
 ## 4. Required design
 
 ```text
-Filename-allowlist (единая, оба контура): /^app_\d{8}_\d{6}(-\d+)?\.db$/
-  + fs.realpathSync(file) должен начинаться с realpathSync(dir)+sep.
-  Не прошёл → 404 (не различать отсутствие/запрет). Закодированные слеши,
-  null-байты, абсолютные пути — мимо regex автоматически.
+POST .../restore-stage (raw x-sqlite3 ≤64МБ, CSRF где POST):
+  размер>0 иначе 400; записать tmp -> integrity_check -> таблицы приложения?
+  нет/бито -> 400 + удалить tmp; иначе mv в restore/staged-<stamp>.db +
+  маркер restore.json {filename, requested_at} (перезапись) ->
+  201 {staged: filename, restore_pending: true}.
+  Имя клиента НЕ используется никак (даже для отображения — только staged).
 
-Runtime GET /:filename: stat (размер для Content-Length) -> createReadStream
-  .pipe(res) с on-error -> 500/404 Mapping (ENOENT->404); никаких sync-reads
-  целиком. MAX stat size — нет (читаем stat; CP-сторона ограничена 64МиБ
-  гейтвеем; runtime-напрямую недоступен извне).
+Boot (runtime + CP, ДО initDatabase):
+  маркер? нет -> выход (ноль поведения).
+  staged verify ok? нет -> error-лог + съесть маркер + staged оставить + boot live.
+  да -> pre-restore копия live в backups/ (+sidecar) -> замена staged->live ->
+    verify live ok? нет -> error-лог (pre-restore на месте, чинить руками по доке),
+    live、用? — live-файл уже заменён битым: boot ПРОДОЛЖАЕТСЯ (migrate упадёт
+    громко, не молча) — решить явно: не маскировать, loudly fail с понятным
+    логом «restore target failed integrity» (наблюдаемость важнее зомби-бута).
+    да -> съесть маркер (+staged удалить? — файл уже перемещён как live; staged
+    исходник удалить после успеха) -> обычный boot.
 
-Gateway download-op: {method GET, binary-response} — чанки в Buffer.concat
-  до 64МиБ, свыше -> RUNTIME_UNAVAILABLE(oversized); timeout 30с; 204/пусто
-  невозможны (файл всегда непуст — иначе upstream malformed).
+Retention: restore/ старше 7 дней (маркер/staged) — в чистку.
 
-CP download: upstream 2xx Buffer -> res.set(Content-Type/Disposition/Content-Length)
-  -> res.send(Buffer) (как netscape, но бинарно); audit userId+filename+size.
-
-CP-local admin: те же хелперы, dir = dirname(WEBMM_CP_DB_PATH)/backups
-  (тот же резолв, что loop'у CP — переиспользовать функцию, не копировать).
-
-GUI Settings-карточка: две секции (Мои бэкапы / CP [admin]) — видимость по
-  факту ответов (401/403/404 секции -> скрыть секцию, не ошибка); скачивание
-  через blob-URL + a[download]; i18n-ключи backups.* ×3.
+GUI карточка: Upload (.db) -> toast staged + restore_pending=true ->
+  кнопки Стоп/Старт (существующие v1-эндпоинты; start = ensure) + хинт
+  «применится при старте»; pre-restore упомянут в хинте.
 ```
 
 ## 5. Requirements
 
 Функциональные:
 
-1. List: только свои файлы с метаданными (имя/размер/время/integrity из sidecar; без sidecar — `integrity: 'unknown'`); чужих имён/путей нет.
-2. Download: байт-в-байт равен файлу (тест сверяет хеш); `Content-Disposition: attachment` с тем же именем.
-3. Traversal/null/absolute/encoded-slash/chmod-имена → 404; несуществующий валидный → 404 (неотличимо).
-4. Без сессии → 401 (оба контура); не-админ на operator-путях → 403 (существующий guard).
-5. Oversize upstream (>64МиБ, стаб) → 503, не падение.
-6. GUI: карточка показывает список, скачивание работает (store-тест + build; видимость секций).
-7. Runtime отдаёт стримом (тест: файл 5+МиБ скачивается без роста heap? — проще: assert createReadStream-пути кодом + большой файл e2e в тесте; без измерения heap).
+1. Валидный staged → после stop/start процесс на восстановленных данных (round-trip: пометить live → upload staged → restart → данные staged; pre-restore копия содержит бывшие live).
+2. Битый staged (порча после upload — править файл напрямую в тесте) → boot на живой, маркер съеден, error-лог, staged цел.
+3. Не-таблица-приложения (валидный SQLite чужой схемы) → 400 на upload, ничего не сохранено.
+4. Пустое тело / >64МБ / чужой content-type → 400/413/400 (как extensions-прецедент).
+5. Перезаливка заменяет staged (один маркер, один файл; старых кусков нет).
+6. `restore_pending` в list true/false корректно (маркер есть/нет).
+7. Без сессии → 401; не-админ на operator → 403; чужой runtime — изоляцией (существующей).
+8. Stale staged (>7д) чистится retention-проходом.
 
 Нефункциональные:
 
-- Runtime не держит файл в памяти (pipe); CP держит ≤64МиБ bounded.
-- Без новых npm-зависимостей; без новых таблиц/миграций; rate-limit существующий.
+- Boot без маркера — побайтово то же поведение (регрессия bootstrap-тестами).
+- Upload не грузит файл дважды в память без нужды (raw-буфер gateway bounded 64МиБ — как download; runtime пишет стримом? express.raw уже буферит — принять как прецедент extensions).
+- Без новых npm-зависимостей.
 
 ## 6. API/DB/security contracts
 
-API: `GET /api/v1/backups`, `GET /api/v1/backups/:filename`, `GET /api/v1/operator/backups[/:filename]` (admin). Runtime-internal зеркала под Bearer. Ошибки — существующие коды (401/403/404/503 `RUNTIME_UNAVAILABLE`).
+API: `POST .../restore-stage` (3 шт.: runtime-internal, CP user, CP operator-admin) + `restore_pending` в list-DTO. Ошибки: 400 validation / 401 / 403 / 413 oversize / 503 upstream. GUI: upload + stop/start.
 
-DB: без изменений (чтение ФС). Аудит скачиваний (user/admin + filename + size).
+DB: схема не меняется; staged/restore — файлы. Pre-restore копия — обычный бэкап-плюс (читается list? нет — префикс `pre-restore-` мимо allowlist list'а; скачать можно? не надо — внутренний страховочный; зафиксировать).
 
-Security: allowlist имён + containment (двойной барьер); отличимости 404 нет; listing ограничен каталогом; download — только свои (runtime) / admin (CP); attachment (не inline — без sniffing-рендера); audit; alias-атаки (симлинк внутри backups наружу) закрыты realpath-проверкой (тест с симлинком!).
+Security (заливка — самая чувствительная поверхность среза):
+
+- Угрозы: (а) oversize/пустышка; (б) битый/чужой SQLite; (в) hostile-SQLite парсинг (CVE-класс, residual); (г) traversal через имя (имя генерирует сервер — неактуально, но тест); (д) подмена живого мимо guard'а; (е) старые rotation_url в восстановленной БД.
+- Решения: (а) лимиты на всех слоях; (б) integrity + таблицы приложения до сохранения; (в) граница доверия = свой volume + auth (зафиксировать; парсинг только readonly-открытием); (г) серверные имена; (д) применение только на boot до init (writer'а нет по построению); (е) use-time SSRF-guard уже валидирует rotation_url при каждом использовании (существует — сослаться).
+- Audit: upload/stage/apply/fail (ids + размеры, без содержимого).
 
 ## 7. Implementation plan
 
-1. [x] **Shared**: `src/backup/export.js` (list/resolve/ guards) + unit (traversal/симлинк/без-sidecar/пустой каталог).
-2. [x] **Runtime routes**: `src/api/backups.js` + mount (стрим, content-headers, error-mapping) + supertest (байты, 404-матрица, большой файл).
-3. [x] **Gateway**: binary-op + нормалайзер Buffer (bounded 64МиБ, timeout 30с) + unit (stub Buffer/oversize/статусы).
-4. [x] **CP**: 4 эндпоинта (user ×2, admin ×2) + сериализаторы + audit + интеграция (сессии/CSRF-n/a/403/404/503).
-5. [x] **GUI**: store-акции + Settings-карточка (2 секции по доступности) + i18n×3 + store-тест.
-6. [x] **Docs**: `API.md`×3 (4 эндпоинта + лимиты + attachment), `DEPLOY.md` (how-to скачать), `CHANGELOG.md` (Unreleased).
+1. [x] **Модуль** `src/backup/restore.js` (stage/verify/marker/apply/sweep, чистые функции + ФС) + unit (все ветки §5: битый/чужой/перезалив/stale/marker-еденный).
+2. [x] **Boot-хуки** (runtime + CP, до init; fail-safe живого старта) + тесты на deps-инжектах (без ребута процесса).
+3. [x] **Upload-пути** (3 эндпоинта + gateway binary-op 64МБ + сериализаторы ошибок) + интеграция (401/403/400/413/201 + pending-флаг).
+4. [x] **GUI** (upload + stop/start + hint + pending + i18n×3) + store-тест.
+5. [x] **Docs**: `API.md`×3 (эндпоинты + flow + staged-семантика), `DEPLOY.md` (restore-процедура полностью), `CHANGELOG.md` (Unreleased).
 
 ## 8. Migration and rollback
 
-Миграций нет. Rollback — удалить роуты/эндпоинты/карточку (бэкапы и демон на месте). Скачанные файлы у пользователей остаются валидными копиями.
+Миграций нет. Rollback — удалить пути/хуки (staged-файлы остаются мусором до retention; маркер без кода игнорируется — boot как раньше). Pre-restore копии читаются обычным restore (вручную).
 
-## 8a. Фактические результаты проверок (developer evidence, 2026-10-14)
+### Verification evidence (2026-10-14/15, девелопер)
 
-Окружение: Linux 7.1.9-arch1-2, Node v26.8.1, vitest 3.2.7, eslint через
-`npm run lint`, gui build через `npm --prefix gui run build`. Все команды
-запускались из корня репозитория.
+- §9 targeted: `npx vitest run tests/unit/backup-restore.test.js tests/unit/backup-restore-boot.test.js tests/unit/gui-backups-store.test.js tests/integration/control-plane-backups-restore.test.js` — 58/58 PASS.
+- `npm run lint` — 0 errors, warnings 43 (baseline 44; §9-совместимо, baseline = тот же порог).
+- `npm --prefix gui run build` — PASS (8.98s, только chunk-size warning).
+- Full `npm test` (152 файла): 149 passed, 3 failed файла — все pre-existing (profile-path ×5, control-plane-profiles ×4, profile-launch) — идентично baseline через `git stash -u` (сортированный FAIL-diff пуст по backup/proxy-группам).
+- Ручной e2e на tmp-фикстурах (артефакты удалены): (1) round-trip stage→marker→boot-apply: live = данные staged, pre-restore = бывший live, маркер съеден; (2) порча staged после upload: apply=false с громким логом, маркер съеден, staged цел, live байт-в-байт не тронут.
+- Известная особенность (не регрессия): `backup-loop.test.js` (fake-timers) флейкует единично при смешивании с нетаймерными backup-restore файлами в одном vitest-прогоне (1 из 8 повторов; baseline через stash даёт тот же флейк) — тот же класс, что proxy-distribute в полном прогоне. Изолированно — 19/19.
 
-| Проверка | Команда | Результат |
-|---|---|---|
-| Новые тесты (5 файлов) | `npx vitest run tests/unit/backup-export.test.js tests/unit/backup-gateway.test.js tests/unit/gui-backups-store.test.js tests/unit/backups-runtime-adapter.test.js tests/integration/control-plane-backups.test.js` | 5 files, 56 tests — 56 passed, 0 failed |
-| Полный backend suite | `npm test` | 6 failed files / 21 failed tests — все 13 уникальных FAIL идентчны baseline (см. ниже) |
-| Baseline (git stash tracked src/gui/tests) | `npm test` после `git stash push` | те же 13 pre-existing FAIL (profile-path 5, proxy-distribute 3, profile-launch 1, control-plane-profiles 4); diff полного сортированного FAIL-списка = пусто. Примечание: новые тест-файлы untracked — stash их не убирал, их артефактные падения на baseline (нет экспортов) в сравнение не включены |
-| lint | `npm run lint` | 0 errors, 44 warnings (= baseline: stash-прогон дал 44 warnings) |
-| GUI build (production) | `npm --prefix gui run build` | PASS (vite build, ~9с) |
-| Симлинк-тест (обязателен по §9) | backup-export.test.js «symlink inside backups pointing outside fails containment» + control-plane-backups.test.js «symlink 404» + backups-runtime-adapter «404 matrix» | 404 во всех трёх слоях, содержимое цели не течёт |
-| Байт-в-байт (sha256) | backups-runtime-adapter «downloads byte-for-byte» (4 KiB) + «streams a 6 MiB file» + control-plane-backups «user download relays byte-for-byte» | хеши совпадают, createReadStream-путь (без полной буферизации) |
-| Grep-регресс §10 п.4 | `grep require fs` вне backup-модуля/роутов | новых использований нет (logs/cookies/browser/automation-runtime — предсуществующие); путей наружу в ответах нет (тесты на DTO) |
+### Review-фиксы A–D (2026-10-15)
 
-Pre-existing failures (baseline `8d20ea8`, доказано stash + полный
-сортированный diff): profile-path 5 (APPDATA-зависимость окружения),
-proxy-distribute 3 (module-level engine-синглтон под нагрузкой),
-profile-launch 1, control-plane-profiles 4. Новых падений — 0.
-
-Непроверенное: live-пруф (владелец качает бэкап из Settings и сверяет
-хеш с файлом в volume) — за владельцем, не блокер кода. Docker smoke не
-требуется (§9: ФС — tmp, сеть — стабы/loopback).
-
-### Re-proof архитектора (2026-10-14, собственный прогон + diff-review)
-
-- 7 файлов — **83/83** (56 новых + соседи backup/backup-loop); `gui build` — **PASS** (10.73с) собственным прогоном.
-- `npm run lint` — **0 errors / 43 warnings**. Нюанс про «44 = baseline» в отчёте: stash не убирает untracked, поэтому замер разработчика включал мёртвый импорт нового файла; после его удаления — ровно 43, как во всех прошлых срезах.
-- Ревью-фиксы: мёртвый `zod`-импорт удалён, sync-комментарии тройного regex во всех трёх файлах; поведение не менялось.
-- Стрим с диска (без буфера), bounded-буфер CP 64МиБ/30с, allowlist+containment на обоих контурах, attachment, audit — всё по §4; симлинк-тесты на трёх слоях видел.
+- **A** (блокер): CP-boot-хук вынесен в именованную `applyCpRestoreOnBoot({cpDbPath, getBackupDir, logger})` в `scripts/webmm-control-plane.js` с top-level `path` (был голый path.join в main → ReferenceError глушился try/catch). Экспортирована; 3 unit-теста на tmp-каталогах (применён до init / ноль поведения без маркера / битый staged).
+- **B** (блокер): 413 реализован через scoped error-middleware `entity.too.large` → `413 INVALID_RESTORE_INPUT` на обоих restore-путях (runtime `src/api/backups.js` + CP `routes.js`); общий app-wide хендлер не тронут; guard в `sendRestoreStageError`. Unit-тест прямым вызовом middleware (65МБ грузы не таскаются).
+- **C** (флейки, только тесты): backup-loop ×3 (stop/ошибка-прогона/по-интервалу) — фиксированные дренажи заменены на poll-until-present с границей 200; bootstrap-ordering — бюджет 30мс заменён на `vi.waitFor(() => events содержит 'reconcile:start')`. Production не тронут. Серия 15 прогонов связки backup-restore+backup-loop: 0 флейков после фикса.
+- **D** (микро): pre-restore копия дополняется sidecar (`checkBackupIntegrity` + `writeSidecar`); DEPLOY.md:565 обновлён (restore + выгрузка ✅).
 
 ## 9. Verification
 
 ```bash
-npx vitest run tests/unit/backup-export.test.js tests/unit/backup-gateway.test.js tests/unit/gui-backups-store.test.js
-npx vitest run tests/integration/control-plane-backups.test.js
+npx vitest run tests/unit/backup-restore.test.js tests/unit/backup-restore-boot.test.js tests/unit/gui-backups-restore.test.js
+npx vitest run tests/integration/control-plane-backups-restore.test.js
 npm run lint
 npm --prefix gui run build
 ```
 
-Имена — рекомендация. Docker smoke не требуется (ФС — tmp; сеть — стабы/loopback). Pre-existing — через `git stash`. Отдельно: тест с симлинком из backups наружу обязан дать 404.
+Имена — рекомендация. Docker smoke/reboot-тест не требуется (boot-хук тестируется на deps-инжектах; живой ребут — live-пруф владельца). Pre-existing — через `git stash`. Отдельно: e2e на tmp-фикстурах руками (upload→marker→boot-apply→данные→pre-restore), артефакты не коммитить.
+
+### Re-proof архитектора (2026-10-14, собственный прогон + diff-review)
+
+- 7–8 файлов — **94/94**, затем связка из 8 дважды **104/104** (флейки C после харденинга не воспроизводятся).
+- Оба блокера проверены кодом: CP-`path` top-level + именованная `applyCpRestoreOnBoot` с unit (CP-restore больше не мёртв); 413 scoped-middleware на обоих путях (общий хендлер не тронут).
+- Pre-restore sidecar на месте; `npm run lint` — **0 errors / 43 warnings** (= baseline); GUI-файлы этого среза собирались ранее (build PASS), в фиксовой итерации GUI не менялся.
 
 ## 10. Acceptance criteria
 
-1. §5 пп.1–7 — покрыты тестами, все зелёные.
-2. Соседи (backup/backup-loop/settings рядом, cookies-export) — без новых падений.
+1. §5 пп.1–8 — покрыты тестами, все зелёные.
+2. Соседи (backup/export/gateway/settings/bootstrap рядом) — без новых падений.
 3. `npm run lint` — 0 errors, warnings = baseline; `gui build` — PASS.
-4. Grep-регрессы: путей наружу в ответах нет; `require fs` за пределами backup-модуля/роутов нет (проверить).
-5. Документация §7 п.6 присутствует; дальше — restore (статус обновляет владелец).
+4. Ручной e2e разработчика пройден (§9), описан в evidence TASK.
+5. Документация §7 п.5 присутствует; MVP №19 закрывается полностью (статус обновляет владелец).
 
 ## 11. Risks and stop conditions
 
-- Требование restore/upload в этом срезе — стоп (следующий).
-- Требование стриминга без буфера через CP — стоп (64МиБ достаточно; больше — follow-up).
-- Требование удаления бэкапов из UI — стоп (деструктивно, отдельно).
-- Требование CSRF на GET — стоп (safe-метод, прецедент).
-- Требование отдавать sidecar/чужие каталоги — стоп (allowlist замкнут).
-- БД >64МиБ в реале — мониторинг размера в follow-up restore-среза (метрику залогировать? нет — не в этом срезе).
-- Стоп: S3/offsite, шифрование, удаление через API.
+- Требование живой замены без рестарта — стоп (конструктивно запрещено §2).
+- Требование хост-доступа/копирования руками — стоп (изоляция rev.2).
+- Требование принимать бэкапы без integrity/таблиц — стоп (валидация обязательна).
+- Требование шифрования staged — стоп (граница api_token).
+- Staged как персистентное «переключение БД» (несколько staged/выбор) — стоп (один маркер, одна замена).
+- Boot-кирпич при битом staged — запрещён дизайном (fail-safe живого старта; громкий fail только при битой ЦЕЛИ после замены).
+- Стоп: S3/offsite, удаление через API, systemd.
 
 ## 12. Documentation requirements
 
-`API.md`+`.en`+`.zh` (4 эндпоинта, лимит 64МиБ, attachment, 404-неразличимость, admin-скоуп), `DEPLOY.md` (how-to: UI → скачать; где лежат), `CHANGELOG.md` Unreleased. `DATABASE.md` не трогать. Русский — основной. SLO нет.
+`API.md`+`.en`+`.zh` (upload-эндпоинты, staged-семантика, pending-флаг, pre-restore, границы), `DEPLOY.md` (полная restore-процедура для пользователя и оператора CP), `CHANGELOG.md` Unreleased. `DATABASE.md` не трогать. Русский — основной. SLO нет.
 
 ## 13. Definition of Done
 
-§10 полностью с evidence. Владелец скачивает свой бэкап из Settings и сверяет хеш с файлом в volume (live-пруф — за владельцем, не блокер кода).
+§10 полностью с evidence + ручной e2e. Владелец повторяет e2e на стенде (live-пруф — за владельцем, не блокер кода). После этого backup-история закрыта.
 
 ## 14. Follow-ups (не входят)
 
-- Restore (upload + stopped-writer хореография + тест).
-- Удаление бэкапов из UI.
-- Chunked-стриминг CP при росте БД.
+- Удаление бэкапов/staged из UI.
 - S3/offsite, шифрование.
+- Retry неуспешных, i18n бота, deploy hardening.
 
 ## 15. Persistent Goal
 
-Довести WMM-20261014-06 до green: shared-экспорт + runtime-стрим + gateway-binary + 4 CP-эндпоинта + Settings-карточка, §10 с evidence. После failure — конкретный следующий шаг из §7/§9, не status report. Стоп только по §11.
+Довести WMM-20261014-07 до green: staged-upload + boot-apply + GUI + доки, §10 с evidence. После failure — конкретный следующий шаг из §7/§9, не status report. Стоп только по §11.
 
 ```text
 /goal
-Доведи WMM-20261014-06 (TASK.md) до green: src/backup/export.js, runtime /api/internal/backups (стрим!), gateway binary-op (64МиБ/30с), 4 CP-эндпоинта (user+admin), Settings-карточка с i18n. Evidence: команды §9 зелёные (§10 пп.1-4), симлинк-тест 404, доки §7 п.6. Границы §2/§11 нерушимы (без restore/upload/удаления/CSRF-на-GET/sidecar-эндпоинта, БД целиком в память нигде). После каждой неудачи — следующий конкретный шаг, не отчёт. Стоп только по §11 с доказательством и следующим безопасным действием. Перед первой правкой активируй этот goal.
+Доведи WMM-20261014-07 (TASK.md) до green: POST restore-stage ×3 (валидация integrity+таблицы, серверные имена), boot-apply до init (pre-restore + verify + съеденный маркер, fail-safe живого старта), GUI upload/stop/start/pending, доки. Evidence: команды §9 зелёные (§10 пп.1-4) + ручной e2e. Границы §2/§11 нерушимы (без живой замены/хост-доступа/шифрования, writer останавливается рестартом, а не кодом). После каждой неудачи — следующий конкретный шаг, не отчёт. Стоп только по §11 с доказательством и следующим безопасным действием. Перед первой правкой активируй этот goal.
 Девелопер: активируй этот блок до первой реализации.
 ```

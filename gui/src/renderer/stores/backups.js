@@ -73,6 +73,36 @@ export const useBackupsStore = defineStore('backups', () => {
     return data;
   }
 
+  // WMM-20261014-07: stage a restore upload. Raw sqlite3 ≤64 MiB,
+  // CSRF-protected POST. The server validates (integrity + app tables)
+  // BEFORE storing and generates the staged filename itself. 400 =
+  // validation failed (broken/foreign schema), 413 = oversize,
+  // 503 = runtime unavailable.
+  async function stageRestore(file, admin = false) {
+    const url = admin
+      ? '/api/v1/operator/backups/restore-stage'
+      : '/api/v1/backups/restore-stage';
+    const { data } = await client.post(url, file, {
+      headers: { 'Content-Type': 'application/x-sqlite3' },
+      timeout: 70000,
+    });
+    return data;
+  }
+
+  // WMM-20261014-07: stop the runtime (session + CSRF). Restore applies
+  // on the next boot, so the sequence is stage → stop → start.
+  async function stopRuntime() {
+    const { data } = await client.post('/api/v1/runtime/stop', {}, { timeout: 70000 });
+    return data;
+  }
+
+  // WMM-20261014-07: start the runtime (ensure). After a staged restore
+  // the process boots on the restored database.
+  async function startRuntime() {
+    const { data } = await client.post('/api/v1/runtime/ensure', {}, { timeout: 70000 });
+    return data;
+  }
+
   return {
     backups,
     adminBackups,
@@ -83,5 +113,8 @@ export const useBackupsStore = defineStore('backups', () => {
     fetchAll,
     fetchAdminAll,
     download,
+    stageRestore,
+    stopRuntime,
+    startRuntime,
   };
 });

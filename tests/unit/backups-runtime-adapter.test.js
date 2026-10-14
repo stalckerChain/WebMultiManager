@@ -42,7 +42,7 @@ afterEach(() => {
 });
 
 describe('runtime-internal backup adapter (WMM-20261014-06)', () => {
-  it('lists backups as safe DTOs with sidecar metadata', async () => {
+  it('lists backups as safe DTOs with sidecar metadata + restore_pending', async () => {
     writeBackup('app_20261014_101010.db', 'SQLite-format-payload');
     fs.writeFileSync(path.join(backupDir, 'app_20261014_101010.sidecar.json'), JSON.stringify({ created_at: '2026-10-14T10:10:10.000Z', integrity: 'ok' }));
     writeBackup('app_20261014_090000-2.db', 'ab');
@@ -51,8 +51,8 @@ describe('runtime-internal backup adapter (WMM-20261014-06)', () => {
     const res = await request(app).get('/api/internal/backups');
     expect(res.status).toBe(200);
     expect(res.body).toEqual([
-      { filename: 'app_20261014_090000-2.db', size: 2, created_at: null, integrity: 'unknown' },
-      { filename: 'app_20261014_101010.db', size: 21, created_at: '2026-10-14T10:10:10.000Z', integrity: 'ok' },
+      { filename: 'app_20261014_090000-2.db', size: 2, created_at: null, integrity: 'unknown', restore_pending: false, pending_filename: null },
+      { filename: 'app_20261014_101010.db', size: 21, created_at: '2026-10-14T10:10:10.000Z', integrity: 'ok', restore_pending: false, pending_filename: null },
     ]);
     expect(JSON.stringify(res.body)).not.toContain(tmpDir);
   });
@@ -148,9 +148,12 @@ describe('runtime-internal backup adapter (WMM-20261014-06)', () => {
     expect(res.status).toBe(200);
   });
 
-  it('POST/DELETE on the adapter match no route (Express 404)', async () => {
+  it('POST on the adapter without a valid body is 400; unknown routes stay 404', async () => {
     const app = buildApp();
-    expect((await request(app).post('/api/internal/backups')).status).toBe(404);
+    // restore-stage without content-type/body → 400 INVALID_RESTORE_INPUT
+    const post = await request(app).post('/api/internal/backups/restore-stage').set('Content-Type', 'application/x-sqlite3');
+    expect(post.status).toBe(400);
+    // no other mutation method exists
     expect((await request(app).delete('/api/internal/backups/app_20261014_101010.db')).status).toBe(404);
   });
 });

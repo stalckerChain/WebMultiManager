@@ -355,4 +355,55 @@ traversal、null 字节、绝对路径、编码斜杠、符号链接逃逸、文
 审计：`backup_list`、`backup_download`、`backup_admin_list`、
 `backup_admin_download`。错误：`INVALID_BACKUP_INPUT`（400）、
 `BACKUP_NOT_FOUND`（404）、`RUNTIME_UNAVAILABLE`（503）。明确不暴露：
-恢复、上传、删除、单独下载 sidecar、GET 上的 CSRF、S3/offsite、加密。
+删除、单独下载 sidecar、GET 上的 CSRF、S3/offsite、加密。
+
+### 从备份恢复（WMM-20261014-07, implemented）
+
+导出的反向路径：用户上传文件 → 停止并启动 runtime → 进程在恢复后的数据库
+上启动，并带有 pre-restore 安全副本。无重启的热替换在构造上被禁止
+（writer 句柄仅在 init 后存在）——上传只做 stage；进程本身在下次启动
+initDatabase（runtime）/ initControlPlaneDb（CP）之前应用，此时还没有
+writer 持有活跃数据库。
+
+三个 stage 端点（全部为 POST、CSRF、raw `application/x-sqlite3` ≤64 MiB；
+空正文 / 错误 content-type → `400 INVALID_RESTORE_INPUT`；超限 → `413`）：
+
+- `POST /api/v1/backups/restore-stage` — 用户轮廓（会话 + CSRF；
+  registry 非 `running` → `409 RUNTIME_NOT_READY`；二进制 op 经同一
+  受限 gateway，64 MiB 限制）；
+- `POST /api/v1/operator/backups/restore-stage` — admin-local（admin →
+  201，否则 `403`；按 `cp_users` 表校验）；
+- runtime-internal `POST /api/internal/backups/restore-stage` — Bearer
+  （非公开，仅经 gateway 可达）。
+
+校验在保存之前执行（损坏的 staged 永远不会破坏启动）：size>0 →
+`PRAGMA integrity_check` ok → 必需的应用程序表（runtime：`profiles`；
+CP：`cp_users`）。任何失败 → `400 INVALID_RESTORE_INPUT`，不保存任何
+文件。staged 名称由服务器生成
+（`staged-<YYYYMMDD>_<HHMMSS>[-N].db`，位于 `<backups>/restore/`）；
+客户端文件名从不使用。标记 `restore.json` `{filename, requested_at}`；
+重新上传会替换（一个 staged，一个标记）。成功 → `201 {staged,
+restore_pending: true, size}`。
+
+两个 list DTO 均增加了 `restore_pending: bool` + `pending_filename`
+（仅限服务器生成的 staged 名称或 null）。
+
+启动时应用（boot 钩子，init 之前）：
+
+- 无标记 → 零行为（保留 bootstrap 回归）；
+- staged 校验失败（上传后损坏）→ 错误日志，标记被消费（不再每次启动
+  重试），staged 保留以供检查，在活跃数据库上启动；
+- 校验 ok → 活跃文件的 pre-restore 副本
+  （`<backups>/pre-restore-<stamp>.db`，可手动恢复）→ 替换 → 校验替换后
+  的活跃文件：ok → 标记被消费、staged 删除、正常启动；失败 → 响亮的
+  错误日志「restore target failed integrity」（pre-restore 副本在位，
+  按 DEPLOY.md 手动修复），启动继续（migration 会大声失败——可观测性
+  优先于僵尸启动）。
+
+每次启动的 retention 清理 `restore/` 中超过 7 天的文件（无标记的
+staged、tmp 文件、过期标记）。
+
+审计：`backup_restore_stage`、`backup_admin_restore_stage`（userId +
+staged 名称 + 大小，无内容）。错误：`INVALID_RESTORE_INPUT`（400）、
+`RUNTIME_NOT_READY`（409）、`RUNTIME_UNAVAILABLE`（503）。明确不暴露：
+无重启热替换、主机访问、从 UI 删除 staged、加密、在多个 staged 中选择。

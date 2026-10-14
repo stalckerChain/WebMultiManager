@@ -156,3 +156,51 @@ describe('backups store (WMM-20261014-06)', () => {
     expect(client.delete).not.toHaveBeenCalled();
   });
 });
+
+describe('backups store restore (WMM-20261014-07)', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    vi.clearAllMocks();
+  });
+
+  it('stageRestore posts raw sqlite3 with 70s timeout (user contour)', async () => {
+    client.post.mockResolvedValue({ data: { staged: 'staged-20261014_101010.db', restore_pending: true, size: 2048 } });
+    const store = useBackupsStore();
+    const file = { name: 'backup.db' };
+    const result = await store.stageRestore(file);
+    expect(client.post).toHaveBeenCalledWith('/api/v1/backups/restore-stage', file, {
+      headers: { 'Content-Type': 'application/x-sqlite3' },
+      timeout: 70000,
+    });
+    expect(result.restore_pending).toBe(true);
+  });
+
+  it('stageRestore admin=true targets the operator path', async () => {
+    client.post.mockResolvedValue({ data: { staged: 'staged-x.db', restore_pending: true, size: 1 } });
+    const store = useBackupsStore();
+    await store.stageRestore({ name: 'backup.db' }, true);
+    expect(client.post).toHaveBeenCalledWith('/api/v1/operator/backups/restore-stage', expect.anything(), expect.objectContaining({ headers: { 'Content-Type': 'application/x-sqlite3' } }));
+  });
+
+  it('stopRuntime posts to /api/v1/runtime/stop with 70s timeout', async () => {
+    client.post.mockResolvedValue({ data: { state: 'absent' } });
+    const store = useBackupsStore();
+    await store.stopRuntime();
+    expect(client.post).toHaveBeenCalledWith('/api/v1/runtime/stop', {}, { timeout: 70000 });
+  });
+
+  it('startRuntime posts to /api/v1/runtime/ensure with 70s timeout', async () => {
+    client.post.mockResolvedValue({ data: { state: 'running' } });
+    const store = useBackupsStore();
+    await store.startRuntime();
+    expect(client.post).toHaveBeenCalledWith('/api/v1/runtime/ensure', {}, { timeout: 70000 });
+  });
+
+  it('fetchAll surfaces restore_pending from the list DTO', async () => {
+    client.get.mockResolvedValue({ data: [backupDto({ restore_pending: true, pending_filename: 'staged-20261014_101010.db' })] });
+    const store = useBackupsStore();
+    await store.fetchAll();
+    expect(store.backups[0].restore_pending).toBe(true);
+    expect(store.backups[0].pending_filename).toBe('staged-20261014_101010.db');
+  });
+});

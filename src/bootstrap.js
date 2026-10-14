@@ -57,6 +57,28 @@ async function runBootstrap(deps = {}) {
   // в shutdown). null до старта / при сбое.
   let backupLoop = null;
 
+  // WMM-20261014-07: staged-restore применяется ДО initDatabase, когда
+  // writer'а ещё нет (маркер + staged в volume). Fail-safe живого старта:
+  // любая неудачная ветка съедает маркер и boot продолжается на живой БД.
+  if (!deps.skipRestore) {
+    try {
+      const applyRestore = deps.applyPendingRestore || require('./backup/restore').applyPendingRestore;
+      const getDbPath = deps.getDbPath || require('./db').getDbPath;
+      const getBackupDirFn = deps.getBackupDir || require('./backup').getBackupDir;
+      await applyRestore({
+        backupDir: getBackupDirFn(),
+        liveDbPath: getDbPath(),
+        appTables: require('./backup/restore').RUNTIME_APP_TABLES,
+        logger,
+      });
+      // Retention-проход: staged-мусор старше 7 дней.
+      const sweep = deps.sweepRestoreDir || require('./backup/restore').sweepRestoreDir;
+      sweep(getBackupDirFn());
+    } catch (err) {
+      logger.warn({ err: err.message }, 'Restore boot hook failed (некритично)');
+    }
+  }
+
   initDatabase();
 
   const db = getDatabase();

@@ -265,6 +265,20 @@
         "created": "创建时间",
         "integrity": "完整性",
         "actions": "操作"
+      },
+      "restore": {
+        "upload": "从文件恢复",
+        "stop": "停止",
+        "start": "启动",
+        "pending": "等待应用",
+        "hint": "上传后请按「停止」，再按「启动」：恢复将在启动时应用。替换前会创建安全副本。",
+        "staged": "文件已接受 — 将在启动时应用",
+        "stopped": "运行时已停止",
+        "started": "运行时启动中",
+        "uploadError": "恢复文件上传失败",
+        "stopError": "运行时停止失败",
+        "startError": "运行时启动失败",
+        "wrongType": "需要 .db (SQLite) 文件"
       }
     }
   },

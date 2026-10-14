@@ -207,9 +207,12 @@ describe('startBackupLoop (WMM-20261014-05)', () => {
     // мёртвом коннекте — артефакт теста, не поведения loop.
     const live = new Database(dbPath);
     const handle = startBackupLoop({ db: live, getBackupDir: () => backupDir, intervalMs: 60_000 });
-    // Один тик + дренаж: better-sqlite3 backup шагает через setImmediate.
+    // Один тик + poll-until-present (review C): better-sqlite3 backup
+    // шагает через РЕАЛЬНЫЙ setImmediate — под нагрузкой фиксированный
+    // дренаж микрозадач может не успеть.
     await vi.advanceTimersByTimeAsync(60_000);
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 200; i++) {
+      if (fs.readdirSync(backupDir).some((f) => f.endsWith('.sidecar.json'))) break;
       await Promise.resolve();
       await vi.runOnlyPendingTimersAsync();
     }
@@ -240,6 +243,13 @@ describe('startBackupLoop (WMM-20261014-05)', () => {
 
     await vi.advanceTimersByTimeAsync(60_000);
     await vi.runOnlyPendingTimersAsync();
+    // WMM-20261014-07 review C: poll-until-present — реальный backup
+    // второго тика шагает через настоящий setImmediate, который под
+    // нагрузкой может не успеть за фиксированными runOnlyPendingTimers.
+    for (let i = 0; i < 50; i++) {
+      if (fs.readdirSync(backupDir).some((f) => f.endsWith('.db'))) break;
+      await new Promise((r) => setImmediate(r));
+    }
     expect(fs.readdirSync(backupDir).some((f) => f.endsWith('.db'))).toBe(true);
     handle.stop();
   });
@@ -248,8 +258,13 @@ describe('startBackupLoop (WMM-20261014-05)', () => {
     const live = new Database(dbPath);
     const handle = startBackupLoop({ db: live, getBackupDir: () => backupDir, intervalMs: 60_000 });
     await vi.advanceTimersByTimeAsync(60_000);
-    // Дренаж настоящих setImmediate-шагов backup'а (не фейкуются).
-    for (let i = 0; i < 30; i++) {
+    // WMM-20261014-07 review C: poll-until-present вместо фиксированных
+    // 30 setImmediate — db.backup() шагает через РЕАЛЬНЫЙ setImmediate,
+    // и под нагрузкой 30 дренажей может не хватить. Граница попыток —
+    // страховка от вечного цикла.
+    for (let i = 0; i < 200; i++) {
+      const dbs = fs.readdirSync(backupDir).filter((f) => f.endsWith('.db'));
+      if (dbs.length === 1 && fs.readdirSync(backupDir).some((f) => f.endsWith('.sidecar.json'))) break;
       await new Promise((r) => setImmediate(r));
     }
     const afterFirst = fs.readdirSync(backupDir).filter((f) => f.endsWith('.db')).length;

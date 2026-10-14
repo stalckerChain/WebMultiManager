@@ -69,10 +69,14 @@ describe('bootstrap ordering — production implementation', () => {
       listenServer: async () => { events.push('server:listen'); },
     }));
 
-    await new Promise((r) => setTimeout(r, 30));
+    // WMM-20261014-07 review C: poll вместо фиксированных 30мс — под
+    // нагрузкой bootstrap может стартовать reconcile дольше бюджета.
+    // Семантика порядка сохраняется: reconcile:start зафиксирован, но
+    // не разрешён — scheduler/server ещё не должны были пойти.
+    await vi.waitFor(() => expect(events).toContain('reconcile:start'), { timeout: 5000, interval: 10 });
     // Reconcile still pending: scheduler/server must not have started.
-    expect(events).toEqual(['reconcile:start']);
     expect(started).not.toHaveBeenCalled();
+    expect(events).toEqual(['reconcile:start']);
 
     events.push('reconcile:resolve');
     deferred.resolve({ resetCount: 0 });

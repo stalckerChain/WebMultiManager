@@ -563,7 +563,8 @@ final proof: `docs/CLOAKBROWSER_LAUNCH_PARITY_RESULT.md`.
 - Shared read-only automation catalogue delivery/versioning
 - Health checks
 - Backup/restore procedures — backup внутри контейнеров ✅ (WMM-20261014-05
-  rev.2); restore + выгрузка — follow-ups
+  rev.2); выгрузка ✅ (WMM-20261014-06); restore ✅ (WMM-20261014-07 —
+  staged-upload + boot-apply, MVP №19 закрыт)
 - Deployment scripts
 - Monitoring и alerting
 
@@ -707,9 +708,58 @@ How-to (админ): та же карточка, секция «Бэкапы con
 (userId + filename + size). Удаление бэкапов из UI не делается — только
 retention-демон (7 дней).
 
-Follow-ups (следующие срезы, не в этом): restore-процедура (после
-выгрузки), удаление бэкапов из UI, S3/offsite, шифрование,
-systemd-альтернативы.
+### Восстановление из бэкапа (WMM-20261014-07)
+
+Обратная дорога выгрузки. Живая замена без рестарта запрещена
+конструктивно (хендл writer'а существует только после init БД), поэтому
+upload только stage'ит файл, а применение делает сам процесс на
+следующем старте — ДО `initDatabase` (runtime) / `initControlPlaneDb`
+(CP), когда writer'а ещё нет. Stop/start runtime из UI выполняет
+пользователь; кодом writer не останавливается никогда.
+
+How-to (пользователь, свой runtime):
+
+1. Settings → карточка «Бэкапы» → секция «Мои бэкапы» → «Восстановить
+   из файла» → выбрать `.db` (валидный SQLite с таблицей приложения;
+   битый/чужой файл → 400, ничего не сохраняется);
+2. дождаться тоста «Файл принят» — в списке появится тег «Ожидает
+   применения» (`restore_pending: true`);
+3. нажать «Стоп» (runtime останавливается), затем «Старт» (ensure);
+4. процесс стартует на восстановленных данных. Перед заменой создаётся
+   страховочная копия `pre-restore-<дата>_<время>.db` в том же каталоге
+   бэкапов (видна в списке, скачивается как обычный бэкап).
+
+How-to (админ, БД control plane): та же карточка, секция «Бэкапы
+control plane» → «Восстановить из файла» (валидация по таблице
+`cp_users`), затем перезапуск контейнера control plane (`docker
+restart webmm-control-plane`). Стоп/Старт runtime в admin-секции не
+применяется — это БД самого control plane.
+
+Где что лежит (в volume):
+
+- staged-файл: `<backups>/restore/staged-<дата>_<время>[-N].db` +
+  маркер `restore.json`; retention-проход чистит их старше 7 дней;
+- pre-restore копия: `<backups>/pre-restore-<дата>_<время>.db` —
+  обычный бэкап (префикс мимо list-allowlist'а, скачивается вручную из
+  volume).
+
+Откат вручную (если restore привёл к битой цели — boot залогирует
+«restore target failed integrity»):
+
+1. остановить контейнер;
+2. скопировать `pre-restore-*.db` поверх `app.db` (runtime) /
+   `control-plane.db` (CP) в volume;
+3. стартовать — процесс поднимется на страховочной копии.
+
+Ограничения: живой замены без рестарта нет (конструктивно); хост-доступ
+не требуется; staged управляется маркером и retention — удаления из UI
+нет; шифрование не делается (граница auth/сессия). Ошибки: 400
+`INVALID_RESTORE_INPUT` (битый/чужой файл), 409 `RUNTIME_NOT_READY`,
+413 (oversize), 503 `RUNTIME_UNAVAILABLE`. Audit: `backup_restore_stage`,
+`backup_admin_restore_stage` (staged-имя + размер, без содержимого).
+
+Follow-ups (следующие срезы, не в этом): удаление бэкапов из UI, S3/
+offsite, шифрование, systemd-альтернативы.
 
 ## Локальная сеть / DMZ (доверенная сеть, без выхода наружу)
 

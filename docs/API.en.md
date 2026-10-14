@@ -403,5 +403,62 @@ appear in any response, log, error or audit; download audit is
 Audit: `backup_list`, `backup_download`, `backup_admin_list`,
 `backup_admin_download`. Errors: `INVALID_BACKUP_INPUT` (400),
 `BACKUP_NOT_FOUND` (404), `RUNTIME_UNAVAILABLE` (503). Explicitly NOT
-exposed: restore, upload, delete, separate sidecar download, CSRF on GET,
-S3/offsite, encryption.
+exposed: delete, separate sidecar download, CSRF on GET, S3/offsite,
+encryption.
+
+### Backup restore (WMM-20261014-07, implemented)
+
+The reverse road of the export slice: the user uploads a file → stops and
+starts the runtime → the process boots on the restored database with a
+pre-restore safety copy. Live replacement without a restart is forbidden
+by construction (the writer handle only exists after init) — the upload
+only stages; the process itself applies it on the next boot BEFORE
+initDatabase (runtime) / initControlPlaneDb (CP), when no writer holds
+the live database.
+
+Three stage endpoints (all POST, CSRF, raw `application/x-sqlite3`
+≤64 MiB; empty body / wrong content-type → `400
+INVALID_RESTORE_INPUT`; oversize → `413`):
+
+- `POST /api/v1/backups/restore-stage` — user contour (session + CSRF;
+  registry not `running` → `409 RUNTIME_NOT_READY`; binary op through
+  the same restricted gateway, 64 MiB limit);
+- `POST /api/v1/operator/backups/restore-stage` — admin-local (admin →
+  201, otherwise `403`; validation against the `cp_users` table);
+- runtime-internal `POST /api/internal/backups/restore-stage` — Bearer
+  (not public; reachable only through the gateway).
+
+Validation runs BEFORE storage (a broken staged never breaks the boot):
+size>0 → `PRAGMA integrity_check` ok → required application tables
+(runtime: `profiles`; CP: `cp_users`). Any failure → `400
+INVALID_RESTORE_INPUT`, nothing stored. The staged name is
+server-generated (`staged-<YYYYMMDD>_<HHMMSS>[-N].db` in
+`<backups>/restore/`); the client filename is never used. Marker
+`restore.json` `{filename, requested_at}`; re-upload replaces (one
+staged, one marker). Success → `201 {staged, restore_pending: true,
+size}`.
+
+Both list DTOs gained `restore_pending: bool` + `pending_filename`
+(server-generated staged name or null only).
+
+Apply on boot (boot hook, before init):
+
+- no marker → zero behaviour (bootstrap regression preserved);
+- staged verify fail (corruption after upload) → error log, marker
+  consumed (no retry on every boot), staged kept for inspection, boot
+  on the live database;
+- verify ok → pre-restore copy of the live file
+  (`<backups>/pre-restore-<stamp>.db`, manually restorable) → replace →
+  verify the replaced live: ok → marker consumed, staged removed, normal
+  boot; fail → loud error log «restore target failed integrity»
+  (pre-restore copy in place, fix manually per DEPLOY.md), boot
+  continues (migration fails loudly — observability over zombie boot).
+
+A retention pass on every boot cleans `restore/` older than 7 days
+(staged without marker, tmp files, stale markers).
+
+Audit: `backup_restore_stage`, `backup_admin_restore_stage` (userId +
+staged name + size, no contents). Errors: `INVALID_RESTORE_INPUT` (400),
+`RUNTIME_NOT_READY` (409), `RUNTIME_UNAVAILABLE` (503). Explicitly NOT
+exposed: live replacement without a restart, host access, staged delete
+from the UI, encryption, choosing among several staged files.

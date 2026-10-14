@@ -1084,7 +1084,10 @@ const BACKUP_DOWNLOAD_MAX_BYTES = 64 * 1024 * 1024;
 const RUNTIME_BACKUP_OPS = Object.freeze({
   listBackups: Object.freeze({ method: 'GET', path: '/api/internal/backups' }),
   downloadBackup: Object.freeze({ method: 'GET', path: '/api/internal/backups/:filename', binaryResponse: true }),
+  restoreStageBackup: Object.freeze({ method: 'POST', path: '/api/internal/backups/restore-stage', binary: true }),
 });
+
+const BACKUP_UPLOAD_MAX_BYTES = 64 * 1024 * 1024;
 
 // MUST stay identical to src/backup/export.js (runtime adapter) and
 // src/control-plane/backup-serializers.js (CP allowlist serializer) —
@@ -1102,6 +1105,9 @@ function isAllowedBackupPath(path) {
 }
 
 function isAllowedBackupMethod(method, path) {
+  if (path === '/api/internal/backups/restore-stage') {
+    return String(method || '').toUpperCase() === 'POST';
+  }
   return String(method || '').toUpperCase() === 'GET' && isAllowedBackupPath(path);
 }
 
@@ -1119,6 +1125,7 @@ function requestBackupRuntime({
   host,
   op,
   filename,
+  body,
   timeoutMs,
   responseLimit = RUNTIME_PROFILE_MAX_RESPONSE_BYTES,
   requestFn,
@@ -1149,8 +1156,17 @@ function requestBackupRuntime({
     ? timeoutMs
     : (op === 'downloadBackup' ? RUNTIME_BACKUP_DOWNLOAD_TIMEOUT_MS : RUNTIME_BACKUP_TIMEOUT_MS);
   const effectiveLimit = def.binaryResponse ? BACKUP_DOWNLOAD_MAX_BYTES : responseLimit;
+  // Binary-запрос (restore-stage): тело — Buffer, bounds проверяются до
+  // отправки (симметрия download: 64МиБ BACKUP_UPLOAD_MAX_BYTES).
+  let payload = null;
+  if (def.binary) {
+    if (!Buffer.isBuffer(body) || body.length === 0 || body.length > BACKUP_UPLOAD_MAX_BYTES) {
+      return Promise.reject(gatewayUnavailable('invalid binary body'));
+    }
+    payload = body;
+  }
   if (typeof requestFn === 'function') {
-    return requestFn({ bearerToken, host, op, method: def.method, path }).then(
+    return requestFn({ bearerToken, host, op, method: def.method, path, body: payload }).then(
       (res) => {
         if (def.binaryResponse) {
           return normalizeUpstreamBinaryResult(res, effectiveLimit);
@@ -1169,6 +1185,10 @@ function requestBackupRuntime({
       Accept: def.binaryResponse ? 'application/x-sqlite3' : 'application/json',
       Connection: 'close',
     };
+    if (payload !== null) {
+      headers['Content-Type'] = 'application/x-sqlite3';
+      headers['Content-Length'] = Buffer.byteLength(payload);
+    }
     const req = http.request(
       {
         host,

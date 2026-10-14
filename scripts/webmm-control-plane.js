@@ -22,6 +22,8 @@
 
 const express = require('express');
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
 const { initControlPlaneDb } = require('../src/control-plane/db');
 const { ensureBootstrapAdmin } = require('../src/control-plane/users');
 const { createControlPlaneRouter } = require('../src/control-plane/routes');
@@ -36,6 +38,37 @@ const arbiter = require('../src/control-plane/scheduler-arbiter');
 
 function getLogger() {
   try { return require('../src/logger').logger; } catch { return console; }
+}
+
+/**
+ * CP staged-restore на boot (WMM-20261014-07): применяется ДО
+ * initControlPlaneDb, когда writer'а ещё нет. Fail-safe живого старта:
+ * любая неудачная ветка съедает маркер и control plane продолжает
+ * стартовать на живой БД. Именованная функция (не инлайн в main) —
+ * тестируется на tmp-каталогах без подъёма процесса.
+ *
+ * @param {object} opts
+ * @param {string|null} opts.cpDbPath  WEBMM_CP_DB_PATH (или null → dataDir)
+ * @param {Function} opts.getBackupDir базовый каталог бэкапов (fallback)
+ * @param {object} opts.logger
+ */
+async function applyCpRestoreOnBoot({ cpDbPath, getBackupDir, logger }) {
+  const restore = require('../src/backup/restore');
+  const base = cpDbPath
+    ? path.dirname(cpDbPath)
+    : getBackupDir().replace(/[\\/]backups$/, '');
+  const cpBackupDir = path.join(base, 'backups');
+  const cpLiveDbPath = cpDbPath
+    ? cpDbPath
+    : path.join(base, 'control-plane.db');
+  await restore.applyPendingRestore({
+    backupDir: cpBackupDir,
+    liveDbPath: cpLiveDbPath,
+    appTables: restore.CP_APP_TABLES,
+    logger,
+  });
+  // Retention-проход: staged-мусор старше 7 дней.
+  restore.sweepRestoreDir(cpBackupDir);
 }
 
 async function main() {
@@ -58,6 +91,19 @@ async function main() {
   } catch {
     logger.error({ component: 'control-plane' }, 'WEBMM_RUNTIME_AUTH_KEY is required (min 32 bytes entropy), fails closed');
     process.exit(1);
+  }
+  // WMM-20261014-07: staged-restore применяется ДО initControlPlaneDb,
+  // когда writer'а ещё нет (маркер + staged в volume рядом с CP-БД).
+  // Fail-safe живого старта: любая неудачная ветка съедает маркер и
+  // control plane продолжает стартовать на живой БД.
+  try {
+    await applyCpRestoreOnBoot({
+      cpDbPath: process.env.WEBMM_CP_DB_PATH || null,
+      getBackupDir: require('../src/backup').getBackupDir,
+      logger,
+    });
+  } catch (err) {
+    logger.warn({ component: 'control-plane', err: err.message }, 'Restore boot hook failed (некритично)');
   }
   const database = initControlPlaneDb();
   // Catalogue policy roots (WMM-20260929-01 §4.2): resolve + validate before
@@ -170,4 +216,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { main };
+module.exports = { main, applyCpRestoreOnBoot };

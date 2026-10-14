@@ -26,15 +26,17 @@ const fs = require('fs');
 const { notFound, serverError } = require('./errors');
 const { logger } = require('../logger');
 const { listBackups, resolveBackupPath } = require('../backup/export');
+const { stageUploadedBackup, readRestoreMarker } = require('../backup/restore');
 
 // Injectable seams (tests replace these without touching the filesystem).
 let deps = {
   getBackupDir: null,
+  getLiveDbPath: null,
 };
 
 function setBackupsRuntimeDepsForTesting(overrides) {
   if (overrides == null) {
-    deps = { getBackupDir: null };
+    deps = { getBackupDir: null, getLiveDbPath: null };
     return;
   }
   deps = { ...deps, ...overrides };
@@ -48,12 +50,21 @@ function backupUnavailable(message) {
 
 const router = express.Router();
 
+function restoreDirFor() {
+  return deps.getBackupDir
+    ? deps.getBackupDir()
+    : require('../backup').getBackupDir();
+}
+
 // GET /backups — safe DTO list (no paths, no secrets).
 router.get('/', (req, res) => {
   const dir = deps.getBackupDir ? deps.getBackupDir() : require('../backup').getBackupDir();
   const list = listBackups(dir);
-  logger.info({ count: list.length }, '[INTERNAL] /api/internal/backups list');
-  res.json(list);
+  const marker = readRestoreMarker(dir);
+  // restore_pending: есть ли staged-восстановление, ожидающее boot-apply.
+  // pending_filename — только серверное staged-имя (не клиентское).
+  const payload = Array.isArray(list) ? list : [];
+  res.json(payload.map((b) => ({ ...b, restore_pending: marker !== null, pending_filename: marker ? marker.filename : null })));
 });
 
 // GET /backups/:filename — attachment stream, file never buffered.
@@ -89,5 +100,48 @@ router.get('/:filename', (req, res) => {
   stream.pipe(res);
 });
 
+// POST /restore-stage — stage uploaded backup (WMM-20261014-07).
+// express.raw buffers the bounded body (same precedent as extensions);
+// validation (integrity + app tables) runs BEFORE anything is stored.
+// Server generates the staged name; the client filename is never used.
+//
+// WMM-20261014-07 review B: oversize must be 413 (contract §5 п.4), not
+// the generic 500 of the app-wide handler. Express body-parser throws
+// entity.too.large before the route runs; this scoped middleware maps
+// exactly that error (413 INVALID_RESTORE_INPUT). The shared handler
+// in core/app.js stays untouched.
+function restoreStageOversizeHandler(err, req, res, next) {
+  if (err && err.type === 'entity.too.large') {
+    logger.warn('[INTERNAL] restore-stage oversize rejected');
+    return res.status(413).json({ error: { code: 'INVALID_RESTORE_INPUT', message: 'Restore backup too large' } });
+  }
+  return next(err);
+}
+
+router.post('/restore-stage', express.raw({ type: 'application/x-sqlite3', limit: '64mb' }), (req, res) => {
+  try {
+    if (req.get('content-type') !== 'application/x-sqlite3' || !Buffer.isBuffer(req.body)) {
+      throw Object.assign(new Error(), { code: 'INVALID_RESTORE_INPUT' });
+    }
+    const dir = restoreDirFor();
+    const result = stageUploadedBackup({
+      backupDir: dir,
+      buffer: req.body,
+      appTables: require('../backup/restore').RUNTIME_APP_TABLES,
+    });
+    logger.info({ staged: result.staged, size: result.size }, '[INTERNAL] backup restore-stage');
+    res.status(201).json(result);
+  } catch (err) {
+    send(res, err);
+  }
+}, restoreStageOversizeHandler);
+
+function send(res, err) {
+  const code = err && err.code;
+  const status = code === 'INVALID_RESTORE_INPUT' ? 400 : 503;
+  return res.status(status).json({ error: { code: code || 'RUNTIME_UNAVAILABLE', message: 'Restore staging failed' } });
+}
+
 module.exports = router;
 module.exports.setBackupsRuntimeDepsForTesting = setBackupsRuntimeDepsForTesting;
+module.exports.restoreStageOversizeHandler = restoreStageOversizeHandler;

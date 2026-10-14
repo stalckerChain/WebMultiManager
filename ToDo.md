@@ -120,6 +120,10 @@ review re-proof лично). Follow-ups: выгрузка пользовател
 (runtime-стрим + gateway binary-op 64МиБ + 4 CP-эндпоинта user/admin +
 Settings-карточка; suites без новых падений, lint 0 errors, build PASS;
 review re-proof лично). Остаётся restore.
+**Restore из бэкапа (self-restore on boot)** COMPLETED 2026-10-14
+(staged-upload с валидацией + boot-apply до init + pre-restore копия +
+GUI upload/stop/start; suites без новых падений, lint 0 errors;
+review re-proof лично). Backup-история закрыта (live-пруф — за владельцем).
 **Missed-политика шедулера (предусловие кнопок P-4)** COMPLETED 2026-10-14
 (`missed_policy` skip/run_once + терминальный `skipped` с CHECK-widening
 под backup-гейтом + классификация в тике + поле в API/CP/GUI; suites без

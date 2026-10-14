@@ -27,7 +27,9 @@
     </a-card>
 
     <!-- WMM-20261014-06: карточка «Бэкапы». Две секции по доступности:
-         401/403/404 -> секция скрыта (не ошибка). Скачивание — blob-URL. -->
+         401/403/404 -> секция скрыта (не ошибка). Скачивание — blob-URL.
+         WMM-20261014-07: восстановление — загрузка staged-файла +
+         Стоп/Старт runtime; применяется при старте (pre-restore копия). -->
     <a-card :title="t('settings.backups.title')" class="mb-4 max-w-3xl">
       <div v-if="backupsStore.userSection" class="mb-4">
         <h2 class="text-base font-semibold mb-2">{{ t('settings.backups.mine') }}</h2>
@@ -60,8 +62,18 @@
             </template>
           </a-table>
         </a-spin>
+        <!-- WMM-20261014-07: восстановление. Статус pending показываем
+             по последней записи list (restore_pending одинаков для всех). -->
+        <div class="mt-3 flex items-center gap-2 flex-wrap">
+          <a-upload :before-upload="onBeforeUpload" :show-upload-list="false" accept=".db">
+            <a-button size="small" :loading="staging" type="primary">{{ t('settings.backups.restore.upload') }}</a-button>
+          </a-upload>
+          <a-button size="small" :loading="stopping" @click="onStop">{{ t('settings.backups.restore.stop') }}</a-button>
+          <a-button size="small" :loading="starting" @click="onStart">{{ t('settings.backups.restore.start') }}</a-button>
+          <a-tag v-if="restorePending" color="orange">{{ t('settings.backups.restore.pending') }}</a-tag>
+        </div>
       </div>
-      <div v-if="backupsStore.adminSection">
+      <div v-if="backupsStore.adminSection" class="mb-4">
         <h2 class="text-base font-semibold mb-2">{{ t('settings.backups.controlPlane') }}</h2>
         <a-spin :spinning="backupsStore.adminLoading">
           <a-empty
@@ -92,9 +104,17 @@
             </template>
           </a-table>
         </a-spin>
+        <!-- WMM-20261014-07: admin upload (CP-local stage). Стоп/Старт
+             runtime — только user-секция (свой рантайм). -->
+        <div class="mt-3">
+          <a-upload :before-upload="onBeforeAdminUpload" :show-upload-list="false" accept=".db">
+            <a-button size="small" :loading="staging" type="primary">{{ t('settings.backups.restore.upload') }}</a-button>
+          </a-upload>
+        </div>
       </div>
       <a-empty v-if="!backupsStore.userSection && !backupsStore.adminSection" :description="t('settings.backups.empty')" />
       <p class="text-xs text-gray-400 mt-2">{{ t('settings.backups.hint') }}</p>
+      <p class="text-xs text-gray-400">{{ t('settings.backups.restore.hint') }}</p>
     </a-card>
   </div>
 </template>
@@ -148,6 +168,73 @@ async function onDownload(filename, admin = false) {
     await backupsStore.download(filename, admin);
   } catch (err) {
     message.error(err?.message || t('settings.backups.downloadError'));
+  }
+}
+
+// WMM-20261014-07: восстановление. before-upload возвращает false —
+// файл уходит через store.stageRestore (axios, CSRF), не через
+// встроенный upload ant-design. Проверка расширения .db.
+const staging = ref(false);
+const stopping = ref(false);
+const starting = ref(false);
+
+const restorePending = computed(() => {
+  const list = backupsStore.backups;
+  return list.length > 0 && list.some((b) => b.restore_pending === true);
+});
+
+async function stageRestoreFile(file, admin = false) {
+  staging.value = true;
+  try {
+    await backupsStore.stageRestore(file, admin);
+    message.success(t('settings.backups.restore.staged'));
+    await backupsStore.fetchAll();
+  } catch (err) {
+    message.error(err?.message || t('settings.backups.restore.uploadError'));
+  } finally {
+    staging.value = false;
+  }
+}
+
+function onBeforeUpload(file) {
+  if (!String(file.name || '').endsWith('.db')) {
+    message.error(t('settings.backups.restore.wrongType'));
+    return false;
+  }
+  void stageRestoreFile(file, false);
+  return false; // отменяем стандартный upload
+}
+
+function onBeforeAdminUpload(file) {
+  if (!String(file.name || '').endsWith('.db')) {
+    message.error(t('settings.backups.restore.wrongType'));
+    return false;
+  }
+  void stageRestoreFile(file, true);
+  return false;
+}
+
+async function onStop() {
+  stopping.value = true;
+  try {
+    await backupsStore.stopRuntime();
+    message.success(t('settings.backups.restore.stopped'));
+  } catch (err) {
+    message.error(err?.message || t('settings.backups.restore.stopError'));
+  } finally {
+    stopping.value = false;
+  }
+}
+
+async function onStart() {
+  starting.value = true;
+  try {
+    await backupsStore.startRuntime();
+    message.success(t('settings.backups.restore.started'));
+  } catch (err) {
+    message.error(err?.message || t('settings.backups.restore.startError'));
+  } finally {
+    starting.value = false;
   }
 }
 

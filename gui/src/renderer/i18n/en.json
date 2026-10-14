@@ -265,6 +265,20 @@
         "created": "Created",
         "integrity": "Integrity",
         "actions": "Actions"
+      },
+      "restore": {
+        "upload": "Restore from file",
+        "stop": "Stop",
+        "start": "Start",
+        "pending": "Pending apply",
+        "hint": "After uploading, press Stop then Start: the restore applies on start. A safety copy is created before replacement.",
+        "staged": "File accepted — applies on start",
+        "stopped": "Runtime stopped",
+        "started": "Runtime starting",
+        "uploadError": "Failed to upload the restore file",
+        "stopError": "Failed to stop the runtime",
+        "startError": "Failed to start the runtime",
+        "wrongType": "A .db (SQLite) file is required"
       }
     }
   },

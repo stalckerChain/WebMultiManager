@@ -456,8 +456,63 @@ Filename-allowlist (единая для всех трёх слоёв):
 Аудит: `backup_list`, `backup_download`, `backup_admin_list`,
 `backup_admin_download`. Ошибки: `INVALID_BACKUP_INPUT` (400),
 `BACKUP_NOT_FOUND` (404), `RUNTIME_UNAVAILABLE` (503). Явно НЕ exposed:
-restore, загрузка (upload), удаление, скачивание sidecar отдельно,
-CSRF на GET, S3/offsite, шифрование.
+удаление, скачивание sidecar отдельно, CSRF на GET, S3/offsite,
+шифрование.
+
+### Восстановление из бэкапа (WMM-20261014-07, implemented)
+
+Обратная дорога выгрузки: пользователь заливает файл → останавливает и
+стартует runtime → процесс стартует на восстановленной БД с pre-restore
+страховкой. Живая замена без рестарта запрещена конструктивно (хендл
+writer'а существует только после init) — upload только stage'ит,
+применение делает сам процесс на следующем старте ДО initDatabase
+(runtime) / initControlPlaneDb (CP), когда writer'а ещё нет.
+
+Три эндпоинта stage (все POST, CSRF, raw `application/x-sqlite3` ≤64 МиБ;
+пустое тело / чужой content-type → `400 INVALID_RESTORE_INPUT`; свыше
+лимита → `413`):
+
+- `POST /api/v1/backups/restore-stage` — пользовательский контур
+  (сессия + CSRF, registry не `running` → `409 RUNTIME_NOT_READY`;
+  бинарная оп через тот же restricted gateway с лимитом 64 МиБ);
+- `POST /api/v1/operator/backups/restore-stage` — admin-local (admin →
+  201, иначе `403`; валидация по таблице `cp_users`);
+- runtime-internal `POST /api/internal/backups/restore-stage` — Bearer
+  (не публичный, достигается только через gateway).
+
+Валидация ДО сохранения (битый staged никогда не ломает старт):
+размер>0 → `PRAGMA integrity_check` ok → обязательные таблицы приложения
+(runtime: `profiles`; CP: `cp_users`). Любая неудача → `400
+INVALID_RESTORE_INPUT`, файл не сохраняется. Имя staged генерирует
+сервер (`staged-<YYYYMMDD>_<HHMMSS>[-N].db` в `<backups>/restore/`);
+имя клиента не используется никак. Маркер `restore.json`
+`{filename, requested_at}`; перезаливка заменяет (один staged, один
+маркер). Успех → `201 {staged, restore_pending: true, size}`.
+
+List-DTO обоих list'ов расширен: `restore_pending: bool` +
+`pending_filename` (только серверное staged-имя или null).
+
+Применение при старте (boot-хук, до init):
+
+- маркера нет → ноль поведения (регрессия bootstrap сохранена);
+- staged verify fail (порча после upload) → error-лог, маркер съеден
+  (не ретраит каждую загрузку), staged оставлен для разбора, старт на
+  живой БД;
+- verify ok → pre-restore копия живого (`<backups>/pre-restore-<stamp>.db`,
+  читается обычным restore вручную) → замена → verify живого:
+  ok → маркер съеден, staged удалён, обычный boot; fail → громкий
+  error-лог «restore target failed integrity» (pre-restore на месте,
+  чинить руками по DEPLOY.md), boot продолжается (migrate упадёт громко —
+  наблюдаемость важнее зомби-бута).
+
+Retention-проход (каждый boot) чистит `restore/` старше 7 дней
+(staged без маркера, tmp-файлы, старые маркеры).
+
+Аудит: `backup_restore_stage`, `backup_admin_restore_stage` (userId +
+staged-имя + размер, без содержимого). Ошибки: `INVALID_RESTORE_INPUT`
+(400), `RUNTIME_NOT_READY` (409), `RUNTIME_UNAVAILABLE` (503). Явно НЕ
+exposed: живая замена без рестарта, хост-доступ, удаление staged из UI,
+шифрование, выбор среди нескольких staged.
 
 ### Trusted automation catalogue policy (WMM-20260929-01, implemented)
 

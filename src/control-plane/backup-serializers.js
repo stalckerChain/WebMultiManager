@@ -45,6 +45,10 @@ const INTEGRITY_VALUES = new Set(['ok', 'unknown']);
  * content. created_at may be null; integrity falls back to 'unknown'
  * only for the exact known value set — arbitrary upstream strings are
  * dropped as malformed.
+ *
+ * WMM-20261014-07: restore_pending/pending_filename pass through as
+ * strict booleans/strings (pending_filename is the server-generated
+ * staged name or null). Unknown-typed values drop the entry.
  */
 function serializeBackupEntry(row) {
   if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
@@ -54,12 +58,21 @@ function serializeBackupEntry(row) {
   if (row.integrity !== undefined && row.integrity !== null && typeof row.integrity !== 'string') return null;
   const integrity = typeof row.integrity === 'string' ? row.integrity : 'unknown';
   if (!INTEGRITY_VALUES.has(integrity)) return null;
-  return {
+  const out = {
     filename: row.filename,
     size: row.size,
     created_at: row.created_at === undefined ? null : row.created_at,
     integrity,
   };
+  if (row.restore_pending !== undefined && row.restore_pending !== null) {
+    if (typeof row.restore_pending !== 'boolean') return null;
+    out.restore_pending = row.restore_pending;
+    if (row.pending_filename !== undefined && row.pending_filename !== null) {
+      if (typeof row.pending_filename !== 'string' || row.pending_filename === '') return null;
+      out.pending_filename = row.pending_filename;
+    }
+  }
+  return out;
 }
 
 function serializeBackupList(body) {

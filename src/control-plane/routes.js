@@ -2362,6 +2362,53 @@ function createControlPlaneRouter(options = {}) {
   // slice. Responses never carry paths, directory names or sidecar keys:
   // list DTO is filename/size/created_at/integrity, download is
   // attachment bytes. Audit carries userId + filename + size only.
+  // -------------------------------------------------------------------------
+  // WMM-20261014-07: restore. POST /backups/restore-stage relays a raw
+  // staged upload through the same gateway (binary, 64 MiB); the runtime
+  // validates (integrity + app tables) BEFORE storing. list DTO gains
+  // restore_pending + pending_filename (server-generated staged name only).
+  const RESTORE_STAGE_MAX_BYTES = 64 * 1024 * 1024;
+  // Scoped oversize handler (review B): entity.too.large → 413
+  // INVALID_RESTORE_INPUT (contract §5 п.4). The shared app-wide error
+  // handler stays untouched.
+  function restoreStageOversizeHandler(err, req, res, next) {
+    if (err && err.type === 'entity.too.large') {
+      audit('backup_restore_stage_oversize', { result: 'oversize' });
+      return res.status(413).json({ error: { code: 'INVALID_RESTORE_INPUT', message: 'Restore backup too large' } });
+    }
+    return next(err);
+  }
+  function sendRestoreStageError(res, err, { userId, correlation, action }) {
+    if (err && err.code === 'INVALID_RESTORE_INPUT') {
+      audit(action, { userId, correlation, result: 'invalid_input' });
+      return res.status(400).json({ error: { code: 'INVALID_RESTORE_INPUT', message: 'Invalid restore backup' } });
+    }
+    // WMM-20261014-07 review B: oversize body (express.raw limit) must
+    // answer 413 per contract §5 п.4 — the scoped middleware below maps
+    // entity.too.large before this serializer runs. Guarded here as well
+    // for direct error paths.
+    if (err && err.type === 'entity.too.large') {
+      audit(action, { userId, correlation, result: 'oversize' });
+      return res.status(413).json({ error: { code: 'INVALID_RESTORE_INPUT', message: 'Restore backup too large' } });
+    }
+    if (err && err.code === 'RUNTIME_UPSTREAM') {
+      const st = err.upstreamStatus;
+      const upstreamCode = err.upstreamBody && typeof err.upstreamBody === 'object'
+        ? err.upstreamBody.code || (err.upstreamBody.error && err.upstreamBody.error.code)
+        : null;
+      // Runtime отклонил staged (битый/чужой файл): upstream 400 с
+      // INVALID_RESTORE_INPUT — это 400, не 503.
+      if (st === 400 || upstreamCode === 'INVALID_RESTORE_INPUT') {
+        audit(action, { userId, correlation, result: 'invalid_input' });
+        return res.status(400).json({ error: { code: 'INVALID_RESTORE_INPUT', message: 'Invalid restore backup' } });
+      }
+      const g = { operation: 'backup', upstreamStatus: Number.isInteger(st) ? st : null, errorClass: 'RUNTIME_UPSTREAM' };
+      audit(action, { userId, correlation, result: 'unavailable', gateway: g });
+      return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+    }
+    audit(action, { userId, correlation, result: 'unavailable' });
+    return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+  }
   function sendBackupError(res, err, { userId, correlation, action, gateway }) {
     if (err && err.code === 'INVALID_BACKUP_INPUT') {
       audit(action, { userId, correlation, result: 'invalid_input' });
@@ -2412,6 +2459,37 @@ function createControlPlaneRouter(options = {}) {
       return sendBackupError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'backup_list' });
     }
   });
+
+  // WMM-20261014-07: stage restore upload — raw sqlite3 ≤64 MiB through
+  // the same restricted gateway (binary op). Runtime validates BEFORE
+  // storing; the client filename is never used. Applied on next boot.
+  router.post('/backups/restore-stage', requireSession, requireCsrf, express.raw({ type: 'application/x-sqlite3', limit: RESTORE_STAGE_MAX_BYTES }), async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    try {
+      if (req.get('content-type') !== 'application/x-sqlite3' || !Buffer.isBuffer(req.body)) {
+        throw Object.assign(new Error(), { code: 'INVALID_RESTORE_INPUT' });
+      }
+      const upstream = await backupRequest({
+        bearerToken: ctx.target.bearerToken,
+        host: ctx.target.host,
+        op: 'restoreStageBackup',
+        body: req.body,
+        timeoutMs: 30000,
+      });
+      if (upstream.status === 400) {
+        throw Object.assign(new Error(), { code: 'INVALID_RESTORE_INPUT' });
+      }
+      const body = upstream.body;
+      if (!body || typeof body !== 'object' || typeof body.staged !== 'string' || body.restore_pending !== true) {
+        throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      }
+      audit('backup_restore_stage', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok', gateway: { operation: 'backup', staged: body.staged, size: req.body.length } });
+      return res.status(201).json({ staged: body.staged, restore_pending: true, size: typeof body.size === 'number' ? body.size : req.body.length });
+    } catch (err) {
+      return sendRestoreStageError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'backup_restore_stage' });
+    }
+  }, restoreStageOversizeHandler);
 
   router.get('/backups/:filename', requireSession, async (req, res) => {
     const ctx = profileContext(req, res);
@@ -2509,6 +2587,33 @@ function createControlPlaneRouter(options = {}) {
     stream.on('error', () => res.destroy());
     stream.pipe(res);
   });
+
+  // WMM-20261014-07: admin-local restore-stage — тот же staged-модуль,
+  // но для control-plane БД: валидация integrity + таблицы cp_users,
+  // серверное имя, маркер restore.json. Применится на следующем старте
+  // control plane (boot-хук до initControlPlaneDb).
+  router.post('/operator/backups/restore-stage', requireSession, requireCsrf, express.raw({ type: 'application/x-sqlite3', limit: RESTORE_STAGE_MAX_BYTES }), (req, res) => {
+    if (req.cpUser.role !== 'admin') {
+      return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Administrator access required' } });
+    }
+    const userId = req.cpUser.user_id;
+    const correlation = correlationId();
+    try {
+      if (req.get('content-type') !== 'application/x-sqlite3' || !Buffer.isBuffer(req.body)) {
+        throw Object.assign(new Error(), { code: 'INVALID_RESTORE_INPUT' });
+      }
+      const restore = require('../backup/restore');
+      const result = restore.stageUploadedBackup({
+        backupDir: controlPlaneBackupDir(),
+        buffer: req.body,
+        appTables: restore.CP_APP_TABLES,
+      });
+      audit('backup_admin_restore_stage', { userId, correlation, result: 'ok', staged: result.staged, size: result.size });
+      return res.status(201).json({ staged: result.staged, restore_pending: true, size: result.size });
+    } catch (err) {
+      return sendRestoreStageError(res, err, { userId, correlation, action: 'backup_admin_restore_stage' });
+    }
+  }, restoreStageOversizeHandler);
 
   return router;
 }

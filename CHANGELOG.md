@@ -6,6 +6,60 @@
 
 ## Unreleased
 
+### Added (WMM-20261014-07: восстановление из бэкапа, MVP №19 закрыт)
+
+- **Staged-модуль** `src/backup/restore.js`: `stageUploadedBackup`
+  (валидация ДО сохранения: размер>0 → `integrity_check` → таблицы
+  приложения; серверное имя `staged-<stamp>.db`; маркер `restore.json`;
+  перезаливка заменяет), `verifyStagedBackup`, `readRestoreMarker`/
+  `consumeRestoreMarker`, `applyPendingRestore` (boot-хук: pre-restore
+  копия → замена → verify → съеденный маркер; fail-safe живого старта),
+  `sweepRestoreDir` (retention 7 дней). App-таблицы: runtime —
+  `profiles`, CP — `cp_users`.
+- **Boot-хуки до init**: runtime (`src/bootstrap.js` перед
+  `initDatabase`, seam `deps.applyPendingRestore` + `deps.skipRestore`)
+  и CP (`scripts/webmm-control-plane.js` перед `initControlPlaneDb` —
+  именованная функция `applyCpRestoreOnBoot({cpDbPath, getBackupDir,
+  logger})` с top-level `path`, экспортирована для тестов).
+  Маркера нет → ноль поведения (bootstrap-регрессия сохранена);
+  битый staged → error-лог, маркер съеден (не ретраит), staged цел, boot
+  на живой; verify ok → pre-restore + замена + съеденный маркер; битая
+  цель после замены → громкий лог «restore target failed integrity»,
+  boot продолжается.
+- **Pre-restore sidecar** (review D): страховочная копия дополняется
+  sidecar (`checkBackupIntegrity` + `writeSidecar`) — аудируема, как
+  обычный бэкап.
+- **Upload ×3**: `POST /api/internal/backups/restore-stage` (runtime,
+  Bearer, raw `application/x-sqlite3` 64МиБ) + CP user
+  `POST /api/v1/backups/restore-stage` (сессия+CSRF, бинарная оп
+  `restoreStageBackup` в gateway, `BACKUP_UPLOAD_MAX_BYTES = 64 МиБ`) +
+  CP admin-local `POST /api/v1/operator/backups/restore-stage` (admin,
+  валидация по `cp_users`).
+- **List-DTO**: `restore_pending: bool` + `pending_filename` в обоих
+  list'ах (runtime + CP, allowlist-сериализатор).
+- **GUI**: кнопка «Восстановить из файла» (a-upload, `.db`, before-upload
+  → store.stageRestore через axios+CSRF) + кнопки Стоп/Старт runtime в
+  карточке + тег «Ожидает применения» + хинт последовательности; i18n
+  ru/en/zh.
+- **Ошибки**: `INVALID_RESTORE_INPUT` (400), 413 (oversize — scoped
+  error-middleware `entity.too.large` на обоих restore-путях, общий
+  хендлер не тронут), `RUNTIME_NOT_READY` (409),
+  `RUNTIME_UNAVAILABLE` (503). Audit: `backup_restore_stage`,
+  `backup_admin_restore_stage`.
+- **Доки**: API.md/API.en.md/API.zh.md (эндпоинты + staged-семантика +
+  pending + pre-restore + границы), DEPLOY.md (полная restore-процедура
+  для пользователя и оператора CP + ручной откат через pre-restore).
+- Тесты: `backup-restore.test.js` (27), `backup-restore-boot.test.js`
+  (14: +3 CP-boot функция, +2 413-мидлварь, +1 pre-restore sidecar),
+  `control-plane-backups-restore.test.js` (11),
+  `gui-backups-store.test.js` (+5 restore = 12). Review-фиксы (A–D):
+  CP-boot именованной функцией с тестами; 413 через scoped
+  `entity.too.large` middleware; load-флейки (backup-loop poll-until-
+  present ×3, bootstrap-ordering `vi.waitFor`) — только тесты;
+  pre-restore sidecar+integrity. Соседи: backup/export/
+  gateway/runtime-adapter/CP-backups — адаптированы к новому list-DTO,
+  без новых падений.
+
 ### Added (WMM-20261014-06: выгрузка бэкапов пользователем, runtime + CP)
 
 - **Shared export-модуль** `src/backup/export.js`: `listBackups(dir)`
