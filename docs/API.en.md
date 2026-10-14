@@ -228,3 +228,68 @@ Security:
   the halt clears).
 - DB schema unchanged. Rollback: remove the loop/commands; slice 1
   keeps sending one-way. Offset/dedup are in-memory, lost harmlessly.
+
+## Missed-slot policy (WMM-20261014-03, implemented)
+
+`missed_policy` on schedules + terminal `skipped` occurrence status.
+Precondition for the slice-3 chat buttons ("Run/Dismiss") — without it
+there is nothing to attach them to. No Telegram buttons, no offer-flow
+change in this slice.
+
+Schedule field (create + PATCH, strict enum, otherwise `400
+INVALID_SCHEDULE_INPUT`; default `skip`; returned in the schedule DTO):
+
+- `skip` — every overdue occurrence goes straight to terminal `skipped`.
+- `run_once` — exactly one compensating occurrence (the OLDEST) stays
+  pending and goes through the ordinary offer path; the rest are skipped.
+
+Classification (runtime tick, AFTER generation, BEFORE the offer stage):
+
+- Overdue = pending occurrence with `planned_start_at < now -
+  MISSED_GRACE_MS` (60s constant; 4x the 15s tick cadence) and no run —
+  covering both freshly generated catch-up rows and old strays whose
+  schedule's `next_fire_at` has already advanced.
+- `skip`: all overdue → `skipped`. `run_once`: oldest stays pending
+  (ordinary offer → grant → run, no special path), rest → `skipped`.
+- Idempotent: `skipped` is terminal, a repeated tick sees no overdue
+  pending rows; `next_fire_at` advances as before (UNIQUE(schedule,
+  planned_start_at) is the backstop).
+- Pre-slice schedule rows read `missed_policy='skip'` (column DEFAULT) —
+  same behaviour as before the slice (no compensation).
+
+API surface (no new routes; gateway untouched):
+
+- `POST /api/v1/schedules { ..., missedPolicy? }`,
+  `PATCH /api/v1/schedules/:id { ..., missedPolicy? }` — strict
+  `skip|run_once` at both CP (fail-fast) and runtime (defense in depth).
+- Schedule DTO carries `missedPolicy` (CP `safeScheduleDto` +
+  runtime `schedDto`).
+- `GET /api/v1/schedules/:id/occurrences` — occurrence statuses now
+  include `skipped`; skipped occurrences are never offered (the offer
+  query returns pending only) but are visible in the list and the
+  per-schedule counters; `getByStatus('skipped')` is the slice-3
+  consumer.
+- GUI: missed-policy select in the create AND edit schedule modals
+  (`skip|run_once`, default `skip`), store passthrough, `skipped` badge
+  in the occurrences drawer, i18n ru/en/zh.
+
+DB (both migrations additive, idempotent, in one `migrateTables` pass):
+
+1. `ALTER TABLE automation_schedules_v1 ADD COLUMN missed_policy TEXT
+   NOT NULL DEFAULT 'skip' CHECK(missed_policy IN ('skip','run_once'))`
+   — additive, no backup gate (ALTER ADD COLUMN is non-destructive),
+   integrity_check after.
+2. CHECK widening of `automation_schedule_occurrences_v1.status` to add
+   `skipped` — SQLite cannot ALTER a CHECK, so rebuild copy→drop→rename
+   in one transaction (pattern of `migrateAutomationV1Statuses`): FK OFF
+   around the drop (schedule FK must not cascade), rows 1:1, indexes +
+   UNIQUE restored, integrity_check + foreign_key_check after. Narrow
+   CHECK detected by a static `sqlite_master.sql` read (token
+   `'skipped'`), no probe rows. Backup gate (fail-closed, file DBs
+   only — `createSchedulerBackupSync` + `checkBackupIntegrity` BEFORE
+   the rebuild; memory DBs skip it).
+
+Rollback: revert the code — the column is ignored, old code never
+creates `skipped` rows (rows it reads are returned as-is; degrade
+documented). No data rollback required (additive + terminal status);
+recovery from backup per TS §20/§24.

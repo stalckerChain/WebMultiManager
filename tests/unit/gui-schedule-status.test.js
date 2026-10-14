@@ -3,16 +3,20 @@ import { OCC_STATUSES, occStatusMeta, shortId, emptyOccCounts, formatHold } from
 
 // Grant-indicator presentation matrix (WMM-20261009-01): every arbiter stage
 // from occDto must map to a distinct badge; unknown values degrade gracefully.
+// WMM-20261014-03: `skipped` joins as the 8th status (missed occurrences) —
+// plain default color (a deliberate non-run, not an error), so color
+// distinctness no longer holds for it (shares 'default' with pending/unknown
+// by design — the badge text, not the color, carries the meaning).
 describe('schedule-status matrix (WMM-20261009-01)', () => {
-  it('covers all 7 arbiter statuses with distinct colors', async () => {
-    expect(OCC_STATUSES).toEqual(['pending', 'offered', 'granted', 'executing', 'completed', 'failed', 'cancelled']);
-    const colors = new Set();
+  it('covers all 8 occurrence statuses with labels', async () => {
+    expect(OCC_STATUSES).toEqual(['pending', 'offered', 'granted', 'executing', 'completed', 'failed', 'cancelled', 'skipped']);
     for (const s of OCC_STATUSES) {
       const meta = occStatusMeta(s);
       expect(meta.label).toMatch(/^schedules\.st[A-Z]/);
-      colors.add(meta.color);
     }
-    expect(colors.size).toBe(OCC_STATUSES.length);
+    // The 7 arbiter stages keep distinct colors (regression guard for 09-01).
+    const arbiterColors = new Set(OCC_STATUSES.filter((s) => s !== 'skipped').map((s) => occStatusMeta(s).color));
+    expect(arbiterColors.size).toBe(7);
   });
 
   it('maps each status to its label key', async () => {
@@ -23,6 +27,7 @@ describe('schedule-status matrix (WMM-20261009-01)', () => {
     expect(occStatusMeta('completed')).toEqual({ color: 'success', label: 'schedules.stCompleted' });
     expect(occStatusMeta('failed')).toEqual({ color: 'error', label: 'schedules.stFailed' });
     expect(occStatusMeta('cancelled')).toEqual({ color: 'warning', label: 'schedules.stCancelled' });
+    expect(occStatusMeta('skipped')).toEqual({ color: 'default', label: 'schedules.stSkipped' });
   });
 
   it('falls back for unknown/empty statuses', async () => {
@@ -40,9 +45,9 @@ describe('schedule-status matrix (WMM-20261009-01)', () => {
     }
   });
 
-  it('emptyOccCounts starts all seven stages at zero', async () => {
+  it('emptyOccCounts starts all eight stages at zero', async () => {
     expect(emptyOccCounts()).toEqual({
-      pending: 0, offered: 0, granted: 0, executing: 0, completed: 0, failed: 0, cancelled: 0,
+      pending: 0, offered: 0, granted: 0, executing: 0, completed: 0, failed: 0, cancelled: 0, skipped: 0,
     });
   });
 

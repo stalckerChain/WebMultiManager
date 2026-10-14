@@ -189,6 +189,36 @@ describe('runtime scheduler v1 endpoints (WMM-20261007-01)', () => {
     expect(text).not.toMatch(/\/data|\/tmp|argv|cdp|ws:\/\/|token/i);
     void uuidv4;
   });
+
+  // WMM-20261014-03: missed_policy round-trip + strict enum.
+  it('missed_policy: create defaults to skip, round-trips run_once through PATCH', async () => {
+    const app = buildApp();
+    const created = await request(app).post('/api/automation-runtime/schedules').send(schedBody()).expect(201);
+    expect(created.body.missedPolicy).toBe('skip');
+
+    const patched = await request(app).patch(`/api/automation-runtime/schedules/${created.body.id}`)
+      .send({ missedPolicy: 'run_once' }).expect(200);
+    expect(patched.body.missedPolicy).toBe('run_once');
+
+    const fetched = await request(app).get(`/api/automation-runtime/schedules/${created.body.id}`).expect(200);
+    expect(fetched.body.missedPolicy).toBe('run_once');
+
+    const listed = await request(app).get('/api/automation-runtime/schedules').expect(200);
+    expect(listed.body.items.find((s) => s.id === created.body.id).missedPolicy).toBe('run_once');
+  });
+
+  it('missed_policy: explicit skip on create persists', async () => {
+    const app = buildApp();
+    const created = await request(app).post('/api/automation-runtime/schedules').send(schedBody({ missedPolicy: 'skip' })).expect(201);
+    expect(created.body.missedPolicy).toBe('skip');
+  });
+
+  it('missed_policy: invalid enum rejected 400 on create and patch', async () => {
+    const app = buildApp();
+    await request(app).post('/api/automation-runtime/schedules').send(schedBody({ missedPolicy: 'sometimes' })).expect(400);
+    const created = await request(app).post('/api/automation-runtime/schedules').send(schedBody()).expect(201);
+    await request(app).patch(`/api/automation-runtime/schedules/${created.body.id}`).send({ missedPolicy: 'always' }).expect(400);
+  });
 });
 
 describe('runtime scheduler v1 cron mode (WMM-20261011-02)', () => {

@@ -387,6 +387,7 @@
     "stCompleted": "Завершена",
     "stFailed": "Ошибка",
     "stCancelled": "Отменена",
+    "stSkipped": "Пропущено",
     "stUnknown": "Неизвестно",
     "grant": "Грант",
     "run": "Запуск",

@@ -387,6 +387,7 @@
     "stCompleted": "Completed",
     "stFailed": "Failed",
     "stCancelled": "Cancelled",
+    "stSkipped": "Skipped",
     "stUnknown": "Unknown",
     "grant": "Grant",
     "run": "Run",

@@ -195,7 +195,11 @@ function insertOccurrence(overrides = {}) {
   const scheduleId = uuidv4();
   const occId = uuidv4();
   const profileId = '11111111-1111-4111-8111-111111111111';
-  const now = new Date(Date.now() - 60_000).toISOString();
+  // WMM-20261014-03: the tick now classifies pending occurrences older
+  // than MISSED_GRACE_MS (60s) before the offer stage. This suite tests
+  // the submit/terminal path — seed occurrences well INSIDE the grace
+  // window (10s old) so classification never touches them.
+  const now = new Date(Date.now() - 10_000).toISOString();
   db.prepare(`
     INSERT INTO automation_schedules_v1
       (id, user_id, project_name, profile_id, template_run_id, cron_expr, time_of_day, days_of_week, timezone, is_active, next_fire_at, created_at, updated_at)

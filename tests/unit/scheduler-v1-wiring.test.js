@@ -155,7 +155,10 @@ describe('scheduler-v1-integration heartbeat cadence (WMM-20261009-03 §4.3)', (
 
   function insertDueOccurrence() {
     const scheduleId = uuidv4();
-    const now = new Date(Date.now() - 60_000).toISOString();
+    // WMM-20261014-03: seed INSIDE the 60s grace window — the tick now
+    // classifies older pending rows before the offer stage, and this
+    // suite tests the offer/heartbeat path, not missed classification.
+    const now = new Date(Date.now() - 10_000).toISOString();
     db.prepare(`
       INSERT INTO automation_schedules_v1
         (id, user_id, project_name, profile_id, template_run_id, cron_expr, time_of_day, days_of_week, timezone, is_active, next_fire_at, created_at, updated_at)

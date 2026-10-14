@@ -682,11 +682,21 @@ running-рантаймах (терминал ничего не держит, с�
   Недельный режим на wall-матчинг НЕ переведён (ограничение, отдельный
   срез).
 - `GET /api/v1/schedules` → `{ items[] }`; `GET /api/v1/schedules/:id`,
-  `PATCH /api/v1/schedules/:id { timeOfDay?, daysOfWeek?, timezone?, isActive?, cronExpr? }`,
+  `PATCH /api/v1/schedules/:id { timeOfDay?, daysOfWeek?, timezone?, isActive?, cronExpr?, missedPolicy? }`,
   `DELETE /api/v1/schedules/:id` → `{ status: 'deleted' }`. PATCH умеет
   переключать режим: `cronExpr: string` — перевод в cron (недельные поля
   сбрасываются в sentinel), `cronExpr: null` + `timeOfDay`/`daysOfWeek` —
   возврат в недельный; `nextFireAt` пересчитывается зеркально create.
+- **Missed-политика (WMM-20261014-03)**: `missedPolicy: skip|run_once`
+  (default `skip`) — допустимое поле в create и PATCH расписания
+  (strict enum, иначе `400 INVALID_SCHEDULE_INPUT`); отдаётся в
+  schedule-DTO. Просроченный occurrence (pending, `planned_start_at` старше
+  `now - 60с`, без run) классифицируется в тике ДО offer по политике:
+  `skip` — все просроченные в терминальный статус `skipped` (не
+  предлагаются, видны в occurrence-листе и счётчиках); `run_once` — самая
+  старая просрочка остаётся pending и идёт обычным offer-путём (одна
+  bounded компенсация), остальные → `skipped`. Предполётных лавин catch-up
+  больше нет; повторный тик — no-op. Кнопки missed — следующий срез.
 - `POST /api/v1/schedules/preview { cronExpr | timeOfDay+daysOfWeek, timezone? }`
   → `{ fires: ISO[0..5], truncated: boolean }` — CP-local превью следующих
   срабатываний до сохранения (без БД, каталога и рантайма; та же
@@ -702,7 +712,7 @@ running-рантаймах (терминал ничего не держит, с�
   определяющих полей (режим/выражение/`timezone`); `isActive`-toggle
   хранит прежнее значение (как до среза).
 - `GET /api/v1/schedules/:id/occurrences` → `{ items[] }` (статусы
-  `pending→offered→granted→executing→completed|failed|cancelled`).
+  `pending→offered→granted→executing→completed|failed|cancelled|skipped`).
 - `POST /api/v1/schedules/:id/run-now` → `201` occurrence (идемпотентность
   `UNIQUE(schedule, plannedStartAt)` → `409 SCHEDULE_CONFLICT` при дубле).
 - `POST /api/v1/occurrences/:id/cancel` → cancelled (только `pending|offered`).

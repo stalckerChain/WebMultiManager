@@ -226,6 +226,7 @@ function createAutomationRuntimeRouter(deps = {}) {
       cronExpr: row.cron_expr || null,
       timeOfDay: row.time_of_day, daysOfWeek: JSON.parse(row.days_of_week || '[]'),
       timezone: row.timezone || 'UTC', isActive: !!row.is_active,
+      missedPolicy: row.missed_policy || 'skip',
       nextFireAt: row.next_fire_at || null, lastFireAt: row.last_fire_at || null,
       createdAt: row.created_at, updatedAt: row.updated_at,
     };
@@ -247,7 +248,7 @@ function createAutomationRuntimeRouter(deps = {}) {
     // WMM-20261011-02: cronExpr joins the single-mode contract — a schedule
     // is either (timeOfDay+daysOfWeek) or cronExpr, never both/neither.
     const allowed = partial
-      ? ['timeOfDay', 'daysOfWeek', 'timezone', 'isActive', 'cronExpr']
+      ? ['timeOfDay', 'daysOfWeek', 'timezone', 'isActive', 'cronExpr', 'missedPolicy']
       : ['projectName', 'profileId', 'timeOfDay', 'daysOfWeek', 'timezone', 'isActive', 'cronExpr', 'missedPolicy'];
     if (keys.some((k) => !allowed.includes(k))) return 'Invalid schedule input';
     if (!partial) {
@@ -274,6 +275,8 @@ function createAutomationRuntimeRouter(deps = {}) {
     }
     if (body.timezone !== undefined && (typeof body.timezone !== 'string' || !body.timezone.length || body.timezone.length > 64)) return 'Invalid schedule input';
     if (body.isActive !== undefined && typeof body.isActive !== 'boolean') return 'Invalid schedule input';
+    // WMM-20261014-03: missedPolicy strict enum — create AND patch.
+    if (body.missedPolicy !== undefined && body.missedPolicy !== 'skip' && body.missedPolicy !== 'run_once') return 'Invalid schedule input';
     if (partial && body.cronExpr !== undefined && body.cronExpr !== null) {
       // WMM-20261011-02 review: mixed patch (cron expr + weekly fields) is
       // ambiguous — reject. The legal mode switch is cronExpr:null +
@@ -329,6 +332,7 @@ function createAutomationRuntimeRouter(deps = {}) {
       profileId: b.profileId, templateRunId: uuidv4(), cronExpr: isCron ? b.cronExpr.trim() : null,
       timeOfDay: isCron ? '00:00' : b.timeOfDay, daysOfWeek: isCron ? '[]' : JSON.stringify(b.daysOfWeek),
       timezone: tz, isActive: b.isActive === false ? 0 : 1,
+      missedPolicy: b.missedPolicy === 'run_once' ? 'run_once' : 'skip',
       nextFireAt: next ? next.toISOString() : null, lastFireAt: null,
     });
     res.status(201).json(schedDto(created));
@@ -378,12 +382,13 @@ function createAutomationRuntimeRouter(deps = {}) {
         ? (() => { const nx = cronNextFn(new Date(), cronExpr, tz); return nx ? nx.toISOString() : null; })()
         : (() => { const nx = nextFn(new Date(), timeOfDay, daysOfWeek, tz); return nx ? nx.toISOString() : null; })();
     }
-    getDatabase().prepare('UPDATE automation_schedules_v1 SET cron_expr = ?, time_of_day = ?, days_of_week = ?, timezone = ?, is_active = ?, next_fire_at = ?, updated_at = ? WHERE id = ?').run(
+    getDatabase().prepare('UPDATE automation_schedules_v1 SET cron_expr = ?, time_of_day = ?, days_of_week = ?, timezone = ?, is_active = ?, missed_policy = ?, next_fire_at = ?, updated_at = ? WHERE id = ?').run(
       cronExpr,
       timeOfDay,
       JSON.stringify(daysOfWeek),
       tz,
       b.isActive !== undefined ? (b.isActive ? 1 : 0) : row.is_active,
+      b.missedPolicy !== undefined ? (b.missedPolicy === 'run_once' ? 'run_once' : 'skip') : (row.missed_policy || 'skip'),
       nextFire, new Date().toISOString(), req.params.id,
     );
     res.json(schedDto(sq.getSchedule(req.params.id)));

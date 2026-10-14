@@ -24,7 +24,7 @@
 
 const SCHEDULE_OCCURRENCE_STATES = Object.freeze([
   'pending', 'offered', 'granted', 'executing',
-  'completed', 'failed', 'cancelled',
+  'completed', 'failed', 'cancelled', 'skipped',
 ]);
 
 const SCHEDULE_OCCURRENCE_NON_TERMINAL = Object.freeze([
@@ -32,8 +32,20 @@ const SCHEDULE_OCCURRENCE_NON_TERMINAL = Object.freeze([
 ]);
 
 const SCHEDULE_OCCURRENCE_TERMINAL = Object.freeze([
-  'completed', 'failed', 'cancelled',
+  'completed', 'failed', 'cancelled', 'skipped',
 ]);
+
+// WMM-20261014-03: missed-policy values for automation_schedules_v1.
+// skip — every overdue occurrence goes straight to `skipped` (no offer).
+// run_once — exactly one compensating occurrence (the oldest) stays
+// pending and goes through the ordinary offer path; the rest are skipped.
+const SCHEDULE_MISSED_POLICIES = Object.freeze(['skip', 'run_once']);
+
+// WMM-20261014-03: grace window for missed classification. A pending
+// occurrence older than now - MISSED_GRACE_MS (and without a run) is
+// overdue and gets classified at tick time, before the offer stage.
+// 60s = 4x the 15s tick cadence, so a healthy tick never classifies.
+const MISSED_GRACE_MS = 60000;
 
 /**
  * SQL to create the v1 scheduler tables. Wrapped in a transaction-safe
@@ -51,6 +63,7 @@ CREATE TABLE IF NOT EXISTS automation_schedules_v1 (
   days_of_week TEXT NOT NULL,
   timezone TEXT,
   is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0,1)),
+  missed_policy TEXT NOT NULL DEFAULT 'skip' CHECK(missed_policy IN ('skip','run_once')),
   next_fire_at TEXT,
   last_fire_at TEXT,
   created_at TEXT NOT NULL,
@@ -69,7 +82,7 @@ CREATE TABLE IF NOT EXISTS automation_schedule_occurrences_v1 (
   run_id TEXT,
   run_manifest TEXT,
   task_ids_json TEXT,
-  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','offered','granted','executing','completed','failed','cancelled')),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','offered','granted','executing','completed','failed','cancelled','skipped')),
   planned_start_at TEXT NOT NULL,
   scheduled_for TEXT NOT NULL,
   granted_at TEXT,
@@ -322,6 +335,55 @@ function getProp(obj, snakeKey, camelKey) {
 }
 
 /**
+ * WMM-20261014-03: pure missed classifier (no DB). Takes the pending
+ * occurrences of one schedule and the schedule's missed policy; returns
+ * { keep: [...], skip: [...] }.
+ *
+ * - overdue = pending, planned_start_at (== scheduled_for for
+ *   computeDue rows) strictly older than now - MISSED_GRACE_MS.
+ *   The grace boundary is inclusive-safe: 59s stays pending, 61s is
+ *   overdue (plannedStart < now - grace → overdue; plannedStart exactly
+ *   at now - grace is NOT overdue, plannedStart strictly older is).
+ * - skip: every overdue occurrence goes to skip.
+ * - run_once: the oldest overdue occurrence is kept pending (ordinary
+ *   offer path), the rest go to skip.
+ * - Nothing overdue → keep: everything, skip: [].
+ *
+ * The caller applies the result in one transaction; `skipped` is
+ * terminal, so a repeated tick is a no-op.
+ */
+function classifyOverdue(occurrences, policy, now = new Date()) {
+  const list = Array.isArray(occurrences) ? occurrences.slice() : [];
+  const nowMs = now instanceof Date ? now.getTime() : Number(now);
+  const cutoff = nowMs - MISSED_GRACE_MS;
+  // planned_start_at is the ISO string; Date.parse handles both snake
+  // (planned_start_at) and camel (plannedStartAt) row shapes.
+  const overdue = list.filter((o) => {
+    const planned = Date.parse(getProp(o, 'planned_start_at', 'plannedStartAt'));
+    return Number.isFinite(planned) && planned < cutoff;
+  });
+  overdue.sort((a, b) => {
+    const pa = Date.parse(getProp(a, 'planned_start_at', 'plannedStartAt'));
+    const pb = Date.parse(getProp(b, 'planned_start_at', 'plannedStartAt'));
+    return pa - pb;
+  });
+  let skipped = [];
+  if (policy === 'run_once') {
+    // run_once: exactly one compensating occurrence (the oldest) stays
+    // pending and goes through the ordinary offer path.
+    skipped = overdue.slice(1);
+  } else {
+    // skip (default): no compensation at all.
+    skipped = overdue;
+  }
+  const skipIds = new Set(skipped.map((o) => getProp(o, 'id', 'id')));
+  return {
+    keep: list.filter((o) => !skipIds.has(getProp(o, 'id', 'id'))),
+    skip: skipped,
+  };
+}
+
+/**
  * Generate due occurrences for a schedule. Returns an array of occurrence
  * objects ready for insertion (no run_id set yet — that's filled at handoff).
  * Accepts both DB row format (snake_case) and JS object format (camelCase).
@@ -396,11 +458,11 @@ function createSchedulerV1Queries(db) {
   const insertSchedule = db.prepare(`
     INSERT INTO automation_schedules_v1
       (id, user_id, project_name, profile_id, template_run_id, cron_expr,
-       time_of_day, days_of_week, timezone, is_active, next_fire_at,
-       last_fire_at, created_at, updated_at)
+       time_of_day, days_of_week, timezone, is_active, missed_policy,
+       next_fire_at, last_fire_at, created_at, updated_at)
     VALUES (@id, @userId, @projectName, @profileId, @templateRunId, @cronExpr,
-            @timeOfDay, @daysOfWeek, @timezone, @isActive, @nextFireAt,
-            @lastFireAt, @now, @now)
+            @timeOfDay, @daysOfWeek, @timezone, @isActive, @missedPolicy,
+            @nextFireAt, @lastFireAt, @now, @now)
   `);
 
   const insertOccurrence = db.prepare(`
@@ -482,6 +544,29 @@ function createSchedulerV1Queries(db) {
     ORDER BY planned_start_at ASC
   `);
 
+  // WMM-20261014-03: pending occurrences of one schedule that are older
+  // than now - grace (missed candidates). Uses the same (schedule_id,
+  // status) shape as getPendingBySchedule; the grace filter runs in SQL so
+  // the tick classifies only genuine overdues. run_id IS NULL guard is
+  // belt-and-braces (pending rows never carry a run by construction).
+  const getOverduePendingBySchedule = db.prepare(`
+    SELECT * FROM automation_schedule_occurrences_v1
+    WHERE schedule_id = ? AND status = 'pending'
+      AND planned_start_at < ?
+    ORDER BY planned_start_at ASC
+  `);
+
+  // WMM-20261014-03: schedules that HAVE overdue pending occurrences —
+  // classification targets. Deliberately NOT restricted to active/due
+  // schedules: a pending occurrence can age past the grace while the
+  // schedule's next_fire_at has already advanced (e.g. no grant arrived
+  // and the server was idle). Those must be classified too. Uses the
+  // (status, planned_start_at) shape; the schedule row is fetched after.
+  const getSchedulesWithOverduePending = db.prepare(`
+    SELECT DISTINCT schedule_id FROM automation_schedule_occurrences_v1
+    WHERE status = 'pending' AND planned_start_at < ?
+  `);
+
   // WMM-20261009-01: drawer/history view. Unlike the pending-only helpers
   // above (tick/run-now internals), the UI must see dispatch stages
   // (offered/granted/executing/terminal) — bounded, newest first.
@@ -506,6 +591,16 @@ function createSchedulerV1Queries(db) {
     ORDER BY planned_start_at ASC
   `);
 
+  // WMM-20261014-03: terminal transition into `skipped` for a set of
+  // occurrence ids in one transaction (the classifier's result, applied
+  // per schedule). Does not touch other columns except updated_at — the
+  // occurrence never had a run (pending rows carry none by construction).
+  const markSkippedStmt = db.prepare(`
+    UPDATE automation_schedule_occurrences_v1
+    SET status = 'skipped', updated_at = ?
+    WHERE id = ?
+  `);
+
   const getActiveSchedules = db.prepare(`
     SELECT * FROM automation_schedules_v1
     WHERE is_active = 1 AND (next_fire_at IS NULL OR next_fire_at <= ?)
@@ -521,6 +616,7 @@ function createSchedulerV1Queries(db) {
   return {
     create: (schedule) => {
       schedule.now = nowIso();
+      if (schedule.missedPolicy === undefined || schedule.missedPolicy === null) schedule.missedPolicy = 'skip';
       insertSchedule.run(schedule);
       return getSchedule.get(schedule.id);
     },
@@ -537,6 +633,18 @@ function createSchedulerV1Queries(db) {
     getDueOccurrences: (nowIso, limit) => getDueOccurrences.all(nowIso, limit),
     getOfferedOccurrences: (nowIso, limit) => getOfferedOccurrences.all(nowIso, limit),
     getPendingBySchedule: (scheduleId) => getPendingBySchedule.all(scheduleId),
+    getOverduePendingBySchedule: (scheduleId, cutoffIso) => getOverduePendingBySchedule.all(scheduleId, cutoffIso),
+    getSchedulesWithOverduePending: (cutoffIso) => getSchedulesWithOverduePending.all(cutoffIso).map((r) => r.schedule_id),
+    markSkipped: (ids) => {
+      if (!Array.isArray(ids) || ids.length === 0) return 0;
+      const tx = db.transaction(() => {
+        const now = nowIso();
+        let n = 0;
+        for (const id of ids) { markSkippedStmt.run(now, id); n++; }
+        return n;
+      });
+      return tx();
+    },
     getRecentBySchedule: (scheduleId) => getRecentBySchedule.all(scheduleId),
     updateStatus: (id, status, opts = {}) => {
       assertOccurrenceState(status);
@@ -572,8 +680,11 @@ module.exports = {
   SCHEDULE_OCCURRENCE_STATES,
   SCHEDULE_OCCURRENCE_NON_TERMINAL,
   SCHEDULE_OCCURRENCE_TERMINAL,
+  SCHEDULE_MISSED_POLICIES,
+  MISSED_GRACE_MS,
   createSchedulerV1Queries,
   computeDue,
+  classifyOverdue,
   parseCron,
   getWallParts,
   nextCronMatch,

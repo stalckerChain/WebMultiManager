@@ -113,6 +113,12 @@
         </template>
         <a-form-item :label="t('schedules.timezone')"><a-input v-model:value="editForm.timezone" @change="onEditCronInput" /></a-form-item>
         <a-form-item :label="t('schedules.active')"><a-switch v-model:checked="editForm.isActive" /></a-form-item>
+        <a-form-item :label="t('schedules.missedPolicy')">
+          <a-select v-model:value="editForm.missedPolicy">
+            <a-select-option value="skip">{{ t('schedules.missedSkip') }}</a-select-option>
+            <a-select-option value="run_once">{{ t('schedules.missedRunOnce') }}</a-select-option>
+          </a-select>
+        </a-form-item>
       </a-form>
     </a-modal>
 
@@ -172,7 +178,7 @@ const editing = ref(null);
 const occSchedule = ref(null);
 
 const form = reactive({ mode: 'week', projectName: '', profileId: '', timeOfDay: '', daysOfWeek: [], timezone: 'UTC', missedPolicy: 'skip', cronExpr: '' });
-const editForm = reactive({ mode: 'week', timeOfDay: '', daysOfWeek: [], timezone: 'UTC', isActive: true, cronExpr: '' });
+const editForm = reactive({ mode: 'week', timeOfDay: '', daysOfWeek: [], timezone: 'UTC', isActive: true, missedPolicy: 'skip', cronExpr: '' });
 const daysOptions = [0, 1, 2, 3, 4, 5, 6].map((d) => ({ label: String(d), value: d }));
 
 // WMM-20261011-02 §4.4: live preview (debounced 400ms) — one shared preview
@@ -343,6 +349,7 @@ function openEdit(record) {
   editForm.daysOfWeek = [...(record.daysOfWeek || [])];
   editForm.timezone = record.timezone || 'UTC';
   editForm.isActive = !!record.isActive;
+  editForm.missedPolicy = record.missedPolicy || 'skip';
   editForm.cronExpr = record.cronExpr || '';
   preview.value = [];
   previewError.value = '';
@@ -353,11 +360,13 @@ async function doSave() {
   if (!editing.value) return;
   saving.value = true;
   try {
+    const missed = { missedPolicy: editForm.missedPolicy };
     if (editForm.mode === 'cron') {
       await store.patchSchedule(editing.value.id, {
         cronExpr: editForm.cronExpr,
         timezone: editForm.timezone,
         isActive: editForm.isActive,
+        ...missed,
       });
     } else {
       await store.patchSchedule(editing.value.id, {
@@ -366,6 +375,7 @@ async function doSave() {
         daysOfWeek: editForm.daysOfWeek,
         timezone: editForm.timezone,
         isActive: editForm.isActive,
+        ...missed,
       });
     }
     showEdit.value = false;

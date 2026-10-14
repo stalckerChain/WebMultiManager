@@ -195,3 +195,63 @@ GUI/CP 与 WS 转发未改动。切片 3（按钮、聊天变更、与 HTTP 处�
   设置；写入后 best-effort `reload()`——halt 解除）。
 - DB 模式未变。回滚：移除循环/命令；切片 1 继续单向发送。
   Offset/去重为内存态，无害丢失。
+
+## 错过时隙策略（WMM-20261014-03，已实现）
+
+计划上的 `missed_policy` + 终态 `skipped` 发生项状态。切片 3 聊天
+按钮（「执行/忽略」）的前提——没有它就无处挂接。本切片不含
+Telegram 按钮、不改 offer 流。
+
+计划字段（create + PATCH，严格枚举，否则 `400
+INVALID_SCHEDULE_INPUT`；默认 `skip`；在计划 DTO 中返回）：
+
+- `skip` — 每个过期发生项直接进入终态 `skipped`。
+- `run_once` — 恰好一个补偿发生项（最旧的）保持 pending 并走普通
+  offer 路径；其余跳过。
+
+分类（runtime tick，生成之后、offer 之前）：
+
+- 过期 = pending 发生项，`planned_start_at < now -
+  MISSED_GRACE_MS`（60s 常量；15s tick 节拍的 4 倍）且无 run——覆盖
+  新生成的 catch-up 行与旧滞留（其计划的 `next_fire_at` 已前移）。
+- `skip`：全部过期 → `skipped`。`run_once`：最旧的保持 pending
+  （普通 offer → grant → run，无特殊路径），其余 → `skipped`。
+- 幂等：`skipped` 是终态，重复 tick 看不到过期 pending 行；
+  `next_fire_at` 照旧前进（UNIQUE(schedule, planned_start_at) 为
+  兜底）。
+- 切片前计划行读出 `missed_policy='skip'`（列默认值）——与切片前
+  行为相同（无补偿）。
+
+API 面（无新路由；gateway 未动）：
+
+- `POST /api/v1/schedules { ..., missedPolicy? }`、
+  `PATCH /api/v1/schedules/:id { ..., missedPolicy? }`——CP
+  （fail-fast）与 runtime（defense in depth）双重严格 `skip|run_once`。
+- 计划 DTO 携带 `missedPolicy`（CP `safeScheduleDto` + runtime
+  `schedDto`）。
+- `GET /api/v1/schedules/:id/occurrences`——发生项状态现含
+  `skipped`；skipped 从不会被 offer（offer 查询仅返回 pending），但
+  在列表与按计划计数中可见；`getByStatus('skipped')` 是切片 3 的
+  消费者。
+- GUI：创建与编辑计划模态框中的 missed-policy 选择器
+  （`skip|run_once`，默认 `skip`）、store 透传、发生项抽屉中的
+  `skipped` 徽章、i18n ru/en/zh。
+
+DB（两次迁移均为附加、幂等，同一 `migrateTables` 通过内完成）：
+
+1. `ALTER TABLE automation_schedules_v1 ADD COLUMN missed_policy TEXT
+   NOT NULL DEFAULT 'skip' CHECK(missed_policy IN ('skip','run_once'))`
+   ——附加、无需 backup 门（ALTER ADD COLUMN 非破坏性），之后
+   integrity_check。
+2. `automation_schedule_occurrences_v1.status` 的 CHECK 扩展以加入
+   `skipped`——SQLite 无法 ALTER CHECK，故在单事务中 copy→drop→rename
+   重建（`migrateAutomationV1Statuses` 模式）：drop 周围 FK OFF
+   （schedule FK 不得级联），行 1:1，索引 + UNIQUE 恢复，之后
+   integrity_check + foreign_key_check。窄 CHECK 通过静态
+   `sqlite_master.sql` 读取（令牌 `'skipped'`）检测，无 probe 行。
+   backup 门（fail-closed，仅 file DB——重建前
+   `createSchedulerBackupSync` + `checkBackupIntegrity`；内存库跳过）。
+
+回滚：revert 代码——列被忽略，旧代码从不创建 `skipped` 行（读到
+的行原样返回；降级行为已文档化）。无需数据回滚（附加 + 终态
+状态）；按 TS §20/§24 从备份恢复。

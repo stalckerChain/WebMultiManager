@@ -386,6 +386,7 @@
     "stCompleted": "已完成",
     "stFailed": "失败",
     "stCancelled": "已取消",
+    "stSkipped": "已跳过",
     "stUnknown": "未知",
     "grant": "授权",
     "run": "运行",

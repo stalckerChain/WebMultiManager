@@ -1775,17 +1775,19 @@ function createControlPlaneRouter(options = {}) {
   const SCHED_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
   function safeScheduleDto(body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
-    const keys = ['id', 'projectName', 'profileId', 'timeOfDay', 'daysOfWeek', 'timezone', 'isActive', 'nextFireAt', 'lastFireAt', 'createdAt', 'updatedAt', 'cronExpr'];
+    const keys = ['id', 'projectName', 'profileId', 'timeOfDay', 'daysOfWeek', 'timezone', 'isActive', 'nextFireAt', 'lastFireAt', 'createdAt', 'updatedAt', 'cronExpr', 'missedPolicy'];
     if (Object.keys(body).some((k) => !keys.includes(k))) return null;
     if (typeof body.id !== 'string' || !SCHED_UUID_RE.test(body.id)) return null;
     if (typeof body.projectName !== 'string' || !body.projectName) return null;
     if (body.profileId !== null && body.profileId !== undefined && (typeof body.profileId !== 'string' || !SCHED_UUID_RE.test(body.profileId))) return null;
     if (body.cronExpr !== undefined && body.cronExpr !== null && typeof body.cronExpr !== 'string') return null;
+    if (body.missedPolicy !== undefined && body.missedPolicy !== 'skip' && body.missedPolicy !== 'run_once') return null;
     return {
       id: body.id, projectName: body.projectName, profileId: body.profileId || null,
       cronExpr: body.cronExpr || null,
       timeOfDay: body.timeOfDay, daysOfWeek: body.daysOfWeek, timezone: body.timezone || 'UTC',
-      isActive: !!body.isActive, nextFireAt: body.nextFireAt || null, lastFireAt: body.lastFireAt || null,
+      isActive: !!body.isActive, missedPolicy: body.missedPolicy || 'skip',
+      nextFireAt: body.nextFireAt || null, lastFireAt: body.lastFireAt || null,
       createdAt: body.createdAt || null, updatedAt: body.updatedAt || null,
     };
   }
@@ -1794,7 +1796,7 @@ function createControlPlaneRouter(options = {}) {
     const keys = ['id', 'scheduleId', 'projectName', 'profileId', 'status', 'plannedStartAt', 'scheduledFor', 'grantId', 'grantedAt', 'runId', 'attemptCount', 'errorCode', 'createdAt', 'updatedAt'];
     if (Object.keys(body).some((k) => !keys.includes(k))) return null;
     if (typeof body.id !== 'string' || !SCHED_UUID_RE.test(body.id)) return null;
-    if (!['pending', 'offered', 'granted', 'executing', 'completed', 'failed', 'cancelled'].includes(body.status)) return null;
+    if (!['pending', 'offered', 'granted', 'executing', 'completed', 'failed', 'cancelled', 'skipped'].includes(body.status)) return null;
     return { ...body };
   }
   function sendScheduleError(res, err) {
@@ -1897,8 +1899,9 @@ function createControlPlaneRouter(options = {}) {
       }
       if (op === 'patchSchedule') {
         const b = req.body || {};
-        const allowed = ['timeOfDay', 'daysOfWeek', 'timezone', 'isActive', 'cronExpr'];
+        const allowed = ['timeOfDay', 'daysOfWeek', 'timezone', 'isActive', 'cronExpr', 'missedPolicy'];
         if (typeof b !== 'object' || Array.isArray(b) || !Object.keys(b).length || Object.keys(b).some((k) => !allowed.includes(k))) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
+        if (b.missedPolicy !== undefined && b.missedPolicy !== 'skip' && b.missedPolicy !== 'run_once') throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
         // WMM-20261011-02: cronExpr in patch — string (set/switch) or null
         // (clear back to weekly). Same grammar + never-fires fail-fast.
         if (b.cronExpr !== undefined && b.cronExpr !== null) {

@@ -227,6 +227,8 @@ describe('scheduler v1 queries', () => {
     expect(SCHEDULE_OCCURRENCE_NON_TERMINAL).toContain('granted');
     expect(SCHEDULE_OCCURRENCE_TERMINAL).toContain('completed');
     expect(SCHEDULE_OCCURRENCE_TERMINAL).toContain('failed');
-    expect(SCHEDULE_OCCURRENCE_STATES).toHaveLength(7);
+    // WMM-20261014-03: skipped joins as the 8th state — terminal, never offered.
+    expect(SCHEDULE_OCCURRENCE_STATES).toHaveLength(8);
+    expect(SCHEDULE_OCCURRENCE_TERMINAL).toContain('skipped');
   });
 });

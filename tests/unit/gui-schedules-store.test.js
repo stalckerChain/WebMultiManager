@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { setActivePinia, createPinia } from 'pinia';
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
 
 // Store contract: exact v1 paths/methods/bodies, DTOs without secrets.
 vi.mock('../../gui/src/renderer/api/client.js', () => ({
@@ -161,7 +163,7 @@ describe('Schedules store contract (WMM-20261007-02)', () => {
     await store.fetchSchedules();
     const counts = await store.fetchOccCounts();
     expect(counts[SCHED.id]).toEqual({
-      pending: 1, offered: 1, granted: 1, executing: 0, completed: 0, failed: 0, cancelled: 0,
+      pending: 1, offered: 1, granted: 1, executing: 0, completed: 0, failed: 0, cancelled: 0, skipped: 0,
     });
     expect(counts[schedB.id].completed).toBe(1);
   });
@@ -177,5 +179,27 @@ describe('Schedules store contract (WMM-20261007-02)', () => {
     await store.fetchSchedules();
     const counts = await store.fetchOccCounts();
     expect(counts).toEqual({});
+  });
+
+  // WMM-20261014-03: patchSchedule passes missedPolicy through (edit modal).
+  it('patchSchedule passes missedPolicy through (WMM-20261014-03)', async () => {
+    client.patch.mockResolvedValue({ data: { ...SCHED, missedPolicy: 'run_once' } });
+    client.get.mockResolvedValue({ data: { items: [] } });
+    const store = useSchedulesStore();
+    await store.patchSchedule(SCHED.id, { isActive: true, missedPolicy: 'run_once' });
+    expect(client.patch).toHaveBeenCalledWith(`/api/v1/schedules/${SCHED.id}`, { isActive: true, missedPolicy: 'run_once' });
+  });
+
+  // WMM-20261014-03: i18n keys for the missed-policy select and the skipped
+  // badge exist in all three product languages.
+  it('missed-policy + skipped i18n keys exist in ru/en/zh (WMM-20261014-03)', async () => {
+    const root = resolve(import.meta.dirname ?? '.', '../..');
+    for (const lang of ['ru', 'en', 'zh']) {
+      const dict = JSON.parse(readFileSync(resolve(root, `gui/src/renderer/i18n/${lang}.json`), 'utf-8'));
+      expect(typeof dict.schedules.missedPolicy).toBe('string');
+      expect(typeof dict.schedules.missedSkip).toBe('string');
+      expect(typeof dict.schedules.missedRunOnce).toBe('string');
+      expect(typeof dict.schedules.stSkipped).toBe('string');
+    }
   });
 });

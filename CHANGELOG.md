@@ -6,6 +6,64 @@
 
 ## Unreleased
 
+### Added (WMM-20261014-03: missed-политика шедулера, предусловие P-4 срез 3)
+
+- **Колонка `missed_policy`** на `automation_schedules_v1` (ADD COLUMN
+  `TEXT NOT NULL DEFAULT 'skip'` CHECK `('skip','run_once')`, аддитивно,
+  backup-гейт не нужен, integrity_check после): политика обработки
+  пропущенных срабатываний расписания; pre-срез строки читаются как
+  `skip` (поведение до среза — без компенсации).
+- **Терминальный статус `skipped`** в `automation_schedule_occurrences_v1`:
+  CHECK-widening rebuild copy→drop→rename в одной транзакции (паттерн
+  `migrateAutomationV1Statuses`), FK OFF вокруг drop, строки 1:1,
+  индексы + UNIQUE восстановлены; детект узкого CHECK — статическим
+  чтением `sqlite_master.sql` (токен `'skipped'`, без probe-строк);
+  backup-гейт fail-closed (`createSchedulerBackupSync` +
+  `checkBackupIntegrity` до rebuild, file-DB; memory-DB без бэкапа);
+  integrity_check + foreign_key_check после.
+- **Классификация просрочки в тике** (`scheduler-v1-integration.js`,
+  после генерации, ДО offer): pending occurrence старше
+  `MISSED_GRACE_MS` (60с, 4×15с тик) и без run → по политике
+  расписания: `skip` — все в `skipped`; `run_once` — самая старая
+  остаётся pending (обычный offer→grant→run, без спецпутей), остальные
+  в `skipped`. Чистая функция `classifyOverdue(occurrences, policy,
+  now)` + запросы `getSchedulesWithOverduePending` /
+  `getOverduePendingBySchedule` / `markSkipped` (одна транзакция на
+  расписание). Идемпотентно (skipped терминален); лавин catch-up до
+  100 occurrences больше нет; `next_fire_at` двигается как раньше.
+- **API**: `missedPolicy` (`skip|run_once`, strict enum → 400
+  `INVALID_SCHEDULE_INPUT`) в create и PATCH `/api/v1/schedules`
+  (CP fail-fast + runtime defense-in-depth), в schedule-DTO
+  (`safeScheduleDto` + `schedDto`); статус `skipped` в occurrence-DTO
+  (список, счётчики, `getByStatus('skipped')` — потребитель кнопок
+  среза 3). Gateway без изменений (новых путей нет).
+- **GUI**: селект политики в модалках создания И редактирования
+  расписания (по умолчанию `skip`), store passthrough
+  (`patchSchedule`), бейдж `skipped` в drawer occurrences
+  (`occStatusMeta`), i18n ru/en/zh (`missedPolicy`, `missedSkip`,
+  `missedRunOnce`, `stSkipped`).
+- **Тесты**: `tests/unit/scheduler-missed.test.js` (11 —
+  skip/run_once/граница 59|61с/cutoff/идемпотентность/camelCase),
+  `tests/unit/migration-missed.test.js` (3 — fresh + pre-срез no-op +
+  pre-срез default-policy), `tests/unit/scheduler-missed-tick.test.js`
+  (7 — skip-3h-idle + второй тик no-op + run_once kept→offer + в
+  grace не классифицируется + mixed + getByStatus read-back),
+  `tests/unit/scheduler-runtime-api.test.js` (+3 — round-trip через
+  PATCH + strict enum), `tests/unit/gui-schedules-store.test.js` (+2 —
+  patch passthrough + i18n×3), `tests/unit/gui-schedule-status.test.js`
+  (обновление матрицы на 8 стадий). Соседи: handoff/wiring-фикстуры
+  сеются внутри grace-окна (10с вместо 60с).
+- **Документация**: `docs/DATABASE.md` (раздел с обеими миграциями и
+  семантикой skipped), `docs/API.md` + `.en` + `.zh` (поле, дефолт,
+  grace 60с, skipped-бейдж), этот файл.
+- **Rollback**: revert кода — колонка игнорируется, skipped-строки
+  старый код не создаёт (прочитанные отдаёт как есть; degrade
+  задокументирован). Откат данных не требуется (аддитивно +
+  терминальный статус); при аварии — restore из backup (TS §20/§24).
+- **Scope**: без Telegram-кнопок (срез 3), без run_many/догона всех
+  пропусков (запрещено TS §16.3), без правок offer-flow/грантов,
+  `computeDue` cap 100 остаётся backstop'ом.
+
 ### Added (WMM-20261014-02: Telegram входящие + команды, порт MM P-4, срез 2)
 
 - **Цикл входящих `getUpdates`** в `src/notify/telegram.js`: long poll

@@ -268,6 +268,44 @@ dispatch-решения её не читают). Policy-гейт живёт в �
 `cp_dispatch_grants` для него 0; тик маппит отказ в occurrence `failed`
 с тем же кодом. Runtime DB без миграций; downgrade = ignore column.
 
+## Missed-политика расписаний (WMM-20261014-03)
+
+Runtime DB — два DDL-diff'а, оба аддитивны, обе миграции идемпотентны,
+обе выполняются в одном `migrateTables` (ensureSchedulerV1Tables):
+
+1. **ADD COLUMN** `automation_schedules_v1.missed_policy TEXT NOT NULL
+   DEFAULT 'skip'` (CHECK `IN ('skip','run_once')`). Аддитивно, backup-гейт
+   НЕ нужен (ALTER ADD COLUMN не деструктивен), integrity_check после.
+   Pre-срез строки читаются как `skip` — поведение до среза (без
+   компенсации). Откат кода: колонка игнорируется; откат данных не
+   требуется.
+
+2. **CHECK-widening** `automation_schedule_occurrences_v1.status`: новое
+   терминальное значение `skipped`. SQLite не умеет ALTER CHECK — rebuild
+   copy→drop→rename в одной транзакции (паттерн
+   `migrateAutomationV1Statuses`): FK OFF вокруг drop (чтобы schedule-FK не
+   каскаднул), все строки переносятся 1:1, индексы + UNIQUE
+   (`uq_occurrences_v1_schedule_planned`) восстанавливаются. Детект узкого
+   CHECK — **статическим чтением `sqlite_master.sql`** (ищется токен
+   `'skipped'` в DDL), без probe-строк — проще и детерминированнее проб.
+   Backup-гейт (fail-closed, как `dropLegacyAutomationTables`): file-DB —
+   `createSchedulerBackupSync` + `checkBackupIntegrity` ДО rebuild;
+   memory-DB — без бэкапа (нечего терять). После rebuild —
+   `integrity_check` + `foreign_key_check`, при провале — throw.
+
+Семантика `skipped`: терминальный статус просроченного occurrence,
+который по политике расписания (`skip` — все, `run_once` — все кроме
+самой старой) НЕ получает компенсирующего запуска. Классификация
+выполняется в тике ДО offer-подбора: pending occurrence с
+`planned_start_at < now - MISSED_GRACE_MS` (60с, константа
+`src/scheduler/scheduler-v1.js`) и без run → `skipped` (для `run_once`
+старейшая остаётся pending и идёт обычным offer-путём). Повторный тик —
+no-op (skipped терминален). Предполётная «лавина» до 100 catch-up
+occurrences (`computeDue` cap) больше не создаётся. Rollback данных не
+требуется (аддитивно + терминальный статус); downgrade-поведение:
+старый код `skipped`-строки не создаёт, прочитанные отдаёт как есть.
+Восстановление при аварии — restore из backup (TS §20/§24).
+
 ## Dispatch-status readers (WMM-20261009-02, схемы без изменений)
 
 Только SELECT поверх существующих таблиц/индексов

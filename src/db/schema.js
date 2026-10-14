@@ -365,6 +365,112 @@ function ensureSchedulerV1Tables(db) {
   }
   // Idempotency: UNIQUE(schedule, plannedStartAt) for pre-existing v1 tables.
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS uq_occurrences_v1_schedule_planned ON automation_schedule_occurrences_v1(schedule_id, planned_start_at)');
+  // WMM-20261014-03: missed_policy ADD COLUMN (additive; new CREATE TABLE
+  // above already carries it, so this only fires for pre-slice tables).
+  const schedCols = db.pragma('table_info(automation_schedules_v1)').map((r) => r.name);
+  if (!schedCols.includes('missed_policy')) {
+    db.exec("ALTER TABLE automation_schedules_v1 ADD COLUMN missed_policy TEXT NOT NULL DEFAULT 'skip'");
+  }
+  // WMM-20261014-03: occurrence CHECK widening — `skipped` terminal status
+  // (the missed classifier's target). SQLite cannot ALTER a CHECK in place;
+  // detection is a STATIC read of the stored DDL in sqlite_master (does the
+  // occurrence CHECK contain the 'skipped' token?) — deterministic and
+  // cheaper than probe rows. Rebuild follows the migrateAutomationV1Statuses
+  // pattern: backup gate (file DBs) -> copy -> drop -> rename in one
+  // transaction with FK OFF -> integrity_check + foreign_key_check.
+  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='automation_schedule_occurrences_v1'").get();
+  const ddl = row && row.sql ? row.sql : '';
+  // Token match on the status CHECK value list, not a substring of any
+  // identifier: 'skipped' appears only inside the status CHECK literal set.
+  const hasSkipped = /'skipped'/.test(ddl);
+  if (!hasSkipped) {
+    widenOccurrenceStatuses(db);
+  }
+}
+
+// WMM-20261014-03: CHECK widening for automation_schedule_occurrences_v1 —
+// add the terminal `skipped` status. Pattern mirrors migrateAutomationV1Statuses
+// (rebuild copy -> drop -> rename in one transaction; FK OFF around the drop
+// so the schedule FK does not cascade; integrity + FK checks after commit).
+// Backup gate: file DBs only, fail-closed (createSchedulerBackupSync +
+// checkBackupIntegrity); memory DBs skip it (nothing to lose). Idempotent:
+// caller only invokes when the static sqlite_master read shows no 'skipped'.
+function widenOccurrenceStatuses(db) {
+  // Step 1: hot backup BEFORE the destructive rebuild (file DBs only).
+  let backupPath = null;
+  try {
+    const list = db.pragma('database_list');
+    const main = list.find((r) => r.name === 'main');
+    const isMemoryDb = !main || !main.file || main.file === '' || main.file === ':memory:';
+    if (!isMemoryDb) {
+      backupPath = createSchedulerBackupSync(db);
+      const integrity = checkBackupIntegrity(backupPath);
+      if (integrity !== 'ok') {
+        throw new Error(`Occurrence widening backup integrity check failed: ${integrity}`);
+      }
+    }
+  } catch (err) {
+    // Backup is a gate, not a checkbox: without a verified backup the
+    // rebuild is forbidden (same rule as the 10-04 legacy drop).
+    throw new Error(`Occurrence status widening blocked (backup failed): ${err.message}`);
+  }
+
+  // Step 2: rebuild in one transaction. PRAGMA foreign_keys cannot be
+  // toggled inside a transaction; OFF is set before it and restored after.
+  db.exec('PRAGMA foreign_keys = OFF');
+  const mig = db.transaction(() => {
+    db.exec(`CREATE TABLE automation_schedule_occurrences_v1_new (
+  id TEXT PRIMARY KEY,
+  schedule_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  project_name TEXT NOT NULL,
+  profile_id TEXT,
+  template_run_id TEXT NOT NULL,
+  run_id TEXT,
+  run_manifest TEXT,
+  task_ids_json TEXT,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','offered','granted','executing','completed','failed','cancelled','skipped')),
+  planned_start_at TEXT NOT NULL,
+  scheduled_for TEXT NOT NULL,
+  granted_at TEXT,
+  grant_id TEXT,
+  completed_at TEXT,
+  error_code TEXT,
+  error_message TEXT,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  next_retry_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (schedule_id) REFERENCES automation_schedules_v1(id) ON DELETE CASCADE
+);
+INSERT INTO automation_schedule_occurrences_v1_new
+  (id, schedule_id, user_id, project_name, profile_id, template_run_id,
+   run_id, run_manifest, task_ids_json, status, planned_start_at, scheduled_for,
+   granted_at, grant_id, completed_at, error_code, error_message,
+   attempt_count, next_retry_at, created_at, updated_at)
+  SELECT id, schedule_id, user_id, project_name, profile_id, template_run_id,
+   run_id, run_manifest, task_ids_json, status, planned_start_at, scheduled_for,
+   granted_at, grant_id, completed_at, error_code, error_message,
+   attempt_count, next_retry_at, created_at, updated_at
+  FROM automation_schedule_occurrences_v1;
+DROP TABLE automation_schedule_occurrences_v1;
+ALTER TABLE automation_schedule_occurrences_v1_new RENAME TO automation_schedule_occurrences_v1;
+CREATE INDEX IF NOT EXISTS idx_occurrences_v1_user_status ON automation_schedule_occurrences_v1(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_occurrences_v1_scheduled_for ON automation_schedule_occurrences_v1(scheduled_for, status);
+CREATE INDEX IF NOT EXISTS idx_occurrences_v1_grant_id ON automation_schedule_occurrences_v1(grant_id);
+CREATE INDEX IF NOT EXISTS idx_occurrences_v1_next_retry ON automation_schedule_occurrences_v1(next_retry_at);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_occurrences_v1_schedule_planned ON automation_schedule_occurrences_v1(schedule_id, planned_start_at);`);
+  });
+  mig();
+  db.exec('PRAGMA foreign_keys = ON');
+
+  // Step 3: integrity + foreign-key checks after the rebuild (TS §20).
+  const integrity = db.prepare('PRAGMA integrity_check').pluck().get();
+  if (integrity !== 'ok' || db.prepare('PRAGMA foreign_key_check').all().length > 0) {
+    throw new Error('Occurrence status widening integrity check failed');
+  }
+
+  try { require('../logger').logger.info({ backupPath: backupPath || 'memory' }, 'Occurrence status CHECK widened (skipped) (WMM-20261014-03)'); } catch { /* ignore */ }
 }
 
 // WMM-20261013-01: profile-data KV ensure. Unconditional, idempotent
@@ -746,4 +852,4 @@ function checkBackupIntegrity(backupPath) {
   }
 }
 
-module.exports = { createTables, migrateTables, migrateAutomationV1Statuses, dropLegacyAutomationTables, createSchedulerBackupSync, checkBackupIntegrity, BROWSER_LIFECYCLE_TABLES_SQL, AUTOMATION_V1_TABLES_SQL, PROFILE_DATA_TABLE_SQL, SCHEDULER_V1_TABLES_SQL: require('../scheduler/scheduler-v1').SCHEDULER_V1_TABLES_SQL };
+module.exports = { createTables, migrateTables, migrateAutomationV1Statuses, dropLegacyAutomationTables, createSchedulerBackupSync, checkBackupIntegrity, ensureSchedulerV1Tables, widenOccurrenceStatuses, BROWSER_LIFECYCLE_TABLES_SQL, AUTOMATION_V1_TABLES_SQL, PROFILE_DATA_TABLE_SQL, SCHEDULER_V1_TABLES_SQL: require('../scheduler/scheduler-v1').SCHEDULER_V1_TABLES_SQL };

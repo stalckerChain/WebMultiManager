@@ -18,7 +18,7 @@
 
 const { logger } = require('../logger');
 const { getDatabase } = require('../db');
-const { createSchedulerV1Queries, computeDue, computeNextFromTimeOfDay, computeNextFromCron, SCHEDULE_OCCURRENCE_NON_TERMINAL } = require('./scheduler-v1');
+const { createSchedulerV1Queries, computeDue, computeNextFromTimeOfDay, computeNextFromCron, SCHEDULE_OCCURRENCE_NON_TERMINAL, classifyOverdue, MISSED_GRACE_MS } = require('./scheduler-v1');
 const { createSchedulerArbiterClient, POLL_INTERVAL_MS } = require('../control-plane/scheduler-arbiter-client');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -122,6 +122,35 @@ function createRuntimeScheduler(opts) {
         } else {
           const next = computeNextFromTimeOfDay(new Date(), schedule.time_of_day, daysOfWeekRaw || [], schedule.timezone);
           sq.updateNextFire(schedule.id, next ? next.toISOString() : null, schedule.last_fire_at);
+        }
+      }
+
+      // WMM-20261014-03: missed classification — AFTER generation, BEFORE
+      // the offer stage. A pending occurrence older than now - grace with
+      // no run is overdue; the schedule's missed_policy decides what
+      // happens (skip → all skipped; run_once → oldest stays pending for
+      // the ordinary offer, the rest skipped). Idempotent: skipped is
+      // terminal, so a repeated tick sees no overdue pending rows. The
+      // UNIQUE(schedule, planned_start_at) guard plus the advancing
+      // next_fire_at above ensure the same window is never regenerated.
+      // Targets are ALL schedules with overdue pending rows — not just
+      // active/due ones: a pending occurrence can age past the grace while
+      // next_fire_at already advanced (no grant + idle server).
+      const classifyNow = new Date();
+      const graceCutoff = new Date(classifyNow.getTime() - MISSED_GRACE_MS).toISOString();
+      for (const scheduleId of sq.getSchedulesWithOverduePending(graceCutoff)) {
+        const overdue = sq.getOverduePendingBySchedule(scheduleId, graceCutoff);
+        if (overdue.length === 0) continue;
+        const schedule = sq.getSchedule(scheduleId);
+        if (!schedule) continue;
+        // Pre-slice rows carry missed_policy='skip' by DEFAULT — the column
+        // default matches the pre-slice behaviour (no compensation).
+        const policy = schedule.missed_policy === 'run_once' ? 'run_once' : 'skip';
+        const { skip } = classifyOverdue(overdue, policy, classifyNow);
+        const skipIds = skip.map((o) => o.id);
+        if (skipIds.length > 0) {
+          const n = sq.markSkipped(skipIds);
+          logger.info({ scheduleId, policy, skipped: n }, 'Missed occurrences classified');
         }
       }
 
