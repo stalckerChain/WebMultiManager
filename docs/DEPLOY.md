@@ -562,7 +562,8 @@ final proof: `docs/CLOAKBROWSER_LAUNCH_PARITY_RESULT.md`.
 - GUI-экраны и self-service администрация пользователей
 - Shared read-only automation catalogue delivery/versioning
 - Health checks
-- Backup/restore procedures
+- Backup/restore procedures — backup внутри контейнеров ✅ (WMM-20261014-05
+  rev.2); restore + выгрузка — follow-ups
 - Deployment scripts
 - Monitoring и alerting
 
@@ -642,6 +643,43 @@ FROM nginx:alpine
 COPY gui/dist /usr/share/nginx/html
 COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
 ```
+
+## Периодические бэкапы внутри контейнеров (WMM-20261014-05)
+
+Каждый контейнер (runtime per-user и control plane) сам делает проверенные
+бэкапы своей SQLite в собственный persistent volume. Данные пользователя
+не покидают его volume: наружу (API, монтирование, хост-скрипты, cron)
+бэкапы в этом срезе не отдаются никак — планировщик встроен в процесс.
+
+Механика (единый модуль `src/backup/index.js`, два процесса):
+
+- **Первый снапшот** — при bootstrap (как раньше, `performBackup`);
+- **Дальше — loop**: `startBackupLoop({ db, getBackupDir, intervalMs })`,
+  тик раз в 24 часа (дефолт). Каждый тик: `db.backup()` →
+  `PRAGMA integrity_check` копии (не `ok` → бэкап удаляется, warn) →
+  sidecar JSON (`created_at`, `source`, `version`, `integrity`) →
+  retention-чистка. Всё best-effort: ошибка → warn-лог, цикл живёт,
+  сервер не падает. Перекрытие: тик при ещё не законченном прогоне
+  скипается (очереди нет).
+- **Где лежат**: runtime — `<dataDir>/backups` (persistent volume
+  пользователя); control plane — `<каталог WEBMM_CP_DB_PATH>/backups`
+  (по умолчанию `<ROOT>/control-plane/backups` на host-томе control plane).
+- **Retention**: пары `app_*.db` + sidecar старше 7 дней (дефолт)
+  удаляются; чужие файлы и исторические бэкапы без sidecar не трогаются.
+- **Останов**: при SIGTERM/SIGINT оба процесса останавливают loop до
+  teardown БД (таймер `unref` и так не держит процесс).
+- **Права**: каталог бэкапов создаётся с `0700`, sidecar — `0600`.
+  Бэкап содержит те же plaintext-секреты, что и прод-БД (граница
+  api_token), поэтому живёт только в изолированном per-user volume —
+  шифрование в этом срезе не делается (follow-up).
+- **Политика**: бэкапятся только SQLite-БД (runtime app.db + CP db);
+  profile-директории (`/data/profiles`) не бэкапятся — файловая копия
+  при пишущем браузере неконсистентна, профили переживают recreation
+  через persistent volumes.
+
+Follow-ups (следующие срезы, не в этом): выгрузка бэкапов пользователем
+(download endpoint / volume-инструкция), restore-процедура (после
+выгрузки/загрузки), S3/offsite, шифрование, systemd-альтернативы.
 
 ## Локальная сеть / DMZ (доверенная сеть, без выхода наружу)
 

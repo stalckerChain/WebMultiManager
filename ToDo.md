@@ -112,6 +112,10 @@ suites без регрессий, lint 0 errors; review re-proof лично).
 (callback_query-ветка + 6 действий + proactive skipped + /missed + shared
 run-now/executor-holder без смены HTTP; suites без регрессий, lint 0 errors;
 review re-proof лично). Порты MM P-1..P-4 закрыты целиком.
+**Бэкапы внутри контейнеров (MVP №19, rev.2)** COMPLETED 2026-10-14
+(in-process loop 24ч + verify + sidecar + retention в runtime и CP,
+данные не покидают volume; suites без новых падений, lint 0 errors;
+review re-proof лично). Follow-ups: выгрузка пользователем, restore.
 **Missed-политика шедулера (предусловие кнопок P-4)** COMPLETED 2026-10-14
 (`missed_policy` skip/run_once + терминальный `skipped` с CHECK-widening
 под backup-гейтом + классификация в тике + поле в API/CP/GUI; suites без

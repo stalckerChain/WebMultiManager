@@ -100,6 +100,27 @@ async function main() {
     await reconcileOnBoot({ database, provisionerCall, listEntries: registry.listEntries, setState: registry.setState });
   } catch { /* reconcile already logs; boot continues with registry truth */ }
 
+  // WMM-20261014-05: периодические бэкапы CP-БД внутри контейнера. Тот же
+  // модуль, что и у runtime; каталог — <WEBMM_CP_DB_PATH dir>/backups (или
+  // <dataDir>/backups). Best-effort: сбой loop'а не роняет control plane.
+  let backupLoop = null;
+  try {
+    const cpDbPath = process.env.WEBMM_CP_DB_PATH;
+    const backupModule = require('../src/backup');
+    backupLoop = backupModule.startBackupLoop({
+      db: database,
+      getBackupDir: () => {
+        const path = require('path');
+        const base = cpDbPath
+          ? path.dirname(cpDbPath)
+          : backupModule.getBackupDir().replace(/[\\/]backups$/, '');
+        return path.join(base, 'backups');
+      },
+      logger,
+    });
+  } catch (err) {
+    logger.warn({ component: 'control-plane', err: err.message }, 'Backup loop не запущен (некритично)');
+  }
   const app = express();
   const streamRegistry = createStreamRegistry();
   // 1 MiB parser cap so the bounded batch import workflow (§5.1, max 1 MiB /
@@ -131,6 +152,8 @@ async function main() {
   logger.info(`control-plane listening on http://${host}:${port}`);
   const shutdown = () => {
     arbiterHandle.stop();
+    // WMM-20261014-05: stop CP backup loop before server close.
+    try { if (backupLoop) backupLoop.stop(); } catch { /* ignore */ }
     try { streamRegistry.closeAll(); } catch { /* ignore */ }
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 5000).unref();

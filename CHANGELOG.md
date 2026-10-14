@@ -6,6 +6,33 @@
 
 ## Unreleased
 
+### Added (WMM-20261014-05 rev.2: бэкапы внутри контейнеров, MVP №19)
+
+- **In-process backup loop**: `startBackupLoop({ db, getBackupDir,
+  intervalMs })` в `src/backup/index.js` — тик раз в 24ч (дефолт), первый
+  снапшот по-прежнему сразу при bootstrap. Best-effort: ошибка прогона →
+  warn, цикл живёт; перекрытие — тик при незаконченном прогоне скипается
+  (очереди нет); таймер `unref`; `stop()` при shutdown обоих процессов.
+- **Verify + sidecar**: каждый бэкап после `db.backup()` проходит
+  `PRAGMA integrity_check` (`integrity != ok` → файл удаляется, throw →
+  warn в loop) + sidecar JSON (`created_at`, `source`, `version`,
+  `integrity`). `checkBackupIntegrity`/`writeSidecar`/`sidecarPathFor`
+  экспортированы из модуля.
+- **Retention-параметр**: `cleanupOldBackups(dir, days)` — пары
+  `app_*.db`+sidecar старше N дней (дефолт 7) удаляются; чужие файлы и
+  исторические бэкапы без sidecar целы. Каталог бэкапов `0700`,
+  sidecar `0600`.
+- **Wiring двух процессов**: runtime (`src/bootstrap.js` рядом с
+  boot-вызовом, `getBackupLoop` в `createShutdownHandler` +
+  `src/index.js`) и control plane (`scripts/webmm-control-plane.js`,
+  каталог `<WEBMM_CP_DB_PATH dir>/backups`, stop в его shutdown). Один
+  модуль, два процесса; вызывающее поведение boot-бэкапа не менялось.
+- **Политика**: только SQLite (profile-директории не бэкапятся), данные
+  не покидают per-user volume (нет API/монтирования/egress —
+  egress-гейт `grep require net|http|fetch src/backup/` пуст).
+- Тесты: `tests/unit/backup-loop.test.js` (19 кейсов: тик/stop/ошибка/
+  unref/перекрытие/concurrent-writes/verify/sidecar/retention-параметр).
+
 ### Added (WMM-20261014-04: Telegram callback-кнопки управления, порт MM P-4 срез 3)
 
 - **Callback-кнопки в чате**: `allowed_updates` расширен до

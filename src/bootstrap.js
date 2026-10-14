@@ -53,6 +53,10 @@ async function runBootstrap(deps = {}) {
   // bindings are owned by LocalXvfbRuntime and stay 127.0.0.1 regardless.
   const host = deps.host != null ? deps.host : (process.env.MM_LISTEN_HOST || '127.0.0.1');
 
+  // WMM-20261014-05: handle периодического бэкап-loop'а (останавливается
+  // в shutdown). null до старта / при сбое.
+  let backupLoop = null;
+
   initDatabase();
 
   const db = getDatabase();
@@ -105,6 +109,16 @@ async function runBootstrap(deps = {}) {
       const performBackup = deps.performBackup || require('./backup').performBackup;
       performBackup(db).catch((err) => logger.warn(`Hot backup пропущен (некритично): ${err.message}`));
     } catch { /* ignore */ }
+    // WMM-20261014-05: периодические бэкапы внутри контейнера. Boot-вызов
+    // выше (первый снапшот сразу) не трогаем — loop доливает следующие по
+    // интервалу (24ч дефолт). Best-effort: сбой loop'а не блокирует boot.
+    try {
+      backupLoop = deps.startBackupLoop
+        ? deps.startBackupLoop({ db, logger })
+        : require('./backup').startBackupLoop({ db, logger });
+    } catch (err) {
+      logger.warn({ err: err.message }, 'Backup loop не запущен (некритично)');
+    }
   }
 
   if (!deps.skipLogCleanup) {
@@ -278,7 +292,7 @@ async function runBootstrap(deps = {}) {
     });
   }
 
-  return { server, composition, runtime, runtimeSchedulerV1, telegramNotifier };
+  return { server, composition, runtime, runtimeSchedulerV1, telegramNotifier, backupLoop };
 }
 
 /**
@@ -296,6 +310,9 @@ function createShutdownHandler(deps = {}) {
   // WMM-20261014-01: telegram notifier stop (unsubscribes from the event
   // registry — sends cease). Injected from index.js alongside the v1 handle.
   const getTelegramNotifier = deps.getTelegramNotifier || (() => null);
+  // WMM-20261014-05: stop периодического бэкап-loop'а (unref-таймер и так
+  // не держит процесс, но явный stop исключает тик посреди shutdown).
+  const getBackupLoop = deps.getBackupLoop || (() => null);
   const getRuntimeFn = deps.getRuntime
     || (() => require('./runtime').getBrowserRuntime());
   const getComposition = deps.getComposition || null;
@@ -329,6 +346,13 @@ function createShutdownHandler(deps = {}) {
       try {
         const notifier = getTelegramNotifier();
         if (notifier && typeof notifier.stop === 'function') notifier.stop();
+      } catch { /* ignore */ }
+
+      // WMM-20261014-05: stop the in-container backup loop — no periodic
+      // snapshot may start while DB/runtime teardown is in progress.
+      try {
+        const loop = getBackupLoop();
+        if (loop && typeof loop.stop === 'function') loop.stop();
       } catch { /* ignore */ }
 
       // Stream bridges close before runtime teardown (WMM-20260925-02 §4.5):

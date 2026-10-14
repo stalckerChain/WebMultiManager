@@ -50,7 +50,8 @@ describe('Backup Module', () => {
   });
 
   it('performBackup creates a valid .db file', async () => {
-    const backupPath = await performBackup(db);
+    const result = await performBackup(db);
+    const backupPath = result.backupPath;
     expect(backupPath).toBeTruthy();
     expect(fs.existsSync(backupPath)).toBe(true);
 
@@ -61,15 +62,15 @@ describe('Backup Module', () => {
   });
 
   it('performBackup creates file in backups/ subdirectory', async () => {
-    const backupPath = await performBackup(db);
-    expect(backupPath).toMatch(/backups[\\/]app_\d{8}_\d{6}\.db$/);
+    const result = await performBackup(db);
+    expect(result.backupPath).toMatch(/backups[\\/]app_\d{8}_\d{6}(-\d+)?\.db$/);
   });
 
   it('backup filename contains timestamp', async () => {
     const before = Date.now();
-    const backupPath = await performBackup(db);
+    const result = await performBackup(db);
     const after = Date.now();
-    const match = backupPath.match(/app_(\d{8})_(\d{6})\.db$/);
+    const match = result.backupPath.match(/app_(\d{8})_(\d{6})/);
     expect(match).toBeTruthy();
     expect(match[1].length).toBe(8);
     expect(match[2].length).toBe(6);
@@ -112,13 +113,13 @@ describe('Backup Module', () => {
     db.pragma('journal_mode = WAL');
     db.exec('CREATE TABLE IF NOT EXISTS foo (id INTEGER PRIMARY KEY)');
 
-    const backupPath = await performBackup(db);
-    expect(fs.existsSync(backupPath)).toBe(true);
+    const result = await performBackup(db);
+    expect(fs.existsSync(result.backupPath)).toBe(true);
   });
 
   it('backup is a valid and readable SQLite file', async () => {
-    const backupPath = await performBackup(db);
-    const backupDb = new Database(backupPath);
+    const result = await performBackup(db);
+    const backupDb = new Database(result.backupPath);
     backupDb.pragma('integrity_check');
     const tables = backupDb.prepare("SELECT name FROM sqlite_master WHERE type='table'").all();
     expect(tables.length).toBeGreaterThan(0);

@@ -17,6 +17,7 @@ const port = portArg ? parseInt(portArg.split('=')[1], 10) : (process.env.PORT |
 let server = null;
 let runtimeSchedulerV1 = null;
 let telegramNotifier = null;
+let backupLoop = null;
 
 /**
  * Async bootstrap: init DB → reset stale projection → eager composition wiring
@@ -33,6 +34,7 @@ let telegramNotifier = null;
   server = result.server;
   runtimeSchedulerV1 = result.runtimeSchedulerV1 || null;
   telegramNotifier = result.telegramNotifier || null;
+  backupLoop = result.backupLoop || null;
 })().catch(err => {
   logger.error({ err: err.message }, 'Bootstrap failed');
   process.exit(1);
@@ -47,6 +49,7 @@ const { shutdown } = createShutdownHandler({
   getServer: () => server,
   getRuntimeSchedulerV1: () => runtimeSchedulerV1,
   getTelegramNotifier: () => telegramNotifier,
+  getBackupLoop: () => backupLoop,
 });
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));
