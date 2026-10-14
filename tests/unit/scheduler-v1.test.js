@@ -191,6 +191,80 @@ describe('scheduler v1 queries', () => {
     expect(pending.every(o => o.status === 'pending')).toBe(true);
   });
 
+  // WMM-20261014-04 §7 step 1: rependSkipped — the callback «Выполнить»
+  // query. Conditional UPDATE = atomic idempotency; fresh times are
+  // load-bearing (a re-pended occurrence with the OLD planned_start_at
+  // would be re-classified as overdue by the next missed tick).
+  it('rependSkipped: skipped occurrence → pending with fresh times and attempt+1', () => {
+    const sched = makeSchedule({
+      nextFireAt: '2025-01-06T09:30:00Z',
+      createdAt: '2025-01-06T00:00:00Z',
+    });
+    sq.create(sched);
+    const [occ] = computeDue(sched, new Date('2025-01-06T12:00:00Z'));
+    sq.createOccurrences([occ]);
+    sq.updateStatus(occ.id, 'skipped');
+    expect(sq.getOccurrence(occ.id).status).toBe('skipped');
+
+    const atIso = new Date().toISOString();
+    const res = sq.rependSkipped(occ.id, atIso);
+    expect(res.changes).toBe(1);
+    const after = res.occurrence;
+    expect(after.status).toBe('pending');
+    expect(after.planned_start_at).toBe(atIso);
+    expect(after.scheduled_for).toBe(atIso);
+    expect(after.attempt_count).toBe(2); // updateStatus bump + repend bump
+    expect(after.run_id).toBeNull();
+    // The re-pended row passes the missed classifier (fresh time is
+    // load-bearing: the classifier would skip it again on the old time).
+    const { classifyOverdue } = require('../../src/scheduler/scheduler-v1.js');
+    const { skip } = classifyOverdue([after], 'skip', new Date());
+    expect(skip).toEqual([]);
+  });
+
+  it('rependSkipped: second call on the now-pending row is a no-op (changes 0, row untouched)', () => {
+    const sched = makeSchedule({
+      nextFireAt: '2025-01-06T09:30:00Z',
+      createdAt: '2025-01-06T00:00:00Z',
+    });
+    sq.create(sched);
+    const [occ] = computeDue(sched, new Date('2025-01-06T12:00:00Z'));
+    sq.createOccurrences([occ]);
+    sq.updateStatus(occ.id, 'skipped');
+
+    const first = sq.rependSkipped(occ.id, '2025-01-07T08:00:00Z');
+    expect(first.changes).toBe(1);
+    const second = sq.rependSkipped(occ.id, '2025-01-07T09:00:00Z');
+    expect(second.changes).toBe(0);
+    // Double-tap must not move the times or bump the attempt again.
+    expect(second.occurrence.planned_start_at).toBe('2025-01-07T08:00:00Z');
+    expect(second.occurrence.scheduled_for).toBe('2025-01-07T08:00:00Z');
+    expect(second.occurrence.attempt_count).toBe(2); // unchanged by the second call
+    expect(second.occurrence.status).toBe('pending');
+  });
+
+  it('rependSkipped: only skipped rows move (pending/terminal states untouched, changes 0)', () => {
+    const sched = makeSchedule({
+      nextFireAt: '2025-01-06T09:30:00Z',
+      createdAt: '2025-01-06T00:00:00Z',
+    });
+    sq.create(sched);
+    const [occ] = computeDue(sched, new Date('2025-01-06T12:00:00Z'));
+    sq.createOccurrences([occ]);
+    // pending — not overdue-marked
+    expect(sq.rependSkipped(occ.id, '2025-01-07T08:00:00Z').changes).toBe(0);
+    expect(sq.getOccurrence(occ.id).status).toBe('pending');
+    // terminal with a run — must never be resurrected
+    sq.updateStatus(occ.id, 'skipped');
+    sq.rependSkipped(occ.id, '2025-01-07T08:00:00Z');
+    db.prepare('UPDATE automation_schedule_occurrences_v1 SET run_id = ? WHERE id = ?').run(uuidv4(), occ.id);
+    sq.updateStatus(occ.id, 'completed', { runId: uuidv4(), completedAt: nowIso() });
+    expect(sq.rependSkipped(occ.id, '2025-01-07T08:00:00Z').changes).toBe(0);
+    expect(sq.getOccurrence(occ.id).status).toBe('completed');
+    // unknown id — changes 0, occurrence null
+    expect(sq.rependSkipped(uuidv4(), '2025-01-07T08:00:00Z')).toEqual({ changes: 0, occurrence: null });
+  });
+
   it('countByStatus returns aggregate map', () => {
     const sched = makeSchedule({
       nextFireAt: '2025-01-06T09:30:00Z',

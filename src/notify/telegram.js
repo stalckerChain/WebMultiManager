@@ -147,7 +147,7 @@ function abortableSleep(ms, signal) {
 }
 
 class TelegramNotifier {
-  constructor({ db, events, fetch = globalThis.fetch, commandRouter = null } = {}) {
+  constructor({ db, events, fetch = globalThis.fetch, commandRouter = null, callbackRouter = null } = {}) {
     this.db = db;
     this.events = events || null;
     this.fetch = fetch;
@@ -155,8 +155,15 @@ class TelegramNotifier {
     // Default: the facade reads are wired in start() from the db; tests
     // inject a stub router via deps.
     this.commandRouter = commandRouter;
+    // WMM-20261014-04: inbound callback router (button actions). Same
+    // injection contract; default built in _startPollLoop from the db.
+    this.callbackRouter = callbackRouter;
+    // WMM-20261014-04: live-executor holder accessor for the «Стоп»
+    // callback (wired from bootstrap to the runtime router's holder).
+    this.getActiveExecutor = null;
     this.offRun = null;
     this.offTick = null;
+    this.offSkipped = null;
     this.started = false;
     this.dedup = new Set();
     this.lastTickText = null;
@@ -193,6 +200,8 @@ class TelegramNotifier {
     if (!this.events) return;
     this.offRun = this.events.on('run.finished', (payload) => this._sendRunFinished(payload));
     this.offTick = this.events.on('scheduler.tick_failed', (payload) => this._sendTickFailed(payload));
+    // WMM-20261014-04: proactive skipped notification with inline buttons.
+    this.offSkipped = this.events.on('occurrences.skipped', (payload) => this._sendOccurrencesSkipped(payload));
     this.started = true;
     this._startPollLoop(config);
   }
@@ -200,6 +209,7 @@ class TelegramNotifier {
   stop() {
     if (this.offRun) { this.offRun(); this.offRun = null; }
     if (this.offTick) { this.offTick(); this.offTick = null; }
+    if (this.offSkipped) { this.offSkipped(); this.offSkipped = null; }
     if (this.pollAbort) { this.pollAbort.abort(); this.pollAbort = null; }
     this.started = false;
   }
@@ -226,14 +236,14 @@ class TelegramNotifier {
     return false;
   }
 
-  async _sendMessage(chatId, text, token) {
+  async _sendMessage(chatId, text, token, replyMarkup) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
       const res = await this.fetch(`${TELEGRAM_API_BASE}/bot${token}/sendMessage`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ chat_id: chatId, text }),
+        body: JSON.stringify({ chat_id: chatId, text, ...(replyMarkup ? { reply_markup: replyMarkup } : {}) }),
         signal: controller.signal,
       });
       if (!res.ok) {
@@ -255,8 +265,17 @@ class TelegramNotifier {
     if (!config.enabled || !config.hasToken || config.chatIds.length === 0) return;
     if (this._isDuplicate('run', `${payload.runId}:${payload.status}`)) return;
     const text = formatRunFinished(payload);
+    // WMM-20261014-04: finish buttons — [Детали]/[Что упало] on
+    // failed/partial runs only (completed runs get none).
+    let keyboard = null;
+    if (payload.status === 'failed' || payload.status === 'partial') {
+      try {
+        const { buildButton, buildKeyboard } = require('./buttons');
+        keyboard = buildKeyboard([[buildButton('rd', payload.runId, 'Детали'), buildButton('rf', payload.runId, 'Что упало')]]);
+      } catch { /* malformed runId — plain message, never throw */ }
+    }
     for (const chatId of config.chatIds) {
-      void this._sendMessage(chatId, text, config.token);
+      void this._sendMessage(chatId, text, config.token, keyboard);
     }
   }
 
@@ -275,6 +294,34 @@ class TelegramNotifier {
     this.lastTickAt = now;
     for (const chatId of config.chatIds) {
       void this._sendMessage(chatId, text, config.token);
+    }
+  }
+
+  // ── WMM-20261014-04: proactive skipped notification with buttons ──
+
+  /**
+   * occurrences.skipped handler: one message per schedule with ≤5
+   * [▶ Вып.][✖ Откл.] pairs + «…и ещё N» tail. Dedup by scheduleId so a
+   * re-classification (should never happen — skipped is terminal) or a
+   * duplicate event can't double-message. Best-effort: send failures
+   * never touch the tick.
+   */
+  _sendOccurrencesSkipped(payload) {
+    const config = this.loadConfig();
+    if (!config.enabled || !config.hasToken || config.chatIds.length === 0) return;
+    const occurrences = (payload && payload.occurrences) || [];
+    if (occurrences.length === 0) return;
+    const scheduleId = payload.scheduleId;
+    if (this._isDuplicate('skipped', scheduleId)) return;
+    const { formatMissed } = require('./callbacks');
+    let built;
+    try {
+      built = formatMissed(null, occurrences);
+    } catch {
+      return; // malformed payload — skip, never throw into the emitter
+    }
+    for (const chatId of config.chatIds) {
+      void this._sendMessage(chatId, built.text, config.token, built.keyboard);
     }
   }
 
@@ -297,6 +344,9 @@ class TelegramNotifier {
       listRecentRuns: (limit) => runQueries.listRecentRuns(limit),
       getTaskCounts: (runId) => runQueries.getTasksByStatus(runId),
       getActiveSchedules: () => schedulerQueries.getActiveSchedules(new Date().toISOString()),
+      // WMM-20261014-04: /missed feed — the same getByStatus('skipped')
+      // the classifier writes; projection is id/name/time only.
+      getSkippedOccurrences: () => schedulerQueries.getByStatus('skipped'),
       // Projection allowlist: id/name/status only — never profile_path,
       // credentials or fingerprint data (grep-gated).
       listProfiles: () => profileQueries.getAll().map((p) => ({ id: p.id, name: p.name, status: p.status })),
@@ -308,7 +358,7 @@ class TelegramNotifier {
     const controller = new AbortController();
     this.pollAbort = controller;
     const chatIdSet = new Set(config.chatIds);
-    const send = (chatId, text) => this._sendMessage(chatId, text, config.token);
+    const send = (chatId, text, replyMarkup) => this._sendMessage(chatId, text, config.token, replyMarkup);
     let router = this.commandRouter;
     if (!router) {
       try {
@@ -319,11 +369,107 @@ class TelegramNotifier {
         return;
       }
     }
+    // WMM-20261014-04: callback router (inline buttons). The action
+    // facade is built from the runtime db (same queries the routes use —
+    // in-process, no self-HTTP); the bot egress posts to the constant
+    // endpoint like every other call.
+    let callbackRouter = this.callbackRouter;
+    if (!callbackRouter) {
+      try {
+        callbackRouter = this._buildCallbackRouter(config);
+      } catch (err) {
+        logger.error({ err: truncate(err && err.message, MAX_ERROR_SNIPPET), component: 'notify-telegram' }, 'Telegram callback router unavailable — buttons disabled');
+        callbackRouter = { route: async () => false };
+      }
+    }
     // Fire-and-forget: the loop never throws into start()/bootstrap.
-    void this._pollLoop(router, chatIdSet, config, controller.signal);
+    void this._pollLoop(router, callbackRouter, chatIdSet, config, controller.signal);
   }
 
-  async _pollLoop(router, chatIdSet, config, signal) {
+  /**
+   * Builds the callback action facade + bot egress (WMM-20261014-04).
+   * Actions run in-process over the runtime DB through the same query
+   * helpers the HTTP routes use (idempotent, TOCTOU-safe by conditional
+   * updates). No db handle leaves this module: the facade is a closure
+   * over query functions, not the raw db.
+   */
+  _buildCallbackRouter(config) {
+    const { createCallbackRouter } = require('./callbacks');
+    const { createSchedulerV1Queries } = require('../scheduler/scheduler-v1');
+    const { createAutomationV1Queries } = require('../db/automation-v1');
+    const { getDatabase } = require('../db');
+    const db = this.db || getDatabase();
+    const sq = createSchedulerV1Queries(db);
+    const runQueries = createAutomationV1Queries(db);
+    const token = config.token;
+    const api = async (method, params) => {
+      const res = await this.fetch(`${TELEGRAM_API_BASE}/bot${token}/${method}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return res.ok;
+    };
+    const bot = {
+      // The spinner-answer: short text, or empty for strangers/trash.
+      answerCallbackQuery: (id, text) => api('answerCallbackQuery', { callback_query_id: id, text: text || undefined }),
+      // Remove the inline keyboard after a terminal action (text stays).
+      clearKeyboard: (chatId, messageId) => api('editMessageReplyMarkup', { chat_id: chatId, message_id: messageId, reply_markup: { inline_keyboard: [] } }),
+      sendMessage: (chatId, text, keyboard) => api('sendMessage', { chat_id: chatId, text, ...(keyboard ? { reply_markup: keyboard } : {}) }),
+    };
+    const facadeQueries = { sq, runQueries };
+    const getActiveExecutor = this.getActiveExecutor || (() => null);
+    const actions = {
+      // mr: in-place re-pend. Conditional UPDATE → changes 1 = ran,
+      // 0 = already handled (double-tap) or wrong state.
+      async rependMissed(occId) {
+        const { changes } = sq.rependSkipped(occId);
+        if (changes === 1) {
+          logger.info({ occurrenceId: occId, component: 'notify-telegram' }, 'Missed occurrence re-pended via Telegram');
+          return 'Запущен обычным offer-путём';
+        }
+        return 'Уже обработано';
+      },
+      // md: terminal ack — no DB write (the classifier already marked it).
+      async dismissMissed(occId) {
+        logger.info({ occurrenceId: occId, component: 'notify-telegram' }, 'Missed occurrence dismissed via Telegram');
+        return 'Отклонено';
+      },
+      // sr: shared run-now helper (same row the HTTP route creates).
+      async startSchedule(scheduleId) {
+        const { occurrence, conflict } = sq.createManualOccurrence(scheduleId);
+        if (!occurrence) return 'Расписание не найдено';
+        if (conflict) return 'Уже запущено в эту минуту';
+        logger.info({ scheduleId, occurrenceId: occurrence.id, component: 'notify-telegram' }, 'Schedule started via Telegram');
+        return 'Запущено';
+      },
+      // rs: cancel through the shared live executor (null → fail-soft).
+      async stopRun(runId) {
+        const executor = getActiveExecutor();
+        if (!executor || typeof executor.cancel !== 'function') return 'Стоп недоступен';
+        const run = executor.cancel(runId);
+        if (!run) return 'Ран не найден';
+        if (['completed', 'partial', 'failed', 'cancelled', 'timed_out'].includes(run.status)) return 'Уже завершён';
+        logger.info({ runId, component: 'notify-telegram' }, 'Run stop requested via Telegram');
+        return 'Останавливается';
+      },
+      // rd/rf: allowlisted run projection for the details reply.
+      async getRunDetails(runId) {
+        const run = runQueries.getRun(runId);
+        if (!run) return null;
+        const tasks = runQueries.getTasks(runId).map((t) => ({
+          taskId: t.id, status: t.status, failure: t.error_code || null,
+        }));
+        return {
+          id: run.id, project_id: run.project_id || null, status: run.status,
+          tasks,
+        };
+      },
+    };
+    return createCallbackRouter({ actions, bot, facadeQueries });
+  }
+
+  async _pollLoop(router, callbackRouter, chatIdSet, config, signal) {
     while (!signal.aborted) {
       let updates = null;
       try {
@@ -353,18 +499,37 @@ class TelegramNotifier {
         if (this._isDuplicateUpdate(update.update_id)) continue;
         if (this.offset === null || update.update_id >= this.offset) this.offset = update.update_id + 1;
         const message = update.message;
-        if (!message || !message.chat || message.chat.id === undefined) continue;
-        const chatId = String(message.chat.id);
-        if (!chatIdSet.has(chatId)) {
-          // Stranger: ignore WITHOUT an oracle — log only the chat_id,
-          // never the text/username (may contain secrets).
-          logger.info({ chatId, component: 'notify-telegram' }, 'Telegram message from a chat outside the allowlist — ignored');
+        if (message && message.chat && message.chat.id !== undefined) {
+          const chatId = String(message.chat.id);
+          if (!chatIdSet.has(chatId)) {
+            // Stranger: ignore WITHOUT an oracle — log only the chat_id,
+            // never the text/username (may contain secrets).
+            logger.info({ chatId, component: 'notify-telegram' }, 'Telegram message from a chat outside the allowlist — ignored');
+            continue;
+          }
+          try {
+            await router.route(message.text || '', chatId);
+          } catch (err) {
+            logger.error({ err: truncate(err && err.message, MAX_ERROR_SNIPPET), component: 'notify-telegram' }, 'Telegram command routing failed');
+          }
           continue;
         }
-        try {
-          await router.route(message.text || '', chatId);
-        } catch (err) {
-          logger.error({ err: truncate(err && err.message, MAX_ERROR_SNIPPET), component: 'notify-telegram' }, 'Telegram command routing failed');
+        // WMM-20261014-04: callback_query (inline buttons) — same
+        // allowlist discipline, same silence for strangers (chatId-only
+        // log; callback_data carries ids only, but a stranger query is
+        // never answered beyond the empty ack the router sends).
+        const cq = update.callback_query;
+        if (cq && cq.message && cq.message.chat && cq.message.chat.id !== undefined) {
+          const chatId = String(cq.message.chat.id);
+          if (!chatIdSet.has(chatId)) {
+            logger.info({ chatId, component: 'notify-telegram' }, 'Telegram callback from a chat outside the allowlist — ignored');
+            continue;
+          }
+          try {
+            await callbackRouter.route(cq);
+          } catch (err) {
+            logger.error({ err: truncate(err && err.message, MAX_ERROR_SNIPPET), component: 'notify-telegram' }, 'Telegram callback routing failed');
+          }
         }
       }
       // Floor between polls (see MIN_POLL_INTERVAL_MS): the real long
@@ -387,7 +552,7 @@ class TelegramNotifier {
     try {
       const params = new URLSearchParams({
         timeout: String(POLL_TIMEOUT_S),
-        allowed_updates: JSON.stringify(['message']),
+        allowed_updates: JSON.stringify(['message', 'callback_query']),
       });
       if (this.offset !== null) params.set('offset', String(this.offset));
       const res = await this.fetch(`${TELEGRAM_API_BASE}/bot${config.token}/getUpdates?${params.toString()}`, {

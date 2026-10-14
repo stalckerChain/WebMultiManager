@@ -354,7 +354,7 @@ async function tick() {
 }
 
 describe('telegram notifier — inbound loop: offset + dedup (WMM-20261014-02)', () => {
-  it('polls getUpdates with timeout=30, allowed_updates=[message], no offset initially', async () => {
+  it('polls getUpdates with timeout=30, allowed_updates=[message,callback_query], no offset initially', async () => {
     const fetchMock = updatesResponse([]);
     const { notifier } = makeLoopNotifier(fetchMock);
     notifier.start();
@@ -362,7 +362,8 @@ describe('telegram notifier — inbound loop: offset + dedup (WMM-20261014-02)',
     const url = fetchMock.mock.calls[0][0];
     expect(url).toContain('getUpdates');
     expect(url).toContain('timeout=30');
-    expect(url).toContain('allowed_updates=%5B%22message%22%5D'); // ["message"]
+    // WMM-20261014-04: callback_query joins the allowed set (buttons).
+    expect(url).toContain('allowed_updates=%5B%22message%22%2C%22callback_query%22%5D'); // ["message","callback_query"]
     expect(url).not.toContain('offset');
     notifier.stop();
   });

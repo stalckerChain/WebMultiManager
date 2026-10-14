@@ -6,6 +6,47 @@
 
 ## Unreleased
 
+### Added (WMM-20261014-04: Telegram callback-кнопки управления, порт MM P-4 срез 3)
+
+- **Callback-кнопки в чате**: `allowed_updates` расширен до
+  `["message","callback_query"]`; формат данных `action:UUID` (≤64 байта)
+  через единый билдер `buildButton(action, id)` (`src/notify/buttons.js`,
+  grep-гейт: `callback_data` не композится больше нигде). Строгая
+  валидация: мусор → пустой `answerCallbackQuery` + игнор, цикл жив.
+- **6 действий** (все идемпотентны, `answerCallbackQuery` первым):
+  `mr` — in-place re-pend skipped occurrence (status→pending,
+  planned=scheduled=now, attempt+1; условный UPDATE = атомарная
+  идемпотентность; при успехе снимает клавиатуру (зеркально `md`),
+  дабл-тап → «Уже обработано» без повторного снятия; свежие времена —
+  load-bearing: re-pended occurrence НЕ скипается missed-классификатором
+  следующим тиком, регресс-тест); `md` — терминальный ack без записи в
+  БД + снятие клавиатуры; `sr` —
+  старт расписания через shared `createManualOccurrence` (тот же row,
+  что run-now роут, тот же 409 на UNIQUE); `rs` — стоп рана через
+  holder живого executor (`router.getActiveExecutor`, регистрация в
+  lazy `getExecutor`, wiring в bootstrap; null → fail-soft тост);
+  `rd`/`rf` — детали/упавшие клетки (≤30) новым сообщением.
+- **Proactive skipped-уведомление**: новое событие `occurrences.skipped
+  {scheduleId, skippedIds[]}` из tick-классификации; 1 сообщение на
+  schedule с ≤5 пар кнопок + «…и ещё N», дедуп по scheduleId.
+- **Крепления кнопок**: [▶ Старт]/[⏹ Стоп]/[Детали]/[Что упало] в
+  ответах `/status`, [Детали]/[Что упало] на финишных failed/partial
+  сообщениях, `/missed` — skipped ≤10 с парами кнопок (пусто →
+  «Пропущенных нет», без кнопок).
+- **Query-хелперы** (`createSchedulerV1Queries`): `rependSkipped(id,
+  atIso)` (условный UPDATE, возвращает `{changes, occurrence}`) и
+  `createManualOccurrence(scheduleId, {now})` (вынос тела run-now
+  роута; роут — тонкая обёртка, HTTP-поведение 1:1, роут-регрессия
+  зелёная без правок).
+- **Тесты**: `tests/unit/notify-buttons.test.js` (37 кейсов) —
+  parse/validate (все 6 action round-trip, мусор/null/лишние сегменты/
+  >64 байт), роутер (answer-first, fail-soft на throwing action,
+  дабл-тап), форматы (caps 30/4000, «…и ещё N»), /missed пусто/полно,
+  proactive-агрегат ≤5 пар + дедуп, финишные кнопки, чужие колбэки
+  (chatId-only лог), trash-выживание цикла, re-pend-не-скипается
+  end-to-end, grep-гейты (единый билдер кнопок, нет db-хендла у
+  роутеров, секреты не утекают).
+
 ### Added (WMM-20261014-03: missed-политика шедулера, предусловие P-4 срез 3)
 
 - **Колонка `missed_policy`** на `automation_schedules_v1` (ADD COLUMN

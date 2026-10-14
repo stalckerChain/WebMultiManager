@@ -156,7 +156,7 @@ describe('telegram commands — /help + unknown (WMM-20261014-02)', () => {
     const { router, sent } = makeRouter(facade);
     const reply = await router.route('/deploy', '1');
     expect(reply).toContain('Неизвестная команда');
-    expect(reply).toContain('/status /profiles /help');
+    expect(reply).toContain('/status /profiles /missed /help');
     expect(sent).toHaveLength(1);
   });
 

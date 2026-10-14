@@ -224,6 +224,16 @@ async function runBootstrap(deps = {}) {
     // bootstrap) never blocks the scheduler or the server.
     try {
       telegramNotifier = deps.telegramNotifier || require('./notify/telegram').getTelegramNotifier();
+      // WMM-20261014-04: wire the live-executor holder so the Telegram
+      // «Стоп» callback cancels through the SAME executor instance the
+      // runtime router drives (in-process, no self-HTTP). Best-effort:
+      // the app module may not export the router in partial bootstraps.
+      try {
+        const { automationRuntimeRouter } = require('./core/app');
+        if (automationRuntimeRouter && typeof automationRuntimeRouter.getActiveExecutor === 'function') {
+          telegramNotifier.getActiveExecutor = automationRuntimeRouter.getActiveExecutor;
+        }
+      } catch { /* router not mounted — stop callbacks degrade to «недоступен» */ }
       telegramNotifier.start();
     } catch (err) {
       logger.error({ err: err.message }, 'Telegram notifier failed to start — notifications disabled');

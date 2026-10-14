@@ -151,6 +151,21 @@ function createRuntimeScheduler(opts) {
         if (skipIds.length > 0) {
           const n = sq.markSkipped(skipIds);
           logger.info({ scheduleId, policy, skipped: n }, 'Missed occurrences classified');
+          // WMM-20261014-04: emit the proactive-button event (same
+          // registry as run.finished). One message per schedule with
+          // ≤5 button pairs is the notifier's job; the payload carries
+          // ids + names only (allowlisted projection, no secrets).
+          try {
+            const { getEventRegistry } = require('../notify/events');
+            getEventRegistry().emit('occurrences.skipped', {
+              scheduleId,
+              occurrences: skip.map((o) => ({
+                id: o.id,
+                projectName: o.project_name || null,
+                plannedStartAt: o.planned_start_at || null,
+              })),
+            });
+          } catch { /* notifications are best-effort */ }
         }
       }
 

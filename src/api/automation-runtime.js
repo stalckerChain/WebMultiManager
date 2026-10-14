@@ -126,9 +126,22 @@ function safeLogPath(executor, runId) {
 function createAutomationRuntimeRouter(deps = {}) {
   let executor = deps.executor || null;
   const getExecutor = () => {
-    if (!executor) executor = new AutomationV1Executor(deps);
+    if (!executor) {
+      executor = new AutomationV1Executor(deps);
+      // Register on materialisation so the notify holder always sees the
+      // instance this router actually drives runs through.
+      setActiveExecutor(executor);
+    }
     return executor;
   };
+  // WMM-20261014-04: live-executor holder for the notify layer («Стоп»
+  // callback cancels through the SAME instance the router uses — no
+  // self-HTTP). Lazy registration mirrors getExecutor so the holder is
+  // populated exactly when the router first materialises the executor.
+  // Tests override via deps.setActiveExecutor / deps.getActiveExecutor.
+  const activeExecutorHolder = { current: null };
+  const getActiveExecutor = deps.getActiveExecutor || (() => activeExecutorHolder.current);
+  const setActiveExecutor = deps.setActiveExecutor || ((ex) => { activeExecutorHolder.current = ex; });
   const router = express.Router();
   // WMM-20260930-04: accepts { snapshot, profileIds[], maxParallel? } OR legacy
   // { snapshot, profileId }. Control plane normalizes; runtime validates.
@@ -417,28 +430,13 @@ function createAutomationRuntimeRouter(deps = {}) {
     rejectQuery(req);
     if (!SCHED_ID_RE.test(req.params.id)) throw stable(400, 'INVALID_SCHEDULE_INPUT', 'Invalid schedule id');
     if (req.body && (typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length)) throw stable(400, 'INVALID_SCHEDULE_INPUT', 'Request body must be empty');
-    const { v4: uuidv4 } = require('uuid');
+    // WMM-20261014-04: body extracted verbatim into the query-layer helper
+    // (shared with the Telegram callback «Старт») — same row, same 409.
     const sq = schedQueries();
-    const sched = sq.getSchedule(req.params.id);
-    if (!sched) throw stable(404, 'SCHEDULE_NOT_FOUND', 'Schedule not found');
-    const now = new Date().toISOString();
-    try {
-      sq.createOccurrences([{
-        id: uuidv4(), schedule_id: sched.id, user_id: sched.user_id,
-        project_name: sched.project_name, profile_id: sched.profile_id,
-        template_run_id: sched.template_run_id, run_id: null, run_manifest: null,
-        task_ids_json: sched.profile_id ? JSON.stringify([sched.profile_id]) : null,
-        status: 'pending', planned_start_at: now, scheduled_for: now,
-        granted_at: null, grant_id: null, completed_at: null,
-        error_code: null, error_message: null, attempt_count: 0, next_retry_at: null,
-        created_at: now, updated_at: now,
-      }]);
-    } catch (e) {
-      if (String(e.message || '').includes('UNIQUE')) throw stable(409, 'SCHEDULE_CONFLICT', 'Occurrence already exists');
-      throw e;
-    }
-    const pending = sq.getPendingBySchedule(req.params.id);
-    res.status(201).json(occDto(pending[pending.length - 1]));
+    const { occurrence, conflict } = sq.createManualOccurrence(req.params.id);
+    if (!occurrence) throw stable(404, 'SCHEDULE_NOT_FOUND', 'Schedule not found');
+    if (conflict) throw stable(409, 'SCHEDULE_CONFLICT', 'Occurrence already exists');
+    res.status(201).json(occDto(occurrence));
   }));
   router.post('/occurrences/:id/cancel', asyncHandler(async (req, res) => {
     rejectQuery(req);
@@ -455,6 +453,11 @@ function createAutomationRuntimeRouter(deps = {}) {
     if (err && typeof err.status === 'number' && typeof err.code === 'string') return sendStable(res, err);
     return sendStable(res, stable(503, 'RUNTIME_UNAVAILABLE', 'Automation executor is unavailable'));
   });
+  // WMM-20261014-04: expose the live-executor holder so the notify layer
+  // (Telegram «Стоп» callback) can cancel through the SAME instance this
+  // router drives — in-process, no self-HTTP. null until the first run
+  // materialises the executor (tests set it via deps.setActiveExecutor).
+  router.getActiveExecutor = getActiveExecutor;
   return router;
 }
 

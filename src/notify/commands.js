@@ -21,10 +21,38 @@ const MAX_REPLY_LENGTH = 4000;
 const MAX_RUNS = 5;
 const MAX_SCHEDULES = 10;
 const MAX_PROFILES_LISTED = 30;
+const MAX_MISSED_LISTED = 10;
+const ACTIVE_RUN_STATUSES = new Set(['queued', 'running', 'cancelling']);
 
 function truncate(text, max) {
   const s = String(text || '');
   return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+// WMM-20261014-04: inline keyboards for the command replies. Built only
+// through the single button builder (callbacks data format has one
+// point of truth). [Старт] per active schedule; [Стоп] per live run;
+// [Детали]/[Что упало] per finished failed/partial run.
+function statusKeyboard(schedules, runs) {
+  const { buildButton, buildKeyboard } = require('./buttons');
+  const rows = [];
+  // Fail-soft per row: a malformed id (defence in depth — in production
+  // ids are UUIDs) skips its button instead of killing the whole reply.
+  const push = (fn) => { try { rows.push(fn()); } catch { /* skip */ } };
+  for (const s of (schedules || []).slice(0, MAX_SCHEDULES)) {
+    push(() => [buildButton('sr', s.id, '▶ Старт')]);
+  }
+  for (const run of (runs || []).slice(0, MAX_RUNS)) {
+    if (ACTIVE_RUN_STATUSES.has(run.status)) {
+      push(() => [buildButton('rs', run.id, '⏹ Стоп')]);
+    } else if (run.status === 'failed' || run.status === 'partial') {
+      push(() => [
+        buildButton('rd', run.id, 'Детали'),
+        buildButton('rf', run.id, 'Что упало'),
+      ]);
+    }
+  }
+  return rows.length > 0 ? buildKeyboard(rows) : null;
 }
 
 // Parses an inbound message into a command name or null (silence for
@@ -59,6 +87,7 @@ function formatStatus(queries) {
 
   lines.push(`Активные расписания: ${schedules.length}`);
   for (const s of schedules.slice(0, MAX_SCHEDULES)) {
+    // WMM-20261014-04: [Старт] button per schedule (sr callback).
     lines.push(`- ${s.project_name || s.id} — следующее: ${s.next_fire_at || '—'}`);
   }
   if (schedules.length > MAX_SCHEDULES) lines.push(`…и ещё ${schedules.length - MAX_SCHEDULES}`);
@@ -81,7 +110,7 @@ function formatStatus(queries) {
     const code = run.error_code ? ` [${run.error_code}]` : '';
     lines.push(`- ${run.project_id || '—'} (${run.status}${icon}${counts})${code}`);
   }
-  return lines.join('\n');
+  return { text: lines.join('\n'), schedules, runs };
 }
 
 function formatProfiles(queries) {
@@ -100,36 +129,73 @@ function formatProfiles(queries) {
   return lines.join('\n');
 }
 
+// WMM-20261014-04: /missed — skipped occurrences (≤10) with the same
+// [▶ Вып.][✖ Откл.] pairs as the proactive notification. Empty case:
+// plain text, no buttons (TASK §5.8).
+function formatMissed(queries) {
+  const { buildButton, buildKeyboard } = require('./buttons');
+  let occurrences = [];
+  try { occurrences = queries.getSkippedOccurrences ? queries.getSkippedOccurrences() : []; } catch { /* facade failure: empty */ }
+  if (!occurrences || occurrences.length === 0) {
+    return { text: 'Пропущенных нет', keyboard: null };
+  }
+  const list = occurrences.slice(0, MAX_MISSED_LISTED);
+  const lines = [`⚠️ Пропущено (${occurrences.length}):`];
+  for (const occ of list) {
+    lines.push(`- ${occ.project_name || '—'} (${occ.planned_start_at || '—'})`);
+  }
+  if (occurrences.length > MAX_MISSED_LISTED) lines.push(`…и ещё ${occurrences.length - MAX_MISSED_LISTED}`);
+  const rows = list.map((occ) => [
+    buildButton('mr', occ.id, '▶ Вып.'),
+    buildButton('md', occ.id, '✖ Откл.'),
+  ]);
+  return { text: lines.join('\n'), keyboard: buildKeyboard(rows) };
+}
+
 function formatHelp() {
   return [
     '🤖 Команды бота:',
     '/status — сводка: активные расписания и последние раны',
     '/profiles — статусы профилей',
+    '/missed — пропущенные occurrence с кнопками «Выполнить/Отклонить»',
     '/help — эта справка',
   ].join('\n');
 }
 
-const UNKNOWN_COMMAND_HINT = 'Неизвестная команда. Доступно: /status /profiles /help';
+const UNKNOWN_COMMAND_HINT = 'Неизвестная команда. Доступно: /status /profiles /missed /help';
 
 /**
  * Creates the command router. Pure text in, one reply out via `send` —
  * the only egress. `route` returns the reply text or null (non-command →
- * silence, never spam).
+ * silence, never spam). WMM-20261014-04: `send` receives an optional
+ * reply_markup (inline keyboard) as its third argument; replies that
+ * carry buttons (status, missed) pass the keyboard built through the
+ * single button builder.
  */
 function createCommandRouter({ queries, send }) {
   async function route(text, chatId) {
     const command = parseCommand(text);
     if (!command) return null;
     let reply;
-    if (command === '/status') reply = formatStatus(queries);
+    let keyboard = null;
+    if (command === '/status') {
+      const built = formatStatus(queries);
+      reply = built.text;
+      keyboard = statusKeyboard(built.schedules, built.runs);
+    }
     else if (command === '/profiles') reply = formatProfiles(queries);
+    else if (command === '/missed') {
+      const built = formatMissed(queries);
+      reply = built.text;
+      keyboard = built.keyboard;
+    }
     else if (command === '/help') reply = formatHelp();
     else reply = UNKNOWN_COMMAND_HINT;
     const bounded = truncate(reply, MAX_REPLY_LENGTH);
-    await send(chatId, bounded);
+    await send(chatId, bounded, keyboard);
     return bounded;
   }
   return { route };
 }
 
-module.exports = { createCommandRouter, parseCommand, MAX_REPLY_LENGTH };
+module.exports = { createCommandRouter, parseCommand, formatStatus, formatMissed, MAX_REPLY_LENGTH };

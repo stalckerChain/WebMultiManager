@@ -293,3 +293,69 @@ Rollback: revert the code — the column is ignored, old code never
 creates `skipped` rows (rows it reads are returned as-is; degrade
 documented). No data rollback required (additive + terminal status);
 recovery from backup per TS §20/§24.
+
+## Telegram callback buttons (WMM-20261014-04, slice 3, implemented)
+
+The chat became a read + targeted-action console. No new settings
+fields, no migrations, no GUI/CP, no WS relay. No internal HTTP paths —
+actions run in-process through the shared logic with the HTTP handlers
+(no self-HTTP).
+
+The inbound loop is extended: `allowed_updates=["message","callback_query"]`.
+Callback data format is `action:UUID` (≤64 bytes Bot API cap; single
+build point — `buildButton(action, id)` in `src/notify/buttons.js`,
+grep-gated: `callback_data` is composed nowhere else):
+
+| action | Button | Action | Idempotency |
+|---|---|---|---|
+| `mr` | ▶ Run | in-place re-pend of a skipped occurrence (status→pending, planned=scheduled=now, attempt+1) | conditional UPDATE: `changes==1` → toast "Started via the ordinary offer path" + keyboard removal, `0` → "Already handled" (no repeat strip) |
+| `md` | ✖ Dismiss | terminal ack (no DB write) | always the toast "Dismissed" + keyboard removal |
+| `sr` | ▶ Start | shared createManualOccurrence (the same row the run-now route creates) | UNIQUE(schedule, planned) → "Already started this minute"; unknown schedule → "Schedule not found" |
+| `rs` | ⏹ Stop | cancel through the live-executor holder (the same code as HTTP cancel) | holder null → "Stop unavailable"; terminal run → "Already finished" |
+| `rd` | Details | run task table (≤30) as a NEW message | run not found → "Run not found" |
+| `rf` | What failed | failed task list (≤30) as a NEW message | none failed → "✅ No failed tasks" |
+
+Every callback: `answerCallbackQuery` ALWAYS first (spinner), then the
+action; `mr`/`md` clear the keyboard after a successful terminal action
+(`editMessageReplyMarkup` empty — the message text is never edited,
+history preserved; an `mr` double-tap → "Already handled" without a
+repeat strip); `rd`/`rf` are new messages.
+
+Key invariant (TASK §4): re-pend MUST shift `planned_start_at/scheduled_for`
+to now — otherwise the missed classifier skips the occurrence again on
+the next tick (the old time). Regression test: the classifier over a
+re-pended occurrence → stays pending.
+
+Button attach points:
+
+- Proactive skipped notification: new event `occurrences.skipped
+  {scheduleId, skippedIds[]}` from the tick classifier; the notifier
+  sends 1 message per schedule (≤5 button pairs + "…and N more"),
+  deduped by scheduleId.
+- `/status`: [▶ Start] per schedule, [⏹ Stop] per live run,
+  [Details]/[What failed] per failed/partial (fail-soft: an invalid id
+  skips its button, not the whole reply).
+- Failed/partial run finish message: [Details]/[What failed].
+- `/missed`: skipped ≤10 with the same pairs; empty → "No missed
+  occurrences", no buttons.
+
+Security:
+
+- Chat auth is the same allowlist. A stranger callback → zero actions,
+  empty answer, only `{chatId}` logged (callback data is id-only).
+- Trash data (wrong format, unknown action, extra segments, >64 bytes)
+  → empty answer + ignore; the loop survives.
+- Every action re-reads state at execution time (double-tap and races
+  with a GUI operator are safe — conditional updates).
+- Buttons carry no secrets (id only); replies are allowlisted
+  projections (run: id/project/status/tasks with codes; no manifest,
+  CDP, paths, tokens, credentials — grep tests).
+- Stop goes through the live-executor holder (`router.getActiveExecutor`,
+  registered in the lazy `getExecutor`, wired in bootstrap) — the same
+  instance the HTTP router drives; without a holder — fail-soft toast.
+- Rollback: remove the callback branch; slices 1–2 send and reply as
+  before (buttons in old messages answer "already handled"/silence —
+  Telegram shows the empty answer, acceptable). Button state is never
+  persisted. DB schema unchanged (re-pend uses the existing
+  `attempt_count`, `planned_start_at`, `scheduled_for` columns).
+

@@ -255,3 +255,64 @@ DB（两次迁移均为附加、幂等，同一 `migrateTables` 通过内完成�
 回滚：revert 代码——列被忽略，旧代码从不创建 `skipped` 行（读到
 的行原样返回；降级行为已文档化）。无需数据回滚（附加 + 终态
 状态）；按 TS §20/§24 从备份恢复。
+
+## Telegram 回调查询按钮（WMM-20261014-04，切片 3，已实现）
+
+聊天成为读取 + 定向操作控制台。无新增 settings 字段、无迁移、无
+GUI/CP、无 WS 转发。无内部 HTTP 路径——操作通过共享逻辑 in-process
+执行（与 HTTP 处理程序同一套代码，无 self-HTTP）。
+
+入站循环扩展：`allowed_updates=["message","callback_query"]`。
+回调数据格式为 `action:UUID`（≤64 字节 Bot API 上限；唯一构建点——
+`src/notify/buttons.js` 的 `buildButton(action, id)`，grep 门禁：
+`callback_data` 不在其他任何地方组合）：
+
+| action | 按钮 | 操作 | 幂等性 |
+|---|---|---|---|
+| `mr` | ▶ 执行 | skipped occurrence 原地重挂起（status→pending，planned=scheduled=now，attempt+1） | 条件 UPDATE：`changes==1` → 提示"已通过普通 offer 路径启动" + 移除键盘，`0` → "已处理"（不重复移除） |
+| `md` | ✖ 拒绝 | 终态确认（不写数据库） | 始终提示"已拒绝" + 移除键盘 |
+| `sr` | ▶ 启动 | 共享 createManualOccurrence（与 run-now 路由相同的行） | UNIQUE(schedule, planned) → "本分钟已启动"；未知调度 → "调度未找到" |
+| `rs` | ⏹ 停止 | 通过活跃 executor 持有者取消（与 HTTP cancel 同一代码） | 持有者为 null → "停止不可用"；终态运行 → "已结束" |
+| `rd` | 详情 | 运行任务表（≤30）作为新消息 | 运行未找到 → "运行未找到" |
+| `rf` | 失败内容 | 失败任务列表（≤30）作为新消息 | 无失败 → "✅ 无失败任务" |
+
+每个回调：`answerCallbackQuery` 始终最先（转圈），然后执行操作；
+`mr`/`md` 在成功终态操作后清除键盘（`editMessageReplyMarkup` 空——
+消息文本从不编辑，历史保留；`mr` 双击 → "已处理"，不重复移除）；
+`rd`/`rf` 为新消息。
+
+关键不变量（TASK §4）：重挂起必须将 `planned_start_at/scheduled_for`
+移到 now——否则错过分类器在下一个 tick 会再次跳过该 occurrence
+（时间仍是旧的）。回归测试：分类器作用于重挂起的 occurrence →
+保持 pending。
+
+按钮挂载点：
+
+- 主动跳过通知：tick 分类器的新事件 `occurrences.skipped
+  {scheduleId, skippedIds[]}`；通知器为每个调度发送 1 条消息
+  （≤5 对按钮 + "…还有 N"），按 scheduleId 去重。
+- `/status`：每个调度 [▶ 启动]，每个活跃运行 [⏹ 停止]，每个
+  failed/partial [详情]/[失败内容]（fail-soft：无效 id 跳过其按钮，
+  而非整个回复）。
+- failed/partial 运行完成消息：[详情]/[失败内容]。
+- `/missed`：skipped ≤10 带相同按钮对；为空 → "无错过项"，
+  无按钮。
+
+安全：
+
+- 聊天鉴权 = 同一 allowlist。陌生回调 → 零操作、空 answer，仅记录
+  `{chatId}`（回调数据仅 id）。
+- 垃圾数据（格式错误、未知 action、多余段、>64 字节）→ 空 answer +
+  忽略；循环存活。
+- 每个操作在执行时重新读取状态（双击和与 GUI 操作员的竞争安全——
+  条件更新）。
+- 按钮不携带秘密（仅 id）；回复为 allowlist 投影（运行：
+  id/项目/状态/带代码的任务；无 manifest、CDP、路径、token、
+  凭据——grep 测试）。
+- 停止通过活跃 executor 持有者（`router.getActiveExecutor`，在惰性
+  `getExecutor` 中注册，bootstrap 中接线）——与 HTTP 路由驱动的同一
+  实例；无持有者时 fail-soft 提示。
+- 回滚：移除回调分支；切片 1–2 照常发送和回复（旧消息中的按钮会回复
+  "已处理"/沉默——Telegram 显示空 answer，可接受）。按钮状态从不
+  持久化。数据库 schema 未变（重挂起使用现有 `attempt_count`、
+  `planned_start_at`、`scheduled_for` 列）。

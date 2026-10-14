@@ -601,6 +601,25 @@ function createSchedulerV1Queries(db) {
     WHERE id = ?
   `);
 
+  // WMM-20261014-04: re-pend a skipped occurrence (callback «Выполнить»).
+  // Conditional UPDATE = atomic idempotency: only a row that is exactly
+  // `skipped` with no run moves. planned_start_at/scheduled_for are reset
+  // to `nowIso` — a re-pended occurrence with the OLD time would be
+  // re-classified as overdue by the next tick's missed classifier (the
+  // classifier compares planned_start_at against now - grace), so the
+  // fresh timestamp is load-bearing, not cosmetic. attempt_count+1 keeps
+  // the manual retry traceable. Returns changes (1 = executed, 0 =
+  // already handled / wrong state — double-tap safe).
+  const rependSkippedStmt = db.prepare(`
+    UPDATE automation_schedule_occurrences_v1
+    SET status = 'pending',
+        planned_start_at = @now,
+        scheduled_for = @now,
+        attempt_count = attempt_count + 1,
+        updated_at = @now
+    WHERE id = @id AND status = 'skipped' AND run_id IS NULL
+  `);
+
   const getActiveSchedules = db.prepare(`
     SELECT * FROM automation_schedules_v1
     WHERE is_active = 1 AND (next_fire_at IS NULL OR next_fire_at <= ?)
@@ -645,6 +664,17 @@ function createSchedulerV1Queries(db) {
       });
       return tx();
     },
+    // WMM-20261014-04: in-place re-pend of a skipped occurrence (callback
+    // «Выполнить»). Conditional single-statement UPDATE — atomic across
+    // double-taps and GUI races. Returns { changes, occurrence|null }:
+    // changes 1 = executed (occurrence is the re-pended row), 0 = already
+    // handled or wrong state (occurrence is the current row, unchanged).
+    rependSkipped: (id, atIso) => {
+      const now = atIso || nowIso();
+      const info = rependSkippedStmt.run({ now, id });
+      const changes = typeof info.changes === 'number' ? info.changes : 0;
+      return { changes, occurrence: getOccurrence.get(id) || null };
+    },
     getRecentBySchedule: (scheduleId) => getRecentBySchedule.all(scheduleId),
     updateStatus: (id, status, opts = {}) => {
       assertOccurrenceState(status);
@@ -666,6 +696,42 @@ function createSchedulerV1Queries(db) {
       return getByStatus.all(status);
     },
     getActiveSchedules: (nowIso) => getActiveSchedules.all(nowIso),
+    // WMM-20261014-04: shared manual-occurrence creation — the body of the
+    // run-now route (WMM-20261009-03), extracted verbatim so the callback
+    // «Старт» and the HTTP route produce the identical row (same id shape,
+    // same now-times, same UNIQUE-conflict semantics). The caller maps the
+    // conflict to its own boundary (HTTP 409 / callback toast).
+    // Returns { occurrence, conflict }: conflict=true when the UNIQUE
+    // (schedule_id, planned_start_at) guard rejected the insert — the
+    // occurrence field then carries the existing row (last pending), or
+    // null when the schedule is unknown.
+    createManualOccurrence: (scheduleId, opts = {}) => {
+      const { v4: uuidv4 } = require('uuid');
+      const sched = getSchedule.get(scheduleId);
+      if (!sched) return { occurrence: null, conflict: false };
+      const now = opts.now || nowIso();
+      try {
+        insertOccurrence.run({
+          id: uuidv4(), scheduleId, userId: sched.user_id,
+          projectName: sched.project_name, profileId: sched.profile_id,
+          templateRunId: sched.template_run_id, runId: null, runManifest: null,
+          taskIdsJson: sched.profile_id ? JSON.stringify([sched.profile_id]) : null,
+          status: 'pending', plannedStartAt: now, scheduledFor: now,
+          grantedAt: null, grantId: null, completedAt: null,
+          errorCode: null, errorMessage: null, attemptCount: 0, nextRetryAt: null,
+          now,
+        });
+      } catch (e) {
+        if (String(e && e.message || '').includes('UNIQUE')) {
+          // Same-minute run-now: the guard row is the existing occurrence.
+          const pending = getPendingBySchedule.all(scheduleId);
+          return { occurrence: pending[pending.length - 1] || null, conflict: true };
+        }
+        throw e;
+      }
+      const pending = getPendingBySchedule.all(scheduleId);
+      return { occurrence: pending[pending.length - 1] || null, conflict: false };
+    },
     countByStatus: () => {
       const rows = countByStatus.all();
       const map = {};

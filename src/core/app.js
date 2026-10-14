@@ -74,11 +74,16 @@ app.use('/api/internal/distribute', distributeRouter);
 
 // WMM-20261010-04 slice 2: the legacy automation surface (account-setup,
 // projects, matrix, runs, internal/runs, schedules routers + the 410 stub +
-// the freeze env flag) was deleted. Legacy prefixes now fall through to the
-// default Express 404. The live v1 surface is /api/automation-runtime below
+// the freeze env flag) was deleted. Legacy prefixes now fall through to
+// the default Express 404. The live v1 surface is /api/automation-runtime below
 // and the control-plane scheduler API.
 
-app.use('/api/automation-runtime', createAutomationRuntimeRouter());
+// WMM-20261014-04: keep the router reference so the notify layer (Telegram
+// «Стоп» callback) can cancel through the same live-executor holder — the
+// router exposes getActiveExecutor (null until the first run materialises
+// the executor). Wired to the notifier in bootstrap.js.
+const automationRuntimeRouter = createAutomationRuntimeRouter();
+app.use('/api/automation-runtime', automationRuntimeRouter);
 
 app.use((err, req, res, next) => {
   if (err instanceof ApiError) {
@@ -88,4 +93,4 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: 'Внутренняя ошибка сервера', code: 'INTERNAL_ERROR' });
 });
 
-module.exports = { app, setupWebSocket };
+module.exports = { app, setupWebSocket, automationRuntimeRouter };
