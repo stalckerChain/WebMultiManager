@@ -83,6 +83,7 @@ const {
   RUNTIME_COOKIE_MAX_BODY_BYTES,
   DISTRIBUTE_OP_MAX_BODY_BYTES,
   DISTRIBUTE_OP_APPLY_TIMEOUT_MS,
+  requestBackupRuntime,
 } = require('./runtime-gateway');
 const profileSerializers = require('./profile-serializers');
 const profileValidation = require('./profile-validation');
@@ -93,6 +94,7 @@ const cookieSerializers = require('./cookie-serializers');
 const browserSerializers = require('./browser-serializers');
 const streamTickets = require('./stream-tickets');
 const cataloguePolicy = require('./catalogue-policy');
+const backupValidation = require('./backup-serializers');
 const { buildSnapshot } = require('../automation-snapshot');
 
 // WMM-20260930-04: server-owned caps for multi-profile runs. Must match the
@@ -145,6 +147,8 @@ function createControlPlaneRouter(options = {}) {
   const browserRequest = options.browserRequest || requestBrowserRuntime;
   // Injectable typed runtime transport for the cookie slice.
   const cookieRequest = options.cookieRequest || requestCookieRuntime;
+  // Injectable typed runtime transport for the backup export slice.
+  const backupRequest = options.backupRequest || requestBackupRuntime;
   const automationRequest = options.automationRequest || requestAutomationRuntime;
   const streamRegistry = options.streamRegistry || null;
 
@@ -2346,6 +2350,164 @@ function createControlPlaneRouter(options = {}) {
     } catch {
       return res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to read dispatch config' } });
     }
+  });
+
+  // --- Backup export (WMM-20261014-06) ------------------------------------
+  // Two contours, one contract. User endpoints relay the session owner's
+  // own runtime through the restricted gateway (filename validated
+  // server-side; the runtime re-validates + realpath-contains). Admin
+  // endpoints read the control-plane-local backup directory directly with
+  // the same shared module and guards. GETs only — no CSRF (safe method,
+  // cookie-export precedent), no query strings, no delete/restore in this
+  // slice. Responses never carry paths, directory names or sidecar keys:
+  // list DTO is filename/size/created_at/integrity, download is
+  // attachment bytes. Audit carries userId + filename + size only.
+  function sendBackupError(res, err, { userId, correlation, action, gateway }) {
+    if (err && err.code === 'INVALID_BACKUP_INPUT') {
+      audit(action, { userId, correlation, result: 'invalid_input' });
+      return res.status(400).json({ error: { code: 'INVALID_BACKUP_INPUT', message: 'Invalid backup input' } });
+    }
+    if (err && err.code === 'RUNTIME_UPSTREAM') {
+      const st = err.upstreamStatus;
+      const g = { operation: 'backup', upstreamStatus: Number.isInteger(st) ? st : null, errorClass: 'RUNTIME_UPSTREAM' };
+      if (st === 404) {
+        // Indistinguishable 404 across every failure mode (missing,
+        // malformed name, symlink escape): never say why.
+        audit(action, { userId, correlation, result: 'not_found', gateway: g });
+        return res.status(404).json({ error: { code: 'BACKUP_NOT_FOUND', message: 'Backup not found' } });
+      }
+      audit(action, { userId, correlation, result: 'unavailable', gateway: g });
+      return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+    }
+    audit(action, { userId, correlation, result: 'unavailable', ...(gateway ? { gateway } : {}) });
+    return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+  }
+
+  // The control-plane backup directory lives next to the control-plane DB
+  // (same derivation as the CP backup loop in webmm-control-plane.js).
+  function controlPlaneBackupDir() {
+    const path = require('path');
+    const cpDbPath = process.env.WEBMM_CP_DB_PATH;
+    const base = cpDbPath
+      ? path.dirname(cpDbPath)
+      : require('../backup').getBackupDir().replace(/[\\/]backups$/, '');
+    return path.join(base, 'backups');
+  }
+
+  router.get('/backups', requireSession, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    try {
+      backupValidation.rejectQuery(req);
+    } catch (err) {
+      return sendBackupError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'backup_list' });
+    }
+    try {
+      const upstream = await backupRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'listBackups' });
+      const list = backupValidation.serializeBackupList(upstream.body);
+      if (!list) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('backup_list', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.json(list);
+    } catch (err) {
+      return sendBackupError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'backup_list' });
+    }
+  });
+
+  router.get('/backups/:filename', requireSession, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    const filename = String(req.params.filename || '');
+    if (!backupValidation.isValidBackupFilename(filename)) {
+      return sendBackupError(res, backupValidation.invalidBackupInput(), { userId: ctx.userId, correlation: ctx.correlation, action: 'backup_download' });
+    }
+    try {
+      backupValidation.rejectQuery(req);
+    } catch (err) {
+      return sendBackupError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'backup_download' });
+    }
+    try {
+      const upstream = await backupRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'downloadBackup', filename });
+      const body = upstream.body;
+      if (!Buffer.isBuffer(body) || body.length === 0) {
+        throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      }
+      audit('backup_download', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok', gateway: { operation: 'backup', filename, size: body.length } });
+      res.setHeader('Content-Type', 'application/x-sqlite3');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Content-Length', String(body.length));
+      return res.send(body);
+    } catch (err) {
+      return sendBackupError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'backup_download' });
+    }
+  });
+
+  // Admin-local contour: same shared module and guards over the
+  // control-plane backup directory. Admin session only; 403 for others.
+  router.get('/operator/backups', requireSession, (req, res) => {
+    if (req.cpUser.role !== 'admin') {
+      return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Administrator access required' } });
+    }
+    const userId = req.cpUser.user_id;
+    const correlation = correlationId();
+    try {
+      backupValidation.rejectQuery(req);
+    } catch (err) {
+      return sendBackupError(res, err, { userId, correlation, action: 'backup_admin_list' });
+    }
+    try {
+      const list = require('../backup/export').listBackups(controlPlaneBackupDir());
+      audit('backup_admin_list', { userId, correlation, result: 'ok' });
+      return res.json(list);
+    } catch {
+      return sendBackupError(res, Object.assign(new Error('cp backups unavailable'), { code: 'RUNTIME_UNAVAILABLE' }), { userId, correlation, action: 'backup_admin_list' });
+    }
+  });
+
+  router.get('/operator/backups/:filename', requireSession, (req, res) => {
+    if (req.cpUser.role !== 'admin') {
+      return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Administrator access required' } });
+    }
+    const userId = req.cpUser.user_id;
+    const correlation = correlationId();
+    const filename = String(req.params.filename || '');
+    if (!backupValidation.isValidBackupFilename(filename)) {
+      return sendBackupError(res, backupValidation.invalidBackupInput(), { userId, correlation, action: 'backup_admin_download' });
+    }
+    try {
+      backupValidation.rejectQuery(req);
+    } catch (err) {
+      return sendBackupError(res, err, { userId, correlation, action: 'backup_admin_download' });
+    }
+    let filePath;
+    try {
+      filePath = require('../backup/export').resolveBackupPath(controlPlaneBackupDir(), filename);
+    } catch {
+      filePath = null;
+    }
+    if (!filePath) {
+      audit('backup_admin_download', { userId, correlation, result: 'not_found' });
+      return res.status(404).json({ error: { code: 'BACKUP_NOT_FOUND', message: 'Backup not found' } });
+    }
+    let stat;
+    try {
+      stat = require('fs').statSync(filePath);
+    } catch {
+      audit('backup_admin_download', { userId, correlation, result: 'not_found' });
+      return res.status(404).json({ error: { code: 'BACKUP_NOT_FOUND', message: 'Backup not found' } });
+    }
+    if (!stat.isFile()) {
+      audit('backup_admin_download', { userId, correlation, result: 'not_found' });
+      return res.status(404).json({ error: { code: 'BACKUP_NOT_FOUND', message: 'Backup not found' } });
+    }
+    // Stream from disk like the runtime adapter: the file is never buffered
+    // into memory (the 64 MiB bound is the gateway relay, not this path).
+    audit('backup_admin_download', { userId, correlation, result: 'ok', gateway: { operation: 'backup', filename, size: stat.size } });
+    res.setHeader('Content-Type', 'application/x-sqlite3');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Content-Length', String(stat.size));
+    const stream = require('fs').createReadStream(filePath);
+    stream.on('error', () => res.destroy());
+    stream.pipe(res);
   });
 
   return router;

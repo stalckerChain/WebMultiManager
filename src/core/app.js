@@ -20,6 +20,7 @@ const logsRouter = require('../api/logs');
 const fingerprintRouter = require('../api/fingerprint');
 const { router: internalRouter } = require('../api/internal');
 const settingsRouter = require('../api/settings');
+const backupsRouter = require('../api/backups');
 const distributeRouter = require('../api/distribute').router;
 const { createAutomationRuntimeRouter } = require('../api/automation-runtime');
 const { setupWebSocket } = require('./websocket');
@@ -69,6 +70,10 @@ app.use('/api/extensions', extensionsRouter);
 app.use('/api/logs', logsRouter);
 app.use('/api/fingerprint', fingerprintRouter);
 app.use('/api/internal', internalRouter);
+// WMM-20261014-06: runtime-internal backup export (Bearer, same internal
+// mount boundary as the other runtime adapters). The user downloads their
+// own backups through the control plane; this surface is never public.
+app.use('/api/internal/backups', backupsRouter);
 app.use('/api/settings', settingsRouter);
 app.use('/api/internal/distribute', distributeRouter);
 

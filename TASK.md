@@ -1,170 +1,200 @@
-# TASK — WMM-20261014-05: Бэкапы внутри контейнеров (rev.2, MVP №19)
+# TASK — WMM-20261014-06: Выгрузка бэкапов пользователем (runtime + CP)
 
 | Field | Value |
 |---|---|
-| Status | COMPLETED 2026-10-14 — реализовано разработчиком, проверено архитектором (re-proof лично: собственный прогон + diff-review; ToDo backup закрыть при коммите) |
-| Baseline | `ae811a0` on main (missed-policy COMPLETED, pushed) |
-| Scope | Периодические бэкапы ВНУТРИ каждого контейнера (runtime per-user + CP): in-process интервал, verify, sidecar, retention. Без хост-скриптов, без cron снаружи, без выноса данных наружу, без restore в этом срезе |
-| Architecture | Rev.2 по решению владельца: данные пользователя не покидают его volume. Планировщик — внутрипроцессный (внешний крону туда нельзя — это и есть изоляция). Выгрузка бэкапов пользователем и restore — следующие срезы («потом порешаем») |
+| Status | COMPLETED 2026-10-14 — реализовано разработчиком, проверено архитектором (re-proof лично: собственный прогон + diff-review; ToDo export закрыть при коммите) |
+| Baseline | `8d20ea8` on main (backup in-container COMPLETED, pushed) |
+| Scope | Runtime `GET list/download` + gateway binary-op + CP v1 user-endpoints + CP-local admin-endpoints + Settings-карточка. Без restore, без смены backup-демона, без новых writer-путей |
+| Architecture | Пользователь забирает СВОИ бэкапы сам через единую точку CP (сессия; извне к данным никто не касается). Runtime отдаёт стримом с диска (не грузит файл в память); CP ретранслирует bounded-буфером; CP-свои отдаёт локально только админу |
 | Persistent Goal | §15 ниже, активировать до реализации |
 
 ## 1. Context and goal
 
-TS §24 + MVP №19 требуют проверенных backup/restore. Состояние: hot backup только при bootstrap (`src/backup/index.js:31`), без verify, без расписания; CP-БД — только ручные копии.
+Продолжение WMM-20261014-05 (бэкапы лежат в volume, наружу не выходят). Решение владельца: оба контура (runtime per-user + CP admin) и GUI — карточка в Settings.
 
-Решение владельца 2026-10-14 (rev.2, отменяет внешнекрон-вариант): бэкап создаётся ВНУТРИ контейнера в собственный persistent volume; пользователь забирает файлы сам (механизм — отдельный срез); извне доступа к данным пользователя нет. Значит: никакого хост-скрипта, читающего user volumes; никакого cron снаружи; планировщик — внутрипроцессный.
+Состояние (проверено 2026-10-14): бэкапы `app_<stamp>.db` + sidecar в `<volume>/backups`; прецедент экспорта — cookies (`cookies-runtime` → CP `proxyRun`-стиль, `text:true` для netscape, GET без CSRF, `rejectQuery`, allowlist-сериализаторы, audit); gateway умеет JSON и text, **бинарного ответа нет** (upload — `binary:true` только на request); расширение `.zip`-загрузки — тот же `binary`-паттерн для ориентира.
 
-Цель среза: в каждом контейнере лежат свежие (≤24ч) проверенные бэкапы своей БД с метаданными; старые чистятся; всё best-effort (бэкап никогда не роняет сервер).
+Цель: пользователь скачивает свои бэкапы из UI; админ — бэкапы CP; всё остальное (restore) — следующий срез.
 
 ## 2. Scope
 
 In scope:
 
-- `src/backup/index.js`: `performBackup` + verify (`integrity_check`, переиспользовать check-логику) + sidecar JSON (`created_at`, source, app version, integrity) — поведение вызова то же.
-- Планировщик `startBackupLoop({db, intervalMs=24ч, backupDir?}) → stop()`: первый прогон вскоре после старта (как сегодня при bootstrap — сохранить), далее по интервалу; best-effort (ошибка → warn-лог, цикл живёт); `stop()` на shutdown (таймер unref, чтобы не держать процесс).
-- Wiring: runtime `bootstrap.js` (рядом с существующим вызовом) + CP entry (`scripts/webmm-control-plane.js`, свой volume/путь через его env) — один код, два процесса.
-- Retention в том же модуле (дни параметром, дефолт 7; пары db+sidecar; чужие файлы не трогать).
-- Тесты: loop с фейковыми часами (срабатывание, stop останавливает, ошибка не убивает цикл, unref? — assert по поведению), verify/sidecar/retention, конкурентные записи во время бэкапа (integrity ok).
-- Доки: `docs/DEPLOY.md` (где лежат бэкапы в volume, расписание, retention, права, политика «данные не покидают volume»), `CHANGELOG.md` (Unreleased).
+- Shared `src/backup/export.js`: `listBackups(dir)` (только `app_*.db` + метаданные из sidecar при наличии: `filename,size,created_at,integrity`; путей и секретов нет) и `resolveBackupPath(dir, filename)` (строгий regex имени + realpath-containment, иначе 404/400 — без различия «нет/нельзя»).
+- Runtime `src/api/backups.js` → mount `/api/internal/backups`: `GET /` (JSON-список) и `GET /:filename` (стрим `fs.createReadStream` → `application/x-sqlite3` + `Content-Disposition: attachment`; файл в память целиком НЕ грузить; Bearer глобальный).
+- Gateway: новая binary-response операция (`RUNTIME_BACKUP_OPS`: list + download; Buffer до `BACKUP_DOWNLOAD_MAX_BYTES = 64 MiB`; timeout 30с; остальное — паттерн `requestCookieRuntime`).
+- CP user: `GET /api/v1/backups` (сессия; сериализатор allowlist) и `GET /api/v1/backups/:filename` (сессия; валидация имени сервером; релей Buffer → `application/x-sqlite3` + attachment + audit `backup_download`).
+- CP admin-local: `GET /api/v1/operator/backups` + `GET /api/v1/operator/backups/:filename` (admin-сессия; тот же shared-модуль поверх CP-каталога; те же guards).
+- GUI: карточка «Бэкапы» в `Settings.vue` (список + кнопки скачать; CP-карточка — только при admin? Settings не знает ролей? — проверить: если роли нет в store, показать обе секции по доступности (404 → скрыть). Решить кодом просто: пробовать оба, прятать неуспешное) + store-акции + i18n ru/en/zh.
+- Тесты (§7) + доки (`API.md`×3, `DEPLOY.md` how-to, `CHANGELOG`).
 
 Out of scope (строго, с причинами):
 
-- Хост-скрипты и внешний cron — запрещены решением (изоляция данных).
-- Выгрузка бэкапов пользователем (download endpoint / volume-инструкция) — следующий срез («потом порешаем»).
-- Restore-процедура — следующий срез вместе с выгрузкой/загрузкой (без файла в руках restore не строится).
-- Бэкап profile-директорий — как раньше: только SQLite (политика).
-- Шифрование бэкапов — граница api_token (каталог уже изолирован per-user volume).
-- Health-интеграция ошибок бэкапа — warn-лога достаточно в этом срезе (эндпоинты не расширяем).
+- Restore (upload + stopped-writer хореография) — следующий срез (без файла в руках не строится; выгрузка — его предусловие).
+- Скачивание sidecar отдельно — мета уже в list; лишний endpoint не плодить.
+- Удаление бэкапов из UI — только retention-демон (явное удаление — отдельно, деструктивно).
+- CSRF на GET — safe-метод, как у cookies-export (не добавлять).
+- Стриминг без буфера через CP (chunked proxy) — буфер 64МиБ достаточен для БД метаданных; больше — follow-up.
 
 ## 3. Confirmed current state
 
-- `src/backup/index.js:1-57` — `performBackup` (`db.backup()`), `cleanupOldBackups` (7 дней, `app_`), `getBackupDir` (appDir/backups); verify/sidecar/loop нет.
-- Вызов: `bootstrap.js:105-106` (best-effort); CP entry бэкапа не делает вообще.
-- Unit: `tests/unit/backup.test.js` (9 кейсов).
-- Shutdown-пути: runtime (`index.js` → `createShutdownHandler`) и CP — оба умеют останавливать фоновое (прецеденты scheduler/notifier stop).
-- Volumes per-user изолированы provisioner'ом (чужие runtime не видят чужие volumes — на это опирается изоляция бэкапов).
+- Бэкапы: `<volume>/backups/app_<stamp>[-N].db` + `.sidecar.json` (`src/backup/index.js`: `BACKUP_PREFIX`, `sidecarPathFor`, 0700/0600).
+- Runtime app: Bearer до роутов (`app.js:49`), mount-паттерн (`:70-73`).
+- Gateway: `RUNTIME_COOKIE_OPS` + `requestCookieRuntime` с `text:true` (`runtime-gateway.js:105-123,741+`) — образец новой `requestBackupRuntime`; `normalizeUpstreamResult` (JSON) + `normalizeUpstreamTextResult` — нужен третий нормалайзер под Buffer (bounded).
+- CP cookies-export (`routes.js:1445-1471`): `rejectQuery`, allowlist-сериализатор, `malformed upstream → 503`, `Content-Type` + `res.send`, audit — копировать структуру.
+- CP admin: `requireAdmin`-стиль операторских роутов (`/api/v1/operator/*` — проверить имя guard при реализации, не выдумывать).
+- GUI Settings.vue — локальные карточки (прецедент добавления секции); store-паттерн pinia+client; скачивание бинарника — `responseType: 'blob'` + object URL (проверить client-обёртку: axios за client — `responseType` прокидывается конфигом запроса).
+- `express.json 1mb` на ответы не влияет (только парсинг тел).
 
 ## 4. Required design
 
 ```text
-startBackupLoop({ db, getBackupDir?, intervalMs = 24*3600*1000, logger? }):
-  runOnce() = performBackup+verify+sidecar+retention (throw наружу НЕ летит —
-    catch+warn внутри); первый запуск отложенный (setTimeout ~60с после старта,
-    чтобы не тормозить boot — решить константой STARTUP_DELAY_MS) — hmm,
-    bootstrap сегодня делает бэкап СРАЗУ: сохранить синхронный первый прогон
-    как есть (не менять поведение), loop — дополнительно. Точнее: loop{schedule}
-    + существующий boot-вызов не трогаем.
-  timer = setInterval(runOnce, intervalMs); timer.unref?.(); stop() = clearInterval.
-  Перекрытие прогонов: если предыдущий ещё идёт — скип (флаг inFlight), без очереди.
+Filename-allowlist (единая, оба контура): /^app_\d{8}_\d{6}(-\d+)?\.db$/
+  + fs.realpathSync(file) должен начинаться с realpathSync(dir)+sep.
+  Не прошёл → 404 (не различать отсутствие/запрет). Закодированные слеши,
+  null-байты, абсолютные пути — мимо regex автоматически.
 
-performBackup (+verify/sidecar):
-  db.backup(path) -> открыть копию -> integrity_check=='ok' иначе throw ( intentional,
-    наружу в loop — warn) -> sidecar {created_at, source basename (НЕ полный путь?
-    путь внутри volume — не секрет, но basename достаточно), version, integrity:'ok'}.
+Runtime GET /:filename: stat (размер для Content-Length) -> createReadStream
+  .pipe(res) с on-error -> 500/404 Mapping (ENOENT->404); никаких sync-reads
+  целиком. MAX stat size — нет (читаем stat; CP-сторона ограничена 64МиБ
+  гейтвеем; runtime-напрямую недоступен извне).
 
-CP wiring: scripts/webmm-control-plane.js — тот же startBackupLoop со своим
-  getBackupDir (рядом с WEBMM_CP_DB_PATH) + stop на его shutdown (найти рядом,
-  не выдумывать).
+Gateway download-op: {method GET, binary-response} — чанки в Buffer.concat
+  до 64МиБ, свыше -> RUNTIME_UNAVAILABLE(oversized); timeout 30с; 204/пусто
+  невозможны (файл всегда непуст — иначе upstream malformed).
+
+CP download: upstream 2xx Buffer -> res.set(Content-Type/Disposition/Content-Length)
+  -> res.send(Buffer) (как netscape, но бинарно); audit userId+filename+size.
+
+CP-local admin: те же хелперы, dir = dirname(WEBMM_CP_DB_PATH)/backups
+  (тот же резолв, что loop'у CP — переиспользовать функцию, не копировать).
+
+GUI Settings-карточка: две секции (Мои бэкапы / CP [admin]) — видимость по
+  факту ответов (401/403/404 секции -> скрыть секцию, не ошибка); скачивание
+  через blob-URL + a[download]; i18n-ключи backups.* ×3.
 ```
 
 ## 5. Requirements
 
 Функциональные:
 
-1. Через интервал — новый проверенный бэкап + sidecar; `integrity_check` копии ok.
-2. Ошибка прогона (закрытая БД/нет места — эмулировать) → warn, цикл продолжает тикать (тест фейковыми часами: fail→tick→success).
-3. `stop()` → новых прогонов нет (тест); процесс не висит из-за таймера (unref — тест через `timer.unref` spy? или `hasRef()===false` — зафиксировать способ).
-4. Retention: пары старше N дней удаляются; свежие + чужие файлы целы; N параметризуется.
-5. Concurrent writes во время бэкапа → integrity ok, снапшот читается.
-6. CP-процесс: тот же модуль, свой каталог (тест с другим getBackupDir).
+1. List: только свои файлы с метаданными (имя/размер/время/integrity из sidecar; без sidecar — `integrity: 'unknown'`); чужих имён/путей нет.
+2. Download: байт-в-байт равен файлу (тест сверяет хеш); `Content-Disposition: attachment` с тем же именем.
+3. Traversal/null/absolute/encoded-slash/chmod-имена → 404; несуществующий валидный → 404 (неотличимо).
+4. Без сессии → 401 (оба контура); не-админ на operator-путях → 403 (существующий guard).
+5. Oversize upstream (>64МиБ, стаб) → 503, не падение.
+6. GUI: карточка показывает список, скачивание работает (store-тест + build; видимость секций).
+7. Runtime отдаёт стримом (тест: файл 5+МиБ скачивается без роста heap? — проще: assert createReadStream-пути кодом + большой файл e2e в тесте; без измерения heap).
 
 Нефункциональные:
 
-- Бэкап никогда не бросает в вызывателя (bootstrap/shutdown/loop) — внутри всегда try/catch+warn.
-- Без новых npm-зависимостей; без новых API/портов/эндпоинтов; ФС — только свой volume.
+- Runtime не держит файл в памяти (pipe); CP держит ≤64МиБ bounded.
+- Без новых npm-зависимостей; без новых таблиц/миграций; rate-limit существующий.
 
 ## 6. API/DB/security contracts
 
-API: нет. GUI: нет. Cron: нет.
+API: `GET /api/v1/backups`, `GET /api/v1/backups/:filename`, `GET /api/v1/operator/backups[/:filename]` (admin). Runtime-internal зеркала под Bearer. Ошибки — существующие коды (401/403/404/503 `RUNTIME_UNAVAILABLE`).
 
-DB: схема не меняется; читаются живые writer-БД через `db.backup()` (shared-lock, writer'ы не страдают).
+DB: без изменений (чтение ФС). Аудит скачиваний (user/admin + filename + size).
 
-Security: бэкапы содержат те же секреты, что прод-БД → лежат только в изолированном per-user volume (изоляция — provisioner, перепроверена в P-1/доках); наружу в этом срезе не отдаются никак (ни API, ни монтирования, ни логов путей ВНЕ appDir? — пути внутри volume в логах допустимы как раньше: `performBackup` уже логирует путь; оставить). Egress бэкапов — ноль (тест: модуль не импортирует net/http/fetch — grep-гейт).
+Security: allowlist имён + containment (двойной барьер); отличимости 404 нет; listing ограничен каталогом; download — только свои (runtime) / admin (CP); attachment (не inline — без sniffing-рендера); audit; alias-атаки (симлинк внутри backups наружу) закрыты realpath-проверкой (тест с симлинком!).
 
 ## 7. Implementation plan
 
-1. [x] **Модуль**: verify+sidecar в `performBackup`, `startBackupLoop/stop`, retention-параметр (`src/backup/index.js`) + unit (loop фейковыми часами, verify, sidecar, retention, concurrent-writes, unref).
-2. [x] **Wiring runtime**: loop в `bootstrap.js` (boot-вызов не трогать) + stop в shutdown-пути.
-3. [x] **Wiring CP**: loop + stop в `scripts/webmm-control-plane.js` (пути через его env).
-4. [x] **Docs**: `docs/DEPLOY.md` (где лежат, расписание, retention, права, политика изоляции + явные follow-ups: выгрузка/restore), `CHANGELOG.md` (Unreleased).
+1. [x] **Shared**: `src/backup/export.js` (list/resolve/ guards) + unit (traversal/симлинк/без-sidecar/пустой каталог).
+2. [x] **Runtime routes**: `src/api/backups.js` + mount (стрим, content-headers, error-mapping) + supertest (байты, 404-матрица, большой файл).
+3. [x] **Gateway**: binary-op + нормалайзер Buffer (bounded 64МиБ, timeout 30с) + unit (stub Buffer/oversize/статусы).
+4. [x] **CP**: 4 эндпоинта (user ×2, admin ×2) + сериализаторы + audit + интеграция (сессии/CSRF-n/a/403/404/503).
+5. [x] **GUI**: store-акции + Settings-карточка (2 секции по доступности) + i18n×3 + store-тест.
+6. [x] **Docs**: `API.md`×3 (4 эндпоинта + лимиты + attachment), `DEPLOY.md` (how-to скачать), `CHANGELOG.md` (Unreleased).
 
 ## 8. Migration and rollback
 
-Миграций нет. Rollback — удалить loop-wiring (boot-бэкап как был); verify/sidecar безвредны. Старые бэкапы без sidecar валидны как раньше.
+Миграций нет. Rollback — удалить роуты/эндпоинты/карточку (бэкапы и демон на месте). Скачанные файлы у пользователей остаются валидными копиями.
+
+## 8a. Фактические результаты проверок (developer evidence, 2026-10-14)
+
+Окружение: Linux 7.1.9-arch1-2, Node v26.8.1, vitest 3.2.7, eslint через
+`npm run lint`, gui build через `npm --prefix gui run build`. Все команды
+запускались из корня репозитория.
+
+| Проверка | Команда | Результат |
+|---|---|---|
+| Новые тесты (5 файлов) | `npx vitest run tests/unit/backup-export.test.js tests/unit/backup-gateway.test.js tests/unit/gui-backups-store.test.js tests/unit/backups-runtime-adapter.test.js tests/integration/control-plane-backups.test.js` | 5 files, 56 tests — 56 passed, 0 failed |
+| Полный backend suite | `npm test` | 6 failed files / 21 failed tests — все 13 уникальных FAIL идентчны baseline (см. ниже) |
+| Baseline (git stash tracked src/gui/tests) | `npm test` после `git stash push` | те же 13 pre-existing FAIL (profile-path 5, proxy-distribute 3, profile-launch 1, control-plane-profiles 4); diff полного сортированного FAIL-списка = пусто. Примечание: новые тест-файлы untracked — stash их не убирал, их артефактные падения на baseline (нет экспортов) в сравнение не включены |
+| lint | `npm run lint` | 0 errors, 44 warnings (= baseline: stash-прогон дал 44 warnings) |
+| GUI build (production) | `npm --prefix gui run build` | PASS (vite build, ~9с) |
+| Симлинк-тест (обязателен по §9) | backup-export.test.js «symlink inside backups pointing outside fails containment» + control-plane-backups.test.js «symlink 404» + backups-runtime-adapter «404 matrix» | 404 во всех трёх слоях, содержимое цели не течёт |
+| Байт-в-байт (sha256) | backups-runtime-adapter «downloads byte-for-byte» (4 KiB) + «streams a 6 MiB file» + control-plane-backups «user download relays byte-for-byte» | хеши совпадают, createReadStream-путь (без полной буферизации) |
+| Grep-регресс §10 п.4 | `grep require fs` вне backup-модуля/роутов | новых использований нет (logs/cookies/browser/automation-runtime — предсуществующие); путей наружу в ответах нет (тесты на DTO) |
+
+Pre-existing failures (baseline `8d20ea8`, доказано stash + полный
+сортированный diff): profile-path 5 (APPDATA-зависимость окружения),
+proxy-distribute 3 (module-level engine-синглтон под нагрузкой),
+profile-launch 1, control-plane-profiles 4. Новых падений — 0.
+
+Непроверенное: live-пруф (владелец качает бэкап из Settings и сверяет
+хеш с файлом в volume) — за владельцем, не блокер кода. Docker smoke не
+требуется (§9: ФС — tmp, сеть — стабы/loopback).
+
+### Re-proof архитектора (2026-10-14, собственный прогон + diff-review)
+
+- 7 файлов — **83/83** (56 новых + соседи backup/backup-loop); `gui build` — **PASS** (10.73с) собственным прогоном.
+- `npm run lint` — **0 errors / 43 warnings**. Нюанс про «44 = baseline» в отчёте: stash не убирает untracked, поэтому замер разработчика включал мёртвый импорт нового файла; после его удаления — ровно 43, как во всех прошлых срезах.
+- Ревью-фиксы: мёртвый `zod`-импорт удалён, sync-комментарии тройного regex во всех трёх файлах; поведение не менялось.
+- Стрим с диска (без буфера), bounded-буфер CP 64МиБ/30с, allowlist+containment на обоих контурах, attachment, audit — всё по §4; симлинк-тесты на трёх слоях видел.
 
 ## 9. Verification
 
 ```bash
-npx vitest run tests/unit/backup.test.js tests/unit/backup-loop.test.js
+npx vitest run tests/unit/backup-export.test.js tests/unit/backup-gateway.test.js tests/unit/gui-backups-store.test.js
+npx vitest run tests/integration/control-plane-backups.test.js
 npm run lint
+npm --prefix gui run build
 ```
 
-Имена — рекомендация. Docker smoke не требуется (таймеры мокаются; ФС — tmp-фикстуры). Pre-existing — через `git stash`. Отдельно: `grep -rn "require.*net\|require.*http\|fetch(" src/backup/` пуст (egress-гейт).
-
-### Фактические результаты (2026-10-14, dev-режим, host Linux)
-
-- `npx vitest run tests/unit/backup.test.js tests/unit/backup-loop.test.js` — 27 passed (19 новых loop/verify/sidecar/retention/concurrent/unref + 8 адаптированных под контракт `{backupPath,...}`).
-- `npm run lint` — 0 errors, 43 warnings (baseline через `git stash push -u`: тоже 43; +0).
-- egress-гейт `grep -rn "require.*net\|require.*http\|fetch(" src/backup/` — пусто (exit 1).
-- Полный `npm test` — 4 failed files (profile-path 5, control-plane-profiles 4, profile-launch 1, proxy-distribute 3): идентично baseline (stash -u); proxy-distribute — известный pre-existing флейк module-level engine-синглтона (25/25 изолированно и на baseline, и с изменениями). Новый `backup-loop.test.js` зелёный в полном прогоне.
-- Соседи `bootstrap-ordering` + `bootstrap-scheduler-v1` — 13 passed (skipBackup=true, loop не стартует).
-- Docker smoke не требуется (§9). Live-пруф на стенде — за владельцем (§13).
-
-### Re-proof архитектора (2026-10-14, собственный прогон + diff-review)
-
-- 4 файла — **40/40** (27 + 13 соседей); `npm run lint` — **0 errors / 43 warnings** (= baseline); egress-grep пуст собственным прогоном.
-- Diff: verify с удалением битого файла, sidecar 0600/dir 0700, unref-таймер, in-flight скип, stop в обоих shutdown-путях, CP-каталог через его env под try/catch — всё по §4.
-- Возвратный контракт `performBackup` (string→object) безопасен: единственный прод-вызыватель (bootstrap) возврат игнорирует; остальные — тесты.
-- Нит (не блокер): комментарий retention про «исторические бэкапы без sidecar не трогаются» неточен — сами `.db` по префиксу чистятся (правильно), guard стоит только на sidecar. Поправить при случае одной строкой.
+Имена — рекомендация. Docker smoke не требуется (ФС — tmp; сеть — стабы/loopback). Pre-existing — через `git stash`. Отдельно: тест с симлинком из backups наружу обязан дать 404.
 
 ## 10. Acceptance criteria
 
-1. §5 пп.1–6 — покрыты тестами, все зелёные.
-2. Соседи (`backup.test.js`, bootstrap рядом) — без новых падений.
-3. `npm run lint` — 0 errors, warnings = baseline.
-4. В volume появляются свежие бэкапы с sidecar (тесты на tmp; live-пруф на стенде — за владельцем).
-5. Документация §7 п.4 присутствует; дальше — выгрузка + restore (статус обновляет владелец).
+1. §5 пп.1–7 — покрыты тестами, все зелёные.
+2. Соседи (backup/backup-loop/settings рядом, cookies-export) — без новых падений.
+3. `npm run lint` — 0 errors, warnings = baseline; `gui build` — PASS.
+4. Grep-регрессы: путей наружу в ответах нет; `require fs` за пределами backup-модуля/роутов нет (проверить).
+5. Документация §7 п.6 присутствует; дальше — restore (статус обновляет владелец).
 
 ## 11. Risks and stop conditions
 
-- Требование хост-скриптов/внешнего cron — стоп (rev.2 запрещает доступ извне).
-- Требование выгрузки/restore в этом срезе — стоп (следующие срезы).
-- Требование бэкапа profile-директорий — стоп (политика §2).
-- Требование шифрования — стоп (граница api_token).
-- Требование новой API-поверхности — стоп.
-- Долгий бэкап блокирует loop (перекрытие скипается флагом — в дизайне; очередь запрещена).
-- Стоп: S3/offsite, systemd-юниты.
+- Требование restore/upload в этом срезе — стоп (следующий).
+- Требование стриминга без буфера через CP — стоп (64МиБ достаточно; больше — follow-up).
+- Требование удаления бэкапов из UI — стоп (деструктивно, отдельно).
+- Требование CSRF на GET — стоп (safe-метод, прецедент).
+- Требование отдавать sidecar/чужие каталоги — стоп (allowlist замкнут).
+- БД >64МиБ в реале — мониторинг размера в follow-up restore-среза (метрику залогировать? нет — не в этом срезе).
+- Стоп: S3/offsite, шифрование, удаление через API.
 
 ## 12. Documentation requirements
 
-`docs/DEPLOY.md` (раздел: где лежат, интервал, retention, права, политика изоляции данных + follow-ups списком), `CHANGELOG.md` Unreleased. `DATABASE.md` не трогать. Русский — основной. SLO нет.
+`API.md`+`.en`+`.zh` (4 эндпоинта, лимит 64МиБ, attachment, 404-неразличимость, admin-скоуп), `DEPLOY.md` (how-to: UI → скачать; где лежат), `CHANGELOG.md` Unreleased. `DATABASE.md` не трогать. Русский — основной. SLO нет.
 
 ## 13. Definition of Done
 
-§10 полностью с evidence. Владелец на стенде видит свежие бэкапы в volume (live-пруф — за владельцем, не блокер кода).
+§10 полностью с evidence. Владелец скачивает свой бэкап из Settings и сверяет хеш с файлом в volume (live-пруф — за владельцем, не блокер кода).
 
 ## 14. Follow-ups (не входят)
 
-- Выгрузка бэкапов пользователем («потом порешаем» — дизайн retrieval).
-- Restore-процедура (после выгрузки/загрузки).
-- S3/offsite, шифрование, systemd-альтернативы.
+- Restore (upload + stopped-writer хореография + тест).
+- Удаление бэкапов из UI.
+- Chunked-стриминг CP при росте БД.
+- S3/offsite, шифрование.
 
 ## 15. Persistent Goal
 
-Довести WMM-20261014-05 (rev.2) до green: loop + verify/sidecar/retention + wiring обоих процессов + доки, §10 с evidence. После failure — конкретный следующий шаг из §7/§9, не status report. Стоп только по §11.
+Довести WMM-20261014-06 до green: shared-экспорт + runtime-стрим + gateway-binary + 4 CP-эндпоинта + Settings-карточка, §10 с evidence. После failure — конкретный следующий шаг из §7/§9, не status report. Стоп только по §11.
 
 ```text
 /goal
-Доведи WMM-20261014-05 rev.2 (TASK.md) до green: startBackupLoop/stop + verify/sidecar/retention в src/backup, wiring runtime-bootstrap и CP-entry, доки DEPLOY/CHANGELOG. Evidence: команды §9 зелёные (§10 пп.1-4), egress-grep пуст. Границы §2/§11 нерушимы (без хост-скриптов/cron/API/profile-директорий/шифрования, данные не покидают volume). После каждой неудачи — следующий конкретный шаг, не отчёт. Стоп только по §11 с доказательством и следующим безопасным действием. Перед первой правкой активируй этот goal.
+Доведи WMM-20261014-06 (TASK.md) до green: src/backup/export.js, runtime /api/internal/backups (стрим!), gateway binary-op (64МиБ/30с), 4 CP-эндпоинта (user+admin), Settings-карточка с i18n. Evidence: команды §9 зелёные (§10 пп.1-4), симлинк-тест 404, доки §7 п.6. Границы §2/§11 нерушимы (без restore/upload/удаления/CSRF-на-GET/sidecar-эндпоинта, БД целиком в память нигде). После каждой неудачи — следующий конкретный шаг, не отчёт. Стоп только по §11 с доказательством и следующим безопасным действием. Перед первой правкой активируй этот goal.
 Девелопер: активируй этот блок до первой реализации.
 ```

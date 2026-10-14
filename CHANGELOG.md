@@ -6,6 +6,46 @@
 
 ## Unreleased
 
+### Added (WMM-20261014-06: выгрузка бэкапов пользователем, runtime + CP)
+
+- **Shared export-модуль** `src/backup/export.js`: `listBackups(dir)`
+  (только `app_*.db` + метаданные sidecar: filename/size/created_at/
+  integrity; без sidecar — `integrity: 'unknown'`) и
+  `resolveBackupPath(dir, filename)` — двойной барьер: строгий regex
+  `/^app_\d{8}_\d{6}(-\d+)?\.db$/` + realpath-containment (симлинк
+  наружу → отказ). Любой отказ — неотличимый 404. Путей и содержимого
+  sidecar в DTO нет.
+- **Runtime**: `src/api/backups.js` на `/api/internal/backups` (Bearer,
+  глобальный authMiddleware): `GET /` — JSON-список, `GET /:filename` —
+  стрим `fs.createReadStream().pipe(res)` с `application/x-sqlite3` +
+  `Content-Disposition: attachment`; файл в память целиком не грузится;
+  error-mapping ENOENT→404.
+- **Gateway**: `RUNTIME_BACKUP_OPS` (list + download) +
+  `requestBackupRuntime` + `normalizeUpstreamBinaryResult` — binary-
+  response операция: Buffer до `BACKUP_DOWNLOAD_MAX_BYTES = 64 МиБ`,
+  таймаут 30с (list 5с), свыше/пусто → `RUNTIME_UNAVAILABLE`.
+- **CP user**: `GET /api/v1/backups` (allowlist-сериализатор
+  `src/control-plane/backup-serializers.js`) и
+  `GET /api/v1/backups/:filename` (валидация имени сервером, релей
+  Buffer → attachment, audit userId+filename+size). Registry не running
+  → 409 без upstream-вызова; GET без CSRF (safe-метод).
+- **CP admin-local**: `GET /api/v1/operator/backups[/:filename]` —
+  admin-сессия, тот же shared-модуль поверх `<WEBMM_CP_DB_PATH dir>/
+  backups`; не-админ → 403; download стримит с диска (буфер 64МиБ —
+  только гейтвей-релей, не этот путь).
+- **GUI**: карточка «Бэкапы» в `Settings.vue` — две секции (Мои
+  бэкапы / CP) с видимостью по факту ответов (401/403/404 → секция
+  скрыта, не ошибка), store `backups.js` (blob + object URL + a[download]),
+  i18n ru/en/zh.
+- **Ошибки**: `INVALID_BACKUP_INPUT` (400), `BACKUP_NOT_FOUND` (404),
+  `RUNTIME_UNAVAILABLE` (503). Restore/upload/удаление/sidecar-эндпоинт
+  — вне среза (follow-ups).
+- Тесты: `backup-export.test.js` (16), `backups-runtime-adapter.test.js`
+  (8: байты/404-матрица/симлинк/6МиБ), `backup-gateway.test.js` (14),
+  `gui-backups-store.test.js` (7), `control-plane-backups.test.js` (11).
+  56 новых кейсов, все зелёные; полный npm test — 13 pre-existing
+  failures (baseline через git stash идентичен), 0 новых.
+
 ### Added (WMM-20261014-05 rev.2: бэкапы внутри контейнеров, MVP №19)
 
 - **In-process backup loop**: `startBackupLoop({ db, getBackupDir,

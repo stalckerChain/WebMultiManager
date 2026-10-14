@@ -415,6 +415,50 @@ malformed/oversized/CDP failure без raw cause).
 bulk actions, URL/file-path upload, external storage, outbound HTTP/DNS,
 sharing, automation.
 
+### Выгрузка бэкапов (WMM-20261014-06, implemented)
+
+Пользователь забирает СВОИ бэкапы (`app_<YYYYMMDD>_<HHMMSS>[-N].db`, из
+WMM-20261014-05) через единую точку control plane; админ — бэкапы самого
+control plane. Runtime отдаёт файл стримом с диска (`createReadStream`,
+в память целиком не грузится); CP ретранслирует bounded-буфером до
+64 МиБ; CP-local admin читает каталог `<WEBMM_CP_DB_PATH dir>/backups`
+тем же shared-модулем. Restore/удаление/sidecar-эндпоинт — вне этого
+среза (follow-ups).
+
+Контур пользователя (сессия; registry не `running` → `409
+RUNTIME_NOT_READY` без upstream-вызова; GET, CSRF не нужен — safe-метод,
+прецедент cookies-export; query запрещён → `400 INVALID_BACKUP_INPUT`):
+
+- `GET /api/v1/backups` → массив `[{ filename, size, created_at,
+  integrity }]` (allowlist-сериализатор; без sidecar — `integrity:
+  'unknown'`; чужих имён/путей нет; каталог вне listing);
+- `GET /api/v1/backups/:filename` → бинарный attachment
+  (`Content-Type: application/x-sqlite3`, `Content-Disposition:
+  attachment; filename="<то же имя>"`, `Content-Length`); байт-в-байт
+  равен файлу; gateway-буфер до 64 МиБ, таймаут 30с, свыше → `503
+  RUNTIME_UNAVAILABLE`.
+
+Контур админа (admin-сессия; не-админ → `403 FORBIDDEN`; те же query/404-
+правила):
+
+- `GET /api/v1/operator/backups` → тот же DTO-формат поверх каталога CP;
+- `GET /api/v1/operator/backups/:filename` → тот же attachment (стрим с
+  диска, без буферизации).
+
+Filename-allowlist (единая для всех трёх слоёв):
+`/^app_\d{8}_\d{6}(-\d+)?\.db$/` + `realpath`-containment (симлинк внутри
+каталога наружу → отказ). Любой отказ (regex, traversal, null-байт,
+абсолютный путь, encoded-slash, symlink-escape, отсутствующий файл) даёт
+неотличимый `404 BACKUP_NOT_FOUND` — причина не различается. Путей,
+имён каталогов и содержимого sidecar нет ни в одном ответе, логе, ошибке
+или audit; audit скачивания — `userId + filename + size`.
+
+Аудит: `backup_list`, `backup_download`, `backup_admin_list`,
+`backup_admin_download`. Ошибки: `INVALID_BACKUP_INPUT` (400),
+`BACKUP_NOT_FOUND` (404), `RUNTIME_UNAVAILABLE` (503). Явно НЕ exposed:
+restore, загрузка (upload), удаление, скачивание sidecar отдельно,
+CSRF на GET, S3/offsite, шифрование.
+
 ### Trusted automation catalogue policy (WMM-20260929-01, implemented)
 
 Операторский read-only каталог (`/automation`, `WEBMM_CATALOGUE_ROOT`)

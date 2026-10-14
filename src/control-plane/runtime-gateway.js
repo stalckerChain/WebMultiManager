@@ -1069,6 +1069,209 @@ function requestCookieRuntime({
   });
 }
 
+// Backup export slice (WMM-20261014-06): two literal operations onto the
+// narrow runtime-internal backup adapter (/api/internal/backups). Same
+// private per-user channel, fixed headers, no query/redirect/upgrade/
+// WebSocket. The list op resolves bounded JSON; the download op resolves
+// a Buffer up to BACKUP_DOWNLOAD_MAX_BYTES (64 MiB) — a metadata DB is
+// far below the bound, oversized degrades to RUNTIME_UNAVAILABLE. The
+// download op substitutes one strictly-validated backup filename; the
+// runtime re-validates the name shape and realpath containment itself.
+const RUNTIME_BACKUP_TIMEOUT_MS = 5000;
+const RUNTIME_BACKUP_DOWNLOAD_TIMEOUT_MS = 30000;
+const BACKUP_DOWNLOAD_MAX_BYTES = 64 * 1024 * 1024;
+
+const RUNTIME_BACKUP_OPS = Object.freeze({
+  listBackups: Object.freeze({ method: 'GET', path: '/api/internal/backups' }),
+  downloadBackup: Object.freeze({ method: 'GET', path: '/api/internal/backups/:filename', binaryResponse: true }),
+});
+
+// MUST stay identical to src/backup/export.js (runtime adapter) and
+// src/control-plane/backup-serializers.js (CP allowlist serializer) —
+// a deliberate triple allowlist pinned by tests at every layer; not
+// sharing an import, because a shared module would drag ../logger
+// across the CP/runtime boundary.
+// app_YYYYMMDD_HHMMSS[-N].db only. Traversal, encoded slashes, null bytes
+// and absolute paths fail before any runtime contact.
+const BACKUP_FILENAME_RE = /^app_\d{8}_\d{6}(-\d+)?\.db$/;
+
+function isAllowedBackupPath(path) {
+  if (path === '/api/internal/backups') return true;
+  const m = String(path || '').match(/^\/api\/internal\/backups\/(.+)$/);
+  return !!m && BACKUP_FILENAME_RE.test(m[1]);
+}
+
+function isAllowedBackupMethod(method, path) {
+  return String(method || '').toUpperCase() === 'GET' && isAllowedBackupPath(path);
+}
+
+/**
+ * Typed runtime request for the backup export slice. Op from
+ * RUNTIME_BACKUP_OPS; filename is validated server-side and substituted
+ * only when the op carries one. Fixed headers only. Resolves
+ * { status, body } where body is the parsed JSON list or a Buffer for the
+ * download op. Rejects with RUNTIME_UNAVAILABLE on
+ * DNS/connect/timeout/malformed/oversized, or with RUNTIME_UPSTREAM
+ * (status + parsed body attached, never relayed verbatim) on non-2xx.
+ */
+function requestBackupRuntime({
+  bearerToken,
+  host,
+  op,
+  filename,
+  timeoutMs,
+  responseLimit = RUNTIME_PROFILE_MAX_RESPONSE_BYTES,
+  requestFn,
+} = {}) {
+  if (!bearerToken || typeof bearerToken !== 'string') {
+    return Promise.reject(gatewayUnavailable('missing credential'));
+  }
+  try {
+    assertValidRuntimeAlias(host);
+  } catch {
+    return Promise.reject(gatewayUnavailable('invalid target'));
+  }
+  const def = RUNTIME_BACKUP_OPS[op];
+  if (!def) return Promise.reject(gatewayUnavailable('unknown operation'));
+  let path = def.path;
+  if (path.includes(':filename')) {
+    if (typeof filename !== 'string' || !BACKUP_FILENAME_RE.test(filename)) {
+      return Promise.reject(gatewayUnavailable('invalid backup filename'));
+    }
+    path = path.replace(':filename', encodeURIComponent(filename));
+  } else if (filename !== undefined) {
+    return Promise.reject(gatewayUnavailable('unexpected filename'));
+  }
+  if (!isAllowedBackupPath(path) || !isAllowedBackupMethod(def.method, path)) {
+    return Promise.reject(gatewayUnavailable('forbidden target'));
+  }
+  const effectiveTimeout = timeoutMs !== undefined
+    ? timeoutMs
+    : (op === 'downloadBackup' ? RUNTIME_BACKUP_DOWNLOAD_TIMEOUT_MS : RUNTIME_BACKUP_TIMEOUT_MS);
+  const effectiveLimit = def.binaryResponse ? BACKUP_DOWNLOAD_MAX_BYTES : responseLimit;
+  if (typeof requestFn === 'function') {
+    return requestFn({ bearerToken, host, op, method: def.method, path }).then(
+      (res) => {
+        if (def.binaryResponse) {
+          return normalizeUpstreamBinaryResult(res, effectiveLimit);
+        }
+        const normalized = normalizeUpstreamResult(res, effectiveLimit);
+        // List op contract: body must be a JSON array of backup DTOs.
+        if (!Array.isArray(normalized.body)) throw gatewayUnavailable('malformed upstream');
+        return normalized;
+      },
+      () => { throw gatewayUnavailable('upstream failed'); },
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const headers = {
+      Authorization: `Bearer ${bearerToken}`,
+      Accept: def.binaryResponse ? 'application/x-sqlite3' : 'application/json',
+      Connection: 'close',
+    };
+    const req = http.request(
+      {
+        host,
+        port: RUNTIME_GATEWAY_PORT,
+        path,
+        method: def.method,
+        headers,
+        timeout: effectiveTimeout,
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        let oversized = false;
+        res.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > effectiveLimit) {
+            oversized = true;
+            try { req.destroy(); } catch { /* ignore */ }
+            try { res.destroy(); } catch { /* ignore */ }
+          } else {
+            chunks.push(chunk);
+          }
+        });
+        res.on('end', () => {
+          if (oversized) {
+            reject(gatewayUnavailable('oversized upstream'));
+            return;
+          }
+          if (def.binaryResponse) {
+            if (res.statusCode < 200 || res.statusCode >= 300) {
+              reject(gatewayUpstreamError(res.statusCode, null));
+              return;
+            }
+            const buffer = Buffer.concat(chunks);
+            if (buffer.length === 0) {
+              // A backup file is never empty; an empty 2xx is a malformed
+              // upstream, not a valid download.
+              reject(gatewayUnavailable('malformed upstream'));
+              return;
+            }
+            resolve({ status: res.statusCode, body: buffer });
+            return;
+          }
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          let parsed = true;
+          try {
+            json = text.length === 0 ? null : JSON.parse(text);
+          } catch {
+            parsed = false;
+          }
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            if (!parsed) {
+              reject(gatewayUnavailable('malformed upstream'));
+              return;
+            }
+            reject(gatewayUpstreamError(res.statusCode, json));
+            return;
+          }
+          if (!parsed || !Array.isArray(json)) {
+            reject(gatewayUnavailable('malformed upstream'));
+            return;
+          }
+          resolve({ status: res.statusCode, body: json });
+        });
+      },
+    );
+    req.on('timeout', () => {
+      try { req.destroy(); } catch { /* ignore */ }
+      reject(gatewayUnavailable('upstream timeout'));
+    });
+    req.on('error', () => reject(gatewayUnavailable('upstream connection failed')));
+    req.setTimeout(effectiveTimeout);
+    req.end();
+  });
+}
+
+function normalizeUpstreamBinaryResult(res, responseLimit) {
+  // Test seam for the backup download op: stubs return either a raw Buffer
+  // or { status, body: Buffer } (or an error envelope { status } without a
+  // Buffer, which must surface as RUNTIME_UPSTREAM, not malformed).
+  let status = 200;
+  let body = res;
+  if (res && typeof res === 'object' && !Array.isArray(res)
+    && Number.isInteger(res.status)) {
+    status = res.status;
+    body = res.body;
+  }
+  if (!Buffer.isBuffer(body)) {
+    if (status < 200 || status >= 300) {
+      throw gatewayUpstreamError(status, null);
+    }
+    throw gatewayUnavailable('malformed upstream');
+  }
+  if (status < 200 || status >= 300) {
+    throw gatewayUpstreamError(status, null);
+  }
+  if (body.length === 0) throw gatewayUnavailable('malformed upstream');
+  if (body.length > responseLimit) throw gatewayUnavailable('oversized upstream');
+  return { status, body };
+}
+
 function normalizeUpstreamResult(res, responseLimit) {
   // Test seam: requestFn stubs return either a raw body or { status, body }.
   let status = 200;
@@ -1168,4 +1371,11 @@ module.exports = {
   isAllowedDistributePath,
   isAllowedDistributeMethod,
   requestDistributeRuntime,
+  RUNTIME_BACKUP_TIMEOUT_MS,
+  RUNTIME_BACKUP_DOWNLOAD_TIMEOUT_MS,
+  BACKUP_DOWNLOAD_MAX_BYTES,
+  RUNTIME_BACKUP_OPS,
+  isAllowedBackupPath,
+  isAllowedBackupMethod,
+  requestBackupRuntime,
 };

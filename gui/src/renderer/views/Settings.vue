@@ -25,16 +25,90 @@
         <a-radio-button value="zh">中文</a-radio-button>
       </a-radio-group>
     </a-card>
+
+    <!-- WMM-20261014-06: карточка «Бэкапы». Две секции по доступности:
+         401/403/404 -> секция скрыта (не ошибка). Скачивание — blob-URL. -->
+    <a-card :title="t('settings.backups.title')" class="mb-4 max-w-3xl">
+      <div v-if="backupsStore.userSection" class="mb-4">
+        <h2 class="text-base font-semibold mb-2">{{ t('settings.backups.mine') }}</h2>
+        <a-spin :spinning="backupsStore.loading">
+          <a-empty
+            v-if="!backupsStore.loading && backupsStore.backups.length === 0"
+            :description="t('settings.backups.empty')"
+          />
+          <a-table
+            v-else
+            :columns="columns"
+            :data-source="backupsStore.backups"
+            :pagination="false"
+            row-key="filename"
+            size="small"
+          >
+            <template #bodyCell="{ column, record }">
+              <template v-if="column.key === 'created_at'">
+                {{ formatDate(record.created_at) }}
+              </template>
+              <template v-if="column.key === 'size'">
+                {{ formatSize(record.size) }}
+              </template>
+              <template v-if="column.key === 'integrity'">
+                <a-tag :color="record.integrity === 'ok' ? 'green' : 'orange'">{{ record.integrity }}</a-tag>
+              </template>
+              <template v-if="column.key === 'actions'">
+                <a-button size="small" @click="onDownload(record.filename)">{{ t('settings.backups.download') }}</a-button>
+              </template>
+            </template>
+          </a-table>
+        </a-spin>
+      </div>
+      <div v-if="backupsStore.adminSection">
+        <h2 class="text-base font-semibold mb-2">{{ t('settings.backups.controlPlane') }}</h2>
+        <a-spin :spinning="backupsStore.adminLoading">
+          <a-empty
+            v-if="!backupsStore.adminLoading && backupsStore.adminBackups.length === 0"
+            :description="t('settings.backups.empty')"
+          />
+          <a-table
+            v-else
+            :columns="columns"
+            :data-source="backupsStore.adminBackups"
+            :pagination="false"
+            row-key="filename"
+            size="small"
+          >
+            <template #bodyCell="{ column, record }">
+              <template v-if="column.key === 'created_at'">
+                {{ formatDate(record.created_at) }}
+              </template>
+              <template v-if="column.key === 'size'">
+                {{ formatSize(record.size) }}
+              </template>
+              <template v-if="column.key === 'integrity'">
+                <a-tag :color="record.integrity === 'ok' ? 'green' : 'orange'">{{ record.integrity }}</a-tag>
+              </template>
+              <template v-if="column.key === 'actions'">
+                <a-button size="small" @click="onDownload(record.filename, true)">{{ t('settings.backups.download') }}</a-button>
+              </template>
+            </template>
+          </a-table>
+        </a-spin>
+      </div>
+      <a-empty v-if="!backupsStore.userSection && !backupsStore.adminSection" :description="t('settings.backups.empty')" />
+      <p class="text-xs text-gray-400 mt-2">{{ t('settings.backups.hint') }}</p>
+    </a-card>
   </div>
 </template>
 
 <script setup>
-import { ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
+import { message } from 'ant-design-vue';
 import { useTranslation } from 'i18next-vue';
 import { useAppStore } from '../stores/app.js';
+import { useBackupsStore } from '../stores/backups.js';
 
 const { t } = useTranslation();
 const appStore = useAppStore();
+const backupsStore = useBackupsStore();
 
 const theme = ref(appStore.theme);
 const language = ref(appStore.language);
@@ -46,4 +120,39 @@ function handleThemeChange() {
 function handleLanguageChange() {
   appStore.setLanguage(language.value);
 }
+
+const columns = computed(() => [
+  { title: t('settings.backups.column.filename'), dataIndex: 'filename', key: 'filename' },
+  { title: t('settings.backups.column.size'), key: 'size' },
+  { title: t('settings.backups.column.created'), key: 'created_at' },
+  { title: t('settings.backups.column.integrity'), key: 'integrity' },
+  { title: t('settings.backups.column.actions'), key: 'actions' },
+]);
+
+function formatSize(bytes) {
+  if (typeof bytes !== 'number' || bytes < 0) return '—';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatDate(value) {
+  if (!value) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '—';
+  return date.toLocaleString();
+}
+
+async function onDownload(filename, admin = false) {
+  try {
+    await backupsStore.download(filename, admin);
+  } catch (err) {
+    message.error(err?.message || t('settings.backups.downloadError'));
+  }
+}
+
+onMounted(async () => {
+  await backupsStore.fetchAll();
+  await backupsStore.fetchAdminAll();
+});
 </script>

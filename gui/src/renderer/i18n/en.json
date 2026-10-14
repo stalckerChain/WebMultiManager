@@ -250,7 +250,23 @@
     "projectList": "Projects",
     "projectUpdated": "Project updated",
     "projectDeleted": "Project deleted",
-    "deleteProjectConfirmTitle": "Delete Project"
+    "deleteProjectConfirmTitle": "Delete Project",
+    "backups": {
+      "title": "Backups",
+      "mine": "My backups",
+      "controlPlane": "Control plane backups",
+      "empty": "No backups yet",
+      "hint": "A downloaded file is a byte-for-byte copy of the backup in your environment. Restoring from a file is a separate procedure.",
+      "download": "Download",
+      "downloadError": "Failed to download the backup",
+      "column": {
+        "filename": "File",
+        "size": "Size",
+        "created": "Created",
+        "integrity": "Integrity",
+        "actions": "Actions"
+      }
+    }
   },
   "automation": {
     "log": "Log"

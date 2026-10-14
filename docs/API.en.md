@@ -359,3 +359,49 @@ Security:
   persisted. DB schema unchanged (re-pend uses the existing
   `attempt_count`, `planned_start_at`, `scheduled_for` columns).
 
+
+## Backup download (WMM-20261014-06, implemented)
+
+Users download their OWN backups (`app_<YYYYMMDD>_<HHMMSS>[-N].db`, from
+WMM-20261014-05) through the single control-plane point; the admin
+downloads the control plane's own backups. The runtime streams the file
+from disk (`createReadStream`, never buffered whole); the control plane
+relays a bounded buffer up to 64 MiB; the CP-local admin contour reads
+`<WEBMM_CP_DB_PATH dir>/backups` with the same shared module. Restore,
+upload, delete and a separate sidecar endpoint are follow-ups, not in
+this slice.
+
+User contour (session; registry not running → 409 RUNTIME_NOT_READY
+without upstream contact; GET only, no CSRF — safe method, cookies-export
+precedent; query strings → 400 INVALID_BACKUP_INPUT):
+
+- `GET /api/v1/backups` → `[{ filename, size, created_at, integrity }]`
+  (allowlist serializer; no sidecar → `integrity: 'unknown'`; no other
+  names, no paths; the directory is never listed beyond these entries);
+- `GET /api/v1/backups/:filename` → binary attachment
+  (`Content-Type: application/x-sqlite3`, `Content-Disposition:
+  attachment; filename="<same name>"`, `Content-Length`); byte-for-byte
+  equal to the file; gateway buffer ≤ 64 MiB, 30s timeout, over → 503
+  RUNTIME_UNAVAILABLE.
+
+Admin contour (admin session; non-admin → 403 FORBIDDEN; same query/404
+rules):
+
+- `GET /api/v1/operator/backups` → same DTO over the CP directory;
+- `GET /api/v1/operator/backups/:filename` → same attachment (streamed
+  from disk, unbuffered).
+
+Filename allowlist (shared by all three layers):
+`/^app_\d{8}_\d{6}(-\d+)?\.db$/` + realpath containment (a symlink inside
+the directory pointing outside is refused). Every failure (regex,
+traversal, null byte, absolute path, encoded slash, symlink escape,
+missing file) yields an indistinguishable `404 BACKUP_NOT_FOUND` — the
+reason is never revealed. No paths, directory names or sidecar contents
+appear in any response, log, error or audit; download audit is
+`userId + filename + size`.
+
+Audit: `backup_list`, `backup_download`, `backup_admin_list`,
+`backup_admin_download`. Errors: `INVALID_BACKUP_INPUT` (400),
+`BACKUP_NOT_FOUND` (404), `RUNTIME_UNAVAILABLE` (503). Explicitly NOT
+exposed: restore, upload, delete, separate sidecar download, CSRF on GET,
+S3/offsite, encryption.

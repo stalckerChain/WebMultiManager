@@ -316,3 +316,43 @@ GUI/CP、无 WS 转发。无内部 HTTP 路径——操作通过共享逻辑 in-
   "已处理"/沉默——Telegram 显示空 answer，可接受）。按钮状态从不
   持久化。数据库 schema 未变（重挂起使用现有 `attempt_count`、
   `planned_start_at`、`scheduled_for` 列）。
+
+## 备份下载（WMM-20261014-06，已实现）
+
+用户通过单一控制平面端点下载自己的备份
+（`app_<YYYYMMDD>_<HHMMSS>[-N].db`，来自 WMM-20261014-05）；管理员下载
+控制平面自身的备份。运行时从磁盘流式传输文件（`createReadStream`，
+从不整体缓冲）；控制平面以不超过 64 МиБ 的有界缓冲区中继；CP 本地管理
+员轮廓用同一共享模块读取 `<WEBMM_CP_DB_PATH dir>/backups`。恢复、上传、
+删除以及单独的 sidecar 端点均为后续事项，不在本切片内。
+
+用户轮廓（会话；registry 非 running → 409 RUNTIME_NOT_READY，不联系
+upstream；仅 GET，无需 CSRF——安全方法，cookies-export 先例；query →
+400 INVALID_BACKUP_INPUT）：
+
+- `GET /api/v1/backups` → `[{ filename, size, created_at, integrity }]`
+  （allowlist 序列化器；无 sidecar → `integrity: 'unknown'`；无其他
+  名称、无路径；目录仅列出这些条目）；
+- `GET /api/v1/backups/:filename` → 二进制附件
+  （`Content-Type: application/x-sqlite3`、`Content-Disposition:
+  attachment; filename="<同名>"`、`Content-Length`）；与文件逐字节
+  一致；网关缓冲区 ≤ 64 МиБ，超时 30с，超出 → 503
+  RUNTIME_UNAVAILABLE。
+
+管理员轮廓（admin 会话；非 admin → 403 FORBIDDEN；相同 query/404 规则）：
+
+- `GET /api/v1/operator/backups` → 同一 DTO，读取 CP 目录；
+- `GET /api/v1/operator/backups/:filename` → 同一附件（从磁盘流式
+  传输，不缓冲）。
+
+文件名 allowlist（三层共用）：`/^app_\d{8}_\d{6}(-\d+)?\.db$/` +
+realpath 包含检查（目录内指向外部的符号链接被拒绝）。任何失败（regex、
+traversal、null 字节、绝对路径、编码斜杠、符号链接逃逸、文件缺失）
+都返回不可区分的 `404 BACKUP_NOT_FOUND`——不透露原因。任何响应、日志、
+错误或审计中均无路径、目录名或 sidecar 内容；下载审计为
+`userId + filename + size`。
+
+审计：`backup_list`、`backup_download`、`backup_admin_list`、
+`backup_admin_download`。错误：`INVALID_BACKUP_INPUT`（400）、
+`BACKUP_NOT_FOUND`（404）、`RUNTIME_UNAVAILABLE`（503）。明确不暴露：
+恢复、上传、删除、单独下载 sidecar、GET 上的 CSRF、S3/offsite、加密。

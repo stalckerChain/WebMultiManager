@@ -250,7 +250,23 @@
     "projectList": "Проекты",
     "projectUpdated": "Проект обновлён",
     "projectDeleted": "Проект удалён",
-    "deleteProjectConfirmTitle": "Удалить проект"
+    "deleteProjectConfirmTitle": "Удалить проект",
+    "backups": {
+      "title": "Бэкапы",
+      "mine": "Мои бэкапы",
+      "controlPlane": "Бэкапы control plane",
+      "empty": "Бэкапы отсутствуют",
+      "hint": "Скачанный файл — побайтовая копия бэкапа из вашего окружения. Восстановление из файла — отдельная процедура.",
+      "download": "Скачать",
+      "downloadError": "Не удалось скачать бэкап",
+      "column": {
+        "filename": "Файл",
+        "size": "Размер",
+        "created": "Создан",
+        "integrity": "Целостность",
+        "actions": "Действия"
+      }
+    }
   },
   "automation": {
     "log": "Лог"
