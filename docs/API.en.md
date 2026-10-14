@@ -168,3 +168,63 @@ for already-terminal runs emits nothing — idempotency) and
 `src/notify/events.js`: synchronous fan-out, subscriber exception
 isolation (a foreign throw breaks neither the emit nor other
 subscribers), no history.
+
+## Telegram inbound + commands (WMM-20261014-02, slice 2, implemented)
+
+The owner writes to the bot → read-only summaries come back. No new
+settings fields, no migrations, no GUI/CP, no WS relay. Slice 3
+(buttons, mutations from chat, shared logic with HTTP handlers) is out
+of scope.
+
+Commands (text-only, RU; i18n is a follow-up):
+
+- `/status` — active schedules (name + next_fire, up to 10, overflow
+  "…and N more") + the latest 5 runs (project, status,
+  total/completed/failed task counters, error_code on failure); empty
+  DB → an explicit "no runs" line; a read failure degrades the section,
+  not the whole reply.
+- `/profiles` — running/starting: name + status (up to 30, overflow
+  marked), stopped: count only ("Stopped: N").
+- `/help` — the three commands with descriptions. Unknown `/command`
+  → short hint. Non-command text → silence (no reply, no log).
+- The `@botname` suffix is stripped (`/Status@my_bot` = `/status`).
+
+Inbound loop (`getUpdates`):
+
+- Long poll `timeout=30`, `allowed_updates=["message"]` (callback_query
+  and buttons are ignored — slice 3); offset = last update_id + 1.
+- `update_id` dedup (cap 1000 FIFO): a redelivery after restart does
+  not produce a second reply.
+- A successful poll resets the backoff; network/API errors back off ×2
+  from 1s to 60s; the sleep is abortable — `stop()`/`reload()` return
+  immediately instead of waiting up to 60s. A 1s floor between polls
+  guards against a hot spin when getUpdates returns instantly (the real
+  long poll holds the connection ~30s server-side; the floor is a
+  backstop).
+- HTTP 401/403 (broken/revoked token) → error log and halt: no further
+  requests; restart only via `reload()` (settings PUT or process
+  restart).
+
+Security:
+
+- Chat auth = server-side allowlist `telegram_chat_ids` (the client
+  cannot choose). A stranger chat_id → zero sends, identical silence
+  (no existence oracle); only `{chatId}` is logged — stranger text and
+  username are NEVER logged (may contain secrets).
+- Commands are read-only structurally: the router
+  (`src/notify/commands.js`) receives an injected read-only facade and
+  `send`; the module has no db handle
+  (`grep -rn "require.*db" src/notify/commands.js` is empty), mutation
+  is impossible. `listRecentRuns` in the query layer is a column
+  allowlist (id/project_id/status/error_code/created/completed), WITHOUT
+  `manifest_snapshot`; the profile projection is id/name/status only.
+- Replies ≤4096 (truncated at 4000 + "…"). The token lives only in the
+  Bot API URL path; never in messages, logs or errors (grep tests on
+  both endpoints).
+- The token lives in `system_config` (slice 1). Compromise procedure:
+  BotFather → `/revoke` → new token via
+  `PUT /api/settings/automation` `telegram_bot_token` (empty string =
+  reset, new value = set; a best-effort `reload()` follows the write —
+  the halt clears).
+- DB schema unchanged. Rollback: remove the loop/commands; slice 1
+  keeps sending one-way. Offset/dedup are in-memory, lost harmlessly.

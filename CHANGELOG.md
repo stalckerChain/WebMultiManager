@@ -6,6 +6,41 @@
 
 ## Unreleased
 
+### Added (WMM-20261014-02: Telegram входящие + команды, порт MM P-4, срез 2)
+
+- **Цикл входящих `getUpdates`** в `src/notify/telegram.js`: long poll
+  `timeout=30`, `allowed_updates=["message"]`, offset = update_id+1,
+  дедуп update_id (cap 1000 FIFO — ределивери после рестарта не
+  дублирует ответ); backoff ×2 1с→60с со сбросом при успехе; abortable
+  sleep — `stop()`/`reload()` выходят немедленно; HTTP 401/403 → halt
+  (новых запросов нет, рестарт только через `reload()`); межполловый
+  пол 1с против горячего цикла. Токен — только в URL-пути Bot API.
+- **`src/notify/commands.js`**: `createCommandRouter({queries, send})` —
+  чистый роутер на инжектированном read-only фасаде (db-хендла нет —
+  мутация структурно невозможна, grep-гейт `require.*db` пуст);
+  `/status` (расписания до 10 + 5 ранов со счётчиками тасков и
+  error_code), `/profiles` (running/starting до 30 + счётчик stopped),
+  `/help`; unknown → хинт, не-команда → тишина; суффикс `@имябота`
+  срезается; ответы ≤4096; RU-строки (i18n — follow-up).
+- **Query**: `listRecentRuns(limit)` в `src/db/automation-v1.js` —
+  read-only allowlist колонок (id/project_id/status/error_code/создан/
+  завершён) БЕЗ `manifest_snapshot`; DESC LIMIT. Миграций нет.
+- **Stranger-policy**: чат вне allowlist → ноль send, одинаковое
+  молчание (оракула наличия бота нет); лог только `{chatId}` — текст
+  и username чужих не логируются.
+- **Проекция профилей** в фасаде: id/name/status — никогда profile_path,
+  credentials, fingerprint.
+- **Документация**: `docs/API.md` + `.en` + `.zh` — раздел команд,
+  allowlist-auth, 401-halt, процедура компрометации токена, явные
+  «нет» среза 3.
+- Тесты: `tests/unit/notify-commands.test.js` (14 — контент команд,
+  caps, хинт, тишина, truncate, secret-grep, read-only facade),
+  `tests/unit/notify-telegram.test.js` (27 — было 16; +offset, дедуп
+  ределивери, backoff-лестница с фейковыми часами, cap 60с, stop во
+  сне, 401-halt + reload, stranger без текста в логе),
+  `tests/unit/automation-v1.test.js` (25 — +listRecentRuns allowlist).
+  Живой Telegram не используется (только мок fetch).
+
 ### Added (WMM-20261014-01: Telegram-уведомления one-way, порт MM P-4, срез 1)
 
 - **In-process реестр событий** `src/notify/events.js`: `on/emit/off`,

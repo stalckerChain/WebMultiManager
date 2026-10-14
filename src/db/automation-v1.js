@@ -124,6 +124,14 @@ function createAutomationV1Queries(db) {
         .run(new Date().toISOString(), id);
       return getRun.get(id) || null;
     },
+    // WMM-20261014-02: read-only bounded feed for the Telegram /status
+    // command. Column allowlist is deliberate: manifest_snapshot (sensitive
+    // automation defaults) and per-task rows never leave the DB layer —
+    // counters are aggregated by the caller via getTasksByStatus.
+    listRecentRuns(limit = 5) {
+      const cap = Math.max(1, Math.min(Number(limit) || 5, 100));
+      return db.prepare('SELECT id, project_id, status, error_code, created_at, completed_at FROM automation_runs_v1 ORDER BY created_at DESC LIMIT ?').all(cap);
+    },
     listRecoverable() {
       return db.prepare("SELECT id, project_id, profile_id, max_parallel, manifest_snapshot, status, cancel_requested, error_code, created_at, started_at, completed_at, updated_at FROM automation_runs_v1 WHERE status IN ('queued','running','waiting_lease','starting_browser','cancelling') ORDER BY created_at").all();
     },

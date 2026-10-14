@@ -522,6 +522,39 @@ describe('automation v1 multi-profile (WMM-20260930-04)', () => {
     db.close();
   });
 
+  it('listRecentRuns returns allowlisted columns newest-first, capped, never manifest_snapshot (WMM-20261014-02)', () => {
+    const db = multiDb();
+    const queries = createAutomationV1Queries(db);
+    const now = new Date().toISOString();
+    const sensitiveManifest = JSON.stringify({ token: 'bot-token-secret', defaults: { proxy: 'user:pass@host' } });
+    const runId1 = crypto.randomUUID();
+    const runId2 = crypto.randomUUID();
+    queries.createMulti(
+      { id: runId1, projectId: 'demo-old', profileId: PROFILE_A, maxParallel: 2, manifestSnapshot: sensitiveManifest, now },
+      [{ id: crypto.randomUUID(), runId: runId1, profileId: PROFILE_A, now }],
+    );
+    // Force a strictly later created_at (ISO string ordering).
+    db.prepare("UPDATE automation_runs_v1 SET created_at = '2026-01-01T00:00:00.000Z' WHERE id = ?").run(runId1);
+    queries.createMulti(
+      { id: runId2, projectId: 'demo-new', profileId: PROFILE_B, maxParallel: 2, manifestSnapshot: sensitiveManifest, now },
+      [{ id: crypto.randomUUID(), runId: runId2, profileId: PROFILE_B, now }],
+    );
+    const recent = queries.listRecentRuns(5);
+    expect(recent).toHaveLength(2);
+    // Newest first (created_at DESC).
+    expect(recent[0].id).toBe(runId2);
+    expect(recent[0].project_id).toBe('demo-new');
+    // Allowlist: no manifest_snapshot, no sensitive manifest content.
+    for (const row of recent) {
+      expect(row.manifest_snapshot).toBeUndefined();
+      expect(JSON.stringify(row)).not.toContain('bot-token-secret');
+      expect(JSON.stringify(row)).not.toContain('user:pass@host');
+    }
+    // Cap: limit smaller than rows.
+    expect(queries.listRecentRuns(1)).toHaveLength(1);
+    db.close();
+  });
+
   it('aggregateRun yields completed when all tasks completed', () => {
     const db = multiDb();
     const queries = createAutomationV1Queries(db);

@@ -143,3 +143,55 @@ cancelled}, failedTasks:[{taskId, profileId, errorCode}]}` 来自
 `scheduler.tick_failed {error}` 来自 tick catch。注册表
 `src/notify/events.js`：同步扇出、订阅者异常隔离（外来 throw 既不
 破坏发送也不影响其他订阅者）、无历史记录。
+
+## Telegram 接收 + 命令（WMM-20261014-02，切片 2，已实现）
+
+所有者给机器人发消息 → 返回只读摘要。无新设置字段、无迁移、
+GUI/CP 与 WS 转发未改动。切片 3（按钮、聊天变更、与 HTTP 处理程序
+共享逻辑）不在范围内。
+
+命令（纯文本，RU；i18n 为后续）：
+
+- `/status` — 活跃计划（名称 + next_fire，最多 10 个，超出显示
+  「…还有 N 个」）+ 最近 5 次运行（项目、状态、任务总数/成功/失败
+  计数、失败时 error_code）；空库 → 明确「无运行」行；读取失败
+  只降级该节，不影响整条回复。
+- `/profiles` — running/starting：名称 + 状态（最多 30 个，超出
+  标注），stopped 仅计数（「已停止：N」）。
+- `/help` — 三条命令及描述。未知 `/命令` → 简短提示。非命令文本
+  → 静默（无回复、无日志）。
+- 剥离 `@机器人名` 后缀（`/Status@my_bot` = `/status`）。
+
+接收循环（`getUpdates`）：
+
+- 长轮询 `timeout=30`，`allowed_updates=["message"]`
+  （callback_query 与按钮被忽略——切片 3）；offset = 最后一个
+  update_id + 1。
+- `update_id` 去重（cap 1000 FIFO）：重启后的重投不产生二次回复。
+- 成功轮询重置 backoff；网络/API 错误 backoff ×2，从 1s 到 60s；
+  睡眠可中止——`stop()`/`reload()` 立即返回，不等 60s。轮询间 1s
+  下限防止 getUpdates 立即返回时的热循环（真实长轮询在服务端
+  保持连接约 30s；下限是保险）。
+- HTTP 401/403（令牌损坏/吊销）→ 错误日志并 halt：不再请求；
+  仅通过 `reload()`（settings PUT 或进程重启）恢复。
+
+安全：
+
+- 聊天认证 = 服务端 allowlist `telegram_chat_ids`（客户端无法
+  选择）。陌生 chat_id → 零发送、完全静默（无存在性 oracle）；
+  仅记录 `{chatId}`——陌生人的文本与用户名永不记录（可能含
+  密钥）。
+- 命令在结构上只读：路由（`src/notify/commands.js`）接收注入的
+  只读 facade 与 `send`；模块无 db 句柄
+  （`grep -rn "require.*db" src/notify/commands.js` 为空），变更
+  不可能。查询层的 `listRecentRuns` 为列白名单
+  （id/project_id/status/error_code/created/completed），不含
+  `manifest_snapshot`；配置文件投影仅 id/name/status。
+- 回复 ≤4096（截断至 4000 + 「…」）。令牌仅存在于 Bot API URL
+  路径；绝不出现在消息、日志或错误中（对两个端点的 grep 测试）。
+- 令牌存于 `system_config`（切片 1）。泄露处理流程：
+  BotFather → `/revoke` → 通过 `PUT /api/settings/automation`
+  的 `telegram_bot_token` 设置新令牌（空字符串 = 重置，新值 =
+  设置；写入后 best-effort `reload()`——halt 解除）。
+- DB 模式未变。回滚：移除循环/命令；切片 1 继续单向发送。
+  Offset/去重为内存态，无害丢失。
