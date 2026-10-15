@@ -25,6 +25,7 @@ describe('GET /api/settings/automation — telegram fields (WMM-20261014-01)', (
     try { systemConfig.delete('telegram_enabled'); } catch { /* ignore */ }
     try { systemConfig.delete('telegram_bot_token'); } catch { /* ignore */ }
     try { systemConfig.delete('telegram_chat_ids'); } catch { /* ignore */ }
+    try { systemConfig.delete('telegram_lang'); } catch { /* ignore */ }
   });
 
   it('exposes telegram_enabled/has_token/chat_ids and never the token', async () => {
@@ -63,6 +64,7 @@ describe('PUT /api/settings/automation — telegram fields (WMM-20261014-01)', (
     try { systemConfig.delete('telegram_enabled'); } catch { /* ignore */ }
     try { systemConfig.delete('telegram_bot_token'); } catch { /* ignore */ }
     try { systemConfig.delete('telegram_chat_ids'); } catch { /* ignore */ }
+    try { systemConfig.delete('telegram_lang'); } catch { /* ignore */ }
   });
 
   it('persists telegram_enabled, token and chat_ids (CSV)', async () => {
@@ -126,6 +128,60 @@ describe('PUT /api/settings/automation — telegram fields (WMM-20261014-01)', (
     // Only limits changed; the token survives a limits-only PUT.
     expect(systemConfig.get('telegram_bot_token')).toBe('keep-me');
     expect(systemConfig.get('telegram_enabled')).toBe('1');
+  });
+
+  // WMM-20261015-02: telegram_lang — bot language key (ru|en|zh, default
+  // ru). GET exposes it (absent key reads as 'ru'); PUT is a strict
+  // lowercase enum ('RU'/'de'/number/null → 400, value unchanged).
+  it('GET defaults telegram_lang to ru when the key is absent', async () => {
+    systemConfig.delete('telegram_lang');
+    const res = await request(app).get('/api/settings/automation');
+    expect(res.status).toBe(200);
+    expect(res.body.telegram_lang).toBe('ru');
+  });
+
+  it('GET reflects a stored telegram_lang as-is', async () => {
+    systemConfig.set('telegram_lang', 'zh');
+    const res = await request(app).get('/api/settings/automation');
+    expect(res.body.telegram_lang).toBe('zh');
+  });
+
+  it('PUT persists each valid language', async () => {
+    for (const lang of ['ru', 'en', 'zh']) {
+      const res = await request(app).put('/api/settings/automation').send({ telegram_lang: lang });
+      expect(res.status, `lang=${lang}`).toBe(200);
+      expect(systemConfig.get('telegram_lang')).toBe(lang);
+    }
+  });
+
+  it('PUT rejects the whole 400-matrix: unknown code, wrong case, number, null, empty', async () => {
+    systemConfig.set('telegram_lang', 'en');
+    for (const bad of ['de', 'fr', 'RU', 'EN', 'Zh', '', 'ru ', 42, null, true, ['ru']]) {
+      const res = await request(app).put('/api/settings/automation').send({ telegram_lang: bad });
+      expect(res.status, `bad=${JSON.stringify(bad)}`).toBe(400);
+    }
+    // Nothing changed: the previous valid value survives every rejection.
+    expect(systemConfig.get('telegram_lang')).toBe('en');
+  });
+
+  it('a valid language PUT is reflected by the next GET (same process, hot)', async () => {
+    await request(app).put('/api/settings/automation').send({ telegram_lang: 'zh' });
+    const res = await request(app).get('/api/settings/automation');
+    expect(res.body.telegram_lang).toBe('zh');
+  });
+
+  it('a telegram_lang PUT triggers the notifier hot-reload (like other telegram fields)', async () => {
+    const reloadSpy = vi.fn();
+    const telegram = require('../../src/notify/telegram');
+    const original = telegram.getTelegramNotifier;
+    telegram.getTelegramNotifier = () => ({ reload: reloadSpy });
+    try {
+      const res = await request(app).put('/api/settings/automation').send({ telegram_lang: 'en' });
+      expect(res.status).toBe(200);
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      telegram.getTelegramNotifier = original;
+    }
   });
 
   it('a telegram PUT triggers the notifier hot-reload (best-effort, never fails the request)', async () => {

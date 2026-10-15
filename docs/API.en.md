@@ -322,6 +322,39 @@ creates `skipped` rows (rows it reads are returned as-is; degrade
 documented). No data rollback required (additive + terminal status);
 recovery from backup per TS §20/§24.
 
+## Telegram i18n — bot language (WMM-20261015-02, implemented)
+
+The language of every outbound bot message is a single global key
+`telegram_lang` (`ru|en|zh`, default `ru`). GUI/CP untouched: the key
+is managed through the runtime settings API. Per-chat/per-user language
+is impossible by design — chat_id is bound to nothing (raw ids from the
+allowlist), so the only source is the server-side config.
+
+- GET `/api/settings/automation` exposes `telegram_lang` as-is; an
+  absent key reads as `ru`.
+- PUT accepts `telegram_lang` — a **strict lowercase enum**, no
+  normalization: `'de'`, `'RU'`, a number, `null` → 400, the value is
+  unchanged. After the write the same best-effort `telegram.reload()`.
+- Read at every send (`loadConfig` in `_send*`): switching the key
+  applies from the next message, no process restart.
+- Dictionary `src/notify/i18n.js`: `STRINGS = {ru, en, zh}` (frozen),
+  `t(lang, key, params)` — total (unknown key/lang → ru value, still
+  missing → the key itself; never throws, never empty). `{name}`
+  placeholders; a missing param → `''` (a raw `{name}` never reaches a
+  user message).
+- All user-facing strings are translated: run finish, tick failure,
+  the `/status /profiles /missed /help` commands + unknown-command
+  hint, action toasts, button labels, missed texts. Codes/statuses/
+  UUIDs/numbers inside strings are never translated (wrapper only).
+- `ru` fallback on any garbage in the key: a send never fails.
+- Plain text as before: parse_mode/Markdown is not used (translations
+  carry no control sequences — tested).
+- Logs and audit untouched (not user-facing; grep gate: cyrillic
+  outside `i18n.js` only in logger lines).
+- DB schema unchanged (kv key `telegram_lang`). Rollback: the key is
+  ignored by old code; remove it with
+  `DELETE FROM system_config WHERE key='telegram_lang'`.
+
 ## Telegram callback buttons (WMM-20261014-04, slice 3, implemented)
 
 The chat became a read + targeted-action console. No new settings

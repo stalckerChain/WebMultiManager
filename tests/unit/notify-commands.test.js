@@ -183,8 +183,7 @@ describe('telegram commands — boundary (WMM-20261014-02)', () => {
 
   it('every reply is bounded to the 4096 message limit (truncation)', async () => {
     const bigRuns = Array.from({ length: 5 }, (_, i) => ({
-      id: `run-${i}`,
-      project_id: 'x'.repeat(2000), // 5 × 2000 > 4096 without truncation
+      id: `run-${i}`, project_id: 'x'.repeat(2000), // 5 × 2000 > 4096 without truncation
       status: 'completed',
       error_code: 'E'.repeat(500),
     }));
@@ -203,5 +202,100 @@ describe('telegram commands — boundary (WMM-20261014-02)', () => {
     for (const key of called) {
       expect(key).toMatch(/^(list|get)/);
     }
+  });
+});
+
+// WMM-20261015-02: localization contract — the router renders every
+// reply and button label in the requested language (§5 пп.1-2), codes
+// and ids stay untranslated, unknown command hint localizes, and no
+// reply ever carries a raw {placeholder} (§5.5).
+describe('telegram commands — i18n ru/en/zh (WMM-20261015-02)', () => {
+  function makeRouterLang(lang, facadeOverrides = {}) {
+    const facade = { ...makeFacade().facade, ...facadeOverrides };
+    const sent = [];
+    const send = vi.fn(async (chatId, text, keyboard) => { sent.push({ chatId, text, keyboard }); });
+    return { router: createCommandRouter({ queries: facade, send, lang }), sent, facade };
+  }
+
+  const NO_PLACEHOLDER = /\{[a-zA-Z_][a-zA-Z0-9_]*\}/;
+
+  it('/status en: title, sections and counters are English; ids/codes untranslated', async () => {
+    const { router } = makeRouterLang('en');
+    const reply = await router.route('/status', '1');
+    expect(reply).toContain('System status');
+    expect(reply).toContain('Active schedules: 1');
+    expect(reply).toContain('Recent runs (up to 5):');
+    expect(reply).toContain('2 total'); // en counters shape
+    expect(reply).toContain('1 succeeded');
+    expect(reply).toContain('EXECUTION_FAILED'); // codes never translated
+    expect(reply).toContain('proj-a'); // ids never translated
+    expect(reply).toContain('completed'); // statuses never translated
+    expect(reply).not.toContain('Активные расписания');
+    expect(reply).not.toMatch(NO_PLACEHOLDER);
+  });
+
+  it('/status zh: title and sections are Chinese', async () => {
+    const { router } = makeRouterLang('zh');
+    const reply = await router.route('/status', '1');
+    expect(reply).toContain('系统状态');
+    expect(reply).toContain('活跃计划：1');
+    expect(reply).toContain('proj-a');
+    expect(reply).not.toContain('Активные расписания');
+    expect(reply).not.toMatch(NO_PLACEHOLDER);
+  });
+
+  it('/profiles en/zh: headers and counts localized, names stay raw', async () => {
+    const enReply = await makeRouterLang('en').router.route('/profiles', '1');
+    expect(enReply).toContain('Profiles');
+    expect(enReply).toContain('Active: 2');
+    expect(enReply).toContain('Stopped: 1');
+    expect(enReply).toContain('auto_001 (running)');
+    expect(enReply).not.toMatch(NO_PLACEHOLDER);
+    const zhReply = await makeRouterLang('zh').router.route('/profiles', '1');
+    expect(zhReply).toContain('配置');
+    expect(zhReply).toContain('已停止：1');
+  });
+
+  it('/help en lists all four commands in English', async () => {
+    const reply = await makeRouterLang('en').router.route('/help', '1');
+    expect(reply).toContain('Bot commands');
+    expect(reply).toContain('/status — summary');
+    expect(reply).toContain('/missed — missed occurrences');
+    expect(reply).not.toContain('справка');
+  });
+
+  it('unknown command hint is localized', async () => {
+    const enReply = await makeRouterLang('en').router.route('/deploy', '1');
+    expect(enReply).toContain('Unknown command. Available: /status /profiles /missed /help');
+    expect(enReply).not.toContain('Неизвестная команда');
+    const zhReply = await makeRouterLang('zh').router.route('/deploy', '1');
+    expect(zhReply).toContain('未知命令');
+  });
+
+  it('default lang (no lang passed) keeps the exact pre-i18n Russian behavior', async () => {
+    const facade = makeFacade().facade;
+    const sent = [];
+    const send = vi.fn(async (chatId, text, keyboard) => { sent.push({ text }); });
+    const router = createCommandRouter({ queries: facade, send }); // no lang arg
+    const reply = await router.route('/status', '1');
+    expect(reply).toContain('📊 Статус системы');
+    expect(reply).toContain('Активные расписания: 1');
+  });
+
+  it('/status keyboard labels are localized ([Start]/[Stop]/[Details]/[What failed])', async () => {
+    const { router, sent } = makeRouterLang('en', {
+      getActiveSchedules: vi.fn(() => [{ id: '11111111-1111-4111-8111-111111111111', project_name: 'daily', next_fire_at: 'x' }]),
+      listRecentRuns: vi.fn(() => [
+        { id: '22222222-2222-4222-8222-222222222222', project_id: 'p', status: 'running', error_code: null },
+        { id: '33333333-3333-4333-8333-333333333333', project_id: 'p', status: 'failed', error_code: null },
+      ]),
+    });
+    await router.route('/status', '1');
+    const labels = sent[0].keyboard.inline_keyboard.flat().map((b) => b.text);
+    expect(labels).toContain('▶ Start');
+    expect(labels).toContain('⏹ Stop');
+    expect(labels).toContain('Details');
+    expect(labels).toContain('What failed');
+    expect(labels).not.toContain('▶ Старт');
   });
 });

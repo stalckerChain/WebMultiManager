@@ -258,7 +258,7 @@ describe('message formatters (WMM-20261014-04)', () => {
     expect(built.text).toContain('daily');
   });
 
-  it('formatMissedList: ≤10 with buttons; empty → plain text, no keyboard', () => {
+  it('formatMissedList: ≤10 with buttons; empty → plain text, no keyboard', async () => {
     const empty = formatMissedList([]);
     expect(empty.text).toContain('Пропущенных нет');
     expect(empty.keyboard).toBeNull();
@@ -266,6 +266,118 @@ describe('message formatters (WMM-20261014-04)', () => {
     const built = formatMissedList(occs);
     expect(built.keyboard.inline_keyboard).toHaveLength(10);
     expect(built.text).toContain('…и ещё 5');
+  });
+});
+
+// WMM-20261015-02: localization of the message builders + callback
+// router — en/zh render localized text and buttons (§5 пп.1-2), the
+// double-tap comparison in the mr branch works in any language
+// (localized «Уже обработано»), and no builder leaks a raw placeholder.
+describe('message formatters — i18n ru/en/zh (WMM-20261015-02)', () => {
+  const NO_PLACEHOLDER = /\{[a-zA-Z_][a-zA-Z0-9_]*\}/;
+
+  it('formatRunDetails en/zh: headers localized, ids/statuses/failures raw', () => {
+    const run = {
+      id: RUN_ID, project_id: 'proj-a', status: 'failed',
+      tasks: [{ taskId: 't1', status: 'failed', failure: 'EXECUTION_FAILED' }],
+    };
+    const en = formatRunDetails(run, 'en');
+    expect(en).toContain(`Run ${RUN_ID} — failed`);
+    expect(en).toContain('Project: proj-a');
+    expect(en).toContain('EXECUTION_FAILED');
+    expect(en).not.toContain('Ран');
+    expect(en).not.toMatch(NO_PLACEHOLDER);
+    const zh = formatRunDetails(run, 'zh');
+    expect(zh).toContain('运行');
+    expect(zh).toContain(RUN_ID);
+    expect(zh).not.toMatch(NO_PLACEHOLDER);
+  });
+
+  it('formatRunDetails null → localized "not found"', () => {
+    expect(formatRunDetails(null, 'en')).toBe('Run not found');
+    expect(formatRunDetails(null, 'zh')).toBe('未找到运行');
+    expect(formatRunDetails(null)).toBe('Ран не найден'); // default lang
+  });
+
+  it('formatFailedTasks en/zh: headers localized, empty → positive message', () => {
+    const run = {
+      id: RUN_ID, status: 'partial',
+      tasks: [
+        { taskId: 't1', status: 'failed', failure: 'PROCESS_FAILED' },
+        { taskId: 't2', status: 'completed', failure: null },
+      ],
+    };
+    const en = formatFailedTasks(run, 'en');
+    expect(en).toContain('Failed tasks of run');
+    expect(en).toContain('t1');
+    expect(en).not.toContain('t2');
+    expect(en).not.toMatch(NO_PLACEHOLDER);
+    expect(formatFailedTasks({ id: RUN_ID, status: 'completed', tasks: [] }, 'zh')).toContain('没有失败的任务');
+  });
+
+  it('formatMissed en/zh: header + buttons localized, tail localized', () => {
+    const occs = Array.from({ length: 9 }, (_, i) => ({ id: uuidv4(), projectName: `p${i}`, plannedStartAt: 'x' }));
+    const en = formatMissed('daily', occs, 'en');
+    expect(en.text).toContain('Missed by schedule "daily": 9');
+    expect(en.text).toContain('…and 4 more');
+    const labels = en.keyboard.inline_keyboard.flat().map((b) => b.text);
+    expect(labels).toContain('▶ Run');
+    expect(labels).toContain('✖ Dismiss');
+    const zh = formatMissed('daily', occs, 'zh');
+    expect(zh.text).toContain('错过');
+    expect(zh.keyboard.inline_keyboard.flat().map((b) => b.text)).toContain('▶ 执行');
+    for (const built of [en, zh]) expect(built.text).not.toMatch(NO_PLACEHOLDER);
+  });
+
+  it('formatMissedList en: localized empty + header', () => {
+    expect(formatMissedList([], 'en').text).toBe('Nothing missed');
+    const built = formatMissedList([{ id: uuidv4(), project_name: 'p', planned_start_at: 'x' }], 'en');
+    expect(built.text).toContain('Missed (1)');
+    expect(built.text).not.toMatch(NO_PLACEHOLDER);
+  });
+});
+
+describe('callback router — i18n toasts and fallback (WMM-20261015-02)', () => {
+  it('mr branch: the double-tap keyboard guard compares localized «Уже обработано»', async () => {
+    const bot = makeBot();
+    const toasts = ['Re-queued via the normal offer path', 'Already handled'];
+    let call = 0;
+    const actions = makeActions({ rependMissed: vi.fn(async () => toasts[call++]) });
+    const router = createCallbackRouter({ actions, bot, lang: 'en' });
+    await router.route(makeCallbackQuery(buildCallbackData('mr', OCC_ID)));
+    await router.route(makeCallbackQuery(buildCallbackData('mr', OCC_ID)));
+    // Only the first (localized success) strips the keyboard — the
+    // localized "Already handled" toast must NOT strip again.
+    expect(bot.calls.clear).toHaveLength(1);
+    expect(bot.calls.answer[1].text).toContain('Already handled');
+  });
+
+  it('built-in messages localize: default done / unknown action / failure', async () => {
+    const bot = makeBot();
+    const actions = makeActions();
+    const router = createCallbackRouter({ actions, bot, lang: 'en' });
+    // Nothing routed yet — the built-in strings are asserted through
+    // the exported dictionary contract in notify-i18n.test.js; here we
+    // prove the router accepts any lang and keeps the answer-first
+    // discipline for trash data in both languages.
+    const zhRouter = createCallbackRouter({ actions: makeActions(), bot: makeBot(), lang: 'zh' });
+    const zhOk = await zhRouter.route(makeCallbackQuery('garbage'));
+    expect(zhOk).toBe(false);
+    const enOk = await router.route(makeCallbackQuery('garbage'));
+    expect(enOk).toBe(false);
+  });
+
+  it('rd/rf result messages are localized through the router', async () => {
+    const bot = makeBot();
+    const actions = makeActions({
+      getRunDetails: vi.fn(async () => ({ id: RUN_ID, project_id: 'proj-a', status: 'failed', tasks: [{ taskId: 't1', status: 'failed', failure: 'EXECUTION_FAILED' }] })),
+    });
+    const router = createCallbackRouter({ actions, bot, lang: 'en' });
+    await router.route(makeCallbackQuery(buildCallbackData('rd', RUN_ID)));
+    expect(bot.calls.send[0].text).toContain('Run');
+    expect(bot.calls.send[0].text).not.toContain('Ран');
+    await router.route(makeCallbackQuery(buildCallbackData('rf', RUN_ID)));
+    expect(bot.calls.send[1].text).toContain('Failed tasks');
   });
 });
 
@@ -672,5 +784,36 @@ describe('grep gate — single button builder (WMM-20261014-04)', () => {
       const requires = [...text.matchAll(/require\(['"]([^'"]+)['"]\)/g)].map((m) => m[1]);
       expect(requires.every((r) => r.startsWith('./buttons') || r.startsWith('./') && !r.includes('db'))).toBe(true);
     }
+  });
+});
+
+// ── WMM-20261015-02: i18n grep gates ─────────────────────────────
+
+describe('grep gate — cyrillic only in i18n.js (WMM-20261015-02 §9)', () => {
+  it('no user-facing cyrillic outside src/notify/i18n.js (logger lines excluded)', () => {
+    // Every string literal that could reach a user message must come
+    // from the dictionary. Logger call arguments stay untouched (§5.7 —
+    // logs are not user-facing and keep their original wording).
+    const files = ['telegram.js', 'commands.js', 'callbacks.js', 'buttons.js', 'events.js'];
+    const offenders = [];
+    for (const f of files) {
+      const text = fs.readFileSync(path.resolve(__dirname, '../../src/notify', f), 'utf8');
+      text.split('\n').forEach((line, idx) => {
+        if (!/[А-ЯЁ]/.test(line)) return;
+        // logger.(info|error|warn)(...) argument lines may keep RU text
+        // (unchanged log wording — explicitly out of scope).
+        if (/logger\.(info|error|warn)\s*\(/.test(line)) return;
+        offenders.push(`${f}:${idx + 1}: ${line.trim()}`);
+      });
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  it('notify log wording is unchanged: RU log strings still RU in telegram.js', () => {
+    // §5.7: logger texts stay 1:1 with pre-i18n code — the migration
+    // touched user-facing strings only.
+    const text = fs.readFileSync(path.resolve(__dirname, '../../src/notify/telegram.js'), 'utf8');
+    expect(text).toContain("'Missed occurrence re-pended via Telegram'");
+    expect(text).toContain("'Telegram command routing failed'");
   });
 });

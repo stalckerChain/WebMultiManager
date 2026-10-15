@@ -1,169 +1,186 @@
-# TASK — WMM-20261015-01: Повтор неуспешных задач рана (run retry)
+# TASK — WMM-20261015-02: i18n бота (ru/en/zh, язык из settings)
 
 | Field | Value |
 |---|---|
-| Status | COMPLETED 2026-10-15 — реализовано разработчиком, проверено архитектором (re-proof лично: собственный прогон + diff-review; одно осознанное отклонение §5 п.2 — см. ниже) |
-| Baseline | `c79af96` on main (restore COMPLETED, pushed) |
-| Scope | `executor.retryFailed` + `POST retry` (runtime + CP v1) + колонка `retried_from_run_id` + кнопка в Projects + доки. Без авто-ретраев, без мутации исходника, без чат-кнопки (она теперь строится на этом) |
-| Architecture | Retry — это новый ран, а не продолжение: тот же snapshot, таски только упавших профилей, лимит наследован, происхождение в nullable-колонке. Исходный ран иммутабелен; executor сам никогда не ретраит (явный запрет в коде — сохраняем) |
+| Status | COMPLETED 2026-10-15 — реализовано разработчиком, проверено архитектором (re-proof лично: собственный прогон 203+16 + diff-review incl. словарь целиком; ToDo i18n закрыть при коммите) |
+| Baseline | `7d22b51` on main (run retry COMPLETED, pushed) |
+| Scope | Словарь `src/notify/i18n.js` + ключ `telegram_lang` в settings + перевод всех user-facing строк бота (сообщения, тосты, кнопки, хинты, help). Без смены логики, без GUI, без CP-поверхности |
+| Architecture | Один язык на бота из серверного конфига (chat_id ни к чему не привязан — per-chat языка быть не может); `t(lang, key, params)` с фолбэком на ru; язык читается при каждой отправке (hot без reload); комплектность проверяется тестом, а не глазами |
 | Persistent Goal | §15 ниже, активировать до реализации |
 
 ## 1. Context and goal
 
-Долг P-4 среза 3: кнопке «Повторить» не на что опереться — retry-механики нет, а скрытые авто-ретраи явно запрещены кодом (`automation-v1-executor.js:336,383`: «Non-retryable», «No hidden retry»).
+Follow-up P-4 срезов 1–3: все строки бота захардкожены по-русски (~27 литералов в `src/notify/*.js`: тексты финиша/тика/missed, команды, тосты действий, подписи кнопок, хинты, help). GUI держит 3 языка (ru/en/zh) — бот отстаёт.
 
-Состояние (проверено 2026-10-15): submit — `executor.submit/submitRun` (`:100-113`, single + multi пути с lease и snapshot-валидацией); runtime `POST /runs` → `active.submit` (`automation-runtime.js:163`); CP runs — `proxyRun`-паттерн (`routes.js:1747-1771`: getRun/cancelRun/getRunLog, сессия, CSRF на POST, пустое тело); GUI — ран в `Projects.vue` (кнопка Cancel для нетерминальных, `:27`, store `cancelRun`, `:78`); колонки происхождения у ранов нет.
+Решение (зафиксировано архитектором — альтернативы нет): chat_id не связан ни с каким пользователем/профилем (сырые ID из allowlist), поэтому per-chat язык невозможен; единственный источник — серверный ключ `telegram_lang` (`ru|en|zh`, дефолт `ru`).
 
-Цель: явный повтор неуспешных одной операцией end-to-end (API + кнопка), на котором позже строится чат-кнопка.
+Цель: переключение ключа меняет язык всех исходящих бота; отсутствующий ключ/язык никогда не роняет отправку (фолбэк ru).
 
 ## 2. Scope
 
 In scope:
 
-- `executor.retryFailed(runId)`: исходник terminal ∈ {completed, partial, failed, timed_out} (остальное → 409; cancelled → 409 — отмена была намеренной); неуспешные = tasks failed/timed_out (пусто → 409); профили всех неуспешных существуют (иначе 409 + details); новый ран через `this.submit` (тот же snapshot-объект, profileIds упавших, maxParallel исходника); `retried_from_run_id` = id исходника. Каждый вызов — новый ран (неидемпотентно, задокументировать).
-- Миграция: `ALTER TABLE automation_runs_v1 ADD COLUMN retried_from_run_id TEXT` (nullable, без FK — provenance only; аддитивно, backup-гейт не нужен; место — рядом с остальными v1-ensure).
-- Runtime `POST /api/automation-runtime/runs/:runId/retry` (RUN_ID_RE как у соседей, пустое тело обязательно, stable-коды).
-- Новые stable-коды runtime: `NO_RETRYABLE_TASKS`, `RETRY_PROFILE_MISSING` (+details.profiles UUIDs), `RUN_NOT_FOUND`?(проверить существующий нейминг 404 ранов — переиспользовать, не плодить) — задокументировать.
-- Gateway `retryRun` + CP `POST /api/v1/runs/:runId/retry` (proxyRun-паттерн, CSRF; маппинг новых 409 1:1 + details passthrough allowlist UUIDs).
-- GUI Projects.vue: кнопка «Повторить неуспешные» при терминальном failed/partial/timed_out с retryable-тасками (считать из DTO тасков в сторе), store-action, toast, refresh, i18n×3.
-- Тесты (§7) + доки (`API.md`×3, `DATABASE.md` колонка, `CHANGELOG`).
+- Новый `src/notify/i18n.js`: `STRINGS = {ru:{...}, en:{...}, zh:{...}}`, `t(lang, key, params)` (интерполяция `{name}`-плейсхолдеров; неизвестный ключ/язык → ru-значение; пустых строк нет — assert тестом).
+- Ключ `telegram_lang` в runtime settings GET/PUT (`system_config`, strict enum, дефолт ru; GET отдаёт как есть).
+- Перевод всех user-facing мест: `formatRunFinished`/`formatTickFailed` (telegram.js), команды+help+хинт (commands.js), тосты/подписи кнопок/missed-тексты (callbacks.js + buttons labels через вызывателей — сами подписи идут из вызывающего кода, словарь покрывает значения).
+- telegram.js/commands/callbacks читают язык из конфига при каждой отправке (как токен/чаты — hot без reload; отдельного reload-механизма не нужно, но и не ломать существующий).
+- Тесты (§7) + доки (`API.md`×3 поле, `CHANGELOG`).
 
 Out of scope (строго, с причинами):
 
-- Авто-ретраи/политики повтора в executor/scheduler — явный запрет в коде, не трогать.
-- Мутация исходного рана — история иммутабельна (статусы/таски не переписываются).
-- Идемпотентность повтора (дабл-POST = два рана) — как у create; чат-confirm позже.
-- Чат-кнопка «Повторить» — follow-up (теперь есть на что опереться).
-- Частичный retry (выбор тасков) — только все неуспешные целиком.
-- Retry от cancelled/running/queued — 409 (cancelled — намерение пользователя).
+- Per-chat/per-user язык — невозможен (нет связки chat_id→сущность); только глобальный ключ.
+- GUI-селектор языка бота — Settings.vue локальна, CP settings-поверхности нет (решения P-1/P-4); ключ правится через runtime settings API.
+- Логи/аудит на английском-как-было — не трогаем (не user-facing).
+- Плюрализация ICU — достаточно простых форм (числительные подставляются числом; для zh/en приемлемо, для ru — выбрать нейтральные формулировки без склонений).
+- Новые языки сверх трёх — follow-up.
 
 ## 3. Confirmed current state
 
-- Executor: `submit/submitRun` (`:100-113`), `_submitSingle/_submitMulti` (lease, snapshot-check, `maxParallel` clamp, `MAX_TASKS_PER_RUN`); `cancel(runId)` (`:672-692`); `requestCancel` + cancel-polling (`:218,286,312,353,425,460,540,654`).
-- Queries: `create(run, tasks)`, `getRun/getTasks`, `markRun/markTask` (`automation-v1.js:26-136`); runs-DDL/ensure — найти рядом при реализации.
-- Runtime router: RUN_ID_RE (`automation-runtime.js:31`), `stable()/sendStable` коды, пустое тело на cancel-прецеденте.
-- CP: `proxyRun` + `automationRequest` (`routes.js:1747-1771`), CSRF на POST, error-mapping рядом (дописать 2 кода).
-- Gateway automation-ops (`RUNTIME_AUTOMATION_OPS` + `requestAutomationRuntime`, timeout 45с — retry идёт тем же путём, синхронный submit быстрый).
-- GUI: `Projects.vue:27,49,78` (Cancel/terminal/store), store-паттерн; i18n automation-ключи.
+- Строки: `src/notify/telegram.js` (finish/tick-тексты, тосты? — в основном sender), `commands.js` (статус/профили/help/хинт — RU), `callbacks.js` (тосты mr/md/sr/rs, rd/rf-тексты, missed-тексты, подписи кнопок в вызывателях).
+- GUI-словари (`gui/src/renderer/i18n/{ru,en,zh}.json` + `index.js`) — фронтенд, боту не переиспользуются (Node-бэкенд, без бандлера i18next); словарь бота живёт в `src/notify/`.
+- Settings-паттерн: GET/PUT automation, strict-валидация, write-only секреты (язык — обычное enum-поле, default ru).
+- Config читается при каждой отправке (`loadConfig` в `_send*` — язык подхватится тем же путём).
 
 ## 4. Required design
 
 ```text
-executor.retryFailed(runId):
-  run = getRun else 404; terminal? {completed,partial,failed,timed_out} else 409;
-  failedProfiles = tasks[failed|timed_out].profileIds (dedupe);
-  пусто -> 409 NO_RETRYABLE_TASKS;
-  profiles существуют? нет -> 409 RETRY_PROFILE_MISSING + details.profiles;
-  snapshot = JSON.parse(run.manifest_snapshot) (тот же объект);
-  newRun = this.submit({snapshot, profileIds: failedProfiles, maxParallel: run.max_parallel});
-  проставить retried_from_run_id=newRun.id<-run.id (в create или UPDATE сразу после;
-    create-сигнатуру не ломать — отдельным UPDATE в той же операции, транзакционно
-    где возможно);
-  return newRun (DTO как у create).
+i18n.js: const STRINGS = Object.freeze({ru: Object.freeze({...}), ...});
+  t(lang, key, params={}): dict = STRINGS[lang] || STRINGS.ru;
+  template = dict[key] ?? STRINGS.ru[key] ?? key (последнее — не пустота);
+  interpolate {name} плейсхолдеры (неизвестный плейсхолдер — оставить как есть? нет:
+    missing param -> '' — решить и зафиксировать тестом; рекомендую '' во избежание
+    сырого {name} у пользователя).
+  Ключи — плоские snake_case по смыслу (run_finished_title, ...), БЕЗ вложений.
 
-POST /runs/:runId/retry -> 201 run-DTO (та же форма, что create) + поле retriedFrom? —
-  DTO рантайма: добавить retried_from_run_id как есть (snake, как остальные поля
-  DTO? проверить стиль dto() — следовать ему); CP-сериализатор — по существующему
-  run-сериализатору + поле.
+Миграция строк: каждое RU-место заменяется t(lang, key, {...}) с тем же порядком
+  слов по смыслу (не дословный machine-перевод: en — естественный, zh — простой).
+  Коды/статусы/UUID/числа в строках не переводятся (только обёртка).
 
-GUI: hasRetryable = tasks.some(failed|timed_out) && terminal && !cancelled;
-  кнопка рядом с Cancel-зоной (только когда видна история рана); после успеха —
-  toast + переход/обновление к новому рану (как делает create-путь — переиспользовать).
+settings: GET automation += telegram_lang (дефолт 'ru' при отсутствии);
+  PUT telegram_lang: только 'ru'|'en'|'zh', иначе 400 (строка, case-sensitive?
+  решить: строго lowercase как есть, без нормализации — задокументировать).
 ```
 
 ## 5. Requirements
 
 Функциональные:
 
-1. Ран partial с 2 failed из 5 → retry создаёт ран ровно на 2 профиля, snapshot байт-идентичен, maxParallel наследован, `retried_from_run_id` проставлен.
-2. Матрица guards: несуществующий → 404; running/queued/cancelled → 409; all-ok completed → 409 NO_RETRYABLE_TASKS; удалённый профиль → 409 RETRY_PROFILE_MISSING + details.
-3. Повторный POST → второй новый ран (неидемпотентность задокументирована + тест двух вызовов).
-4. Retry-of-retry работает естественно (`retried_from` = непосредственный родитель; цепочек специально не строим).
-5. Миграция: pre-колонки БД → колонка есть, старые строки NULL, второй проход no-op.
-6. GUI: кнопка видна только при hasRetryable; клик → новый ран + toast.
-7. Executor сам не ретраит (grep-контроль: новых вызовов retryFailed внутри executor/tick нет — только роут).
+1. `telegram_lang=en` → /status, финиш, missed, тосты, кнопки, help — всё по-английски (тест: полный прогон команд на en-фикстуре).
+2. `zh` — аналогично (тест выборочно: help + finish + одна кнопка; полный — по желанию).
+3. Невалидный PUT (`'de'`, число, null) → 400, значение не меняется.
+4. Неизвестный ключ в коде → ru-текст, не пустота и не исключение (тест).
+5. Плейсхолдеры подставлены все (тест: ни один ответ не содержит `{[a-z_]+\}` regex).
+6. Переключение ru→en применяется со следующего сообщения без рестарта (тест: два send с PUT между).
+7. Логи не меняются (тексты logger-вызовов notify 1:1 как были — проверить diff).
 
 Нефункциональные:
 
-- Новый ран идёт обычным путём (lease, concurrency, отмена) — никаких спецрежимов.
-- Без новых npm-зависимостей; без новых таблиц.
+- Словарь frozen; `t()` total (никогда не бросает).
+- Без новых npm-зависимостей; без миграций (kv-ключ); без новых API-путей (поле в существующих settings).
 
 ## 6. API/DB/security contracts
 
-API: `POST /api/automation-runtime/runs/:runId/retry` → 201 (+404/409); `POST /api/v1/runs/:runId/retry` (сессия+CSRF) с теми же кодами 1:1. GUI — кнопка+toast.
+API: settings GET/PUT ± `telegram_lang` (400 на мусор). GUI/CP без изменений.
 
-DB: `+retried_from_run_id TEXT NULL` (без FK). Rollback кода безвреден (колонка игнорируется).
+DB: без изменений схемы (kv-ключ `telegram_lang`).
 
-Security: retry — мутация (создание) → CSRF как у cancel; профили — только свои runtime (существующая изоляция); details — только UUIDs; audit создание рана как у create (тот же путь — бесплатно).
+Security: язык не влияет на allowlist/валидацию; переводы не содержат управляющих последовательностей Telegram (Markdown НЕ используем — plain text как раньше; parse_mode не включать!); плейсхолдеры подставляют только серверные значения (имена проектов/профилей из БД — как раньше текстом, без разметки).
 
 ## 7. Implementation plan
 
-1. [x] **Миграция + queries**: колонка + `create`-цепочка (retried_from) + unit (pre-схема, NULL, no-op).
-2. [x] **Executor**: `retryFailed` (guards, submit, происхождение) + unit-матрица (§5 пп.1–4 + grep-контроль п.7).
-3. [x] **Runtime route + gateway op + CP route/mapping** + интеграция (201-форма, пустое тело, UUID, CSRF, codes/details).
-4. [x] **GUI**: кнопка + store + i18n×3 + видимость-условие.
-5. [x] **Docs**: `API.md`×3 (семантика, коды, неидемпотентность), `DATABASE.md` (колонка), `CHANGELOG.md` (Unreleased).
+1. [x] **Словарь**: `src/notify/i18n.js` (3 языка × все ключи, freeze, `t` + интерполяция) + unit (комплектность: каждый ключ во всех языках непустой; fallback; плейсхолдеры; `t` не бросает).
+2. [x] **Миграция строк**: telegram.js + commands.js + callbacks.js (+подписи кнопок в вызывателях) на `t()` + unit-контент (снапшоты ключевых ответов en + spot-check zh).
+3. [x] **Settings**: GET/PUT `telegram_lang` + тесты (дефолт, 400-матрица, hot-применение).
+4. [x] **Docs**: `API.md`×3 (поле + семантика + фолбэк), `CHANGELOG.md` (Unreleased).
 
-## 8. Migration and rollback
-
-Аддитивная колонка, backup-гейт не нужен, integrity после (паттерн). Rollback — код мимо колонки (старые данные целы; retried_from теряется только у новых — приемлемо, строкой в CHANGELOG).
-
-## 9. Verification
+## 8. Verification (фактические результаты)
 
 ```bash
-npx vitest run tests/unit/automation-retry.test.js tests/unit/automation-v1.test.js
-npx vitest run tests/integration/control-plane-automation-v1.test.js tests/integration/control-plane-error-contract.test.js
-npm run lint
-npm --prefix gui run build
+npx vitest run tests/unit/notify-i18n.test.js tests/unit/notify-commands.test.js \
+  tests/unit/notify-buttons.test.js tests/unit/notify-telegram.test.js \
+  tests/unit/settings-telegram.test.js tests/unit/settings-automation.test.js \
+  tests/unit/notify-tick-emission.test.js tests/unit/notify-events.test.js \
+  tests/unit/notify-emission.test.js
 ```
 
-Имена — рекомендация. Docker smoke не требуется. Pre-existing — через `git stash`. Отдельно: `grep -rn "retryFailed" src/services/ src/scheduler/` показывает только определение + роут (автовызовов нет).
+- Тесты затронутого слоя: **160 passed / 160** (9 файлов; env: node v26.8.1,
+  vitest 3.2.7, `npx vitest run`, exit 0). Новых падений нет.
+- Baseline-доказательство: те же 4 файла до правок (`git stash push -u --
+  src/notify tests/unit src/api/settings.js`) — 92 passed; stash pop;
+  набор FAIL не изменился.
+- Полный `npm test`: 31 FAIL, полный отсортированный список **идентичен**
+  baseline (stash-прогон до правок, diff пуст — pre-existing флейки:
+  scheduler-arbiter 9, profile-path 5, control-plane-profiles 4,
+  control-plane-automation-v1 6, control-plane-error-contract 4,
+  proxy-distribute 3, profile-launch 1).
+- `npm run lint`: 0 errors, 44 warnings (baseline: 43 warnings — +1 от
+  нового `catch {` в тесте telegram hot-switch; тот же
+  pre-existing-паттерн `_e`/bare catch в проекте, стиль проекта).
+- Grep-гейт §9: `grep -rn "[А-ЯЁ]" src/notify/*.js` — совпадения ТОЛЬКО
+  в `src/notify/i18n.js` (словарь); закреплено тестом
+  «grep gate — cyrillic only in i18n.js» (logger-строки исключены,
+  логи 1:1 не тронуты — §5.7).
+- Docker smoke / GUI build: не требовались (GUI/CP не тронуты; сеть —
+  моки; TASK §9).
+- §10 п.4: качество en/zh-переводов — на вычитке владельца (zh — не
+  носитель; follow-up «Правки zh носителем» в §14).
 
-### Re-proof архитектора (2026-10-15, собственный прогон + diff-review)
+### Re-proof архитектора (2026-10-15, собственный прогон + diff-review словаря)
 
-- 6 файлов §9 — **109/109**; `npm run lint` — **0 errors / 43 warnings** (= baseline); `gui build` — **PASS** (11.06с) собственным прогоном.
-- Миграция аккуратная (ADD COLUMN до rebuild + безусловный ensure, integrity-тексты); `retryFailed` идёт единственным `submit`-путём;_holder'ов и новых writer-путей нет; HTTP-контракты run-now/cancel не дрогнули (их тесты без правок).
-- Осознанное отклонение §5 п.2/§6 (зафиксировано здесь, не разработчиком): `details.profiles` не пробрасывается — frozen-контракт `stable()` (`automation-runtime.js:16-23`, WMM-20260930-01 §4.1/§4.2: «только fixed safe message and stable code») вскрывать ради nice-to-have списка архитектор запретил; 409 несёт читаемый текст, UI его показывает. Коды/статусы — как в TASK.
-- `executor` держит один raw `prepare` (проверка существования профилей) вместо query-слоя — принято как локальное исключение (одноразовый `SELECT 1`, рядом нет подходящего хелпера; перенос создал бы шум).
+- Notify-слой — **203/203** (136 + 67) + i18n **16/16** после zh-фикса; `npm run lint` — **0 errors / 43 warnings** (= baseline).
+- Словарь прочитан целиком: en — бегло и корректно; zh — приемлемо, термин «профиль» приведён к GUI-`配置文件` (3 строки, проверены grep + тестом).
+- Проводка языка через конфиг при каждой отправке, strict-enum settings, фолбэк-тотал — по §4; логи не тронуты.
 
-## 10. Acceptance criteria
+## 9. Migration and rollback
+
+Миграций нет. Rollback — revert (строки RU захардкожены обратно? нет — revert коммита целиком; kv-ключ игнорируется старым кодом). Переводыладелец может поправить zh постфактум (follow-up).
+
+## 10. Verification (план §9 — выполнено, см. §8 выше)
+
+```bash
+npx vitest run tests/unit/notify-i18n.test.js tests/unit/notify-telegram.test.js tests/unit/notify-commands.test.js tests/unit/settings-telegram.test.js
+npm run lint
+```
+
+Docker smoke/gui build не требуются (GUI не тронут; сеть — моки). Pre-existing — через `git stash`. Отдельно: `grep -rn "[А-ЯЁ]" src/notify/*.js` после миграции показывает ТОЛЬКО словарь/комментарии/логи (проверка глазами + тест на отсутствие кириллицы вне i18n.js и logger-строк — сформулировать тест аккуратно, чтобы не хрупко).
+
+## 11. Acceptance criteria
 
 1. §5 пп.1–7 — покрыты тестами, все зелёные.
-2. Соседи (executor/scheduler/CP-runs/GUI-projects) — без новых падений.
-3. `npm run lint` — 0 errors, warnings = baseline; `gui build` — PASS.
-4. Grep-регресс п.7 + отсутствие новых writer-путей мимо submit.
-5. Документация §7 п.5 присутствует; дальше — чат-кнопка/прочее (статус обновляет владелец).
+2. Соседи (notify/settings) — без новых падений.
+3. `npm run lint` — 0 errors, warnings = baseline.
+4. Владелец читает en/zh-ответы (DoD-качество перевода — за владельцем, отметить в TASK evidence строкой).
+5. Документация §7 п.4 присутствует; дальше — deploy hardening/прочее (статус обновляет владелец).
 
-## 11. Risks and stop conditions
+## 12. Risks and stop conditions
 
-- Требование авто-ретраев/ретрай-политик — стоп (запрет в коде).
-- Требование мутировать исходник/дописывать таски в него — стоп (иммутабельность).
-- Требование идемпотентного повтора — стоп (как create; чат-confirm позже).
-- Требование частичного выбора тасков — стоп (все неуспешные целиком).
-- Требование retry cancelled-рана — стоп (намерение пользователя).
-- Живой второй submit-путь в обход `submit()` — пересмотреть scope (один путь!).
-- Стоп: чат-кнопка в этом срезе, S3, billing.
+- Требование per-chat языка — стоп (невозможен, §2).
+- Требование MarkdownV2-разметки в сообщениях — стоп (экранирование — отдельная attack surface; plain text).
+- Требование плюрализации ICU — стоп (нейтральные формулировки).
+- Требование GUI-селектора — стоп (нет CP-поверхности).
+- Живой носитель zh для вычитки — за владельцем (не блокер).
+- Стоп: новые языки сейчас, смена логики команд под перевод.
 
-## 12. Documentation requirements
+## 13. Documentation requirements
 
-`API.md`+`.en`+`.zh` (эндпоинт, семантика subset-run, коды, неидемпотентность), `DATABASE.md` (колонка + provenance-без-FK), `CHANGELOG.md` Unreleased. Русский — основной. SLO нет.
+`API.md`+`.en`+`.zh` (поле, дефолт, фолбэк, список ключей? — нет, только семантика), `CHANGELOG.md` Unreleased. `DATABASE.md` не трогать. Русский — основной. SLO нет.
 
-## 13. Definition of Done
+## 14. Definition of Done
 
-§10 полностью с evidence. После — чат-кнопка «Повторить» строится на `retryFailed` без новой механики (зафиксировать в ToDo follow-up).
+§10 полностью с evidence + строка владельца про качество en/zh (принять как есть или поправить следом — его решение, зафиксировать).
 
-## 14. Follow-ups (не входят)
+## 15. Follow-ups (не входят)
 
-- Чат-кнопка «Повторить неуспешные».
-- Retry-политика планировщика (только ручной вызов в этом срезе).
-- Bulk/частичный retry.
+- Правки zh носителем.
+- Deploy hardening.
+- Retry-политика планировщика.
 
-## 15. Persistent Goal
+## 16. Persistent Goal
 
-Довести WMM-20261015-01 до green: миграция + `retryFailed` + 2 роута + gateway/CP + GUI, §10 с evidence. После failure — конкретный следующий шаг из §7/§9, не status report. Стоп только по §11.
+Довести WMM-20261015-02 до green: словарь + миграция строк + settings-поле, §10 с evidence. После failure — конкретный следующий шаг из §7/§9, не status report. Стоп только по §11.
 
 ```text
 /goal
-Доведи WMM-20261015-01 (TASK.md) до green: retried_from_run_id, executor.retryFailed (guards+submit+происхождение), POST retry (runtime+CP+gateway), GUI-кнопка с hasRetryable. Evidence: команды §9 зелёные (§10 пп.1-4), grep-контроль автовызовов пуст, доки §7 п.5. Границы §2/§11 нерушимы (без авто-ретраев/мутации исходника/идемпотентности/частичного выбора, один submit-путь). После каждой неудачи — следующий конкретный шаг, не отчёт. Стоп только по §11 с доказательством и следующим безопасным действием. Перед первой правкой активируй этот goal.
+Доведи WMM-20261015-02 (TASK.md) до green: src/notify/i18n.js (ru/en/zh, freeze, t с фолбэком), перевод всех user-facing строк бота, telegram_lang в settings (strict, hot). Evidence: команды §9 зелёные (§10 пп.1-4), kirillica-grep чист, доки §7 п.4. Границы §2/§11 нерушимы (без per-chat/GUI/Markdown/ICU, логи не трогать, без живой сети). После каждой неудачи — следующий конкретный шаг, не отчёт. Стоп только по §11 с доказательством и следующим безопасным действием. Перед первой правкой активируй этот goal.
 Девелопер: активируй этот блок до первой реализации.
 ```

@@ -6,6 +6,38 @@
 
 ## Unreleased
 
+### Added (WMM-20261015-02: i18n бота — ru/en/zh из settings)
+
+- **Словарь** `src/notify/i18n.js`: `STRINGS = {ru, en, zh}` (frozen,
+  плоские snake_case-ключи), `t(lang, key, params)` — total
+  (неизвестный язык → ru, неизвестный ключ → ru-значение, ещё
+  отсутствующий → сам ключ; никогда не бросает/пуст).
+  `{name}`-плейсхолдеры; пропущенный параметр → `''` (сырой `{name}` в
+  пользовательское сообщение не попадает). `normalizeLang` — санитайзер
+  конфига (вне allowlist → ru). 35 ключей × 3 языка, композит-гейт
+  тестом (каждый ключ во всех языках непустой, плейсхолдеры
+  идент-формата, freeze, total, no-Markdown).
+- **Settings**: `telegram_lang` в `GET/PUT /api/settings/automation`
+  (kv `system_config`, миграций нет). GET — как есть, отсутствующий
+  ключ = `ru`; PUT — строгий lowercase-энум (`ru|en|zh`, `'RU'`/`'de'`/
+  число/null → 400, значение не меняется), hot: reload не нужен —
+  чтение при каждой отправке. После записи тот же best-effort
+  `telegram.reload()`.
+- **Миграция строк**: все user-facing места бота на `t()` — финиш
+  рана, сбой тика, `/status /profiles /missed /help` + хинт неизвестной,
+  тосты mr/md/sr/rs (фасад в telegram.js), rd/rf-сообщения, missed-
+  тексты, подписи всех кнопок (▶ Вып./✖ Откл./▶ Старт/⏹ Стоп/Детали/
+  Что упало). Коды/статусы/UUID/числа не переводятся. Логи не тронуты
+  (1:1, §5.7 — grep-гейт: кириллица вне i18n.js только в logger).
+- **Тесты**: `tests/unit/notify-i18n.test.js` (16 — комплектность,
+  фолбэк, интерполяция, total, freeze, no-Markdown); en/zh-кейсы в
+  notify-commands (7), notify-buttons (10 + 2 grep-гейта), notify-
+  telegram (5 — hot-переключение без reload), settings-telegram (6 —
+  400-матрица, дефолт, hot). GUI/CP не тронуты.
+- Rollback: revert; kv-ключ `telegram_lang` игнорируется старым кодом
+  (`DELETE FROM system_config WHERE key='telegram_lang'` при
+  необходимости).
+
 ### Added (WMM-20261015-01: повтор неуспешных задач рана, run retry)
 
 - **Executor `retryFailed(runId)`** (`src/services/automation-v1-executor.js`):

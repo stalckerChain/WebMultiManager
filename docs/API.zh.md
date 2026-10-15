@@ -282,6 +282,36 @@ DB（两次迁移均为附加、幂等，同一 `migrateTables` 通过内完成�
 的行原样返回；降级行为已文档化）。无需数据回滚（附加 + 终态
 状态）；按 TS §20/§24 从备份恢复。
 
+## Telegram i18n — 机器人语言（WMM-20261015-02，已实现）
+
+机器人所有出站消息的语言为一个全局键 `telegram_lang`
+（`ru|en|zh`，默认 `ru`）。GUI/CP 未改动：键通过 runtime settings API
+管理。Per-chat/per-user 语言按设计不可能——chat_id 不绑定任何实体
+（allowlist 中的原始 id），唯一来源是服务端配置。
+
+- GET `/api/settings/automation` 原样暴露 `telegram_lang`；键缺失时
+  读作 `ru`。
+- PUT 接受 `telegram_lang`——**严格小写枚举**，不做归一化：`'de'`、
+  `'RU'`、数字、`null` → 400，值不变。写入后同样 best-effort
+  `telegram.reload()`。
+- 每次发送时读取（`_send*` 中的 `loadConfig`）：切换键从下一条消息
+  起生效，无需重启进程。
+- 词典 `src/notify/i18n.js`：`STRINGS = {ru, en, zh}`（frozen），
+  `t(lang, key, params)` 为 total 函数（未知键/语言 → ru 值，仍缺失
+  → 键本身；从不抛出、从不为空）。`{name}` 占位符；缺失参数 → `''`
+  （原始 `{name}` 绝不进入用户消息）。
+- 所有用户可见字符串均已翻译：运行完成、tick 失败、
+  `/status /profiles /missed /help` 命令 + 未知命令提示、操作 toast、
+  按钮标签、missed 文本。字符串中的代码/状态/UUID/数字永不翻译
+  （仅包装）。
+- 键中任何垃圾值均回退 `ru`：发送绝不失败。
+- 与之前一样纯文本：不使用 parse_mode/Markdown（翻译不含控制序列
+  ——有测试）。
+- 日志与审计未动（非用户可见；grep 门：`i18n.js` 之外的西里尔字母
+  仅出现在 logger 行）。
+- DB 模式未变（kv 键 `telegram_lang`）。回滚：旧代码忽略该键；删除：
+  `DELETE FROM system_config WHERE key='telegram_lang'`。
+
 ## Telegram 回调查询按钮（WMM-20261014-04，切片 3，已实现）
 
 聊天成为读取 + 定向操作控制台。无新增 settings 字段、无迁移、无

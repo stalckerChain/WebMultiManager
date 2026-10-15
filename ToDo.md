@@ -131,6 +131,9 @@ review re-proof лично). Backup-история закрыта (live-пруф
 (`missed_policy` skip/run_once + терминальный `skipped` с CHECK-widening
 под backup-гейтом + классификация в тике + поле в API/CP/GUI; suites без
 новых падений, lint 0 errors, build PASS; review re-proof лично).
+**i18n бота (ru/en/zh, follow-up P-4)** COMPLETED 2026-10-15
+(словарь + `telegram_lang` + перевод всех user-facing строк; suites без
+новых падений, lint 0 errors; review re-proof лично, словарь вычитан).
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))

@@ -13,6 +13,10 @@ const { logger } = require('../logger');
 // never requires settings).
 const { parseChatIds: parseTelegramChatIds } = require('../notify/telegram');
 
+// WMM-20261015-02: bot language allowlist (single source with the
+// notify layer; default ru — an absent/garbage key never breaks a send).
+const { LANGS: TELEGRAM_LANGS, normalizeLang: normalizeTelegramLang } = require('../notify/i18n');
+
 function resolvePath(p) {
   if (!p || typeof p !== 'string') return '';
   p = p.trim();
@@ -65,9 +69,12 @@ router.get('/automation', (req, res) => {
   // WMM-20261014-01: telegram notify settings (slice 1 — one-way sends).
   // GET is secret-free by contract: the bot token is write-only, GET
   // exposes only the boolean has_token plus the allowlist chat_ids.
+  // WMM-20261015-02: telegram_lang (ru|en|zh, default ru) — the bot
+  // language; GET exposes it as-is, absent key reads as 'ru'.
   const telegramToken = configQueries.get('telegram_bot_token') || '';
   const telegramChatIds = parseTelegramChatIds(configQueries.get('telegram_chat_ids') || '') || [];
   const telegramEnabled = configQueries.get('telegram_enabled') === '1';
+  const telegramLang = normalizeTelegramLang(configQueries.get('telegram_lang'));
 
   res.json({
     parallelLimit,
@@ -77,6 +84,7 @@ router.get('/automation', (req, res) => {
     telegram_enabled: telegramEnabled,
     telegram_has_token: telegramToken.length > 0,
     telegram_chat_ids: telegramChatIds,
+    telegram_lang: telegramLang,
   });
 });
 
@@ -86,7 +94,9 @@ router.put('/automation', (req, res) => {
   if (global_parallel_limit === undefined && parallelLimit !== undefined) global_parallel_limit = parallelLimit;
 
   // WMM-20261014-01: telegram notify fields (write-only token semantics).
-  const { telegram_enabled, telegram_bot_token, telegram_chat_ids } = req.body;
+  // WMM-20261015-02: telegram_lang — strict lowercase enum, no
+  // normalization ('DE' is 400, same discipline as the rest).
+  const { telegram_enabled, telegram_bot_token, telegram_chat_ids, telegram_lang } = req.body;
 
   const db = getDatabase();
   const configQueries = createSystemConfigQueries(db);
@@ -152,6 +162,16 @@ router.put('/automation', (req, res) => {
       return res.status(400).json({ error: 'telegram_chat_ids must be a CSV string or array of numeric chat ids (max 20)' });
     }
     configQueries.set('telegram_chat_ids', parsed.join(','));
+    telegramChanged = true;
+  }
+  // WMM-20261015-02: bot language. Strict enum, case-sensitive (no
+  // normalization) — 'RU' is 400 like any other invalid value; the
+  // notify layer re-reads it per message, so the change is hot.
+  if (telegram_lang !== undefined) {
+    if (!TELEGRAM_LANGS.includes(telegram_lang)) {
+      return res.status(400).json({ error: `telegram_lang must be one of ${TELEGRAM_LANGS.join(', ')}` });
+    }
+    configQueries.set('telegram_lang', telegram_lang);
     telegramChanged = true;
   }
 

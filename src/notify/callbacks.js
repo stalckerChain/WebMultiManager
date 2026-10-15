@@ -12,15 +12,18 @@
  * - Auth is the chat_id allowlist in the caller (telegram.js); this
  *   module only sees already-allowed callbacks.
  * - Every action is idempotent: the facade re-reads state and returns
- *   a toast text for the double-tap case («уже обработано»).
- * - Replies are Russian allowlisted summaries (RU strings are the
- *   single place until the i18n dictionary lands, slice 2 convention).
+ *   a toast text for the double-tap case ("already handled").
+ * - Replies are localized allowlisted summaries (WMM-20261015-02): every
+ *   user-facing string goes through the i18n dictionary; the router
+ *   carries a `lang` (ru|en|zh, default ru) passed by the caller.
  * - No token, CDP endpoint, manifest, profile paths, cookies or proxy
  *   credentials may reach a reply or a log (grep-gated in tests).
  *
  * Action set (TASK §4): mr/md/sr/rs/rd/rf. Repeat of failed runs is
  * deliberately NOT here (no retry mechanics — out of scope §2).
  */
+
+const { t } = require('./i18n');
 
 const MAX_TOAST_LENGTH = 200;
 const MAX_REPLY_LENGTH = 4000;
@@ -47,66 +50,66 @@ function truncate(text, max) {
 
 /**
  * Proactive skipped notification (§4): one message per schedule with
- * ≤5 button pairs [▶ Вып.][✖ Откл.] + «…и ещё N» tail.
+ * <=5 button pairs [Run]/[Dismiss] + "...N more" tail.
  */
-function formatMissed(scheduleName, occurrences) {
+function formatMissed(scheduleName, occurrences, lang = 'ru') {
   const list = Array.isArray(occurrences) ? occurrences.slice(0, 5) : [];
   const tail = Math.max(0, (occurrences || []).length - 5);
-  const lines = [`⚠️ Пропущено расписанием «${scheduleName || '—'}»: ${(occurrences || []).length}`];
+  const lines = [t(lang, 'missed_header', { name: scheduleName || '—', count: (occurrences || []).length })];
   for (const occ of list) {
     lines.push(`- ${occ.projectName || occ.project_name || '—'} (${occ.plannedStartAt || occ.planned_start_at || '—'})`);
   }
-  if (tail > 0) lines.push(`…и ещё ${tail}`);
+  if (tail > 0) lines.push(t(lang, 'more_items', { count: tail }));
   const rows = list.map((occ) => [
-    buildButton('mr', occ.id, '▶ Вып.'),
-    buildButton('md', occ.id, '✖ Откл.'),
+    buildButton('mr', occ.id, t(lang, 'btn_run')),
+    buildButton('md', occ.id, t(lang, 'btn_dismiss')),
   ]);
   return { text: lines.join('\n'), keyboard: buildKeyboard(rows) };
 }
 
 /** /missed reply (§4): ≤10 skipped with the same pair buttons. */
-function formatMissedList(occurrences) {
+function formatMissedList(occurrences, lang = 'ru') {
   if (!occurrences || occurrences.length === 0) {
-    return { text: 'Пропущенных нет', keyboard: null };
+    return { text: t(lang, 'missed_empty'), keyboard: null };
   }
   const list = occurrences.slice(0, 10);
-  const lines = [`⚠️ Пропущено (${occurrences.length}):`];
+  const lines = [t(lang, 'missed_list_header', { count: occurrences.length })];
   for (const occ of list) {
     lines.push(`- ${occ.project_name || '—'} (${occ.planned_start_at || '—'})`);
   }
-  if (occurrences.length > 10) lines.push(`…и ещё ${occurrences.length - 10}`);
+  if (occurrences.length > 10) lines.push(t(lang, 'more_items', { count: occurrences.length - 10 }));
   const rows = list.map((occ) => [
-    buildButton('mr', occ.id, '▶ Вып.'),
-    buildButton('md', occ.id, '✖ Откл.'),
+    buildButton('mr', occ.id, t(lang, 'btn_run')),
+    buildButton('md', occ.id, t(lang, 'btn_dismiss')),
   ]);
   return { text: lines.join('\n'), keyboard: buildKeyboard(rows) };
 }
 
-/** «Детали» (rd): task table, ≤30 cells. */
-function formatRunDetails(run) {
-  if (!run) return 'Ран не найден';
+/** "Details" (rd): task table, <=30 cells. */
+function formatRunDetails(run, lang = 'ru') {
+  if (!run) return t(lang, 'run_not_found');
   const icon = RUN_STATUS_ICON[run.status] || 'ℹ️';
-  const lines = [`ℹ️ Ран ${run.id} — ${run.status}${icon}`];
-  if (run.project_id || run.projectId) lines.push(`Проект: ${run.project_id || run.projectId}`);
+  const lines = [t(lang, 'run_details_header', { id: run.id, status: run.status }) + icon];
+  if (run.project_id || run.projectId) lines.push(t(lang, 'project_line', { value: run.project_id || run.projectId }));
   const tasks = (run.tasks || []).slice(0, MAX_TASKS_LISTED);
-  for (const t of tasks) {
-    const failure = t.failure || t.error_code ? ` [${t.failure || t.error_code}]` : '';
-    lines.push(`- ${t.taskId || t.id}: ${t.status}${failure}`);
+  for (const task of tasks) {
+    const failure = task.failure || task.error_code ? ` [${task.failure || task.error_code}]` : '';
+    lines.push(`- ${task.taskId || task.id}: ${task.status}${failure}`);
   }
   if ((run.tasks || []).length > MAX_TASKS_LISTED) {
-    lines.push(`…и ещё ${run.tasks.length - MAX_TASKS_LISTED}`);
+    lines.push(t(lang, 'more_items', { count: run.tasks.length - MAX_TASKS_LISTED }));
   }
   return truncate(lines.join('\n'), MAX_REPLY_LENGTH);
 }
 
-/** «Что упало» (rf): failed tasks only, ≤30. */
-function formatFailedTasks(run) {
-  if (!run) return 'Ран не найден';
-  const tasks = (run.tasks || []).filter((t) => ['failed', 'timed_out'].includes(t.status));
-  if (tasks.length === 0) return '✅ Неуспешных тасков нет';
-  const lines = [`❌ Упавшие таски рана ${run.id} (${tasks.length}):`];
-  for (const t of tasks.slice(0, MAX_TASKS_LISTED)) {
-    lines.push(`- ${t.taskId || t.id}: ${t.failure || t.error_code || 'unknown'}`);
+/** "What failed" (rf): failed tasks only, <=30. */
+function formatFailedTasks(run, lang = 'ru') {
+  if (!run) return t(lang, 'run_not_found');
+  const tasks = (run.tasks || []).filter((task) => ['failed', 'timed_out'].includes(task.status));
+  if (tasks.length === 0) return t(lang, 'no_failed_tasks');
+  const lines = [t(lang, 'failed_tasks_header', { id: run.id, count: tasks.length })];
+  for (const task of tasks.slice(0, MAX_TASKS_LISTED)) {
+    lines.push(`- ${task.taskId || task.id}: ${task.failure || task.error_code || t(lang, 'code_unknown')}`);
   }
   return truncate(lines.join('\n'), MAX_REPLY_LENGTH);
 }
@@ -118,19 +121,22 @@ function formatFailedTasks(run) {
  * tests): answerCallbackQuery(id, text), clearKeyboard(chatId, messageId),
  * sendMessage(chatId, text, keyboard?). `actions` facade (one method per
  * callback, each re-reads state and returns a toast text):
- *   rependMissed(occId)  -> toast («запущен…» / «уже обработано»)
+ *   rependMissed(occId)  -> toast ("re-queued..." / "already handled")
  *   dismissMissed(occId) -> toast
  *   startSchedule(id)    -> toast
  *   stopRun(runId)       -> toast
  *   getRunDetails(runId) -> run dto or null
+ * WMM-20261015-02: `lang` (ru|en|zh, default ru) localizes the built-in
+ * messages and buttons; action toasts are produced by the facade in
+ * telegram.js (localized there, at the send site).
  */
-function createCallbackRouter({ actions, bot }) {
+function createCallbackRouter({ actions, bot, lang = 'ru' }) {
   async function toast(callbackQueryId, text) {
     await bot.answerCallbackQuery(callbackQueryId, truncate(text, MAX_TOAST_LENGTH));
   }
 
   async function act(callbackQueryId, chatId, messageId, action, id) {
-    let toastText = 'Готово';
+    let toastText = t(lang, 'done');
     let resultMessage = null;
     let resultKeyboard = null;
     try {
@@ -139,9 +145,10 @@ function createCallbackRouter({ actions, bot }) {
           toastText = await actions.rependMissed(id);
           // Successful re-pend is terminal for this message: strip the
           // keyboard so the (now pending) occurrence doesn't keep stale
-          // buttons. The facade's toast distinguishes success («запущен…»)
-          // from a double-tap («уже обработано») — only the former strips.
-          if (messageId !== null && messageId !== undefined && toastText !== 'Уже обработано') {
+          // buttons. The facade's toast distinguishes success
+          // ("re-queued...") from a double-tap ("already handled") —
+          // only the former strips.
+          if (messageId !== null && messageId !== undefined && toastText !== t(lang, 'toast_already_handled')) {
             try { await bot.clearKeyboard(chatId, messageId); } catch { /* best-effort */ }
           }
           break;
@@ -160,22 +167,22 @@ function createCallbackRouter({ actions, bot }) {
           break;
         case 'rd': {
           const run = await actions.getRunDetails(id);
-          resultMessage = formatRunDetails(run);
+          resultMessage = formatRunDetails(run, lang);
           toastText = '';
           break;
         }
         case 'rf': {
           const run = await actions.getRunDetails(id);
-          resultMessage = formatFailedTasks(run);
+          resultMessage = formatFailedTasks(run, lang);
           toastText = '';
           break;
         }
         default:
-          toastText = 'Неизвестное действие';
+          toastText = t(lang, 'unknown_action');
       }
     } catch {
       // Fail-soft: never throw into the poll loop (slice 2 contract).
-      toastText = 'Действие не выполнено';
+      toastText = t(lang, 'action_failed');
     }
     // answerCallbackQuery ALWAYS first (spinner), even on failure.
     await toast(callbackQueryId, toastText);

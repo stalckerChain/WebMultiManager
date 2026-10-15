@@ -28,6 +28,7 @@
 
 const { logger } = require('../logger');
 const { createCommandRouter } = require('./commands');
+const { t, normalizeLang } = require('./i18n');
 
 // Fixed egress point — the only place api.telegram.org may appear in src/
 // (grep-gated: `grep -rn "api.telegram.org" src/ | grep -v notify/telegram`
@@ -92,11 +93,16 @@ function readConfig(db) {
   const enabled = configQueries.get('telegram_enabled') === '1';
   const token = configQueries.get('telegram_bot_token') || '';
   const chatIds = parseChatIds(configQueries.get('telegram_chat_ids') || '') || [];
+  // WMM-20261015-02: bot language (ru|en|zh, default ru) — read per
+  // message like the token/chats, so switching the key applies to the
+  // next send without any reload mechanism.
+  const lang = normalizeLang(configQueries.get('telegram_lang'));
   return {
     enabled,
     hasToken: token.length > 0,
     token,
     chatIds,
+    lang,
   };
 }
 
@@ -105,25 +111,29 @@ function truncate(text, max) {
   return s.length > max ? `${s.slice(0, max)}…` : s;
 }
 
-function formatRunFinished(payload) {
+function formatRunFinished(payload, lang = 'ru') {
   const icon = STATUS_ICON[payload.status] || 'ℹ️';
   const lines = [
-    `${icon} Automation run ${payload.status}`,
-    `Project: ${payload.projectId || '—'}`,
-    `Run: ${payload.runId}`,
-    `Tasks: ${payload.totals.total} total, ${payload.totals.completed} completed, ${payload.totals.failed} failed, ${payload.totals.cancelled} cancelled`,
+    `${icon} ${t(lang, 'run_finished_title', { status: payload.status })}`,
+    t(lang, 'run_finished_project', { value: payload.projectId || '—' }),
+    t(lang, 'run_finished_run', { value: payload.runId }),
+    t(lang, 'run_finished_totals', payload.totals),
   ];
   if (Array.isArray(payload.failedTasks) && payload.failedTasks.length > 0) {
-    lines.push('Failed tasks:');
-    for (const t of payload.failedTasks.slice(0, 10)) {
-      lines.push(`- ${t.taskId} (profile ${t.profileId}): ${t.errorCode || 'unknown'}`);
+    lines.push(t(lang, 'run_failed_tasks_header'));
+    for (const task of payload.failedTasks.slice(0, 10)) {
+      lines.push(t(lang, 'run_failed_task_line', {
+        task: task.taskId,
+        profile: task.profileId,
+        code: task.errorCode || t(lang, 'code_unknown'),
+      }));
     }
   }
   return lines.join('\n');
 }
 
-function formatTickFailed(payload) {
-  return `❌ Scheduler tick failed\n${truncate(payload.error, MAX_ERROR_SNIPPET)}`;
+function formatTickFailed(payload, lang = 'ru') {
+  return `${t(lang, 'tick_failed_title')}\n${truncate(payload.error, MAX_ERROR_SNIPPET)}`;
 }
 
 // Abortable sleep: stop()/reload() must interrupt the backoff wait instead
@@ -158,7 +168,7 @@ class TelegramNotifier {
     // WMM-20261014-04: inbound callback router (button actions). Same
     // injection contract; default built in _startPollLoop from the db.
     this.callbackRouter = callbackRouter;
-    // WMM-20261014-04: live-executor holder accessor for the «Стоп»
+    // WMM-20261014-04: live-executor holder accessor for the "Stop"
     // callback (wired from bootstrap to the runtime router's holder).
     this.getActiveExecutor = null;
     this.offRun = null;
@@ -264,14 +274,14 @@ class TelegramNotifier {
     const config = this.loadConfig();
     if (!config.enabled || !config.hasToken || config.chatIds.length === 0) return;
     if (this._isDuplicate('run', `${payload.runId}:${payload.status}`)) return;
-    const text = formatRunFinished(payload);
-    // WMM-20261014-04: finish buttons — [Детали]/[Что упало] on
+    const text = formatRunFinished(payload, config.lang);
+    // WMM-20261014-04: finish buttons — [Details]/[What failed] on
     // failed/partial runs only (completed runs get none).
     let keyboard = null;
     if (payload.status === 'failed' || payload.status === 'partial') {
       try {
         const { buildButton, buildKeyboard } = require('./buttons');
-        keyboard = buildKeyboard([[buildButton('rd', payload.runId, 'Детали'), buildButton('rf', payload.runId, 'Что упало')]]);
+        keyboard = buildKeyboard([[buildButton('rd', payload.runId, t(config.lang, 'btn_details')), buildButton('rf', payload.runId, t(config.lang, 'btn_failed'))]]);
       } catch { /* malformed runId — plain message, never throw */ }
     }
     for (const chatId of config.chatIds) {
@@ -282,7 +292,7 @@ class TelegramNotifier {
   _sendTickFailed(payload) {
     const config = this.loadConfig();
     if (!config.enabled || !config.hasToken || config.chatIds.length === 0) return;
-    const text = formatTickFailed(payload);
+    const text = formatTickFailed(payload, config.lang);
     // WMM-20261014-01 (review): crash-loop suppression — a lying tick
     // would otherwise message every 15s forever. Same text within the
     // window is dropped; a changed error text always goes out.
@@ -300,8 +310,8 @@ class TelegramNotifier {
   // ── WMM-20261014-04: proactive skipped notification with buttons ──
 
   /**
-   * occurrences.skipped handler: one message per schedule with ≤5
-   * [▶ Вып.][✖ Откл.] pairs + «…и ещё N» tail. Dedup by scheduleId so a
+   * occurrences.skipped handler: one message per schedule with <=5
+   * [Run]/[Dismiss] pairs + "...N more" tail. Dedup by scheduleId so a
    * re-classification (should never happen — skipped is terminal) or a
    * duplicate event can't double-message. Best-effort: send failures
    * never touch the tick.
@@ -316,7 +326,7 @@ class TelegramNotifier {
     const { formatMissed } = require('./callbacks');
     let built;
     try {
-      built = formatMissed(null, occurrences);
+      built = formatMissed(null, occurrences, config.lang);
     } catch {
       return; // malformed payload — skip, never throw into the emitter
     }
@@ -362,7 +372,9 @@ class TelegramNotifier {
     let router = this.commandRouter;
     if (!router) {
       try {
-        router = createCommandRouter({ queries: this._buildCommandFacade(this.db), send });
+        // WMM-20261015-02: language is read per message in the caller —
+        // a fresh router per start keeps it hot without a reload hook.
+        router = createCommandRouter({ queries: this._buildCommandFacade(this.db), send, lang: config.lang });
       } catch (err) {
         logger.error({ err: truncate(err && err.message, MAX_ERROR_SNIPPET), component: 'notify-telegram' }, 'Telegram command router unavailable — inbound commands disabled');
         this.pollAbort = null;
@@ -426,32 +438,32 @@ class TelegramNotifier {
         const { changes } = sq.rependSkipped(occId);
         if (changes === 1) {
           logger.info({ occurrenceId: occId, component: 'notify-telegram' }, 'Missed occurrence re-pended via Telegram');
-          return 'Запущен обычным offer-путём';
+          return t(config.lang, 'toast_repended');
         }
-        return 'Уже обработано';
+        return t(config.lang, 'toast_already_handled');
       },
       // md: terminal ack — no DB write (the classifier already marked it).
       async dismissMissed(occId) {
         logger.info({ occurrenceId: occId, component: 'notify-telegram' }, 'Missed occurrence dismissed via Telegram');
-        return 'Отклонено';
+        return t(config.lang, 'toast_dismissed');
       },
       // sr: shared run-now helper (same row the HTTP route creates).
       async startSchedule(scheduleId) {
         const { occurrence, conflict } = sq.createManualOccurrence(scheduleId);
-        if (!occurrence) return 'Расписание не найдено';
-        if (conflict) return 'Уже запущено в эту минуту';
+        if (!occurrence) return t(config.lang, 'toast_schedule_not_found');
+        if (conflict) return t(config.lang, 'toast_already_running');
         logger.info({ scheduleId, occurrenceId: occurrence.id, component: 'notify-telegram' }, 'Schedule started via Telegram');
-        return 'Запущено';
+        return t(config.lang, 'toast_started');
       },
       // rs: cancel through the shared live executor (null → fail-soft).
       async stopRun(runId) {
         const executor = getActiveExecutor();
-        if (!executor || typeof executor.cancel !== 'function') return 'Стоп недоступен';
+        if (!executor || typeof executor.cancel !== 'function') return t(config.lang, 'toast_stop_unavailable');
         const run = executor.cancel(runId);
-        if (!run) return 'Ран не найден';
-        if (['completed', 'partial', 'failed', 'cancelled', 'timed_out'].includes(run.status)) return 'Уже завершён';
+        if (!run) return t(config.lang, 'run_not_found');
+        if (['completed', 'partial', 'failed', 'cancelled', 'timed_out'].includes(run.status)) return t(config.lang, 'toast_already_finished');
         logger.info({ runId, component: 'notify-telegram' }, 'Run stop requested via Telegram');
-        return 'Останавливается';
+        return t(config.lang, 'toast_stopping');
       },
       // rd/rf: allowlisted run projection for the details reply.
       async getRunDetails(runId) {
@@ -466,7 +478,9 @@ class TelegramNotifier {
         };
       },
     };
-    return createCallbackRouter({ actions, bot, facadeQueries });
+    // WMM-20261015-02: language for the router's built-in messages and
+    // buttons; action toasts above are already produced at config.lang.
+    return createCallbackRouter({ actions, bot, facadeQueries, lang: config.lang });
   }
 
   async _pollLoop(router, callbackRouter, chatIdSet, config, signal) {

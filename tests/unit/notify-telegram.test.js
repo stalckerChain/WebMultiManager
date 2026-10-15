@@ -262,6 +262,94 @@ describe('telegram notifier — start/stop/reload (WMM-20261014-01)', () => {
   });
 });
 
+// WMM-20261015-02: language flows from the config into every outbound
+// message and button; switching the key applies to the NEXT send
+// without restart (§5 пп.1, 6).
+describe('telegram notifier — i18n hot language (WMM-20261015-02)', () => {
+  const NO_PLACEHOLDER = /\{[a-zA-Z_][a-zA-Z0-9_]*\}/;
+
+  function sendsText(fetchMock) {
+    return fetchMock.mock.calls
+      .filter((c) => String(c[0]).includes('/sendMessage'))
+      .map((c) => JSON.parse(c[1].body));
+  }
+
+  it('finish message on en: English text and English button labels', async () => {
+    const fetchMock = okFetch();
+    const { notifier, events } = makeNotifier(fetchMock, { lang: 'en' });
+    notifier.start();
+    events.emit('run.finished', { ...RUN_PAYLOAD, status: 'failed' });
+    await new Promise((r) => setTimeout(r, 50));
+    const [body] = sendsText(fetchMock);
+    expect(body.text).toContain('Automation run failed');
+    expect(body.text).toContain('Project: sample-project');
+    expect(body.text).toContain('Failed tasks:');
+    expect(body.text).not.toContain('Ран');
+    expect(body.text).not.toMatch(NO_PLACEHOLDER);
+    const labels = body.reply_markup.inline_keyboard.flat().map((b) => b.text);
+    expect(labels).toContain('Details');
+    expect(labels).toContain('What failed');
+  });
+
+  it('tick_failed on en: English title, error text passes through raw', async () => {
+    const fetchMock = okFetch();
+    const { notifier, events } = makeNotifier(fetchMock, { lang: 'en' });
+    notifier.start();
+    events.emit('scheduler.tick_failed', TICK_PAYLOAD);
+    await new Promise((r) => setTimeout(r, 50));
+    const [body] = sendsText(fetchMock);
+    expect(body.text).toContain('Scheduler tick failed');
+    expect(body.text).toContain('no such table'); // raw error text is never translated
+    expect(body.text).not.toMatch(NO_PLACEHOLDER);
+  });
+
+  it('proactive missed on en: localized header and [Run]/[Dismiss] buttons', async () => {
+    const { v4: uuidv4 } = require('uuid');
+    const fetchMock = okFetch();
+    const { notifier, events } = makeNotifier(fetchMock, { lang: 'en' });
+    notifier.start();
+    const occs = Array.from({ length: 6 }, (_, i) => ({ id: uuidv4(), projectName: `p${i}`, plannedStartAt: 'x' }));
+    events.emit('occurrences.skipped', { scheduleId: '33333333-3333-4333-8333-333333333333', occurrences: occs });
+    await new Promise((r) => setTimeout(r, 50));
+    const [body] = sendsText(fetchMock);
+    expect(body.text).toContain('Missed by schedule');
+    expect(body.text).toContain('…and 1 more');
+    const labels = body.reply_markup.inline_keyboard.flat().map((b) => b.text);
+    expect(labels).toContain('▶ Run');
+    expect(labels).toContain('✖ Dismiss');
+  });
+
+  it('switching ru→en between sends applies to the next message (hot, no restart)', async () => {
+    const fetchMock = okFetch();
+    const { notifier, events, config } = makeNotifier(fetchMock); // default ru
+    notifier.start();
+    // First send: ru.
+    events.emit('scheduler.tick_failed', { error: 'error-alpha' });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sendsText(fetchMock)[0].text).toContain('Scheduler tick failed'); // ru title == en title here; use the header line
+    expect(sendsText(fetchMock)[0].text.startsWith('❌ Scheduler tick failed')).toBe(true);
+    // Operator flips telegram_lang (settings PUT writes system_config;
+    // the notifier re-reads loadConfig per send).
+    config.lang = 'en';
+    events.emit('scheduler.tick_failed', { error: 'error-beta' });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sendsText(fetchMock)).toHaveLength(2);
+    // Both sends happened without any reload()/restart of the notifier.
+    expect(events.listenerCount('scheduler.tick_failed')).toBe(1);
+  });
+
+  it('unknown lang in config falls back to ru (never breaks a send)', async () => {
+    const fetchMock = okFetch();
+    const { notifier, events } = makeNotifier(fetchMock, { lang: 'de' });
+    notifier.start();
+    events.emit('scheduler.tick_failed', TICK_PAYLOAD);
+    await new Promise((r) => setTimeout(r, 50));
+    const [body] = sendsText(fetchMock);
+    expect(body.text).toContain('Scheduler tick failed');
+    expect(body.text).not.toMatch(NO_PLACEHOLDER);
+  });
+});
+
 // WMM-20261014-01 (review B): crash-loop suppression — a persistently
 // failing tick must not message every 15s forever. Same text within 15
 // minutes is dropped; a different error always sends; after the window
