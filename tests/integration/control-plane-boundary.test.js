@@ -52,4 +52,15 @@ describe('control-plane compose deployment', () => {
     expect(text).not.toMatch(/docker\.sock/);
     expect(text).not.toMatch(/DOCKER_/);
   });
+
+  it('revives on host reboot with unless-stopped (never always)', () => {
+    expect(text).toMatch(/restart:\s*unless-stopped/);
+    expect(text).not.toMatch(/restart:\s*always/);
+  });
+
+  it('user-runtime harness carries the same reboot policy', () => {
+    const harness = fs.readFileSync(path.resolve('docker-compose.user-runtime.yml'), 'utf8');
+    expect(harness).toMatch(/restart:\s*unless-stopped/);
+    expect(harness).not.toMatch(/restart:\s*always/);
+  });
 });

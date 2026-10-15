@@ -123,6 +123,44 @@ describe('control-plane registry and my-runtime API', () => {
     expect(entry.last_error_code).toBe('PROVISIONER_UNAVAILABLE');
   });
 
+  it('reboot scenario: Docker-resurrected running runtime is recorded as truth, never recreated', async () => {
+    const alice = users.createUser(database, { login: 'alice', password: 'alice-secure-pw-01' });
+    const names = require('../../src/control-plane/user-ids.js').deriveResourceNames(alice.userId);
+    registry.ensureRow(database, alice.userId);
+    registry.setState(database, alice.userId, 'running');
+    const generationBefore = registry.getEntry(database, alice.userId).generation;
+    // Boot order (WMM-20261015-03): Docker revives the container (restart:
+    // unless-stopped) BEFORE the control plane boots. reconcileOnBoot must
+    // record running = running and invoke NO mutating provisioner call.
+    const calls = [];
+    const out = await reconcileOnBoot({
+      database,
+      provisionerCall: async (method) => {
+        calls.push(method);
+        return {
+          runtimes: [{
+            userId: alice.userId,
+            runtimeId: names.runtimeId,
+            state: 'running',
+            containerId: 'resurrected-id',
+          }],
+        };
+      },
+      listEntries: registry.listEntries,
+      setState: registry.setState,
+    });
+    expect(out.provisionerAvailable).toBe(true);
+    expect(out.updated).toBe(0); // state already truthful → no setState at all
+    // Only the read-only reconcileRuntimes probe; no ensure/remove/recreate.
+    expect(calls).toEqual(['reconcileRuntimes']);
+    const entry = registry.getEntry(database, alice.userId);
+    expect(entry.state).toBe('running');
+    expect(entry.runtime_id).toBe(names.runtimeId);
+    expect(entry.generation).toBe(generationBefore);
+    // Row identity preserved: same single registry row, no duplicates.
+    expect(registry.listEntries(database).filter((r) => r.user_id === alice.userId)).toHaveLength(1);
+  });
+
   it('remove is idempotent at registry level and reconcile never duplicates', async () => {
     const alice = users.createUser(database, { login: 'alice', password: 'alice-secure-pw-01' });
     registry.ensureRow(database, alice.userId);

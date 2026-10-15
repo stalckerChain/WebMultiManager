@@ -124,6 +124,9 @@ review re-proof лично). Остаётся restore.
 (staged-upload с валидацией + boot-apply до init + pre-restore копия +
 GUI upload/stop/start; suites без новых падений, lint 0 errors;
 review re-proof лично). Backup-история закрыта (live-пруф — за владельцем).
+**Restart-policy (hardening-1)** COMPLETED 2026-10-15
+(`unless-stopped` в compose/harness/provisioner + reconcile-аудит;
+suites без новых падений, lint 0 errors; review re-proof лично).
 **Повтор неуспешных задач рана (долг P-4 среза 3)** COMPLETED 2026-10-15
 (`retryFailed` + POST retry + `retried_from_run_id` + GUI-кнопка; suites
 без новых падений, lint 0 errors, build PASS; review re-proof лично).

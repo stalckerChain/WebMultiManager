@@ -332,6 +332,11 @@ describe('provisioner service (fake Docker Engine)', () => {
     // WMM-20261002-01: PID headroom for two concurrent cold Chromium starts.
     expect(body.HostConfig.PidsLimit).toBe(4096);
     expect(body.HostConfig.Init).toBe(true);
+    // WMM-20261015-03: reboot survival. Docker resurrects the runtime before
+    // the control plane boots; reconcileOnBoot then records the running
+    // truth. unless-stopped (never 'always') — an operator stop is honoured.
+    expect(body.HostConfig.RestartPolicy).toEqual({ Name: 'unless-stopped' });
+    expect(JSON.stringify(body)).not.toMatch(/"RestartPolicy":\{"Name":"always"/);
   });
 
   it('explicit WEBMM_CP_INTERNAL_URL overrides the baked-in default', async () => {

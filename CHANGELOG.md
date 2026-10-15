@@ -6,6 +6,34 @@
 
 ## Unreleased
 
+### Added (WMM-20261015-03: restart-policy — самоподъём после ребута хоста)
+
+- **`restart: unless-stopped`** в трёх точках: сервис `control-plane` в
+  `compose.yaml`, harness `user-runtime` в
+  `docker-compose.user-runtime.yml`, и `HostConfig.RestartPolicy`
+  (`{ Name: 'unless-stopped' }`) provisioner'а при создании user runtime
+  (`buildContainerConfig`, `src/provisioner/service.js`). Раньше политики
+  не было нигде — после ребута хоста не поднималось ничего.
+- **Порядок подъёма после ребута (документирован, не менялся)**: Docker воскрешает
+  контейнеры раньше, чем стартует control plane → `reconcileOnBoot`
+  сверяет registry с фактом через `reconcileRuntimes` и записывает
+  правду (`running` остаётся `running`, `src/control-plane/reconcile.js`
+  — ветка `found` только вызывает `setState`, без recreate/remove) →
+  provisioner `ensure` дотягивает отсутствующих. Registry — источник
+  правды; удаление только через явный trusted cleanup.
+- **`unless-stopped`, не `always`**: ручной `docker stop` / `compose stop`
+  уважается — операторский стоп не воскресает. Ноль изменений поведения
+  при нормальной работе (политика срабатывает только на daemon-restart).
+  Reconcile-логика, эндпоинты, зависимости, миграции, capability'ы не
+  затронуты.
+- **Тесты**: `RestartPolicy` в hardening-контракте создаваемых контейнеров
+  (`control-plane-provisioner`), grep-гейт `unless-stopped`/не-`always`
+  для обоих compose-файлов (`control-plane-boundary`), сценарий ребута —
+  Docker-воскрешённый running-рантайм записывается как правда без единой
+  мутирующей provisioner-операции (`control-plane-runtime`).
+- Rollback: убрать 2 строки в compose-файлах и `RestartPolicy` из
+  HostConfig (контейнеры остаются как были).
+
 ### Added (WMM-20261015-02: i18n бота — ru/en/zh из settings)
 
 - **Словарь** `src/notify/i18n.js`: `STRINGS = {ru, en, zh}` (frozen,

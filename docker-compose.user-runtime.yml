@@ -28,6 +28,10 @@ services:
     image: webmm/user-runtime:${WEBMM_IMAGE_TAG:-wmm-20261009-03}
     init: true
     read_only: true
+    # WMM-20261015-03: same reboot policy as the control plane — a restarted
+    # harness comes back on Docker daemon start; an operator-stopped container
+    # stays stopped (unless-stopped, not always).
+    restart: unless-stopped
     # Proven minimal writable set for real CloakBrowser under a read-only
     # root: /tmp (X11 sockets, browser temp), ~/.cache (fontconfig) and
     # ~/.config (browser config; without it Chrome dies with SIGTRAP even

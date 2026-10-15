@@ -45,6 +45,48 @@ production-конфигурацией.
   Docker credentials или capability управлять контейнерами. Полный Docker
   socket не монтируется никуда без отдельного security decision.
 
+## Поведение при ребуте хоста (WMM-20261015-03)
+
+Все контейнеры продукта создаются с политикой `restart: unless-stopped`:
+
+- сервис `control-plane` в `compose.yaml`;
+- harness `user-runtime` в `docker-compose.user-runtime.yml`;
+- user-runtime, создаваемый provisioner'ом (`HostConfig.RestartPolicy`,
+  `buildContainerConfig` в `src/provisioner/service.js`).
+
+Порядок подъёма после ребута (существующий, не менялся):
+
+```text
+Docker daemon стартует -> воскрешает контейнеры с unless-stopped
+  -> control-plane boot -> reconcileOnBoot сверяет registry с фактом
+    (reconcileRuntimes): running остаётся running, правда записывается
+  -> provisioner ensure дотягивает отсутствующих (absent -> starting)
+```
+
+Ключевой инвариант: boot-reconcile специально спроектирован под уже-бегущие
+контейнеры. Ветка `found` в `reconcileOnBoot`
+(`src/control-plane/reconcile.js`) только сравнивает состояние registry с
+фактическим из `reconcileRuntimes` и при расхождении вызывает `setState`;
+recreate/remove в reconcile отсутствуют по построению — автоматическое
+удаление требует точного registry/label ownership match и выполняется
+только явным trusted cleanup (`removeRuntime` через registry-подтверждение).
+Созданий/дублей boot-reconcile не делает: `generation` и одна строка
+registry на пользователя сохраняются.
+
+`unless-stopped`, а не `always` — решено сознательно: Docker воскрешает
+контейнеры при старте демона и при падении, но уважает явную остановку
+оператора. Ручной `docker stop <контейнер>`, `docker compose stop` или
+остановка через `removeUserRuntime` не откатывается политикой: контейнер
+остаётся остановленным (и удалённым — для remove), provisioner не
+пересоздаёт его сам. Живой ребут хоста — live-пруф владельца стенда;
+в CI ребут хоста невозможен, поведение зафиксировано юнит/интеграционными
+тестами и `docker compose config`.
+
+Политика не меняет security-контракт: рестартнутый контейнер стартует с
+тем же server-owned набором labels/volumes/networks/caps; новых
+capability'ов и публикаций портов не появляется. Healthcheck-зависимости
+(`depends_on` + `condition`) — отдельный срез, здесь не задействованы.
+
 ## Требования production deployment
 
 Локальный bind-mounted development workflow описан отдельно в

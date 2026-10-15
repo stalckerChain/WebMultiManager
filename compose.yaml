@@ -51,6 +51,10 @@ services:
       webmm.managed-by: "operator"
       webmm.gateway-contract: "v1"
     init: true
+    # WMM-20261015-03: host reboot brings the control plane back unattended.
+    # unless-stopped (not always) — an explicit operator `docker stop` /
+    # `compose stop` is respected and NOT resurrected.
+    restart: unless-stopped
     # Supplementary socket group ONLY — no Docker group, no root, no extra caps.
     group_add:
       - "${WEBMM_SOCKET_GID:-12000}"

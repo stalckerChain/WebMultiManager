@@ -261,6 +261,13 @@ function buildContainerConfig({ names, labels, seccompJson, configBind, automati
       Labels: labels,
       HostConfig: {
         Binds: binds,
+        // WMM-20261015-03: survive a host reboot without the provisioner
+        // re-creating the runtime. Docker resurrects the container before the
+        // control plane boots; reconcileOnBoot (registry = source of truth)
+        // then records the already-running truth instead of recreating it.
+        // unless-stopped, not always — an operator stop stays stopped.
+        // Volume-init helpers below are short-lived and get no policy.
+        RestartPolicy: { Name: 'unless-stopped' },
         ReadonlyRootfs: true,
         Tmpfs: {
           // WMM-20261002-01: uid/gid pin ownership to the runtime user.
