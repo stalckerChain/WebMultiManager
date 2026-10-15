@@ -113,8 +113,9 @@ describe('migrateTables — automation v1 probe isolation (WMM-20261011-05)', ()
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL, profile_id TEXT NOT NULL,
       manifest_snapshot TEXT NOT NULL, max_parallel INTEGER NOT NULL DEFAULT 2,
       status TEXT NOT NULL CHECK(status IN ('queued','running','completed','partial','cancelling','failed','cancelled','timed_out')),
-      cancel_requested INTEGER NOT NULL DEFAULT 0, error_code TEXT,
-      created_at TEXT NOT NULL, started_at TEXT, completed_at TEXT, updated_at TEXT NOT NULL
+      cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)), error_code TEXT,
+      created_at TEXT NOT NULL, started_at TEXT, completed_at TEXT, updated_at TEXT NOT NULL,
+      retried_from_run_id TEXT
       -- WMM-20261011-05 sentinel
     );
   `;

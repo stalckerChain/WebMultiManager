@@ -105,6 +105,7 @@ function dto(run, tasks) {
     completedAt: run.completed_at || null,
     tasks: (tasks || []).map(taskDto).filter(Boolean),
     failure: run.error_code || null,
+    retriedFrom: run.retried_from_run_id || null,
   };
 }
 
@@ -172,6 +173,33 @@ function createAutomationRuntimeRouter(deps = {}) {
       // Any other error (including unknown codes) maps to a stable 503 with
       // a fixed message. Internal codes/messages/stacks never cross the
       // runtime boundary.
+      throw stable(503, 'RUNTIME_UNAVAILABLE', 'Automation executor is unavailable');
+    }
+  }));
+  // WMM-20261015-01: explicit retry of a terminal run's failed/timed_out
+  // tasks. Retry = new run (same snapshot, failed profiles only). The
+  // executor never auto-retries — this route is the only caller of
+  // retryFailed. Non-idempotent: a repeat POST creates another new run
+  // (documented, tested).
+  router.post('/runs/:id/retry', asyncHandler(async (req, res) => {
+    rejectQuery(req);
+    if (!RUN_ID_RE.test(req.params.id)) throw stable(400, 'INVALID_RUN_INPUT', 'Invalid run id');
+    if (req.body && (typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length)) throw stable(400, 'INVALID_RUN_INPUT', 'Request body must be empty');
+    const active = getExecutor();
+    try {
+      const newRun = active.retryFailed(req.params.id);
+      return res.status(201).json(dto(newRun, active.queries.getTasks(newRun.id)));
+    } catch (err) {
+      if (err.code === 'RUN_NOT_FOUND') throw stable(404, 'RUN_NOT_FOUND', 'Run not found');
+      if (err.code === 'NO_RETRYABLE_TASKS') throw stable(409, 'NO_RETRYABLE_TASKS', 'Run has no failed or timed-out tasks to retry');
+      if (err.code === 'RETRY_PROFILE_MISSING') throw stable(409, 'RETRY_PROFILE_MISSING', 'Retry profile no longer exists');
+      if (err.code === 'RUN_NOT_RETRYABLE') throw stable(409, 'RUN_NOT_RETRYABLE', 'Run is not in a retryable terminal state');
+      if (err.code === 'INVALID_REQUEST') throw stable(400, 'INVALID_RUN_INPUT', 'Invalid run id');
+      if (err.code === 'PROFILE_BUSY') throw stable(409, 'PROFILE_BUSY', 'Profile is busy');
+      if (['MANIFEST_MISMATCH', 'ENTRYPOINT_MISMATCH'].includes(err.code)) throw stable(409, 'PROJECT_SOURCE_CHANGED', 'Automation source changed');
+      if (err.code === 'MANIFEST_UNAVAILABLE') throw stable(409, 'PROJECT_UNAVAILABLE', 'Automation source is unavailable');
+      if (err.code === 'EXECUTOR_UNAVAILABLE') throw stable(503, 'RUNTIME_UNAVAILABLE', 'Automation executor is unavailable');
+      if (err.code === 'INVALID_RUN_INPUT') throw stable(400, 'INVALID_RUN_INPUT', 'Invalid automation request');
       throw stable(503, 'RUNTIME_UNAVAILABLE', 'Automation executor is unavailable');
     }
   }));

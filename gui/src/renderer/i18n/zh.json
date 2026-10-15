@@ -361,7 +361,8 @@
     "runCreated": "创建时间：{value}",
     "runStarted": "开始时间：{value}",
     "runFinished": "结束时间：{value}",
-    "runFailure": "失败：{code}"
+    "runFailure": "失败：{code}",
+    "retryFailed": "重试失败项"
   },
   "adminUsers": {
     "title": "用户",

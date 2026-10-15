@@ -72,6 +72,15 @@ export const useCatalogueStore = defineStore('catalogue', () => {
     return data;
   }
 
+  // WMM-20261015-01: retry of a terminal run's failed/timed_out tasks.
+  // proxyRun pattern on CP; returns the NEW run DTO. Non-idempotent —
+  // repeat call creates another run (documented, tested).
+  async function retryRun(runId) {
+    const { data } = await client.post(`/api/v1/runs/${runId}/retry`, {});
+    runs.value = { ...runs.value, [data.runId]: data };
+    return data;
+  }
+
   async function getRunLog(runId) {
     const { data } = await client.get(`/api/v1/runs/${runId}/log`, { responseType: 'text' });
     return String(data || '');
@@ -91,6 +100,7 @@ export const useCatalogueStore = defineStore('catalogue', () => {
     startRun,
     refreshRun,
     cancelRun,
+    retryRun,
     getRunLog,
   };
 });

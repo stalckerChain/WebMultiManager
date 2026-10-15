@@ -63,7 +63,8 @@ const AUTOMATION_V1_TABLES_SQL = `
       created_at TEXT NOT NULL,
       started_at TEXT,
       completed_at TEXT,
-      updated_at TEXT NOT NULL
+      updated_at TEXT NOT NULL,
+      retried_from_run_id TEXT
     );
     CREATE TABLE IF NOT EXISTS automation_run_tasks_v1 (
       id TEXT PRIMARY KEY,
@@ -295,6 +296,12 @@ function migrateAutomationV1Statuses(db, runColumns, _taskColumns) {
     if (needsMaxParallel) {
       db.exec('ALTER TABLE automation_runs_v1 ADD COLUMN max_parallel INTEGER NOT NULL DEFAULT 2');
     }
+    // WMM-20261015-01: retried_from_run_id — pure ADD COLUMN (idempotent).
+    // Must run BEFORE any rebuild so the INSERT...SELECT into the new table
+    // can reference the column. Fresh tables already carry it.
+    if (!runColumns.includes('retried_from_run_id')) {
+      db.exec('ALTER TABLE automation_runs_v1 ADD COLUMN retried_from_run_id TEXT');
+    }
     // Run widening: rebuild only if CHECK lacks the new tokens.
     if (needsRunWidening) {
       db.exec(`CREATE TABLE automation_runs_v1_new (\n` +
@@ -309,10 +316,11 @@ function migrateAutomationV1Statuses(db, runColumns, _taskColumns) {
         `  created_at TEXT NOT NULL,\n` +
         `  started_at TEXT,\n` +
         `  completed_at TEXT,\n` +
-        `  updated_at TEXT NOT NULL\n` +
+        `  updated_at TEXT NOT NULL,\n` +
+        `  retried_from_run_id TEXT\n` +
         `);\n` +
-        `INSERT INTO automation_runs_v1_new (id,project_id,manifest_snapshot,profile_id,max_parallel,status,cancel_requested,error_code,created_at,started_at,completed_at,updated_at)\n` +
-        `  SELECT id,project_id,manifest_snapshot,profile_id,max_parallel,status,cancel_requested,error_code,created_at,started_at,completed_at,updated_at FROM automation_runs_v1;\n` +
+        `INSERT INTO automation_runs_v1_new (id,project_id,manifest_snapshot,profile_id,max_parallel,status,cancel_requested,error_code,created_at,started_at,completed_at,updated_at,retried_from_run_id)\n` +
+        `  SELECT id,project_id,manifest_snapshot,profile_id,max_parallel,status,cancel_requested,error_code,created_at,started_at,completed_at,updated_at,retried_from_run_id FROM automation_runs_v1;\n` +
         `DROP TABLE automation_runs_v1;\n` +
         `ALTER TABLE automation_runs_v1_new RENAME TO automation_runs_v1;\n` +
         `CREATE INDEX IF NOT EXISTS idx_automation_runs_v1_status ON automation_runs_v1(status);`);
@@ -575,6 +583,20 @@ function migrateTables(db) {
     // preserved byte-for-byte. TS §20: backup before destructive steps,
     // integrity_check + foreign_key_check after migration.
     migrateAutomationV1Statuses(db, runColumns, taskColumns);
+  }
+
+  // WMM-20261015-01: retry provenance — nullable column, no FK (provenance
+  // only; a retry's source run may itself be a retry, chains are not built).
+  // Additive (existing rows stay NULL), idempotent, unconditional: one
+  // migrateTables pass leaves the column on ANY input (fresh tables already
+  // carry it via AUTOMATION_V1_TABLES_SQL; pre-slice tables get the ALTER).
+  const runCols = db.pragma('table_info(automation_runs_v1)').map((row) => row.name);
+  if (!runCols.includes('retried_from_run_id')) {
+    db.exec('ALTER TABLE automation_runs_v1 ADD COLUMN retried_from_run_id TEXT');
+    const integrity = db.prepare('PRAGMA integrity_check').pluck().get();
+    if (integrity !== 'ok' || db.prepare('PRAGMA foreign_key_check').all().length > 0) {
+      throw new Error('Retry provenance column migration integrity check failed');
+    }
   }
 
   // WMM-20261011-01: unconditional scheduler-v1 ensure after the v1 if/else

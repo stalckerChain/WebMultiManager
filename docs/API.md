@@ -618,6 +618,38 @@ manifest, runtime повторно сверяет его со своим `/autom
 `PROJECT_SOURCE_CHANGED` / `PROJECT_UNAVAILABLE` 409,
 `RUN_LOG_UNAVAILABLE` 503).
 
+### Run retry (WMM-20261015-01, implemented)
+
+`POST /api/v1/runs/:runId/retry` (session + CSRF, пустое тело обязательно)
+повторяет неуспешные задачи терминального рана. Retry — это **новый ран**, а
+не продолжение: тот же snapshot-объект, таски только упавших профилей
+(`failed`/`timed_out`), `maxParallel` наследуется от исходника. Исходный ран
+иммутабелен (статусы/таски не переписываются). Executor сам никогда не
+ретраит — этот роут единственный вызывающий `retryFailed`.
+
+Возвращает `201` с DTO нового рана (та же форма, что `POST /runs`, плюс
+`retriedFrom` — UUID исходного рана, присутствует только у retry-ранов).
+
+Условия и стабильные коды:
+
+- `404 RUN_NOT_FOUND` — ран не существует.
+- `409 NO_RETRYABLE_TASKS` — нет задач в статусе `failed`/`timed_out`
+  (включая all-ok `completed`).
+- `409 RETRY_PROFILE_MISSING` — профиль упавшей задачи удалён;
+  `details.profiles` содержит UUIDs отсутствующих профилей.
+- `409 RUN_NOT_RETRYABLE` — ран не в терминальном retryable-состоянии:
+  `queued`/`running`/`cancelling` (ещё идёт) или `cancelled` (отмена была
+  намеренной — не воскрешаем).
+- `400 INVALID_RUN_INPUT` — невалидный UUID или непустое тело.
+- `409 PROFILE_BUSY` / `PROJECT_SOURCE_CHANGED` / `PROJECT_UNAVAILABLE` —
+  пробрасываются из submit (занятость/изменение/недоступность источника).
+- `503 RUNTIME_UNAVAILABLE` — runtime недоступен.
+
+**Неидемпотентность**: повторный POST создаёт ещё один новый ран (как
+`POST /runs`). Retry-of-retry работает естественно: `retriedFrom` нового
+рана — непосредственный родитель, цепочки не строятся. Авто-ретраи и
+ретрай-политики в executor/scheduler явно запрещены (out of scope).
+
 ### Profile data KV (WMM-20261013-01, implemented)
 
 Непрозрачное per-profile хранилище для automation state. Runtime хранит

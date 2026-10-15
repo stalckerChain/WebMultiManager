@@ -713,3 +713,74 @@ describe('control-plane schedule preview (WMM-20261011-02)', () => {
     expect(res.body.truncated).toBe(false);
   });
 });
+
+// WMM-20261015-01: run retry — proxyRun pattern, empty body, 1:1 code mapping.
+describe('control-plane automation v1 — retry (WMM-20261015-01)', () => {
+  // createSession (not login HTTP) to avoid the loginLimiter that the
+  // manual-run suite above already spends.
+  async function retryAuth(login) {
+    const created = users.createUser(database, { login, password: `${login}-pw-01` });
+    registry.ensureRow(database, created.userId);
+    registry.setState(database, created.userId, 'running');
+    const session = createSession(database, { userId: created.userId });
+    return { cookie: `webmm_session=${session.rawId}`, csrf: session.csrfToken };
+  }
+
+  it('retries a terminal run: 201 new-run DTO with retriedFrom', async () => {
+    const app = buildApp({
+      automationRequest: async ({ op }) => {
+        if (op === 'retryRun') {
+          return {
+            status: 201,
+            body: runBody({ status: 'queued', retriedFrom: RUN_UUID, completedAt: null, startedAt: null }),
+          };
+        }
+        throw unavailable();
+      },
+    });
+    const { cookie, csrf } = await retryAuth('retry-alice');
+    const H = { Cookie: cookie, 'X-CSRF-Token': csrf };
+    const res = await request(app).post(`/api/v1/runs/${RUN_UUID}/retry`).set(H).send({});
+    expect(res.status).toBe(201);
+    expect(res.body.retriedFrom).toBe(RUN_UUID);
+    expect(res.body.runId).toBeTruthy();
+  });
+
+  it('rejects non-empty body and bad UUID', async () => {
+    const app = buildApp({ automationRequest: async () => { throw unavailable(); } });
+    const { cookie, csrf } = await retryAuth('retry-bob');
+    const H = { Cookie: cookie, 'X-CSRF-Token': csrf };
+    const badBody = await request(app).post(`/api/v1/runs/${RUN_UUID}/retry`).set(H).send({ now: 1 });
+    expect(badBody.status).toBe(400);
+    expect(badBody.body.error.code).toBe('INVALID_RUN_INPUT');
+    const badId = await request(app).post('/api/v1/runs/not-a-uuid/retry').set(H).send({});
+    expect(badId.status).toBe(400);
+    expect(badId.body.error.code).toBe('INVALID_RUN_INPUT');
+  });
+
+  it('maps retry-specific 409 codes 1:1', async () => {
+    const table = [
+      [{ error: 'no tasks', code: 'NO_RETRYABLE_TASKS' }, 'NO_RETRYABLE_TASKS', 'retry-carol'],
+      [{ error: 'gone', code: 'RETRY_PROFILE_MISSING' }, 'RETRY_PROFILE_MISSING', 'retry-dave'],
+      [{ error: 'wrong state', code: 'RUN_NOT_RETRYABLE' }, 'RUN_NOT_RETRYABLE', 'retry-erin'],
+    ];
+    for (const [upstreamBody, code, login] of table) {
+      const app = buildApp({
+        automationRequest: async () => { throw upstreamError(409, upstreamBody); },
+      });
+      const { cookie, csrf } = await retryAuth(login);
+      const res = await request(app).post(`/api/v1/runs/${RUN_UUID}/retry`)
+        .set('Cookie', cookie).set('X-CSRF-Token', csrf).send({});
+      expect(res.status).toBe(409);
+      expect(res.body.error.code).toBe(code);
+    }
+  });
+
+  it('requires CSRF and session', async () => {
+    const app = buildApp({ automationRequest: async () => { throw unavailable(); } });
+    const { cookie } = await retryAuth('retry-frank');
+    const noCsrf = await request(app).post(`/api/v1/runs/${RUN_UUID}/retry`).set('Cookie', cookie).send({});
+    expect(noCsrf.status).toBe(403);
+    expect(noCsrf.body.error.code).toBe('CSRF_FAILED');
+  });
+});

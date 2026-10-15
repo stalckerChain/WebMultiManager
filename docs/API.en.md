@@ -12,6 +12,34 @@ and is not the supported server contract.
 
 See [TS.md](../TS.md) for target architecture.
 
+## Run retry (WMM-20261015-01)
+
+`POST /api/v1/runs/:runId/retry` (session + CSRF, empty body required)
+retries the failed/timed_out tasks of a terminal run. Retry is a **new run**
+(not a continuation): same snapshot object, only the failed profiles,
+`maxParallel` inherited from the source. The source run is immutable. The
+executor never auto-retries — this route is the only caller of `retryFailed`.
+
+Returns `201` with the new run DTO (same shape as `POST /runs`, plus
+`retriedFrom` — source run UUID, present only on retry runs).
+
+- `404 RUN_NOT_FOUND` — run does not exist.
+- `409 NO_RETRYABLE_TASKS` — no `failed`/`timed_out` tasks (incl. all-ok
+  `completed`).
+- `409 RETRY_PROFILE_MISSING` — a failed task's profile was deleted;
+  `details.profiles` carries the missing UUIDs.
+- `409 RUN_NOT_RETRYABLE` — not in a retryable terminal state: `queued`/
+  `running`/`cancelling` (still running) or `cancelled` (deliberate user
+  action).
+- `400 INVALID_RUN_INPUT` — invalid UUID or non-empty body.
+- `409 PROFILE_BUSY` / `PROJECT_SOURCE_CHANGED` / `PROJECT_UNAVAILABLE` —
+  from submit.
+- `503 RUNTIME_UNAVAILABLE` — runtime unavailable.
+
+**Non-idempotent**: a repeat POST creates another new run (like `POST /runs`).
+Auto-retries and retry policies in executor/scheduler are explicitly out of
+scope. See [API.md](API.md) for the primary Russian contract.
+
 ## Profile data KV (WMM-20261013-01)
 
 Opaque per-profile key-value store for automation state. The runtime stores

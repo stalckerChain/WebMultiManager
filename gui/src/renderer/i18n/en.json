@@ -362,7 +362,8 @@
     "runCreated": "Created: {value}",
     "runStarted": "Started: {value}",
     "runFinished": "Finished: {value}",
-    "runFailure": "Failure: {code}"
+    "runFailure": "Failure: {code}",
+    "retryFailed": "Retry failed"
   },
   "adminUsers": {
     "title": "Users",

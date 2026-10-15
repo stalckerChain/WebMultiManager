@@ -8,6 +8,32 @@ Server API 尚未稳定/实现。目标前缀 `/api/v1` 取自 [TS.md](../TS.md)
 
 目标架构参见 [TS.md](../TS.md)。
 
+## Run retry（WMM-20261015-01）
+
+`POST /api/v1/runs/:runId/retry`（session + CSRF，body 必须为空）重试终止
+运行的 failed/timed_out 任务。Retry 是一个**新运行**（不是继续）：相同的
+snapshot 对象，仅重试失败的 profile，`maxParallel` 从源运行继承。源运行
+不可变。Executor 从不自动重试 — 此路由是 `retryFailed` 的唯一调用者。
+
+返回 `201`，包含新运行 DTO（与 `POST /runs` 相同形状，外加 `retriedFrom` —
+源运行 UUID，仅出现在 retry 运行上）。
+
+- `404 RUN_NOT_FOUND` — 运行不存在。
+- `409 NO_RETRYABLE_TASKS` — 没有 `failed`/`timed_out` 任务（包括全 ok 的
+  `completed`）。
+- `409 RETRY_PROFILE_MISSING` — 失败任务的 profile 已删除；
+  `details.profiles` 包含缺失的 UUID。
+- `409 RUN_NOT_RETRYABLE` — 不在可重试的终止状态：`queued`/`running`/
+  `cancelling`（仍在运行）或 `cancelled`（用户主动取消）。
+- `400 INVALID_RUN_INPUT` — UUID 无效或 body 非空。
+- `409 PROFILE_BUSY` / `PROJECT_SOURCE_CHANGED` / `PROJECT_UNAVAILABLE` —
+  来自 submit。
+- `503 RUNTIME_UNAVAILABLE` — runtime 不可用。
+
+**非幂等**：重复 POST 创建另一个新运行（与 `POST /runs` 相同）。
+executor/scheduler 中的自动重试和重试策略明确不在范围内。主要俄语文档
+参见 [API.md](API.md)。
+
 ## Profile data KV（WMM-20261013-01）
 
 每个 profile 的不透明键值存储，用于 automation state。runtime 以规范 JSON

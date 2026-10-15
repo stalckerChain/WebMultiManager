@@ -6,6 +6,36 @@
 
 ## Unreleased
 
+### Added (WMM-20261015-01: повтор неуспешных задач рана, run retry)
+
+- **Executor `retryFailed(runId)`** (`src/services/automation-v1-executor.js`):
+  явный повтор неуспешных одной операцией. Retry — новый ран (не
+  продолжение): тот же snapshot, таски только упавших профилей
+  (`failed`/`timed_out`), `maxParallel` наследуется. Исходный ран
+  иммутабелен. Guards: `RUN_NOT_FOUND` (404), `RUN_NOT_RETRYABLE` (409 —
+  non-terminal или cancelled), `NO_RETRYABLE_TASKS` (409), 
+  `RETRY_PROFILE_MISSING` (409 + `details.profiles` UUIDs). Каждый вызов —
+  новый ран (неидемпотентно, как create). Executor сам никогда не ретраит
+  (единственный вызывающий — роут).
+- **Миграция**: `ALTER TABLE automation_runs_v1 ADD COLUMN
+  retried_from_run_id TEXT` (nullable, без FK — provenance only). Аддитивна,
+  backup-гейт не нужен, integrity_check после. Rollback: код мимо колонки.
+- **Runtime route**: `POST /api/automation-runtime/runs/:runId/retry`
+  (пустое тело обязательно, stable-коды, 201 с DTO нового рана + 
+  `retriedFrom`).
+- **Gateway op + CP route**: `retryRun` (RUNTIME_AUTOMATION_OPS),
+  `POST /api/v1/runs/:runId/retry` (session + CSRF, proxyRun-паттерн, 1:1
+  маппинг кодов, 201).
+- **GUI**: кнопка «Повторить неуспешные» в `Projects.vue` при hasRetryable
+  (terminal failed/partial/timed_out с failed/timed_out тасками, cancelled —
+  нет), store-action `retryRun`, i18n×3.
+- **Тесты**: `tests/unit/automation-retry.test.js` (11 — миграция,
+  setRetriedFrom, retryFailed guards-матрица, provenance, grep-control),
+  интеграционные retry-тесты в `control-plane-automation-v1.test.js`
+  (4 — 201 DTO, 409-маппинг, CSRF, bad UUID).
+- Rollback: revert кода; колонка игнорируется, `retried_from_run_id`
+  теряется только у новых ранов (приемлемо).
+
 ### Added (WMM-20261014-07: восстановление из бэкапа, MVP №19 закрыт)
 
 - **Staged-модуль** `src/backup/restore.js`: `stageUploadedBackup`

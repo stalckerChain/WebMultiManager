@@ -5,6 +5,10 @@
 // Task statuses widened: waiting_lease, starting_browser, cancelling.
 // max_parallel stored per run (optional client hint, clamped at runtime).
 
+// WMM-20261015-01: retried_from_run_id — nullable provenance column (no FK).
+// Written by a separate UPDATE right after create so the create signature
+// stays unchanged; the source run is never mutated.
+
 const RUN_TASK_STATES = new Set([
   'queued', 'waiting_lease', 'starting_browser', 'running',
   'completed', 'cancelling', 'cancelled', 'failed', 'timed_out',
@@ -23,7 +27,7 @@ function assertRunState(status) {
 }
 
 function createAutomationV1Queries(db) {
-  const getRun = db.prepare('SELECT id, project_id, profile_id, max_parallel, manifest_snapshot, status, cancel_requested, error_code, created_at, started_at, completed_at, updated_at FROM automation_runs_v1 WHERE id = ?');
+  const getRun = db.prepare('SELECT id, project_id, profile_id, max_parallel, manifest_snapshot, status, cancel_requested, error_code, created_at, started_at, completed_at, updated_at, retried_from_run_id FROM automation_runs_v1 WHERE id = ?');
   const getTasks = db.prepare('SELECT id, run_id, profile_id, status, exit_code, browser_instance_id, child_pgid, error_code, started_at, completed_at, updated_at FROM automation_run_tasks_v1 WHERE run_id = ? ORDER BY rowid');
   const getTask = db.prepare('SELECT id, run_id, profile_id, status, exit_code, browser_instance_id, child_pgid, error_code, started_at, completed_at, updated_at FROM automation_run_tasks_v1 WHERE id = ?');
   const insertRun = db.prepare(`INSERT INTO automation_runs_v1
@@ -123,6 +127,15 @@ function createAutomationV1Queries(db) {
       db.prepare("UPDATE automation_runs_v1 SET cancel_requested=1, updated_at=? WHERE id=? AND status IN ('queued','running','waiting_lease','starting_browser','cancelling')")
         .run(new Date().toISOString(), id);
       return getRun.get(id) || null;
+    },
+    // WMM-20261015-01: record retry provenance on a freshly created run.
+    // Never mutates the source run — only the new run's provenance column.
+    // Best-effort: a failed UPDATE leaves retried_from_run_id NULL, which the
+    // retry DTO surfaces as null (provenance is a hint, not a contract).
+    setRetriedFrom(id, sourceRunId) {
+      if (!id || !sourceRunId) return;
+      db.prepare('UPDATE automation_runs_v1 SET retried_from_run_id = ?, updated_at = ? WHERE id = ?')
+        .run(sourceRunId, new Date().toISOString(), id);
     },
     // WMM-20261014-02: read-only bounded feed for the Telegram /status
     // command. Column allowlist is deliberate: manifest_snapshot (sensitive

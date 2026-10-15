@@ -87,7 +87,12 @@ plaintext `username TEXT` / `password TEXT` в per-user runtime SQLite.
   лока нет; manual/automation конфликтуют через тот же PK. Snapshot source
   хранится как JSON (`manifestSha256 + entrypointSha256 + projectId/version`)
   и повторно сверяется при dispatch. Durable `waiting_lease` нет: создание
-  либо сразу резервирует lease, либо возвращает `PROFILE_BUSY` без записей.
+  либо сразу резервирует lease, или возвращает `PROFILE_BUSY` без записей.
+  WMM-20261015-01: колонка `retried_from_run_id TEXT` (nullable, без FK) —
+  provenance-only, записывается на новом ране retry, исходный ран не
+  мутируется. Аддитивная миграция (ALTER ADD COLUMN), backup-гейт не нужен,
+  idempotent, integrity_check после. Rollback: код мимо колонки (старые
+  данные целы, retried_from теряется только у новых — приемлемо).
 - `system_config` — несекретные системные настройки
 
 ### Legacy-таблицы удалены (WMM-20261010-04, slice 2)

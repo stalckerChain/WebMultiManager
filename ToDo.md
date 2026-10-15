@@ -124,6 +124,9 @@ review re-proof лично). Остаётся restore.
 (staged-upload с валидацией + boot-apply до init + pre-restore копия +
 GUI upload/stop/start; suites без новых падений, lint 0 errors;
 review re-proof лично). Backup-история закрыта (live-пруф — за владельцем).
+**Повтор неуспешных задач рана (долг P-4 среза 3)** COMPLETED 2026-10-15
+(`retryFailed` + POST retry + `retried_from_run_id` + GUI-кнопка; suites
+без новых падений, lint 0 errors, build PASS; review re-proof лично).
 **Missed-политика шедулера (предусловие кнопок P-4)** COMPLETED 2026-10-14
 (`missed_policy` skip/run_once + терминальный `skipped` с CHECK-widening
 под backup-гейтом + классификация в тике + поле в API/CP/GUI; suites без

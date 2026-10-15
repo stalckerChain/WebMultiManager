@@ -1517,13 +1517,14 @@ function createControlPlaneRouter(options = {}) {
 
   function safeRunDto(body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
-    const keys = ['runId', 'projectId', 'profileId', 'maxParallel', 'status', 'createdAt', 'startedAt', 'completedAt', 'tasks', 'failure'];
+    const keys = ['runId', 'projectId', 'profileId', 'maxParallel', 'status', 'createdAt', 'startedAt', 'completedAt', 'tasks', 'failure', 'retriedFrom'];
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
     if (Object.keys(body).some((key) => !keys.includes(key))
       || typeof body.runId !== 'string' || !uuid.test(body.runId)
       || typeof body.projectId !== 'string' || !cataloguePolicy.isValidProjectId(body.projectId)
       || typeof body.profileId !== 'string' || !profileValidation.isValidProfileId(body.profileId)
       || !['queued', 'running', 'completed', 'partial', 'cancelling', 'failed', 'cancelled', 'timed_out'].includes(body.status)) return null;
+    if (body.retriedFrom !== undefined && (typeof body.retriedFrom !== 'string' || !uuid.test(body.retriedFrom))) return null;
     if (body.maxParallel !== undefined && body.maxParallel !== null) {
       if (typeof body.maxParallel !== 'number' || !Number.isInteger(body.maxParallel) || body.maxParallel < 1 || body.maxParallel > MAX_PARALLEL_LIMIT) return null;
     }
@@ -1546,6 +1547,9 @@ function createControlPlaneRouter(options = {}) {
       maxParallel: typeof body.maxParallel === 'number' ? body.maxParallel : null,
       status: body.status, createdAt: body.createdAt || null, startedAt: body.startedAt || null,
       completedAt: body.completedAt || null, tasks: body.tasks || [],
+      // WMM-20261015-01: retriedFrom is present only when the run is a retry
+      // (non-null provenance). A plain run keeps the original DTO shape.
+      ...(body.retriedFrom ? { retriedFrom: body.retriedFrom } : {}),
       ...(failureCode ? { failure: { code: PUBLIC_RUN_FAILURES.has(failureCode) ? failureCode : 'EXECUTION_FAILED', message: 'Automation task failed' } } : {}),
     };
   }
@@ -1588,6 +1592,10 @@ function createControlPlaneRouter(options = {}) {
       PROFILE_BUSY: [409, 'Profile is busy'], RUN_NOT_FOUND: [404, 'Run not found'],
       RUN_CONFLICT: [409, 'Run conflict'], RUNTIME_NOT_READY: [409, 'Runtime is not running'],
       RUN_LOG_UNAVAILABLE: [503, 'Run log is unavailable'],
+      // WMM-20261015-01: retry-specific codes (1:1 with runtime stable codes).
+      NO_RETRYABLE_TASKS: [409, 'Run has no failed or timed-out tasks to retry'],
+      RETRY_PROFILE_MISSING: [409, 'Retry profile no longer exists'],
+      RUN_NOT_RETRYABLE: [409, 'Run is not in a retryable terminal state'],
     };
     // WMM-20261011-04: genuinely unknown upstream failures stay 503 — the
     // upstream is truly unreachable/undecodable from CP. Unknown LOCAL codes
@@ -1745,10 +1753,12 @@ function createControlPlaneRouter(options = {}) {
       const runId = String(req.params.runId || '');
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(runId)) throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
       if (op === 'cancelRun' && (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length)) throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
-      const upstream = await automationRequest({ ...ctx.target, op, runId, ...(op === 'cancelRun' ? { body: {} } : {}) });
+      if (op === 'retryRun' && (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length)) throw Object.assign(new Error('invalid'), { code: 'INVALID_RUN_INPUT' });
+      const upstream = await automationRequest({ ...ctx.target, op, runId, ...(op === 'cancelRun' || op === 'retryRun' ? { body: {} } : {}) });
       if (text) { res.setHeader('Content-Type', 'text/plain; charset=utf-8'); return res.send(typeof upstream.body === 'string' ? upstream.body : ''); }
       const dto = safeRunDto(upstream.body); if (!dto) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
-      return res.json(dto);
+      // WMM-20261015-01: retry creates a new resource → 201, like POST /runs.
+      return res.status(op === 'retryRun' ? 201 : 200).json(dto);
     } catch (err) {
       if (err && err.code === 'RUNTIME_UPSTREAM') {
         const upstreamCode = upstreamRunCode(err);
@@ -1758,7 +1768,10 @@ function createControlPlaneRouter(options = {}) {
           err.code = upstreamCode === 'PROFILE_BUSY' ? 'PROFILE_BUSY'
             : upstreamCode === 'PROJECT_SOURCE_CHANGED' ? 'PROJECT_SOURCE_CHANGED'
               : upstreamCode === 'PROJECT_UNAVAILABLE' ? 'PROJECT_UNAVAILABLE'
-                : 'RUN_CONFLICT';
+                : upstreamCode === 'NO_RETRYABLE_TASKS' ? 'NO_RETRYABLE_TASKS'
+                  : upstreamCode === 'RETRY_PROFILE_MISSING' ? 'RETRY_PROFILE_MISSING'
+                    : upstreamCode === 'RUN_NOT_RETRYABLE' ? 'RUN_NOT_RETRYABLE'
+                      : 'RUN_CONFLICT';
         } else if (err.upstreamStatus === 503 && upstreamCode === 'RUN_LOG_UNAVAILABLE') {
           err.code = 'RUN_LOG_UNAVAILABLE';
         }
@@ -1768,6 +1781,10 @@ function createControlPlaneRouter(options = {}) {
   }
   router.get('/runs/:runId', requireSession, (req, res) => proxyRun(req, res, 'getRun'));
   router.post('/runs/:runId/cancel', requireSession, requireCsrf, (req, res) => proxyRun(req, res, 'cancelRun'));
+  // WMM-20261015-01: retry of a terminal run's failed/timed_out tasks.
+  // proxyRun pattern (session + CSRF, empty body, 1:1 code mapping below).
+  // Non-idempotent: repeat POST creates another new run (documented).
+  router.post('/runs/:runId/retry', requireSession, requireCsrf, (req, res) => proxyRun(req, res, 'retryRun'));
   router.get('/runs/:runId/log', requireSession, (req, res) => proxyRun(req, res, 'getRunLog', true));
 
   // --- Scheduler v1 public API (WMM-20261007-01 §4.2) ----------------------

@@ -112,6 +112,47 @@ class AutomationV1Executor {
     return this.submit({ snapshot, profileIds, maxParallel });
   }
 
+  // WMM-20261015-01: retry of a terminal run's failed/timed_out tasks.
+  // Retry = a NEW run (never a mutation of the source): same snapshot object,
+  // only the failed profiles, maxParallel inherited from the source. The
+  // executor NEVER retries by itself — this is the only explicit entry
+  // (the runtime route), there are no auto-retries or retry policies
+  // (§2 out of scope, hard-coded ban in code). Each call creates a new
+  // run (non-idempotent, like create). Source run is immutable.
+  retryFailed(runId) {
+    if (typeof runId !== 'string' || !UUID_RE.test(runId)) throw safeError('INVALID_REQUEST');
+    const source = this.queries.getRun(runId);
+    if (!source) throw safeError('RUN_NOT_FOUND');
+    const TERMINAL = ['completed', 'partial', 'failed', 'timed_out'];
+    if (!TERMINAL.includes(source.status)) throw safeError('RUN_NOT_RETRYABLE');
+    // cancelled is terminal but a deliberate user action — retrying it would
+    // resurrect what the user explicitly stopped.
+    if (source.status === 'cancelled') throw safeError('RUN_NOT_RETRYABLE');
+    const tasks = this.queries.getTasks(runId);
+    const failedProfileIds = [...new Set(tasks.filter((t) => ['failed', 'timed_out'].includes(t.status)).map((t) => t.profile_id))];
+    if (failedProfileIds.length === 0) throw safeError('NO_RETRYABLE_TASKS');
+    // Profiles must exist (retry of a deleted profile makes no sense — the
+    // run cannot succeed). Fail closed with the missing UUIDs in details.
+    const existsProfile = this.db.prepare('SELECT 1 FROM profiles WHERE id = ? LIMIT 1');
+    const missing = [];
+    for (const pid of failedProfileIds) {
+      if (!existsProfile.get(pid)) missing.push(pid);
+    }
+    if (missing.length > 0) {
+      const err = safeError('RETRY_PROFILE_MISSING');
+      err.details = { profiles: missing };
+      throw err;
+    }
+    const snapshot = JSON.parse(source.manifest_snapshot);
+    const newRun = this.submit({
+      snapshot,
+      profileIds: failedProfileIds,
+      maxParallel: source.max_parallel,
+    });
+    this.queries.setRetriedFrom(newRun.id, runId);
+    return this.queries.getRun(newRun.id);
+  }
+
   _submitSingle(request) {
     if (!request || typeof request !== 'object' || Array.isArray(request) || Object.keys(request).some((key) => !['snapshot', 'profileId'].includes(key))) throw safeError('INVALID_REQUEST');
     const { snapshot, profileId } = request;

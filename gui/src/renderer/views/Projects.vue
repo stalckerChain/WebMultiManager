@@ -25,6 +25,7 @@
       <p class="text-slate-500">{{ t('projects.runFinished', { value: run.completedAt || '—' }) }}</p>
       <p v-if="run.failure" class="text-red-600">{{ t('projects.runFailure', { code: run.failure.code }) }}</p>
       <a-button v-if="!terminal" @click="cancel">{{ t('common.cancel') }}</a-button>
+      <a-button v-if="hasRetryable" class="ml-2" type="primary" :loading="retrying" @click="retryFailed">{{ t('projects.retryFailed') }}</a-button>
       <a-button class="ml-2" @click="loadLog">{{ t('automation.log') }}</a-button>
       <pre v-if="log" class="mt-3 whitespace-pre-wrap">{{ log }}</pre>
     </a-card>
@@ -44,9 +45,17 @@ const profilesStore = useProfilesStore();
 const selectedProfiles = ref({});
 const starting = ref('');
 const activeRunId = ref('');
+const retrying = ref(false);
 const log = ref('');
 const run = computed(() => store.runs[activeRunId.value] || null);
 const terminal = computed(() => run.value && ['completed', 'failed', 'cancelled', 'timed_out'].includes(run.value.status));
+// WMM-20261015-01: retry is offered only for a terminal run that actually
+// has failed/timed_out tasks. cancelled is terminal but a deliberate user
+// action — never resurrect it. Counted from the task DTOs in the store.
+const hasRetryable = computed(() => {
+  if (!terminal.value || run.value.status === 'cancelled') return false;
+  return (run.value.tasks || []).some((task) => ['failed', 'timed_out'].includes(task.status));
+});
 let pollTimer = null;
 
 function stopPolling() {
@@ -76,6 +85,19 @@ async function start(project) {
   } finally { starting.value = ''; }
 }
 async function cancel() { if (run.value) await store.cancelRun(run.value.runId); }
+// WMM-20261015-01: retry — create a NEW run from the failed tasks. Reuses
+// the same store path as start (new run id + poll). Non-idempotent by
+// design (like create); toast on success mirrors the create path.
+async function retryFailed() {
+  if (!run.value) return;
+  retrying.value = true;
+  try {
+    const created = await store.retryRun(run.value.runId);
+    activeRunId.value = created.runId;
+    log.value = '';
+    startPolling();
+  } finally { retrying.value = false; }
+}
 async function loadLog() { if (run.value) log.value = await store.getRunLog(run.value.runId); }
 
 watch(() => appStore.initialized, (ready) => { if (ready) load(); }, { immediate: true });

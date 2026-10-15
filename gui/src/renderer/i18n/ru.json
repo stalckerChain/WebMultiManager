@@ -362,7 +362,8 @@
     "runCreated": "Создан: {value}",
     "runStarted": "Запущен: {value}",
     "runFinished": "Завершён: {value}",
-    "runFailure": "Ошибка: {code}"
+    "runFailure": "Ошибка: {code}",
+    "retryFailed": "Повторить неуспешные"
   },
   "adminUsers": {
     "title": "Пользователи",

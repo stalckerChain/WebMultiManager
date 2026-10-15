@@ -129,6 +129,7 @@ const RUNTIME_AUTOMATION_OPS = Object.freeze({
   countActiveRuns: Object.freeze({ method: 'GET', path: '/api/automation-runtime/runs/active' }),
   getRun: Object.freeze({ method: 'GET', path: '/api/automation-runtime/runs/:runId' }),
   cancelRun: Object.freeze({ method: 'POST', path: '/api/automation-runtime/runs/:runId/cancel' }),
+  retryRun: Object.freeze({ method: 'POST', path: '/api/automation-runtime/runs/:runId/retry' }),
   getRunLog: Object.freeze({ method: 'GET', path: '/api/automation-runtime/runs/:runId/log', text: true }),
 });
 
