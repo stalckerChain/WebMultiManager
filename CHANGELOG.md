@@ -6,6 +6,41 @@
 
 ## Unreleased
 
+### Added (WMM-20261016-01: health split — live vs ready)
+
+- **`GET /health/live` и `GET /health/ready`** в обоих процессах (user
+  runtime `src/core/app.js`, control plane `scripts/webmm-control-plane.js`),
+  форматы ответов 1:1 между ними. `/health/live` — процесс жив и
+  обслуживает: обработчик структурно не обращается к БД (grep-гейт в
+  тестах), probe остаётся зелёным при неинициализированной/закрытой БД.
+  `/health/ready` — процесс жив и БД открыта: единичный `SELECT 1`,
+  `200 {status:'ok', checks:{database:'ok'}}` либо fail-closed
+  `503 {status:'unavailable', checks:{database:'error'}}` (без stack,
+  путей, версий). Ни `integrity_check`, ни сканов, ни scheduler-state —
+  проверка O(1).
+- **Rate-limit skip ×3**: точный набор `HEALTH_SKIP_PATHS`
+  (`/health`, `/health/live`, `/health/ready`) — пробы оркестратора не
+  тратят бюджет `500/60s` на `/api/*`. Доказано тестом: 505+ запросов к
+  live без единого `429`, при этом не-health путь под тем же предикатом
+  по-прежнему лимитируется.
+- **Auth-границы не двигались**: runtime — все три health-пути за
+  `authMiddleware` (Bearer, без/с неверным токеном `401`); control plane —
+  публичные на loopback, как прежний `/health`.
+- **Legacy `/health` не тронут**: runtime `{status:'ok'}`,
+  CP `{status:'ok', component:'control-plane'}` — форма, статус и auth
+  1:1 (пины в тестах). Compose-пробы продолжают бить в legacy `/health`:
+  переход проб на `/ready` — отдельное решение (ready-fail ≠ повод
+  рестарта).
+- **Тесты**: `tests/unit/health-split.test.js` — live без БД
+  (`200`), ready ok/fail (503 до init, 200 с живым хендлом, 503 после
+  `db.close()`), 401-матрица ×2 (без токена / неверный токен), legacy-пины,
+  отсутствие утечек в телах, поведение предиката skip на отдельном
+  мини-приложении (health-пути не лимитятся, `/api/...` — лимитится).
+- **Доки**: `docs/DEPLOY.md` — раздел «Health checks: live vs ready»
+  (семантика, auth-позиции, rate-limit skip, статус compose-проб).
+- Rollback: удалить 4 роута (по 2 на процесс) — legacy `/health`
+  остаётся. Миграций, новых зависимостей и schema-изменений нет.
+
 ### Added (WMM-20261015-03: restart-policy — самоподъём после ребута хоста)
 
 - **`restart: unless-stopped`** в трёх точках: сервис `control-plane` в

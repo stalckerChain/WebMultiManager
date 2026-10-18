@@ -29,13 +29,17 @@ const app = express();
 
 app.use(express.json({ limit: '1mb' }));
 
+// WMM-20261016-01: health probes must not consume the limiter budget, so
+// the skip list is an exact three-path set (legacy /health stays frozen).
+const HEALTH_SKIP_PATHS = new Set(['/health', '/health/live', '/health/ready']);
+
 const apiLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 500,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Слишком много запросов', code: 'RATE_LIMIT' },
-  skip: (req) => req.path === '/health',
+  skip: (req) => HEALTH_SKIP_PATHS.has(req.path),
 });
 
 app.use('/api/', apiLimiter);
@@ -52,6 +56,30 @@ app.use(authMiddleware);
 
 app.get('/health', (req, res) => {
   res.json({ status: 'ok' });
+});
+
+// WMM-20261016-01 (health split): liveness — the process is up and serving.
+// This handler must never touch the database: it is the probe that keeps
+// working while the DB is closed or uninitialised. Grep gate: no db import.
+app.get('/health/live', (req, res) => {
+  res.json({ status: 'ok' });
+});
+
+// WMM-20261016-01: readiness — the process is up AND its database handle is
+// open. Cheap by contract: a single prepared SELECT 1, no integrity/analyse,
+// no scheduler state (separate slices). Failure mode is fail-closed with a
+// 503 and a body free of stack traces, paths and versions.
+// The db module is required lazily inside this handler only: /health/live
+// above must stay structurally free of any database dependency.
+app.get('/health/ready', (req, res) => {
+  try {
+    const { getDatabase } = require('../db');
+    const db = getDatabase();
+    db.prepare('SELECT 1').get();
+    return res.json({ status: 'ok', checks: { database: 'ok' } });
+  } catch {
+    return res.status(503).json({ status: 'unavailable', checks: { database: 'error' } });
+  }
 });
 
 app.use('/api/profiles', profilesRouter);

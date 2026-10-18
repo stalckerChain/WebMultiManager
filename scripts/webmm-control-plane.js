@@ -174,6 +174,21 @@ async function main() {
   // tighter body limit (64 KiB, 1 MiB for batch) with INVALID_PROFILE_INPUT.
   app.use(express.json({ limit: '1mb' }));
   app.get('/health', (req, res) => res.json({ status: 'ok', component: 'control-plane' }));
+  // WMM-20261016-01: health split — same shapes as the runtime side
+  // (src/core/app.js). Public (loopback) position, same as legacy /health.
+  // live: process up, no DB touch (grep gate — no db require in the route).
+  app.get('/health/live', (req, res) => res.json({ status: 'ok' }));
+  // ready: process up AND the control-plane DB handle is open — a single
+  // prepared SELECT 1, fail-closed 503 without stack/paths.
+  app.get('/health/ready', (req, res) => {
+    try {
+      const { getControlPlaneDb } = require('../src/control-plane/db');
+      getControlPlaneDb().prepare('SELECT 1').get();
+      return res.json({ status: 'ok', checks: { database: 'ok' } });
+    } catch {
+      return res.status(503).json({ status: 'unavailable', checks: { database: 'error' } });
+    }
+  });
   app.use('/api/v1', createControlPlaneRouter({ provisioner: provisionerConfig, runtimeAuthKey, streamRegistry }));
   // WMM-20261007-01: internal runtime -> control-plane scheduler endpoints.
   // Authenticated by per-runtime HMAC token, not sessions. No user-facing API.
