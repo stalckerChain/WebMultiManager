@@ -56,9 +56,9 @@ describe('profile-path', () => {
     });
 
     it('returns external path when profile_path is set', () => {
-      const profile = { id: 'p3', profile_path: 'C:\\BrowserProfiles\\profile_001' };
+      const profile = { id: 'p3', profile_path: '/home/test/BrowserProfiles/profile_001' };
       const dir = getBrowserDataDir(profile);
-      expect(dir).toBe('C:\\BrowserProfiles\\profile_001');
+      expect(dir).toBe('/home/test/BrowserProfiles/profile_001');
     });
 
     it('rejects relative external path', () => {
@@ -85,16 +85,16 @@ describe('profile-path', () => {
     });
 
     it('rejects path with traversal', () => {
-      expect(() => validateProfilePath('C:\\Users\\..\\..\\windows')).toThrow(/traversal/);
+      expect(() => validateProfilePath('/home/test/../../windows')).toThrow(/traversal/);
     });
 
     it('rejects path exceeding max length', () => {
-      const longPath = 'C:\\' + 'a'.repeat(1025);
+      const longPath = '/' + 'a'.repeat(1025);
       expect(() => validateProfilePath(longPath)).toThrow(/exceeds maximum length/);
     });
 
     it('accepts valid absolute path', () => {
-      expect(() => validateProfilePath('C:\\Users\\test\\profiles\\p1')).not.toThrow();
+      expect(() => validateProfilePath('/home/test/profiles/p1')).not.toThrow();
     });
   });
 
@@ -107,9 +107,9 @@ describe('profile-path', () => {
     });
 
     it('returns path under Default/Cookies for external profile', () => {
-      const profile = { id: 'p2', profile_path: 'C:\\BrowserProfiles\\profile_001' };
+      const profile = { id: 'p2', profile_path: '/home/test/BrowserProfiles/profile_001' };
       const file = getDefaultCookiesFile(profile);
-      expect(file).toBe('C:\\BrowserProfiles\\profile_001\\Default\\Cookies');
+      expect(file).toBe('/home/test/BrowserProfiles/profile_001/Default/Cookies');
     });
   });
 
