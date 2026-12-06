@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Согласована — передана разработчику 2026-10-19 |
+| Status | **COMPLETED 2026-12-07** — acceptance 4/4: profile-path 22/22 (0 FAIL), оба smoke PASS, lint 0 errors/43 warnings (= baseline), соседи без новых падений (FAIL воспроизводятся на baseline `0b65722`); CHANGELOG Unreleased записан |
 | Baseline | `0b65722` on main (health split COMPLETED) |
 | Scope | Починить 5 pre-existing FAIL в `profile-path.test.js` (Windows-пути `C:\...` на Linux) и восстановить smoke-сценарии `scheduler-runtime-loop-smoke`/`scheduler-v1-handoff-smoke` (env-фикстура `WEBMM_CATALOGUE_ROOT`+`WEBMM_CP_POLICY_PATH`) |
 

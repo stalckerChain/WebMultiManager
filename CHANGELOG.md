@@ -6,6 +6,27 @@
 
 ## Unreleased
 
+### Fixed (WMM-20261019-01: техдолг — profile-path Windows-пути + smoke-env)
+
+- **`tests/unit/profile-path.test.js` переведён на Linux-пути**: 5
+  pre-existing FAIL (Windows-фикстуры `C:\...` падали валидацией путей на
+  Linux) → 0. Изменены только тестовые данные и ожидания
+  (`C:\BrowserProfiles\...` → `/home/test/BrowserProfiles/...`, кейсы
+  traversal/max-length/valid-absolute); production-код
+  `src/core/profile-path.js` не тронут (scope задачи — только тесты/env).
+- **Smoke-сценарии `scheduler-runtime-loop-smoke` и
+  `scheduler-v1-handoff-smoke` — зелёные**: env-фикстура
+  `WEBMM_CATALOGUE_ROOT` + `WEBMM_CP_POLICY_PATH` присутствует в обоих
+  сценариях и синхронна с offer-gate WMM-20261010-03 (восстановлена ещё
+  срезом 10-04 slice 2; в этой задаче — проверка, а не правка).
+- Rollback: revert коммита возвращает тестовые фикстуры к Windows-путям —
+  5 FAIL на Linux восстанавливаются; полезного rollback нет.
+- Тесты: `profile-path` **22/22**; оба smoke **PASS**; `npm run lint`
+  **0 errors / 43 warnings** (= baseline `0b65722`); полный прогон без
+  новых падений — остающиеся FAIL (`control-plane-profiles` ×4,
+  `profile-launch` suite, одиночный флак `proxy-distribute`)
+  воспроизводятся на baseline `0b65722` (проверено в чистом worktree).
+
 ### Added (WMM-20261016-01: health split — live vs ready)
 
 - **`GET /health/live` и `GET /health/ready`** в обоих процессах (user

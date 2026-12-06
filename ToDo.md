@@ -137,6 +137,11 @@ suites без новых падений, lint 0 errors; review re-proof личн
 **i18n бота (ru/en/zh, follow-up P-4)** COMPLETED 2026-10-15
 (словарь + `telegram_lang` + перевод всех user-facing строк; suites без
 новых падений, lint 0 errors; review re-proof лично, словарь вычитан).
+**WMM-20261019-01 техдолг profile-path + smoke-env** COMPLETED 2026-12-07
+(5 FAIL Windows-путей → 0, 22/22; оба scheduler-smoke PASS с env-фикстурой;
+lint 0 errors/43 warnings = baseline `0b65722`; полный прогон — только
+pre-existing FAIL, доказанные на baseline в чистом worktree; CHANGELOG
+Unreleased записан).
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))
@@ -264,13 +269,15 @@ suites без новых падений, lint 0 errors; review re-proof личн
   (ensure-хелпер `ensureSchedulerV1Tables` в `migrateTables`, один проход =
   готовая БД; `createSchedulerV1Queries` не падает `no such table`).
   Аддитивный ensure, widening-ветка больше не создаёт таблицы.
-- **Smoke-сценарии и offer-gate env**: `scheduler-runtime-loop-smoke` и
+- **Smoke-сценарии и offer-gate env**: ~~закрыто WMM-20261019-01~~
+  `scheduler-runtime-loop-smoke` и
   `scheduler-v1-handoff-smoke` требовали `WEBMM_CATALOGUE_ROOT` +
   `WEBMM_CP_POLICY_PATH` фикстуры (10-03 gate читает каталог оттуда);
-  восстановлено в slice 2 env-фикстурой — при будущих правках gate'а
+  восстановлено в slice 2 env-фикстурой, проверено зелёным прогоном
+  2026-12-07 — при будущих правках gate'а
   сценарии следует держать синхронно.
-- **profile-path.test.js** — 5 pre-existing FAIL (Windows-пути `C:\...`
-  на Linux); отдельная задача порта/удаления тестов.
+- **profile-path.test.js** — ~~закрыто WMM-20261019-01~~ (Linux-пути в
+  тестах, 22/22, 2026-12-07).
 - **cronExpr:null на прямом runtime-create** — ~~исправлено в WMM-20261011-03~~
   (`null` = отсутствие ключа на обоих слоях; бывший 503 доказан закрытым
   живьём; suites 1124/5 pre-existing, lint 0).
