@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import Database from 'better-sqlite3';
+import os from 'os';
 const { v4: uuidv4 } = require('uuid');
 
 /**
@@ -31,9 +32,16 @@ beforeEach(() => {
   db.pragma('foreign_keys = ON');
   createControlPlaneTables(db);
   migrateControlPlaneTables(db);
+  // Хостовый load-gate (WMM-20261007-01) читает реальные loadavg/freemem:
+  // при параллельном прогоне suite метрики хоста превышают порог и arbiterStep
+  // уходит в paused (grantsIssued=0). Для детерминизма гейт всегда открыт;
+  // сам гейт покрыт тестом 'load-gates...' и scheduler-manual-gate.
+  vi.spyOn(os, 'loadavg').mockReturnValue([0, 0, 0]);
+  vi.spyOn(os, 'freemem').mockReturnValue(Number.MAX_SAFE_INTEGER);
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   try { db.close(); } catch { /* ignore */ }
 });
 

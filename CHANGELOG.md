@@ -6,6 +6,45 @@
 
 ## Unreleased
 
+### Fixed (WMM-20261207-01: полный test-suite без FAIL — pre-existing падения)
+
+- **`control-plane-profiles` ×4 — quota preflight в штабах**
+  (`tests/integration/control-plane-profiles.test.js`): create/batch-штабы
+  четырёх тестов не отвечали на `listProfiles` (WMM-20261006-01
+  `checkProfileQuota` зовёт его первым; у тестовых юзеров `max_profiles=10`)
+  → `serializeProfileList(runtimeRow())` → null → 503 вместо 201/404.
+  В штабы добавлен `listProfiles → []` («quota: used=0», по образцу
+  соседних тестов) + `listProxies`/`listExtensions → []`; в тесте create
+  `seen[0]` → `find(op==='createProfile')` (quota-вызов идёт первым).
+- **`profile-launch` — DELETE по удалённым legacy-таблицам**
+  (`tests/integration/profile-launch.test.js`): `beforeAll` чистил
+  `run_tasks`/`runs`/`project_profile_config`/`projects`, удалённые
+  slice-2 дропом WMM-20261010-04 → `no such table` до запуска тестов.
+  Остались только живые таблицы (`profiles`/`cookies`/`profile_logs`).
+- **`proxy-distribute` — гонка poll/restart (флейк)**
+  (`tests/unit/proxy-distribute.test.js`): тест реального прогона не ждал
+  терминального `state` — poll ловил `running` (счётчики 0=0+0 — равенство
+  тривиально), restart → 409 ALREADY_RUNNING, а соседний
+  `GET /preview/active` мог увидеть ещё бегущую операцию. Добавлен
+  `waitForTerminal` (poll до `state !== 'running'`) перед restart и перед
+  завершением тестов, стартующих реальную операцию.
+- **Load-gate хоста — детерминизация тестов** (`scheduler-arbiter`,
+  `control-plane-error-contract`, `control-plane-automation-v1`):
+  `isHostLoadGateOpen()` читает реальные `os.loadavg()`/`freemem()` — при
+  параллельном прогоне suite нагрузка ≥ числа ядер (4) закрывала gate →
+  `paused`/`503 DISPATCH_PAUSED_OVERLOAD` вместо контрактных статусов
+  (второй прогон подряд вскрыл 13 FAIL, первый — нет). В тестах гейт
+  детерминирован spy'ем `os.loadavg`/`os.freemem` (restore в afterEach);
+  ветки `paused`/`DISPATCH_PAUSED_OVERLOAD` остаются покрыты
+  `scheduler-manual-gate.test.js` (явный `loadOpen: false`). Production
+  не тронут.
+- Rollback: revert коммита возвращает прежние падения — полезного rollback
+  нет (чистые тестовые правки).
+- Тесты: полный `npx vitest run` — **155/155 файлов, 1824 passed,
+  7 skipped (opt-in CloakBrowser), 0 FAIL**, дважды подряд;
+  `npm run lint` **0 errors / 43 warnings** (= baseline `d6708f9`);
+  оба smoke **PASS**.
+
 ### Fixed (WMM-20261019-01: техдолг — profile-path Windows-пути + smoke-env)
 
 - **`tests/unit/profile-path.test.js` переведён на Linux-пути**: 5

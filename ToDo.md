@@ -142,6 +142,12 @@ suites без новых падений, lint 0 errors; review re-proof личн
 lint 0 errors/43 warnings = baseline `0b65722`; полный прогон — только
 pre-existing FAIL, доказанные на baseline в чистом worktree; CHANGELOG
 Unreleased записан).
+**WMM-20261207-01 полный suite без FAIL** COMPLETED 2026-12-07
+(quota-штабы `listProfiles` в control-plane-profiles ×4, удалённый legacy
+DELETE в profile-launch, `waitForTerminal` в proxy-distribute, детерминизация
+хостового load-gate spy'ем `os` в 3 файлах; полный прогон 155/155
+0 FAIL дважды подряд, lint 0 errors/43 warnings = baseline, оба smoke PASS;
+CHANGELOG Unreleased записан).
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))
@@ -278,6 +284,12 @@ Unreleased записан).
   сценарии следует держать синхронно.
 - **profile-path.test.js** — ~~закрыто WMM-20261019-01~~ (Linux-пути в
   тестах, 22/22, 2026-12-07).
+- **Хостовый load-gate в тестах** — ~~закрыто WMM-20261207-01~~:
+  `isHostLoadGateOpen()` читает реальные `os.loadavg()`/`freemem()`; тесты,
+  проходящие через `arbiterStep`/`POST /runs`, обязаны детерминировать гейт
+  (spy `os` в beforeEach + `vi.restoreAllMocks` в afterEach), иначе на
+  нагруженной машине или в параллельном прогоне ловим `paused` /
+  `DISPATCH_PAUSED_OVERLOAD` вместо контрактных статусов.
 - **cronExpr:null на прямом runtime-create** — ~~исправлено в WMM-20261011-03~~
   (`null` = отсутствие ключа на обоих слоях; бывший 503 доказан закрытым
   живьём; suites 1124/5 pre-existing, lint 0).

@@ -23,10 +23,8 @@ beforeAll(() => {
   profileQueries = createProfileQueries(db);
   cookieQueries = createCookieQueries(db);
 
-  db.exec('DELETE FROM run_tasks');
-  db.exec('DELETE FROM runs');
-  db.exec('DELETE FROM project_profile_config');
-  db.exec('DELETE FROM projects');
+  // Очистка только живых таблиц: legacy `run_tasks`/`runs`/
+  // `project_profile_config`/`projects` удалены slice-2 дропа WMM-20261010-04.
   db.exec('DELETE FROM profiles');
   db.exec('DELETE FROM cookies');
   db.exec('DELETE FROM profile_logs');

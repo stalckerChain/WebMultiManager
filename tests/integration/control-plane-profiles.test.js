@@ -247,6 +247,9 @@ describe('control-plane profile slice', () => {
     const app = buildApp({
       runtimeRequest: async (call) => {
         seen.push(call);
+        if (call.op === 'listProfiles') return { status: 200, body: [] }; // quota: used=0
+        if (call.op === 'listProxies') return { status: 200, body: [] };
+        if (call.op === 'listExtensions') return { status: 200, body: [] };
         return { status: 201, body: runtimeRow({ name: call.body.name }) };
       },
     });
@@ -268,7 +271,10 @@ describe('control-plane profile slice', () => {
     expect(ok.status).toBe(201);
     expect(ok.body.name).toBe('P');
     expect(ok.body.email_password).toBeUndefined();
-    expect(seen[0].body).toMatchObject({ name: 'P', email_password: 's3cret' });
+    // Первым вызовом идёт quota preflight (listProfiles), createProfile — последним.
+    const createCall = seen.find((call) => call.op === 'createProfile');
+    expect(createCall).toBeTruthy();
+    expect(createCall.body).toMatchObject({ name: 'P', email_password: 's3cret' });
   });
 
   it('update omits blank secrets (retain) and forwards explicit null (clear)', async () => {
@@ -297,6 +303,7 @@ describe('control-plane profile slice', () => {
   it('unknown proxy/extension references are rejected inside the current runtime', async () => {
     const app = buildApp({
       runtimeRequest: async (call) => {
+        if (call.op === 'listProfiles') return { status: 200, body: [] }; // quota: used=0
         if (call.op === 'listProxies') {
           return { status: 200, body: [{ id: 1, type: 'http', host: 'p', port: 1, username: 'u', password: 'pw', is_active: 1 }] };
         }
@@ -375,6 +382,9 @@ describe('control-plane profile slice', () => {
     const app = buildApp({
       runtimeRequest: async (call) => {
         calls.push(call);
+        if (call.op === 'listProfiles') return { status: 200, body: [] }; // quota: used=0
+        if (call.op === 'listProxies') return { status: 200, body: [] };
+        if (call.op === 'listExtensions') return { status: 200, body: [] };
         if (call.op === 'deleteProfile') throw upstreamError(409, { error: 'running' });
         if (call.op === 'batchCreate') return { status: 201, body: [runtimeRow(), runtimeRow({ id: BOB_UUID })] };
         return { status: 200, body: runtimeRow() };
@@ -518,6 +528,7 @@ describe('control-plane profile slice', () => {
   it('reload restores CSRF via auth/me: login -> me -> mutation succeeds', async () => {
     const app = buildApp({
       runtimeRequest: async (call) => {
+        if (call.op === 'listProfiles') return { status: 200, body: [] }; // quota: used=0
         if (call.op === 'listProxies') return { status: 200, body: [] };
         if (call.op === 'listExtensions') return { status: 200, body: [] };
         return { status: 201, body: runtimeRow({ name: call.body.name }) };

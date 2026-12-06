@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import express from 'express';
 import request from 'supertest';
 import fs from 'fs';
@@ -144,6 +144,11 @@ async function sessionFor(login, password) {
 }
 
 beforeEach(() => {
+  // Хостовый load-gate (WMM-20261007-01) читает реальные loadavg/freemem:
+  // при параллельном прогоне suite gate закрывается и POST /runs отвечает
+  // 503 DISPATCH_PAUSED_OVERLOAD вместо контрактных статусов/кодов.
+  vi.spyOn(os, 'loadavg').mockReturnValue([0, 0, 0]);
+  vi.spyOn(os, 'freemem').mockReturnValue(Number.MAX_SAFE_INTEGER);
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-test-ec-'));
   catalogueRoot = path.join(tmpDir, 'automation');
   policyPath = path.join(tmpDir, 'policy', 'enabled-projects.txt');
@@ -158,6 +163,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   try { cpDb.closeControlPlaneDb(); } catch { /* ignore */ }
   delete process.env.WEBMM_CP_DB_PATH;
   delete process.env.WEBMM_RUNTIME_AUTH_KEY;

@@ -397,6 +397,24 @@ describe('proxy-distribute runtime router', () => {
     return app;
   }
 
+  // Default checkFn роутера — реальная сеть (DNS pN.example.com), поэтому
+  // завершение операции асинхронно и непредсказуемо по времени. Тест не
+  // должен полагаться на то, что операция успела между двумя запросами:
+  // poll может поймать state=running (счётчики 0=0+0 — равенство тривиально),
+  // restart тогда уйдёт в 409, а GET /preview/active — увидеть ещё бегущую
+  // операцию. Ждём терминального state.
+  async function waitForTerminal(app, operationId, timeoutMs = 30000) {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const poll = await request(app).get(`/api/internal/distribute/preview/${operationId}`);
+      if (poll.status === 200 && poll.body.state !== 'running') return poll;
+      if (Date.now() >= deadline) {
+        throw new Error(`operation ${operationId} still running after ${timeoutMs}ms`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
   beforeEach(() => {
     createSystemConfigQueries(db);
   });
@@ -410,12 +428,15 @@ describe('proxy-distribute runtime router', () => {
     expect(start.status).toBe(202);
     expect(start.body.operation_id).toBeTruthy();
     expect(start.body.parallel).toBe(5);
-    const poll = await request(app).get(`/api/internal/distribute/preview/${start.body.operation_id}`);
+    const poll = await waitForTerminal(app, start.body.operation_id);
     expect(poll.status).toBe(200);
     expect(poll.body.checked_count).toBe(poll.body.working_count + poll.body.failed_count);
     // После завершения повторный старт НЕ 409 (операция терминальна).
     const restart = await request(app).post('/api/internal/distribute/preview').send({ mode: 'used' });
     expect(restart.status).toBe(202);
+    // Restart снова запускает реальный чек — дожидаемся и его, чтобы не
+    // унести running-стейт в соседние тесты (GET /preview/active и др.).
+    await waitForTerminal(app, restart.body.operation_id);
   });
 
   it('невалидный mode -> 400', async () => {
@@ -435,6 +456,9 @@ describe('proxy-distribute runtime router', () => {
     const poll = await request(app).get(`/api/internal/distribute/preview/${id}`);
     expect(poll.status).toBe(200);
     expect(poll.body.operation_id).toBe(id);
+    // Не уносим running-стейт в соседние тесты (GET /preview/active ждёт
+    // отсутствия активной операции).
+    await waitForTerminal(app, id);
   });
 
   it('невалидный operation_id в body -> 400', async () => {
