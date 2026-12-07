@@ -152,8 +152,10 @@ CHANGELOG Unreleased записан).
 (ланчер: CP → userId админа из БД → runtime с тем же токеном →
 `registry.setState('running')`, пароль переживает рестарт; `withLoopback`
 на все gateway-транспорты + stream-bridge по `WEBMM_DEV_RUNTIME_URL`;
-E2E: profiles 200/201, proxies 200, browser/status = runtime-DTO,
-GUI-прокси 200; vitest 0 FAIL ×2, lint = baseline, оба smoke PASS;
+host-пререквизиты browser-цепочки установлены (Xvfb/x11vnc/websockify +
+CloakBrowser 0.5.10 pin) с preflight'ом в ланчере; E2E: profiles 200/201,
+proxies 200, browser/start→CDP Chrome/146→stop чистый, GUI-прокси 200;
+vitest 0 FAIL ×2, lint = baseline, оба smoke PASS;
 CHANGELOG Unreleased записан).
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))

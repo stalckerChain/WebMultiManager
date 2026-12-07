@@ -38,6 +38,15 @@
 - **GUI dev**: Vite bind `127.0.0.1` (IPv4 loopback; default `localhost`
   на части хостов резолвится в ::1), прокси бэкенд-префиксов на CP —
   работает; `.stand/` в `.gitignore`.
+- **Host-пререквизиты browser-цепочки установлены и проверены E2E**:
+  `xorg-server-xvfb` + `x11vnc` (pacman), `websockify` (AUR),
+  CloakBrowser `cloakbrowser@0.5.10` → `~/.cloakbrowser/chromium-146.0.7680.177.5/chrome`
+  (тот же pin, что в production Dockerfile; ldd — 0 missing libs).
+  Ланчер на старте делает **preflight** этих четырёх и пишет в лог
+  `browser prerequisites: ... OK` либо WARNING с командами установки.
+  E2E-цикл через CP после рестарта: `browser/start` 200 → цепочка
+  Xvfb :99 → chrome (CDP `/json/version` = Chrome/146) → x11vnc →
+  websockify → `browser/stop` 200, teardown чистый (0 процессов).
 - Удалён мёртвый дубль `scripts/webmm-dev-host-runtime.js` (никем не
   require'ился; единственный источник — `src/control-plane/`).
 - Rollback: revert коммита возвращает WIP-состояние стенда; на

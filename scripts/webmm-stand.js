@@ -22,6 +22,14 @@
  * are touched and no host Docker resource is created. Single-user stand:
  * only the bootstrap admin gets a runtime (extra CP users have no
  * provisioner and stay 409 RUNTIME_NOT_READY by design).
+ *
+ * Host prerequisites for the browser chain (checked at startup, warned when
+ * missing — profiles work without them, browser start does not):
+ *   Xvfb, x11vnc, websockify  -> on PATH (pacman -S xorg-server-xvfb x11vnc;
+ *                                 AUR websockify)
+ *   CloakBrowser              -> ~/.cloakbrowser/chromium-<ver>/chrome
+ *                                 (npx -y cloakbrowser@0.5.10 install — the
+ *                                 same pin the production Dockerfile uses)
  */
 
 const { spawn } = require('child_process');
@@ -135,6 +143,37 @@ function resolveBootstrapPassword() {
   return crypto.randomBytes(18).toString('hex').padEnd(12, 'x');
 }
 
+/**
+ * Report host prerequisites for the browser chain. LocalXvfbRuntime spawns
+ * Xvfb/x11vnc/websockify by name from PATH and the lifecycle resolver reads
+ * ~/.cloakbrowser/chromium-<ver>/chrome. Missing pieces do not block the stand
+ * (profile CRUD still works) but browser start would fail — say it loudly.
+ */
+function checkBrowserPrereqs() {
+  const missing = [];
+  for (const bin of ['Xvfb', 'x11vnc', 'websockify']) {
+    const found = String(process.env.PATH || '').split(path.delimiter).some((dir) => {
+      try { fs.accessSync(path.join(dir, bin), fs.constants.X_OK); return true; } catch { return false; }
+    });
+    if (!found) missing.push(bin);
+  }
+  const cacheDir = path.join(process.env.HOME || '', '.cloakbrowser');
+  let chrome = false;
+  try {
+    chrome = fs.readdirSync(cacheDir)
+      .filter((d) => d.startsWith('chromium-'))
+      .some((d) => { try { fs.accessSync(path.join(cacheDir, d, 'chrome'), fs.constants.X_OK); return true; } catch { return false; } });
+  } catch { /* no cache dir */ }
+  if (!chrome) missing.push('CloakBrowser (~/.cloakbrowser/chromium-*/chrome)');
+  if (missing.length > 0) {
+    log('stand', `WARNING: browser prerequisites missing: ${missing.join(', ')}`);
+    log('stand', '  install: sudo pacman -S xorg-server-xvfb x11vnc && yay -S websockify');
+    log('stand', '           npx -y cloakbrowser@0.5.10 install');
+  } else {
+    log('stand', 'browser prerequisites: Xvfb, x11vnc, websockify, CloakBrowser — OK');
+  }
+}
+
 async function main() {
   fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
   fs.mkdirSync(path.join(HOST_ROOT, 'control-plane'), { recursive: true, mode: 0o700 });
@@ -166,6 +205,7 @@ async function main() {
 
   log('stand', `state dir: ${STATE_DIR}`);
   log('stand', `host root: ${HOST_ROOT}`);
+  checkBrowserPrereqs();
 
   // 1. Control plane first: bootstrap + reconcile run before listen, so a
   //    healthy /health means the admin user already exists.

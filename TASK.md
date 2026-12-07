@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | **COMPLETED 2026-12-07** — acceptance 6/6: стенд перезапущен (login OK), GET /profiles 200 / POST 201 / повторный GET видит профиль, GET /proxies 200, browser/status — runtime-DTO 200 через loopback; vitest 0 FAIL дважды подряд; lint 0 errors/43 warnings (= baseline); оба smoke PASS |
+| Status | **COMPLETED 2026-12-07** — acceptance 7/7: стенд перезапущен (login OK), GET /profiles 200 / POST 201 / повторный GET видит профиль, GET /proxies 200, browser/status — runtime-DTO 200 через loopback, **реальный browser-запуск**: browser/start 200 → Xvfb+chrome(CDP Chrome/146)+x11vnc+websockify → stop 200 чистый; host-пререквизиты установлены (Xvfb/x11vnc/websockify + CloakBrowser 0.5.10 pin) и проверяются preflight'ом ланчера; vitest 0 FAIL дважды подряд; lint 0 errors/43 warnings (= baseline); оба smoke PASS |
 | Baseline | `2ea121d` on main (WMM-20261207-01 COMPLETED) |
 | Scope | Довести WIP dev-стенда (`scripts/webmm-stand.js` + loopback-транспорт в CP) до рабочего сквозного пути: логин → профили (list/create) → browser/proxies-операции через CP при runtime как host-процессе; production-путь не затрагивается |
 
@@ -59,8 +59,10 @@ Out of scope:
 - Production-пути provisioner/Docker/reconcile — не меняются
   (loopback включается только `WEBMM_DEV_RUNTIME_URL`, в тестах и
   production не задан → транспорт байт-в-байт прежний).
-- Установка CloakBrowser на хост (не установлен — browser-путь проверяется
-  до границы runtime).
+- Установка CloakBrowser на хост — **вошла в scope по ходу задачи**
+  (заказчик: «поднять стенд — значит подготовить его к запуску
+  полностью»): `xorg-server-xvfb`, `x11vnc` (pacman), `websockify` (AUR),
+  `cloakbrowser@0.5.10` → `~/.cloakbrowser`, preflight в ланчере.
 - Регистрация на стенде пользователей кроме bootstrap-админа
   (однопользовательский стенд; допользователи без provisioner — 409 по
   дизайну).
@@ -73,6 +75,10 @@ Out of scope:
 3. `GET /api/v1/proxies` → 200 (транспорт listProxies через loopback).
 4. Browser-чтение через CP доходит до runtime (runtime-ответ, а не
    503/409 от CP); stream-gateway — код ветки loopback покрыт прогоном.
+   **Host-пререквизиты установлены**: Xvfb/x11vnc (pacman), websockify
+   (AUR), CloakBrowser `cloakbrowser@0.5.10` → `~/.cloakbrowser`; ланчер
+   пишет preflight OK. Реальный цикл `browser/start` → CDP отвечает →
+   `browser/stop` чистый.
 5. `npx vitest run` — 0 FAIL (два прогона подряд); `npm run lint` —
    0 errors, warnings = baseline (43).
 6. Оба smoke PASS.
