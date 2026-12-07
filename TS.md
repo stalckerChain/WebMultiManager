@@ -549,9 +549,14 @@ Runtime применяет настройки до передачи instance п�
 
 Принятый первый slice — owner-scoped CRUD proxy configurations и привязка к
 профилям. Поддерживаются только проверенные `http`, `https` и `socks5`.
-Проверка доступности выполняется только в составе browser Start; отдельные
-check, external IP/timezone/location, rotation URL, import/export и
-distribution — будущие задачи с отдельной SSRF/outbound threat model.
+Проверка доступности выполняется только в составе browser Start; distribution
+(фоновая проверка при распределении) реализован WMM-20261013-02, отдельные
+check с external IP/timezone/location и bulk-import текстом —
+WMM-20261207-03 через CP-slice (`POST /api/v1/proxies/:proxyId/check`,
+`POST /api/v1/proxies/import`) поверх internal-адаптера
+`/api/internal/proxy-ops` с явной SSRF/outbound threat model (docs/API.md).
+Rotation URL (задание/вызов), export прокси и «check selected» — будущие
+задачи с отдельной outbound policy.
 
 ### 11.2. Безопасность
 
@@ -565,9 +570,12 @@ distribution — будущие задачи с отдельной SSRF/outbound
   `--proxy-server=<type>://<user>:<pass>@<host>:<port>`; без пары —
   `--proxy-server=<type>://<host>:<port>`. Это исключение не распространяется
   на другие secrets или публичные интерфейсы.
-- Standalone check/rotation отсутствуют до отдельной SSRF/outbound policy;
-  будущие redirects, DNS resolution и proxy behavior не должны позволять
-  обход allow/deny policy.
+- Standalone check/import (WMM-20261207-03) работают только по фиксированным
+  outbound-целям (сохранённый `host:port` прокси + `api.ipify.org` для check,
+  `ip-api.com` для timezone, без сети для import); rotation — только по уже
+  заполненному `proxy_rotation_url` с SSRF-guard (приватные адреса, ≤5
+  редиректов, 10 МБ, 10с), задать поле через API нельзя. Будущие redirects,
+  DNS resolution и proxy behavior не должны позволять обход allow/deny policy.
 
 ### 11.3. Runtime
 

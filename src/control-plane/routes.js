@@ -26,6 +26,8 @@
  *   POST   /api/v1/proxies
  *   PUT    /api/v1/proxies/:proxyId
  *   DELETE /api/v1/proxies/:proxyId
+ *   POST   /api/v1/proxies/:proxyId/check   (WMM-20261207-03)
+ *   POST   /api/v1/proxies/import           (WMM-20261207-03)
  *   Proxy distribution (WMM-20261013-02, session-owner runtime only):
  *   POST /api/v1/proxies/distribute/preview
  *   GET  /api/v1/proxies/distribute/preview/active
@@ -83,6 +85,9 @@ const {
   RUNTIME_COOKIE_MAX_BODY_BYTES,
   DISTRIBUTE_OP_MAX_BODY_BYTES,
   DISTRIBUTE_OP_APPLY_TIMEOUT_MS,
+  RUNTIME_PROXY_CHECK_TIMEOUT_MS,
+  RUNTIME_PROXY_IMPORT_TIMEOUT_MS,
+  RUNTIME_PROXY_IMPORT_MAX_BODY_BYTES,
   requestBackupRuntime,
 } = require('./runtime-gateway');
 const profileSerializers = require('./profile-serializers');
@@ -841,6 +846,13 @@ function createControlPlaneRouter(options = {}) {
         audit(action, { userId, correlation, result: 'invalid_input' });
         return res.status(400).json({ error: { code: 'INVALID_PROXY_INPUT', message: 'Invalid proxy input' } });
       }
+      // WMM-20261207-03: upstream 502 — ошибка ротации/транспорта check.
+      // Это не «runtime недоступен»: стенд отвечает 502 PROXY_CHECK_FAILED,
+      // а не 503 (E2E-контракт TASK.md §8).
+      if (st === 502 || upstreamCode === 'PROXY_ROTATION_FAILED' || upstreamCode === 'PROXY_CHECK_FAILED') {
+        audit(action, { userId, correlation, result: 'check_failed' });
+        return res.status(502).json({ error: { code: 'PROXY_CHECK_FAILED', message: 'Proxy check failed' } });
+      }
       audit(action, { userId, correlation, result: 'unavailable' });
       return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
     }
@@ -947,6 +959,69 @@ function createControlPlaneRouter(options = {}) {
       return res.status(204).send();
     } catch (err) {
       return sendProxyError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_delete' });
+    }
+  });
+
+  // --- Proxy check/import slice (WMM-20261207-03) ---------------------------
+  // Две литеральные операции поверх runtime /api/internal/proxy-ops. Сессия
+  // + CSRF на обеих; строгая zod-схема импорта; allowlist-сериализаторы
+  // (никаких credentials/last_ip/rotation в ответах); audit proxy_check /
+  // proxy_import (TS.md §21.5). check без тела; бюджет 45с (per-op таймаут
+  // gateway), импорт — отдельный body-limit 128 КиБ (текст до 100000 симв.).
+  router.post('/proxies/:proxyId/check', requireSession, requireCsrf, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    let proxyId;
+    try {
+      rejectProxyQuery(req);
+      proxyId = proxyValidation.parseProxyIdOrThrow(req.params.proxyId);
+    } catch (err) {
+      return sendProxyError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_check' });
+    }
+    try {
+      const upstream = await profileRequest({
+        bearerToken: ctx.target.bearerToken,
+        host: ctx.target.host,
+        op: 'checkProxy',
+        proxyId,
+        timeoutMs: RUNTIME_PROXY_CHECK_TIMEOUT_MS,
+      });
+      const item = proxySerializers.serializeProxyCheckResult(upstream.body);
+      if (!item) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('proxy_check', { userId: ctx.userId, correlation: ctx.correlation, result: item.ok ? 'ok' : 'unreachable' });
+      return res.json(item);
+    } catch (err) {
+      return sendProxyError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_check' });
+    }
+  });
+
+  router.post('/proxies/import', requireSession, requireCsrf, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    let data;
+    try {
+      rejectProxyQuery(req);
+      if (profileValidation.bodyByteSize(req.body) > RUNTIME_PROXY_IMPORT_MAX_BODY_BYTES) {
+        throw proxyValidation.invalidProxyInput('Body too large');
+      }
+      data = proxyValidation.parseOrThrow(proxyValidation.proxyImportSchema, req.body);
+    } catch (err) {
+      return sendProxyError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_import' });
+    }
+    try {
+      const upstream = await profileRequest({
+        bearerToken: ctx.target.bearerToken,
+        host: ctx.target.host,
+        op: 'importProxies',
+        body: data,
+        timeoutMs: RUNTIME_PROXY_IMPORT_TIMEOUT_MS,
+      });
+      const item = proxySerializers.serializeProxyImportResult(upstream.body);
+      if (!item) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('proxy_import', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok', gateway: { count: item.count, duplicates: item.duplicate_count } });
+      return res.status(201).json(item);
+    } catch (err) {
+      return sendProxyError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_import' });
     }
   });
 

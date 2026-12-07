@@ -6,6 +6,47 @@
 
 ## Unreleased
 
+### Added (WMM-20261207-03: Proxies check/timezone/import через CP + GUI)
+
+- **Runtime-адаптер `src/api/proxy-ops.js`** (`/api/internal/proxy-ops`,
+  Bearer): две литеральные операции — `POST /:proxyId/check` (rotate по уже
+  заполненному `proxy_rotation_url` → 3с sleep → check → персист
+  `last_ip`/`is_active`/`type` → timezone → `location`) и `POST /import`
+  (построчный парс ≤100000 симв., дедуп по `host:port`, без сети). Ответы —
+  allowlist `{ok, ip, timezone, error}` и `{count, duplicate_count}`; legacy
+  `/api/proxies` по-прежнему не смонтирован (check/import/timezone там
+  остаются 404, старые контракт-тесты не ослаблены).
+- **Общая логика check** — новый `src/services/proxy-check.js`
+  (`performProxyCheck` + `persistProxyCheckResult` с опцией timezone);
+  `src/services/proxy-distribute.js` переиспользует её без изменения
+  поведения (distribute по-прежнему без timezone).
+- **Gateway** (`src/control-plane/runtime-gateway.js`): op-мап `checkProxy`/
+  `importProxies`, литеральный allowlist путей/методов (канонический
+  positive integer для check), per-op таймауты `RUNTIME_PROXY_CHECK_TIMEOUT_MS
+  =45000` / `RUNTIME_PROXY_IMPORT_TIMEOUT_MS=15000` (прецедент
+  browserStart) и отдельный body-limit `RUNTIME_PROXY_IMPORT_MAX_BODY_BYTES
+  =128 КиБ`.
+- **CP-роуты** (`src/control-plane/routes.js`): `POST /api/v1/proxies/
+  :proxyId/check` и `POST /api/v1/proxies/import` — session+CSRF, строгий
+  zod (`proxyImportSchema`), allowlist-сериализаторы
+  (`serializeProxyCheckResult`/`serializeProxyImportResult` — без
+  credentials/`last_ip`/rotation URL), audit `proxy_check`/`proxy_import`
+  (TS.md §21.5); `sendProxyError` получил ветку upstream 502 →
+  `PROXY_CHECK_FAILED` (нерабочий прокси остаётся 200 `ok:false`, не 503).
+- **GUI**: store-экшены `check(id)` (per-request axios-таймаут 60с > серверных
+  45с) и `importProxies(text)`; кнопка Check в колонке actions и кнопка
+  Bulk Import в шапке `Proxies.vue`; новая модалка
+  `components/ProxyBulkImportModal.vue` (по образцу `BatchImportModal`);
+  i18n-ключи ru/en/zh. Row-selection не добавляется (bulk-чек — distribute
+  preview), export и задание `proxy_rotation_url` — out of scope по
+  согласованию.
+- **Threat model (SSRF/outbound)** зафиксирован в `docs/API.md`: исходящая
+  цель check — только сохранённый `host:port` прокси + фиксированный
+  `api.ipify.org`; timezone — `ip-api.com` с валидацией ip как IP-литерала;
+  rotation — только по уже заполненному полю (http/https, приватные адреса
+  под запретом, ≤5 редиректов, 10 МБ, 10с); import — без сети. `TS.md`
+  §11.1/§11.2 обновлены.
+
 ### Added (WMM-20261207-02: dev-стенд без Docker — CP ↔ runtime сквозняком)
 
 - **Ланчер `scripts/webmm-stand.js`** — host-стенд из трёх процессов без

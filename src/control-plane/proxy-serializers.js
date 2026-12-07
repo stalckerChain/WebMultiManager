@@ -58,9 +58,36 @@ function serializeProxyList(body) {
   return out;
 }
 
+// WMM-20261207-03: allowlist-ответ единичной проверки. Ровно четыре ключа
+// {ok, ip, timezone, error}; никаких credentials/last_ip/location/rotation.
+// Малейшее отклонение типа/длины → null (malformed → RUNTIME_UNAVAILABLE).
+function serializeProxyCheckResult(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  if (typeof body.ok !== 'boolean') return null;
+  const ip = body.ip === null || body.ip === undefined ? null : body.ip;
+  const timezone = body.timezone === null || body.timezone === undefined ? null : body.timezone;
+  const error = body.error === null || body.error === undefined ? null : body.error;
+  if (ip !== null && (typeof ip !== 'string' || ip.length === 0 || ip.length > 200)) return null;
+  if (timezone !== null && (typeof timezone !== 'string' || timezone.length === 0 || timezone.length > 64)) return null;
+  if (error !== null && (typeof error !== 'string' || error.length === 0 || error.length > 500)) return null;
+  return { ok: body.ok, ip, timezone, error };
+}
+
+// WMM-20261207-03: allowlist-ответ импорта — два non-negative счётчика.
+// Массивы записей/дубликатов сюда не попадают (нет echo credentials).
+function serializeProxyImportResult(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  const { count, duplicate_count: duplicateCount } = body;
+  if (!Number.isInteger(count) || count < 0) return null;
+  if (!Number.isInteger(duplicateCount) || duplicateCount < 0) return null;
+  return { count, duplicate_count: duplicateCount };
+}
+
 module.exports = {
   serializeProxyRecord,
   serializeProxyList,
+  serializeProxyCheckResult,
+  serializeProxyImportResult,
   intOrNull,
   textOrNull,
 };

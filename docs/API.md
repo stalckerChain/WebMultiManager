@@ -304,12 +304,13 @@ rejection. До production acceptance остаются обязательные 
 final-SHA Linux proof в `WMM-20260926-01`. Детали:
 `docs/STREAM_GATEWAY_RESULT.md`.
 
-### User proxy catalogue (WMM-20260926-02 rev3, accepted)
+### User proxy catalogue (WMM-20260926-02 rev3 + check/import WMM-20261207-03, accepted)
 
 Первый proxy vertical slice поверх той же модели (сессия + CSRF, только
-runtime session-пользователя, литеральный map gateway). Проверка доступности,
-ротация, импорт/экспорт и distribution намеренно отсутствуют — для них нужен
-отдельный SSRF/outbound threat model.
+runtime session-пользователя, литеральный map gateway). Distribution добавлен
+WMM-20261013-02 (см. раздел «Proxy distribution»); check/timezone/import —
+WMM-20261207-03 (см. ниже). Экспорт и задание `proxy_rotation_url` по-прежнему
+отсутствуют — для них нужен отдельный SSRF/outbound threat model.
 
 Публичные операции (`userId` только из сессии; registry не `running` →
 `409 RUNTIME_NOT_READY` без upstream и без автостарта; query запрещён):
@@ -322,7 +323,11 @@ runtime session-пользователя, литеральный map gateway). �
 - `PUT /api/v1/proxies/:proxyId` → `200` (опущенные поля сохраняются;
   credentials меняются только парой, явный `null`/`null` — очистка);
 - `DELETE /api/v1/proxies/:proxyId` → `204` (назначенный профилям —
-  `409 PROXY_IN_USE` без неявной очистки назначений).
+  `409 PROXY_IN_USE` без неявной очистки назначений);
+- `POST /api/v1/proxies/:proxyId/check` → `200 {ok, ip, timezone, error}`
+  (WMM-20261207-03, без тела; см. threat model ниже);
+- `POST /api/v1/proxies/import {text}` → `201 {count, duplicate_count}`
+  (WMM-20261207-03, текст до 100000 симв.).
 
 Owner read DTO — `{ id, type, host, port, username, password, has_auth,
 is_active, created_at, updated_at }`: аутентифицированный владелец видит и
@@ -342,19 +347,47 @@ DNS или сетевых вызовов; `host+port` уникален в пре
 
 Стабильные ошибки: `INVALID_PROXY_INPUT` (400), `PROXY_NOT_FOUND` (404),
 `PROXY_DUPLICATE` (409: нормализованный `host:port` занят),
-`PROXY_IN_USE` (409), `RUNTIME_NOT_READY` (409), `RUNTIME_UNAVAILABLE` (503).
+`PROXY_IN_USE` (409), `PROXY_CHECK_FAILED` (502: ошибка ротации/транспорта
+check), `RUNTIME_NOT_READY` (409), `RUNTIME_UNAVAILABLE` (503).
 
-Upstream — пять литеральных операций runtime-адаптера (`getProxy`,
-`createProxy`, `updateProxy`, `deleteProxy` плюс существующий `listProxies`);
-тела до 64 KiB, ответы до 256 KiB, фиксированные заголовки, без query/
-redirect/upgrade/WebSocket/wildcard. Назначение `proxy_id` — существующие
-profile create/update (owner-scoped, `PROFILE_REFERENCE_NOT_FOUND` для чужих
-ID). Смена proxy у запущенного профиля не останавливает/стартует браузер:
-активный instance хранит стартовый snapshot, UI показывает restart-required
-уведомление.
+Upstream — семь литеральных операций runtime-адаптера (`getProxy`,
+`createProxy`, `updateProxy`, `deleteProxy`, существующий `listProxies` плюс
+`checkProxy`/`importProxies` на отдельном internal-адаптере
+`/api/internal/proxy-ops`); тела до 64 KiB (import — до 128 KiB), ответы до
+256 KiB, фиксированные заголовки, без query/redirect/upgrade/WebSocket/
+wildcard. Назначение `proxy_id` — существующие profile create/update
+(owner-scoped, `PROFILE_REFERENCE_NOT_FOUND` для чужих ID). Смена proxy у
+запущенного профиля не останавливает/стартует браузер: активный instance
+хранит стартовый snapshot, UI показывает restart-required уведомление.
 
-Явно НЕ exposed: check, external IP/timezone/location, rotation URL/call,
-import/export, distribution, sharing, quota/billing, bulk-операции.
+Явно НЕ exposed: задание/вызов `proxy_rotation_url` (поле отклоняется
+zod-схемой `ProxyWrite`; check уважает уже заполненное поле), экспорт
+прокси, sharing, quota/billing, bulk-операции по выделенным строкам
+(массовая проверка — distribute preview), отдельный `GET /:proxyId/timezone`
+(таймзона возвращается в ответе check).
+
+#### Check/import threat model (SSRF/outbound, WMM-20261207-03)
+
+Требование TS.md §11.1: standalone check/import допустим только с явной
+outbound-моделью. Зафиксированная модель:
+
+- **Исходящая цель check** — только сохранённый `host:port` самого прокси
+  (та же reachability, что уже используется browser start) плюс фиксированный
+  `api.ipify.org`. Пользователь не выбирает URL/порт назначения: из ввода
+  CP-слоя в путь попадает только канонический положительный integer id.
+- **Rotation** — только при уже заполненном `proxy_rotation_url` (задать его
+  через CP нельзя): протокол только http/https, `isPrivateAddress` → отказ,
+  ≤5 редиректов, ответ ≤10 МБ, таймаут 10с. Ошибка ротации → 502
+  `PROXY_CHECK_FAILED`, значение URL не попадает в ответы/логи/audit.
+- **Timezone** — фиксированный `ip-api.com`; `ip` валидируется как IP-литерал
+  перед подстановкой (защита от «злого» proxy, вернувшего мусорный ip).
+- **Import** — без сетевых вызовов вообще: строгий построчный парс
+  (`parseProxyList`), дедуп по нормализованному `host:port`, bounded input
+  (100000 симв. / 128 KiB), битая строка → 400.
+- **Ответы** — allowlist: check `{ok, ip, timezone, error}`, import
+  `{count, duplicate_count}`; никаких credentials, `last_ip`, `location`,
+  rotation URL; ошибки coarse; runtime rate-limit (500/min) покрывает
+  серийные check; per-op таймауты gateway: check 45с, import 15с.
 
 ### Profile cookie queue (WMM-20260928-02, accepted)
 
@@ -727,9 +760,10 @@ Control-plane (`/api/v1`, session-пользователь, CSRF на POST; пя
 (`src/control-plane/distribute-serializers.js` — только ids/счётчики).
 Прочее из upstream — fallback 503 `RUNTIME_UNAVAILABLE`. Реестр операций
 in-memory: рестарт runtime теряет операцию → poll 404 → GUI закрывает
-модалку (документированное reconcile-поведение). Single-check, timezone,
-import/rotation, CP settings-поверхность и смена axios-таймаута — вне
-скоупа (отдельные срезы). GUI: кнопка «Распределить» (used/all), модалка
+модалку (документированное reconcile-поведение). Одиночный check, timezone
+и импорт текстом реализованы отдельным срезом WMM-20261207-03 (раздел
+«User proxy catalogue»); rotation URL, экспорт и «check selected» — вне
+скоупа. GUI: кнопка «Распределить» (used/all), модалка
 прогресса (poll 1.5с, счётчики, стоп, truncated-нотис, resume через
 `/active` при mount), confirm apply.
 
@@ -942,6 +976,7 @@ internal-граница (см. ниже), либо неизвестный лок
 | `PROXY_NOT_FOUND` | 404 | Прокси не найден |
 | `PROXY_DUPLICATE` | 409 | Дубликат прокси |
 | `PROXY_IN_USE` | 409 | Прокси используется профилем |
+| `PROXY_CHECK_FAILED` | 502 | Ошибка ротации/транспорта при check прокси |
 | `INVALID_PROXY_INPUT` | 400 | Невалидный ввод прокси |
 | `INVALID_COOKIE_INPUT` | 400 | Невалидный ввод cookies |
 | `INVALID_EXTENSION_INPUT` | 400 | Невалидный ввод расширения |

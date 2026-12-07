@@ -5,6 +5,7 @@
         <h1 class="text-xl font-bold">{{ t('proxies.title') }}</h1>
         <div class="flex items-center gap-2">
           <a-button @click="handleRefresh" :loading="proxiesStore.loading">{{ t('common.refresh') }}</a-button>
+          <a-button v-if="canDistribute" @click="importModalOpen = true">{{ t('proxies.bulkImport') }}</a-button>
           <a-button v-if="canDistribute" type="primary" @click="showAddModal">{{ t('proxies.add') }}</a-button>
           <a-dropdown v-if="canDistribute">
             <a-button type="primary">{{ t('proxies.distribute') }}</a-button>
@@ -44,6 +45,8 @@
           </template>
           <template v-if="column.key === 'actions'">
             <a-space>
+              <a-button size="small" :loading="checkingId === record.id"
+                @click="handleCheck(record)">{{ t('proxies.check') }}</a-button>
               <a-button size="small" @click="showEditModal(record)">{{ t('common.edit') }}</a-button>
               <a-button size="small" danger @click="openSingleDelete(record)">{{ t('common.delete') }}</a-button>
             </a-space>
@@ -64,6 +67,8 @@
 
     <ConfirmDeleteModal v-model:open="singleDeleteOpen" :title="t('proxies.deleteConfirmTitle')"
       :message="t('confirmDelete.warning')" :loading="singleDeleteLoading" @confirm="confirmSingleDelete" />
+
+    <ProxyBulkImportModal v-model:open="importModalOpen" @imported="onProxiesImported" />
   </div>
 </template>
 
@@ -77,6 +82,7 @@ import { useAppStore } from '../stores/app.js';
 import { useTableScroll } from '../composables/useTableScroll.js';
 import ProxyModal from './ProxyModal.vue';
 import ConfirmDeleteModal from '../components/ConfirmDeleteModal.vue';
+import ProxyBulkImportModal from '../components/ProxyBulkImportModal.vue';
 import DistributeProgressModal from './DistributeProgressModal.vue';
 import { createPageSizeStore } from '../utils/page-size.js';
 
@@ -98,6 +104,11 @@ const editingProxy = ref(null);
 const singleDeleteOpen = ref(false);
 const pendingDeleteProxy = ref(null);
 const singleDeleteLoading = ref(false);
+
+// WMM-20261207-03: единичная проверка (loading по одной строке) + модалка
+// массового импорта.
+const checkingId = ref(null);
+const importModalOpen = ref(false);
 
 const tableContainer = ref(null);
 const { scrollY } = useTableScroll(tableContainer);
@@ -128,7 +139,7 @@ const columns = [
   { title: t('proxies.columns.type'), key: 'type', width: 90 },
   { title: t('proxies.columns.connection'), key: 'connection', width: 220 },
   { title: t('proxies.columns.auth'), key: 'auth', width: 110 },
-  { title: t('common.actions'), key: 'actions', width: 180 },
+  { title: t('common.actions'), key: 'actions', width: 260 },
 ];
 
 function typeColor(type) {
@@ -192,6 +203,49 @@ function onDistributeError() {
 function openSingleDelete(record) {
   pendingDeleteProxy.value = record;
   singleDeleteOpen.value = true;
+}
+
+// WMM-20261207-03: проверка одной строки. ok:false — это успешный ответ
+// (мёртвый прокси), показываем ip/timezone либо ошибку; 502 rotation —
+// отдельное сообщение. Никаких credentials в тостах.
+async function handleCheck(record) {
+  if (checkingId.value !== null) return;
+  checkingId.value = record.id;
+  try {
+    const result = await proxiesStore.check(record.id);
+    if (result && result.ok) {
+      message.success(t('proxies.checkOk', {
+        ip: result.ip || '—',
+        timezone: result.timezone || '—',
+      }));
+    } else if (result && result.error && /rotation/i.test(result.error)) {
+      message.error(t('proxies.checkRotationFailed'));
+    } else {
+      message.warning(t('proxies.checkFailed'));
+    }
+    proxiesStore.fetchAll();
+  } catch (err) {
+    if (err && err.code === 'PROXY_CHECK_FAILED') {
+      message.error(t('proxies.checkRotationFailed'));
+    } else if (err && err.code === 'PROXY_NOT_FOUND') {
+      message.error(t('proxies.notFound'));
+    } else {
+      message.error((err && err.message) || t('proxies.checkFailed'));
+    }
+  } finally {
+    checkingId.value = null;
+  }
+}
+
+function onProxiesImported(data) {
+  importModalOpen.value = false;
+  if (data) {
+    message.success(t('proxies.importResult', {
+      count: data.count,
+      duplicates: data.duplicate_count,
+    }));
+  }
+  proxiesStore.fetchAll();
 }
 
 async function confirmSingleDelete() {

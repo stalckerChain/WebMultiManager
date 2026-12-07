@@ -240,3 +240,187 @@ describe('control-plane proxy catalogue', () => {
     expect(called).toBe(0);
   });
 });
+
+// WMM-20261207-03: check/import через CP поверх литерального gateway-allowlist
+// на /api/internal/proxy-ops. Паттерны — CRUD-блок выше: session+CSRF до
+// любого runtime-контакта, строгая валидация, allowlist-сериализация,
+// стабильные коды ошибок без echo.
+describe('control-plane proxy check/import', () => {
+  it('check denies unauthenticated/CSRF-less calls before runtime contact', async () => {
+    let called = 0;
+    const app = buildApp({ runtimeRequest: async () => { called += 1; return { status: 200, body: { ok: true, ip: '1.1.1.1', timezone: null, error: null } }; } });
+    expect((await request(app).post('/api/v1/proxies/1/check')).status).toBe(401);
+    expect((await request(app).post('/api/v1/proxies/import').send({ text: 'h:8080' })).status).toBe(401);
+    const alice = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const noCsrf = await request(app).post('/api/v1/proxies/1/check').set('Cookie', alice.cookie);
+    expect(noCsrf.status).toBe(403);
+    expect(noCsrf.body.error.code).toBe('CSRF_FAILED');
+    const importNoCsrf = await request(app).post('/api/v1/proxies/import')
+      .set('Cookie', alice.cookie).send({ text: 'h.example.com:8080' });
+    expect(importNoCsrf.status).toBe(403);
+    expect(called).toBe(0);
+  });
+
+  it('check validates id/query before runtime contact and forwards the op', async () => {
+    const seen = [];
+    const app = buildApp({
+      runtimeRequest: async (call) => {
+        seen.push(call);
+        if (call.op === 'checkProxy') return { status: 200, body: { ok: true, ip: '1.2.3.4', timezone: 'UTC', error: null } };
+        throw unavailable();
+      },
+    });
+    const alice = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const H = { Cookie: alice.cookie, 'x-csrf-token': alice.csrf };
+    for (const id of ['0', '-1', '1.5', '01', '99999999999999999999']) {
+      const res = await request(app).post(`/api/v1/proxies/${id}/check`).set(H);
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe('INVALID_PROXY_INPUT');
+    }
+    expect((await request(app).post('/api/v1/proxies/1/check?x=1').set(H)).status).toBe(400);
+    expect(seen.length).toBe(0);
+
+    const ok = await request(app).post('/api/v1/proxies/7/check').set(H);
+    expect(ok.status).toBe(200);
+    expect(ok.body).toEqual({ ok: true, ip: '1.2.3.4', timezone: 'UTC', error: null });
+    expect(seen[0].op).toBe('checkProxy');
+    expect(seen[0].proxyId).toBe(7);
+    expect(seen[0].timeoutMs).toBe(45000);
+  });
+
+  it('check serializes allowlist only (no credentials/last_ip/rotation)', async () => {
+    const app = buildApp({
+      runtimeRequest: async (call) => {
+        if (call.op === 'checkProxy') {
+          return {
+            status: 200,
+            body: {
+              ok: true, ip: '1.2.3.4', timezone: 'UTC', error: null,
+              username: 'leak-u', password: 'leak-p', last_ip: '9.9.9.9',
+              location: 'DE(Germany)', proxy_rotation_url: 'http://leak.example/r',
+            },
+          };
+        }
+        throw unavailable();
+      },
+    });
+    const alice = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const res = await request(app).post('/api/v1/proxies/1/check')
+      .set('Cookie', alice.cookie).set('x-csrf-token', alice.csrf);
+    expect(res.status).toBe(200);
+    expect(Object.keys(res.body).sort()).toEqual(['error', 'ip', 'ok', 'timezone']);
+    const raw = JSON.stringify(res.body);
+    expect(raw).not.toContain('leak-u');
+    expect(raw).not.toContain('leak-p');
+    expect(raw).not.toContain('9.9.9.9');
+    expect(raw).not.toContain('leak.example');
+  });
+
+  it('check maps upstream 404/400/502/timeout to stable codes', async () => {
+    const app = buildApp({
+      runtimeRequest: async (call) => {
+        if (call.op === 'checkProxy') {
+          if (call.proxyId === 404) throw upstreamError(404, { code: 'PROXY_NOT_FOUND' });
+          if (call.proxyId === 400) throw upstreamError(400, { code: 'INVALID_PROXY_INPUT' });
+          if (call.proxyId === 502) throw upstreamError(502, { code: 'PROXY_ROTATION_FAILED' });
+          throw unavailable();
+        }
+        throw unavailable();
+      },
+    });
+    const alice = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const H = { Cookie: alice.cookie, 'x-csrf-token': alice.csrf };
+    const nf = await request(app).post('/api/v1/proxies/404/check').set(H);
+    expect(nf.status).toBe(404);
+    expect(nf.body.error.code).toBe('PROXY_NOT_FOUND');
+    const bad = await request(app).post('/api/v1/proxies/400/check').set(H);
+    expect(bad.status).toBe(400);
+    expect(bad.body.error.code).toBe('INVALID_PROXY_INPUT');
+    // Ротация/транспорт — 502, а не 503 (E2E-контракт TASK.md §8).
+    const rot = await request(app).post('/api/v1/proxies/502/check').set(H);
+    expect(rot.status).toBe(502);
+    expect(rot.body.error.code).toBe('PROXY_CHECK_FAILED');
+    const timeout = await request(app).post('/api/v1/proxies/9/check').set(H);
+    expect(timeout.status).toBe(503);
+    expect(timeout.body.error.code).toBe('RUNTIME_UNAVAILABLE');
+  });
+
+  it('dead proxy stays 200 ok:false (not an error status)', async () => {
+    const app = buildApp({
+      runtimeRequest: async () => ({ status: 200, body: { ok: false, ip: null, timezone: null, error: 'Proxy connection failed' } }),
+    });
+    const alice = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const res = await request(app).post('/api/v1/proxies/1/check')
+      .set('Cookie', alice.cookie).set('x-csrf-token', alice.csrf);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ok: false, ip: null, timezone: null, error: 'Proxy connection failed' });
+  });
+
+  it('import validates strictly, forwards the op and returns counters only', async () => {
+    const seen = [];
+    const app = buildApp({
+      runtimeRequest: async (call) => {
+        seen.push(call);
+        if (call.op === 'importProxies') return { status: 201, body: { count: 2, duplicate_count: 1, proxies: [{ username: 'leak' }] } };
+        throw unavailable();
+      },
+    });
+    const alice = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const H = { Cookie: alice.cookie, 'x-csrf-token': alice.csrf };
+
+    for (const body of [
+      {},
+      { text: '' },
+      { text: 'a'.repeat(100001) },
+      { text: 'h:8080', mode: 'all' },
+      { text: 42 },
+      ['h:8080'],
+    ]) {
+      const res = await request(app).post('/api/v1/proxies/import').set(H).send(body);
+      expect(res.status, JSON.stringify(body).slice(0, 40)).toBe(400);
+      expect(res.body.error.code).toBe('INVALID_PROXY_INPUT');
+    }
+    expect((await request(app).post('/api/v1/proxies/import?x=1').set(H).send({ text: 'h:8080' })).status).toBe(400);
+    expect(seen.length).toBe(0);
+
+    const ok = await request(app).post('/api/v1/proxies/import').set(H)
+      .send({ text: 'a.example.com:8080\nb.example.com:8080' });
+    expect(ok.status).toBe(201);
+    expect(ok.body).toEqual({ count: 2, duplicate_count: 1 });
+    // Никаких строк/credentials из upstream в ответе.
+    expect(JSON.stringify(ok.body)).not.toContain('leak');
+    expect(JSON.stringify(ok.body)).not.toContain('a.example.com');
+    expect(seen[0].op).toBe('importProxies');
+    expect(seen[0].timeoutMs).toBe(15000);
+    expect(seen[0].body).toEqual({ text: 'a.example.com:8080\nb.example.com:8080' });
+  });
+
+  it('malformed upstream check/import serializations become RUNTIME_UNAVAILABLE', async () => {
+    const app = buildApp({
+      runtimeRequest: async (call) => {
+        if (call.op === 'checkProxy') return { status: 200, body: { ok: 'yes' } };
+        if (call.op === 'importProxies') return { status: 201, body: { count: -1, duplicate_count: 0 } };
+        throw unavailable();
+      },
+    });
+    const alice = await createRunningUser(app, 'alice', 'alice-secure-pw-01');
+    const H = { Cookie: alice.cookie, 'x-csrf-token': alice.csrf };
+    const badCheck = await request(app).post('/api/v1/proxies/1/check').set(H);
+    expect(badCheck.status).toBe(503);
+    expect(badCheck.body.error.code).toBe('RUNTIME_UNAVAILABLE');
+    const badImport = await request(app).post('/api/v1/proxies/import').set(H).send({ text: 'h:8080' });
+    expect(badImport.status).toBe(503);
+    expect(badImport.body.error.code).toBe('RUNTIME_UNAVAILABLE');
+  });
+
+  it('non-running registry denies check/import without runtime contact', async () => {
+    let called = 0;
+    const app = buildApp({ runtimeRequest: async () => { called += 1; return { status: 200, body: {} }; } });
+    users.createUser(database, { login: 'alice', password: 'alice-secure-pw-01' });
+    const login = await request(app).post('/api/v1/auth/login').send({ login: 'alice', password: 'alice-secure-pw-01' });
+    const H = { Cookie: loginCookies(login), 'x-csrf-token': login.body.csrfToken };
+    expect((await request(app).post('/api/v1/proxies/1/check').set(H)).status).toBe(409);
+    expect((await request(app).post('/api/v1/proxies/import').set(H).send({ text: 'h:8080' })).status).toBe(409);
+    expect(called).toBe(0);
+  });
+});

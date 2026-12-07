@@ -38,6 +38,21 @@ const RUNTIME_PROFILE_MAX_BODY_BYTES = 64 * 1024;
 const RUNTIME_PROFILE_BATCH_MAX_BODY_BYTES = 1024 * 1024;
 const RUNTIME_PROFILE_MAX_RESPONSE_BYTES = 256 * 1024;
 
+// WMM-20261207-03: per-op бюджеты check/import (прецедент
+// RUNTIME_BROWSER_START_TIMEOUT_MS). Check: rotate 10с + 3с sleep +
+// check (http → socks5 fallback, до 20с) + timezone 5с + запас → 45с.
+// Import — локальный парс без сети → 15с. Текст import до 100000 симв.
+// + обёртка → отдельный body-limit 128 КиБ (не 64 КиБ CRUD).
+const RUNTIME_PROXY_CHECK_TIMEOUT_MS = 45000;
+const RUNTIME_PROXY_IMPORT_TIMEOUT_MS = 15000;
+const RUNTIME_PROXY_IMPORT_MAX_BODY_BYTES = 128 * 1024;
+
+function proxyTimeoutForOp(op) {
+  if (op === 'checkProxy') return RUNTIME_PROXY_CHECK_TIMEOUT_MS;
+  if (op === 'importProxies') return RUNTIME_PROXY_IMPORT_TIMEOUT_MS;
+  return RUNTIME_PROFILE_TIMEOUT_MS;
+}
+
 // Literal runtime method+path map. profileId (UUID) is the only variable
 // segment and is substituted only after validation in the router; the
 // gateway re-validates the final path shape before connecting.
@@ -55,6 +70,11 @@ const RUNTIME_PROFILE_OPS = Object.freeze({
   createProxy: Object.freeze({ method: 'POST', path: '/api/proxies' }),
   updateProxy: Object.freeze({ method: 'PUT', path: '/api/proxies/:proxyId' }),
   deleteProxy: Object.freeze({ method: 'DELETE', path: '/api/proxies/:proxyId' }),
+  // WMM-20261207-03: check/import живут на отдельном internal-адаптере
+  // (/api/internal/proxy-ops), а не на /api/proxies — legacy-контракт
+  // «check/import недоступны» остаётся закрытым.
+  checkProxy: Object.freeze({ method: 'POST', path: '/api/internal/proxy-ops/:proxyId/check' }),
+  importProxies: Object.freeze({ method: 'POST', path: '/api/internal/proxy-ops/import' }),
   listExtensions: Object.freeze({ method: 'GET', path: '/api/extensions' }),
   uploadExtension: Object.freeze({ method: 'POST', path: '/api/extensions', binary: true }),
   updateExtension: Object.freeze({ method: 'PATCH', path: '/api/extensions/:extensionId' }),
@@ -214,6 +234,11 @@ function isAllowedRuntimePath(path) {
   // allowlisted here; the router rejects them before any runtime contact.
   const px = String(path || '').match(/^\/api\/proxies\/([^/]+)$/);
   if (px) return isCanonicalGatewayProxyId(px[1]);
+  // WMM-20261207-03: check/import на отдельном internal-адаптере. import —
+  // литеральный путь; check — только канонический положительный integer.
+  if (path === '/api/internal/proxy-ops/import') return true;
+  const po = String(path || '').match(/^\/api\/internal\/proxy-ops\/([^/]+)\/check$/);
+  if (po) return isCanonicalGatewayProxyId(po[1]);
   if (/^\/api\/extensions\/(?:[0-9a-f-]{36}|[A-Za-z0-9_-]{1,128})$/i.test(path)) return true;
   const m = path.match(/^\/api\/profiles\/([^/]+)(\/(regenerate|assign-email))?$/);
   if (!m) return false;
@@ -242,6 +267,9 @@ function isAllowedRuntimeMethod(method, path) {
   if (/^\/api\/proxies\/[^/]+$/.test(String(path || ''))) {
     return m === 'GET' || m === 'PUT' || m === 'DELETE';
   }
+  // WMM-20261207-03: обе операции proxy-ops — только POST.
+  if (path === '/api/internal/proxy-ops/import') return m === 'POST';
+  if (/^\/api\/internal\/proxy-ops\/[^/]+\/check$/.test(String(path || ''))) return m === 'POST';
   const pm = path.match(/^\/api\/profiles\/[^/]+(\/([^/]+))?$/);
   if (!pm) return false;
   const suffix = pm[2] || '';
@@ -536,7 +564,7 @@ function requestRuntime({
   scheduleId,
   occurrenceId,
   body,
-  timeoutMs = RUNTIME_PROFILE_TIMEOUT_MS,
+  timeoutMs,
   responseLimit = RUNTIME_PROFILE_MAX_RESPONSE_BYTES,
   requestFn,
 } = {}) {
@@ -550,6 +578,9 @@ function requestRuntime({
   }
   const def = RUNTIME_PROFILE_OPS[op] || RUNTIME_AUTOMATION_OPS[op] || RUNTIME_SCHEDULER_OPS[op];
   if (!def) return Promise.reject(gatewayUnavailable('unknown operation'));
+  // WMM-20261207-03: per-op бюджет по умолчанию (check 45с / import 15с,
+  // остальные — прежние 5с); явный timeoutMs вызывающего остаётся выше.
+  const effectiveTimeout = timeoutMs !== undefined ? timeoutMs : proxyTimeoutForOp(op);
   let path = def.path;
   if (path.includes(':profileId')) {
     if (typeof profileId !== 'string' || !PROFILE_ID_RE.test(profileId)) {
@@ -604,7 +635,9 @@ function requestRuntime({
     }
     const maxBody = op === 'batchCreate'
       ? RUNTIME_PROFILE_BATCH_MAX_BODY_BYTES
-      : RUNTIME_PROFILE_MAX_BODY_BYTES;
+      : op === 'importProxies'
+        ? RUNTIME_PROXY_IMPORT_MAX_BODY_BYTES
+        : RUNTIME_PROFILE_MAX_BODY_BYTES;
     if (Buffer.byteLength(payload, 'utf8') > maxBody) {
       return Promise.reject(gatewayUnavailable('body too large'));
     }
@@ -632,7 +665,7 @@ function requestRuntime({
         path,
         method: def.method,
         headers,
-        timeout: timeoutMs,
+        timeout: effectiveTimeout,
         agent: false,
       },
       (res) => {
@@ -693,7 +726,7 @@ function requestRuntime({
       reject(gatewayUnavailable('upstream timeout'));
     });
     req.on('error', () => reject(gatewayUnavailable('upstream connection failed')));
-    req.setTimeout(timeoutMs);
+    req.setTimeout(effectiveTimeout);
     if (payload !== null) req.write(payload);
     req.end();
   });
@@ -1358,6 +1391,10 @@ module.exports = {
   RUNTIME_PROFILE_MAX_BODY_BYTES,
   RUNTIME_PROFILE_BATCH_MAX_BODY_BYTES,
   RUNTIME_PROFILE_MAX_RESPONSE_BYTES,
+  RUNTIME_PROXY_CHECK_TIMEOUT_MS,
+  RUNTIME_PROXY_IMPORT_TIMEOUT_MS,
+  RUNTIME_PROXY_IMPORT_MAX_BODY_BYTES,
+  proxyTimeoutForOp,
   RUNTIME_PROFILE_OPS,
   isAllowedRuntimePath,
   isAllowedRuntimeMethod,

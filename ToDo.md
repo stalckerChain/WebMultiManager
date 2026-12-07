@@ -175,7 +175,13 @@ CHANGELOG Unreleased записан).
     CloakBrowser, start-time check и v1-only UI. Финальный Linux Docker smoke:
     **109/0**; evidence: [PROXY_CATALOGUE_RESULT.md](docs/PROXY_CATALOGUE_RESULT.md).
     Check/rotation/import/export/distribution остаются отдельными задачами с
-    SSRF/outbound threat model.
+    SSRF/outbound threat model. ~~Check/timezone/import закрыты
+    WMM-20261207-03~~ ✅ — CP `POST /api/v1/proxies/:proxyId/check` +
+    `POST /api/v1/proxies/import` поверх internal-адаптера
+    `/api/internal/proxy-ops` с зафиксированной outbound-моделью; остаются
+    export прокси и задание `proxy_rotation_url` (отдельные задачи:
+    формат выгрузки credentials и пользовательский rotation URL —
+    отдельные security-вопросы).
 12. ~~Dev Docker workflow для UI/API (WMM-20260926-03)~~ ✅ — стабильный
     runtime image, read-only source bind mount + Node watch для control plane,
     host Vite same-origin proxy и обязательный clean production build/smoke

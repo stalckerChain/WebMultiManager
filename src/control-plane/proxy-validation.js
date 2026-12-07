@@ -88,6 +88,13 @@ function invalidProxyInput(message) {
   return err;
 }
 
+// WMM-20261207-03: bulk import текстом. Ровно один ключ {text}, длина
+// 1..100000 симв. (наследие legacy proxyImportSchema, src/api/validate.js);
+// парс/дедуп — на runtime. Unknown keys отклоняются (.strict()).
+const proxyImportSchema = z.object({
+  text: z.string().min(1).max(100000),
+}).strict();
+
 function parseProxyIdOrThrow(value) {
   if (!isCanonicalProxyId(value)) throw invalidProxyInput('Invalid proxy id');
   return Number(String(value));
@@ -104,6 +111,7 @@ module.exports = {
   isCanonicalProxyId,
   proxyWriteSchema,
   proxyUpdateSchema,
+  proxyImportSchema,
   invalidProxyInput,
   parseProxyIdOrThrow,
   parseOrThrow,

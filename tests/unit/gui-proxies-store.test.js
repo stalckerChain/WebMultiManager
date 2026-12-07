@@ -71,15 +71,37 @@ describe('proxies store (v1 only)', () => {
     expect(store.proxies[0].id).toBe(2);
   });
 
-  it('exposes no legacy import/check distribution actions (single-check остаётся вне среза)', async () => {
+  it('exposes check/import actions of the v1 slice, no legacy bulk-check', async () => {
     const store = useProxiesStore();
+    // WMM-20261207-03: единичный check и import — часть среза.
+    expect(store.check).toBeTypeOf('function');
+    expect(store.importProxies).toBeTypeOf('function');
+    // Массовая проверка выбранных строк не реализуется (bulk-чек покрыт
+    // distribute preview); legacy-имена из desktop не возвращаются.
     expect(store.importBulk).toBeUndefined();
-    expect(store.check).toBeUndefined();
+    expect(store.checkSelected).toBeUndefined();
     expect(store.previewDistribution).toBeUndefined();
     // WMM-20261013-02: фоновая операция вместо синхронного preview.
     expect(store.startPreview).toBeTypeOf('function');
     expect(store.stopPreview).toBeTypeOf('function');
     expect(store.applyDistribute).toBeTypeOf('function');
+  });
+
+  it('check posts with a 60s per-request timeout (server budget 45s)', async () => {
+    client.post.mockResolvedValue({ data: { ok: true, ip: '1.2.3.4', timezone: 'UTC', error: null } });
+    const store = useProxiesStore();
+    const result = await store.check(7);
+    expect(client.post).toHaveBeenCalledWith('/api/v1/proxies/7/check', undefined, { timeout: 60000 });
+    expect(result.ok).toBe(true);
+    expect(result.ip).toBe('1.2.3.4');
+  });
+
+  it('importProxies posts the text and returns counters', async () => {
+    client.post.mockResolvedValue({ data: { count: 2, duplicate_count: 1 } });
+    const store = useProxiesStore();
+    const result = await store.importProxies('a:8080\nb:8080');
+    expect(client.post).toHaveBeenCalledWith('/api/v1/proxies/import', { text: 'a:8080\nb:8080' });
+    expect(result).toEqual({ count: 2, duplicate_count: 1 });
   });
 
   it('loading flag toggles around fetchAll', async () => {

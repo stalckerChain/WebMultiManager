@@ -83,15 +83,22 @@ describe('gui fixed table layout contract', () => {
     // Profiles keeps multi-select; the v1 proxy catalogue (WMM-20260926-02)
     // is refresh/create/edit/guarded-single-delete only. WMM-20261013-02 adds
     // the background distribute operation (preview/stop/apply) with its own
-    // progress modal — no row selection, no bulk import. Review C: Add
-    // stays visible next to the Distribute dropdown at any catalogue size.
+    // progress modal — no row selection. WMM-20261207-03 adds a per-row Check
+    // button and a Bulk Import modal — still without row selection (bulk
+    // checking is the distribute preview's job). Review C: Add stays visible
+    // next to the Distribute dropdown at any catalogue size.
     const profiles = read(profilesPath);
     expect(profiles).toMatch(/row-selection/);
     expect(profiles).toMatch(/:row-selection="rowSelection"/);
     const proxies = read(proxiesPath);
     expect(proxies).not.toMatch(/row-selection/);
     expect(proxies).not.toMatch(/selectedRowKeys/);
-    expect(proxies).not.toMatch(/bulkImport|importBulk|handleCheck/);
+    // Никаких массовых действий по выделенным строкам (checkSelected и пр.).
+    expect(proxies).not.toMatch(/selectedRowKeys|handleCheckSelected|checkSelected/);
+    // WMM-20261207-03: per-row check + bulk import modal присутствуют.
+    expect(proxies).toMatch(/handleCheck/);
+    expect(proxies).toMatch(/ProxyBulkImportModal/);
+    expect(proxies).toMatch(/importModalOpen/);
     expect(proxies).toMatch(/DistributeProgressModal/);
     expect(proxies).toMatch(/onDistributeMenu/);
     // Review C: showAddModal доступен и при v-if canDistribute, и в v-else —

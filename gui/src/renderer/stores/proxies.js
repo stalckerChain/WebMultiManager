@@ -4,8 +4,9 @@ import client from '../api/client.js';
 
 // WMM-20260926-02: server-compatible proxy catalogue over the versioned
 // control-plane API only. No legacy /api/proxies, Electron, Node, storage
-// or local filesystem access. Check/import/distribution/rotation are not
-// part of this slice and have no store actions.
+// or local filesystem access. Distribution (WMM-20261013-02) and check/
+// import (WMM-20261207-03) go through their own versioned v1 endpoints;
+// rotation URL setting and export are not part of this slice.
 export const useProxiesStore = defineStore('proxies', () => {
   const proxies = ref([]);
   const loading = ref(false);
@@ -73,6 +74,21 @@ export const useProxiesStore = defineStore('proxies', () => {
     return data;
   }
 
+  // WMM-20261207-03: единичная проверка. Серверный бюджет — 45с (rotate +
+  // check + timezone), дефолтный axios-таймаут 30с слишком мал → per-request
+  // 60с. Ответ — allowlist {ok, ip, timezone, error}; ok:false это 200.
+  async function check(id) {
+    const { data } = await client.post(`/api/v1/proxies/${id}/check`, undefined, { timeout: 60000 });
+    return data;
+  }
+
+  // WMM-20261207-03: массовый импорт текстом. Ответ — только счётчики
+  // {count, duplicate_count}; таблица обновляется вызывающим через fetchAll.
+  async function importProxies(text) {
+    const { data } = await client.post('/api/v1/proxies/import', { text });
+    return data;
+  }
+
   return {
     proxies,
     loading,
@@ -81,6 +97,8 @@ export const useProxiesStore = defineStore('proxies', () => {
     create,
     update,
     remove,
+    check,
+    importProxies,
     startPreview,
     getActivePreview,
     getPreview,

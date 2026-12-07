@@ -31,41 +31,24 @@ function isValidOperationId(value) {
   return typeof value === 'string' && OP_UUID_RE.test(value);
 }
 
-// Production-эквивалент performProxyCheck из legacy src/api/proxies.js
-// (rotate + 3с sleep + check на примитивах src/proxy). Timezone здесь
-// намеренно НЕ вызывается (персист только is_active/last_ip).
+// Production-эквивалент performProxyCheck (rotate + 3с sleep + check) —
+// общий контракт с runtime-срезом check (WMM-20261207-03, src/services/
+// proxy-check.js). Timezone здесь намеренно НЕ вызывается (персист только
+// is_active/last_ip) — см. createDefaultPersistFn.
 function createDefaultCheckFn() {
-  return async function checkProxyForDistribute(proxy) {
-    const { rotateProxy, checkProxy } = require('../proxy');
-    if (proxy.proxy_rotation_url) {
-      await rotateProxy(proxy.proxy_rotation_url);
-      await new Promise((resolve) => setTimeout(resolve, 3000));
-    }
-    return checkProxy({
-      type: proxy.type,
-      host: proxy.host,
-      port: proxy.port,
-      username: proxy.username,
-      password: proxy.password,
-    });
-  };
+  const { performProxyCheck } = require('./proxy-check');
+  return (proxy) => performProxyCheck(proxy);
 }
 
 // Персист результата одной проверки (эквивалент persistProxyCheckResult без
 // timezone). better-sqlite3 синхронные записи из воркеров сериализуются
 // event loop; параллельность — только в сетевом ожидании checkFn.
 function createDefaultPersistFn(deps) {
+  const { persistProxyCheckResult } = require('./proxy-check');
   return function persistCheckResult(proxy, result) {
     const { proxyQueries, db } = deps;
-    if (result && result.ok) {
-      proxyQueries.updateLastIp(proxy.id, result.ip);
-      proxyQueries.updateActive(proxy.id, true);
-      if (result.detectedType && result.detectedType !== proxy.type) {
-        db.prepare('UPDATE proxies SET type = ? WHERE id = ?').run(result.detectedType, proxy.id);
-      }
-    } else {
-      proxyQueries.updateActive(proxy.id, false);
-    }
+    // withTimezone=false — distribute не резолвит timezone (прежний контракт).
+    return persistProxyCheckResult(proxy, result, proxyQueries, db, { withTimezone: false });
   };
 }
 

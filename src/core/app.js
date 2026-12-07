@@ -22,6 +22,10 @@ const { router: internalRouter } = require('../api/internal');
 const settingsRouter = require('../api/settings');
 const backupsRouter = require('../api/backups');
 const distributeRouter = require('../api/distribute').router;
+// WMM-20261207-03: narrow check/import adapter — the only Bearer-authenticated
+// proxy check/import surface used by the control plane gateway. The legacy
+// /api/proxies router stays unmounted (check/import/timezone there are 404).
+const proxyOpsRouter = require('../api/proxy-ops');
 const { createAutomationRuntimeRouter } = require('../api/automation-runtime');
 const { setupWebSocket } = require('./websocket');
 
@@ -104,6 +108,7 @@ app.use('/api/internal', internalRouter);
 app.use('/api/internal/backups', backupsRouter);
 app.use('/api/settings', settingsRouter);
 app.use('/api/internal/distribute', distributeRouter);
+app.use('/api/internal/proxy-ops', proxyOpsRouter);
 
 // WMM-20261010-04 slice 2: the legacy automation surface (account-setup,
 // projects, matrix, runs, internal/runs, schedules routers + the 410 stub +
