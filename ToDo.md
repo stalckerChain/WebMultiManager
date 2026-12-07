@@ -148,6 +148,13 @@ DELETE в profile-launch, `waitForTerminal` в proxy-distribute, детерми�
 хостового load-gate spy'ем `os` в 3 файлах; полный прогон 155/155
 0 FAIL дважды подряд, lint 0 errors/43 warnings = baseline, оба smoke PASS;
 CHANGELOG Unreleased записан).
+**WMM-20261207-02 dev-стенд без Docker** COMPLETED 2026-12-07
+(ланчер: CP → userId админа из БД → runtime с тем же токеном →
+`registry.setState('running')`, пароль переживает рестарт; `withLoopback`
+на все gateway-транспорты + stream-bridge по `WEBMM_DEV_RUNTIME_URL`;
+E2E: profiles 200/201, proxies 200, browser/status = runtime-DTO,
+GUI-прокси 200; vitest 0 FAIL ×2, lint = baseline, оба smoke PASS;
+CHANGELOG Unreleased записан).
 
 1. ~~Установить зависимости и зафиксировать test baseline унаследованного кода~~ ✅ ([docs/TEST_BASELINE.md](docs/TEST_BASELINE.md))
 2. ~~Удалить Multi-Control, OS input и window arranger~~ ✅ ([docs/DESKTOP_REMOVAL_RESULT.md](docs/DESKTOP_REMOVAL_RESULT.md))

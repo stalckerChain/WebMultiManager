@@ -139,17 +139,27 @@ function createControlPlaneRouter(options = {}) {
   const runtimeAuthKey = options.runtimeAuthKey !== undefined
     ? options.runtimeAuthKey
     : (process.env.WEBMM_RUNTIME_AUTH_KEY || null);
-  const gatewayFetch = options.gatewayFetch || fetchRuntimeHealth;
+  // DEV ONLY: without a Docker daemon the user runtime runs as a host process
+  // and the gateway dials it over loopback instead of `runtime-<suffix>:3000`.
+  // Enabled exclusively by WEBMM_DEV_RUNTIME_URL; production never sets it, so
+  // the fixed-target container path stays the default.
+  const devLoopback = require('./webmm-dev-host-runtime');
+  const loopbackTarget = devLoopback.resolveLoopbackTarget(process.env);
   // Injectable typed runtime transport for the profile slice (tests stub
   // this; production uses the fixed-target gateway client above).
-  const profileRequest = options.runtimeRequest || requestRuntime;
+  // With WEBMM_DEV_RUNTIME_URL set, every gateway client below dials the
+  // host-run runtime instead of the container DNS alias. Partial application:
+  // the per-op allowlist still runs first and only the transport is replaced.
+  const withLoopback = (fn) => (loopbackTarget ? (call) => fn({ ...call, requestFn: devLoopback.createLoopbackRequestFn(loopbackTarget) }) : fn);
+  const gatewayFetch = withLoopback(options.gatewayFetch || fetchRuntimeHealth);
+  const profileRequest = options.runtimeRequest || withLoopback(requestRuntime);
   // Injectable typed runtime transport for the browser lifecycle slice.
-  const browserRequest = options.browserRequest || requestBrowserRuntime;
+  const browserRequest = options.browserRequest || withLoopback(requestBrowserRuntime);
   // Injectable typed runtime transport for the cookie slice.
-  const cookieRequest = options.cookieRequest || requestCookieRuntime;
+  const cookieRequest = options.cookieRequest || withLoopback(requestCookieRuntime);
   // Injectable typed runtime transport for the backup export slice.
-  const backupRequest = options.backupRequest || requestBackupRuntime;
-  const automationRequest = options.automationRequest || requestAutomationRuntime;
+  const backupRequest = options.backupRequest || withLoopback(requestBackupRuntime);
+  const automationRequest = options.automationRequest || withLoopback(requestAutomationRuntime);
   const streamRegistry = options.streamRegistry || null;
 
   // --- Auth ---------------------------------------------------------------
@@ -945,7 +955,7 @@ function createControlPlaneRouter(options = {}) {
   // (фоновая операция: POST -> 202, poll, stop, синхронный apply). Сессия
   // + CSRF на мутациях; строгие zod-схемы; allowlist-сериализаторы;
   // operation_id при 409 едет топ-полем (GUI не читает details).
-  const distributeRequest = options.distributeRequest || ((...args) => require('./runtime-gateway').requestDistributeRuntime(...args));
+  const distributeRequest = withLoopback(options.distributeRequest || ((...args) => require('./runtime-gateway').requestDistributeRuntime(...args)));
   const distributeValidation = require('./distribute-validation');
   const distributeSerializers = require('./distribute-serializers');
 
@@ -1852,7 +1862,7 @@ function createControlPlaneRouter(options = {}) {
     try {
       if (req.query && Object.keys(req.query).length) throw Object.assign(new Error('query'), { code: 'INVALID_SCHEDULE_INPUT' });
       const { requestSchedulerRuntime } = require('./runtime-gateway');
-      const invoke = (options.schedulerRequest || requestSchedulerRuntime).bind(null);
+      const invoke = withLoopback(options.schedulerRequest || requestSchedulerRuntime).bind(null);
       let upstream;
       if (op === 'listSchedules') {
         upstream = await invoke({ ...ctx.target, op });
@@ -2041,7 +2051,7 @@ function createControlPlaneRouter(options = {}) {
       if (!SCHED_UUID_RE.test(occurrenceId)) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
       if (req.body && (typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length)) throw Object.assign(new Error('invalid'), { code: 'INVALID_SCHEDULE_INPUT' });
       const { requestSchedulerRuntime } = require('./runtime-gateway');
-      const invoke = (options.schedulerRequest || requestSchedulerRuntime).bind(null);
+      const invoke = withLoopback(options.schedulerRequest || requestSchedulerRuntime).bind(null);
       const upstream = await invoke({ ...ctx.target, op: 'cancelOccurrence', occurrenceId, body: {} });
       const dto = safeOccurrenceDto(upstream.body); if (!dto) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
       return res.json(dto);

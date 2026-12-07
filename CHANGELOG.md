@@ -6,6 +6,49 @@
 
 ## Unreleased
 
+### Added (WMM-20261207-02: dev-стенд без Docker — CP ↔ runtime сквозняком)
+
+- **Ланчер `scripts/webmm-stand.js`** — host-стенд из трёх процессов без
+  Docker daemon: CP loopback:3101 → runtime loopback:3000 → Vite GUI 5173,
+  все секреты одноразовые в gitignored `.stand/`, production-пути
+  (/srv, /run/webmm, /etc/webmm) не трогаются. Порядок исправлен под
+  реальный сквозной путь: CP стартует первым (bootstrap до listen), затем
+  из БД читается **фактический userId bootstrap-админа**, под него
+  выводится HMAC-токен runtime (`deriveRuntimeApiToken`) и
+  `WEBMM_USER_ID`, после health runtime — строка
+  `registry.setState('running')` (в production её пишет provisioner;
+  без неё каждый профильный запрос — 409 RUNTIME_NOT_READY). Пароль
+  админа сохраняется между рестартами (БД переживает стенд, regenerate
+  сломал бы логин). Однопользовательский стенд: допользователи без
+  provisioner — 409 по дизайну.
+- **Loopback-транспорт CP → runtime** (`src/control-plane/routes.js` +
+  `src/control-plane/webmm-dev-host-runtime.js`): `withLoopback`
+  подменяет только транспорт (`requestFn`) у ВСЕХ gateway-клиентов —
+  profile/browser/cookie/backup/automation, плюс health-проба
+  `gatewayFetch`, `distributeRequest` и `schedulerRequest`. Включается
+  исключительно env `WEBMM_DEV_RUNTIME_URL` (loopback-only, без
+  учётных данных/пути; не-loopback цели отвергаются): allowlist
+  операций, body/response-капы, HMAC-bearer и error-mapping остаются
+  байт-в-байт production. В tests/production env не задан → поведение
+  прежнее.
+- **Stream-gateway** (`src/control-plane/stream-gateway.js`): при
+  `WEBMM_DEV_RUNTIME_URL` bridge диалится на loopback-хост/порт вместо
+  `runtime-<alias>` (alias, bearer, путь — без изменений; test-seam
+  `deps.dialBridge` приоритетен).
+- **GUI dev**: Vite bind `127.0.0.1` (IPv4 loopback; default `localhost`
+  на части хостов резолвится в ::1), прокси бэкенд-префиксов на CP —
+  работает; `.stand/` в `.gitignore`.
+- Удалён мёртвый дубль `scripts/webmm-dev-host-runtime.js` (никем не
+  require'ился; единственный источник — `src/control-plane/`).
+- Rollback: revert коммита возвращает WIP-состояние стенда; на
+  production-код влияния нет (env-gated), revert безопасен.
+- Тесты: E2E стенда — login 200, GET /profiles 200 (was 409),
+  POST /profiles 201, повторный GET видит профиль, GET /proxies 200,
+  `browser/status` → runtime-DTO 200 через loopback, GUI `/api/v1/*`
+  через Vite-прокси 200; `npx vitest run` **0 FAIL дважды подряд**
+  (155/155, 1824 passed, 7 skipped opt-in); `npm run lint`
+  **0 errors / 43 warnings** (= baseline `2ea121d`); оба smoke **PASS**.
+
 ### Fixed (WMM-20261207-01: полный test-suite без FAIL — pre-existing падения)
 
 - **`control-plane-profiles` ×4 — quota preflight в штабах**

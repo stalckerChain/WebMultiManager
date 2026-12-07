@@ -6,6 +6,7 @@ backups/
 dist/
 release/
 coverage/
+.stand/
 gui/backend/
 gui/src/api/
 gui/src/cookie/

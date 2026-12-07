@@ -251,7 +251,13 @@ function attachStreamGateway(server, deps = {}) {
       return deps.dialBridge({ host, bearerToken, profileId, browserInstanceId });
     }
     const { RUNTIME_GATEWAY_PORT } = require('./runtime-gateway');
-    const url = `ws://${host}:${RUNTIME_GATEWAY_PORT}/api/browser-lifecycle/${profileId}/stream-bridge/${browserInstanceId}`;
+    // DEV ONLY (host stand): with WEBMM_DEV_RUNTIME_URL set the runtime is a
+    // host process on loopback and the container DNS alias does not resolve.
+    // Only the dial target changes — alias, bearer and path stay as above.
+    const devTarget = require('./webmm-dev-host-runtime').resolveLoopbackTarget(process.env);
+    const url = devTarget
+      ? `ws://${devTarget.host}:${devTarget.port}/api/browser-lifecycle/${profileId}/stream-bridge/${browserInstanceId}`
+      : `ws://${host}:${RUNTIME_GATEWAY_PORT}/api/browser-lifecycle/${profileId}/stream-bridge/${browserInstanceId}`;
     return new Promise((resolve, reject) => {
       let settled = false;
       let client;

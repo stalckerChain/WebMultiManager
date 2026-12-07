@@ -56,6 +56,10 @@ export default defineConfig({
     emptyOutDir: true,
   },
   server: {
+    // Bind IPv4 loopback explicitly: the host dev-stand health probe and the
+    // browser both address 127.0.0.1, while Vite's default `localhost` may
+    // resolve to ::1 only on some hosts (Omarchy/Arch included).
+    host: process.env.WEBMM_VITE_HOST || '127.0.0.1',
     port: 5173,
     strictPort: true,
     https: resolveDevHttps(),
