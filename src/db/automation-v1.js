@@ -145,6 +145,20 @@ function createAutomationV1Queries(db) {
       const cap = Math.max(1, Math.min(Number(limit) || 5, 100));
       return db.prepare('SELECT id, project_id, status, error_code, created_at, completed_at FROM automation_runs_v1 ORDER BY created_at DESC LIMIT ?').all(cap);
     },
+    // WMM-20261212-01: bounded offset page for the runs history. Same
+    // deliberate column allowlist as listRecentRuns — manifest_snapshot and
+    // per-task rows never leave the DB layer. id DESC tie-break keeps pages
+    // stable when created_at collides; bounds are clamped here (route-level
+    // validation rejects bad input before the gateway).
+    listRuns(limit = 20, offset = 0) {
+      const cap = Math.max(1, Math.min(Number(limit) || 20, 100));
+      const skip = Math.max(0, Number(offset) || 0);
+      return db.prepare('SELECT id, project_id, profile_id, max_parallel, status, error_code, created_at, started_at, completed_at, retried_from_run_id FROM automation_runs_v1 ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?').all(cap, skip);
+    },
+    countRuns() {
+      const row = db.prepare('SELECT COUNT(*) AS c FROM automation_runs_v1').get();
+      return row ? row.c : 0;
+    },
     listRecoverable() {
       return db.prepare("SELECT id, project_id, profile_id, max_parallel, manifest_snapshot, status, cancel_requested, error_code, created_at, started_at, completed_at, updated_at FROM automation_runs_v1 WHERE status IN ('queued','running','waiting_lease','starting_browser','cancelling') ORDER BY created_at").all();
     },

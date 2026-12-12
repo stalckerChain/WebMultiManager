@@ -1600,47 +1600,102 @@ function createControlPlaneRouter(options = {}) {
     'PROJECT_SOURCE_CHANGED', 'PROJECT_UNAVAILABLE', 'PROFILE_BUSY',
   ]);
 
-  function safeRunDto(body) {
-    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
-    const keys = ['runId', 'projectId', 'profileId', 'maxParallel', 'status', 'createdAt', 'startedAt', 'completedAt', 'tasks', 'failure', 'retriedFrom'];
-    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-    if (Object.keys(body).some((key) => !keys.includes(key))
-      || typeof body.runId !== 'string' || !uuid.test(body.runId)
+  const RUN_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const RUN_DTO_STATUSES = ['queued', 'running', 'completed', 'partial', 'cancelling', 'failed', 'cancelled', 'timed_out'];
+
+  // WMM-20261212-01 (фикс A): failure crosses the runtime boundary either as
+  // a bare stable code (create/retry dto()) or as {code, message}
+  // (runtime safeRunDto + history list). Accept both shapes and bucket the
+  // code through the CP public set with the fixed message; anything else is
+  // treated as "no failure" instead of stringifying into "[object Object]".
+  function normalizeRunFailure(value) {
+    let code = null;
+    if (typeof value === 'string') code = value;
+    else if (value && typeof value === 'object' && !Array.isArray(value) && typeof value.code === 'string') code = value.code;
+    if (!code) return null;
+    return { code: PUBLIC_RUN_FAILURES.has(code) ? code : 'EXECUTION_FAILED', message: 'Automation task failed' };
+  }
+
+  // Common scalar validation + normalization shared by safeRunDto (detail)
+  // and safeRunSummaryDto (history list) so the two forms cannot drift.
+  // WMM-20261212-01 (фикс B): retriedFrom:null from the runtime create/retry
+  // dto() is accepted — provenance stays key-absent unless it is a real UUID.
+  function runScalarFields(body) {
+    if (typeof body.runId !== 'string' || !RUN_UUID_RE.test(body.runId)
       || typeof body.projectId !== 'string' || !cataloguePolicy.isValidProjectId(body.projectId)
       || typeof body.profileId !== 'string' || !profileValidation.isValidProfileId(body.profileId)
-      || !['queued', 'running', 'completed', 'partial', 'cancelling', 'failed', 'cancelled', 'timed_out'].includes(body.status)) return null;
-    if (body.retriedFrom !== undefined && (typeof body.retriedFrom !== 'string' || !uuid.test(body.retriedFrom))) return null;
+      || !RUN_DTO_STATUSES.includes(body.status)) return null;
+    if (body.retriedFrom !== undefined && body.retriedFrom !== null
+      && (typeof body.retriedFrom !== 'string' || !RUN_UUID_RE.test(body.retriedFrom))) return null;
     if (body.maxParallel !== undefined && body.maxParallel !== null) {
       if (typeof body.maxParallel !== 'number' || !Number.isInteger(body.maxParallel) || body.maxParallel < 1 || body.maxParallel > MAX_PARALLEL_LIMIT) return null;
     }
+    const failure = normalizeRunFailure(body.failure);
+    return {
+      runId: body.runId, projectId: body.projectId, profileId: body.profileId,
+      maxParallel: typeof body.maxParallel === 'number' ? body.maxParallel : null,
+      status: body.status, createdAt: body.createdAt || null, startedAt: body.startedAt || null,
+      completedAt: body.completedAt || null,
+      ...(failure ? { failure } : {}),
+      // WMM-20261015-01: retriedFrom is present only when the run is a retry
+      // (non-null provenance). A plain run keeps the original DTO shape.
+      ...(body.retriedFrom ? { retriedFrom: body.retriedFrom } : {}),
+    };
+  }
+
+  function safeRunDto(body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+    const keys = ['runId', 'projectId', 'profileId', 'maxParallel', 'status', 'createdAt', 'startedAt', 'completedAt', 'tasks', 'failure', 'retriedFrom'];
+    if (Object.keys(body).some((key) => !keys.includes(key))) return null;
+    const core = runScalarFields(body);
+    if (!core) return null;
     if (body.tasks !== undefined) {
       if (!Array.isArray(body.tasks)) return null;
       for (const t of body.tasks) {
         if (!t || typeof t !== 'object' || Array.isArray(t)) return null;
         const tk = Object.keys(t);
         if (tk.some((k) => !['taskId', 'profileId', 'status', 'exitCode', 'createdAt', 'startedAt', 'completedAt', 'failure'].includes(k))) return null;
-        if (typeof t.taskId !== 'string' || !uuid.test(t.taskId)) return null;
+        if (typeof t.taskId !== 'string' || !RUN_UUID_RE.test(t.taskId)) return null;
         if (typeof t.profileId !== 'string' || !profileValidation.isValidProfileId(t.profileId)) return null;
         // Task statuses are a subset of run statuses (internal: waiting_lease,
         // starting_browser, cancelling) — only the public subset is relayed.
         if (!['queued', 'running', 'completed', 'failed', 'cancelled', 'timed_out'].includes(t.status)) return null;
       }
     }
-    const failureCode = body.failure ? String(body.failure) : '';
-    return {
-      runId: body.runId, projectId: body.projectId, profileId: body.profileId,
-      maxParallel: typeof body.maxParallel === 'number' ? body.maxParallel : null,
-      status: body.status, createdAt: body.createdAt || null, startedAt: body.startedAt || null,
-      completedAt: body.completedAt || null, tasks: body.tasks || [],
-      // WMM-20261015-01: retriedFrom is present only when the run is a retry
-      // (non-null provenance). A plain run keeps the original DTO shape.
-      ...(body.retriedFrom ? { retriedFrom: body.retriedFrom } : {}),
-      ...(failureCode ? { failure: { code: PUBLIC_RUN_FAILURES.has(failureCode) ? failureCode : 'EXECUTION_FAILED', message: 'Automation task failed' } } : {}),
-    };
+    return { ...core, tasks: body.tasks || [] };
+  }
+
+  // WMM-20261212-01: history list item — the same validation as safeRunDto
+  // without the per-task array (list rows carry no tasks by contract).
+  function safeRunSummaryDto(body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+    const keys = ['runId', 'projectId', 'profileId', 'maxParallel', 'status', 'createdAt', 'startedAt', 'completedAt', 'failure', 'retriedFrom'];
+    if (Object.keys(body).some((key) => !keys.includes(key))) return null;
+    return runScalarFields(body);
   }
 
   function rejectRunQuery(req) {
     if (req.query && Object.keys(req.query).length) throw Object.assign(new Error('query'), { code: 'INVALID_RUN_INPUT' });
+  }
+
+  // WMM-20261212-01: strict list query — exactly limit/offset, canonical
+  // unsigned integers inside the same bounds the gateway path-encodes.
+  // Returns validated values; anything else is INVALID_RUN_INPUT (400).
+  function parseRunListQuery(req) {
+    const q = req.query || {};
+    if (Object.keys(q).some((key) => key !== 'limit' && key !== 'offset')) {
+      throw Object.assign(new Error('query'), { code: 'INVALID_RUN_INPUT' });
+    }
+    const parse = (raw, fallback, min, max) => {
+      if (raw === undefined) return fallback;
+      if (typeof raw !== 'string' || !/^(?:0|[1-9]\d*)$/.test(raw)) {
+        throw Object.assign(new Error('query'), { code: 'INVALID_RUN_INPUT' });
+      }
+      const n = Number(raw);
+      if (n < min || n > max) throw Object.assign(new Error('query'), { code: 'INVALID_RUN_INPUT' });
+      return n;
+    };
+    return { limit: parse(q.limit, 20, 1, 100), offset: parse(q.offset, 0, 0, 999999) };
   }
 
   // Upstream runtime bodies carry flat stable codes ({ error, code }); legacy
@@ -1827,6 +1882,30 @@ function createControlPlaneRouter(options = {}) {
                 : 'RUN_CONFLICT';
         }
       }
+      return sendRunError(res, err);
+    }
+  });
+
+  // WMM-20261212-01: bounded runs history (TS §18.2 list, §25.7 pagination).
+  // Server-side total is the first one the GUI consumes (Proxies paginates
+  // client-side); every item passes the shared list serializer — never tasks.
+  router.get('/runs', requireSession, async (req, res) => {
+    const ctx = runContext(req, res); if (!ctx) return;
+    try {
+      const { limit, offset } = parseRunListQuery(req);
+      const upstream = await automationRequest({ ...ctx.target, op: 'listRuns', limit, offset });
+      const body = upstream && upstream.body;
+      if (!body || !Array.isArray(body.runs) || !Number.isInteger(body.total)) {
+        throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      }
+      const runs = [];
+      for (const item of body.runs) {
+        const dto = safeRunSummaryDto(item);
+        if (!dto) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+        runs.push(dto);
+      }
+      return res.json({ runs, total: body.total });
+    } catch (err) {
       return sendRunError(res, err);
     }
   });

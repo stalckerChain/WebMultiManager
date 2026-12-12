@@ -375,7 +375,14 @@
     "runStarted": "Запущен: {value}",
     "runFinished": "Завершён: {value}",
     "runFailure": "Ошибка: {code}",
-    "retryFailed": "Повторить неуспешные"
+    "retryFailed": "Повторить неуспешные",
+    "historyTitle": "История",
+    "historyRunId": "Ран",
+    "historyProject": "Проект",
+    "historyStatus": "Статус",
+    "historyCreated": "Создан",
+    "historyFailure": "Ошибка",
+    "historyEmpty": "Запусков пока нет."
   },
   "adminUsers": {
     "title": "Пользователи",

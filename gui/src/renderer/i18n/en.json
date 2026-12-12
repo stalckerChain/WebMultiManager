@@ -375,7 +375,14 @@
     "runStarted": "Started: {value}",
     "runFinished": "Finished: {value}",
     "runFailure": "Failure: {code}",
-    "retryFailed": "Retry failed"
+    "retryFailed": "Retry failed",
+    "historyTitle": "History",
+    "historyRunId": "Run",
+    "historyProject": "Project",
+    "historyStatus": "Status",
+    "historyCreated": "Created",
+    "historyFailure": "Failure",
+    "historyEmpty": "No runs yet."
   },
   "adminUsers": {
     "title": "Users",

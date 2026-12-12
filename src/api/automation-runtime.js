@@ -113,6 +113,28 @@ function rejectQuery(req) {
   if (Object.keys(req.query || {}).length) throw stable(400, 'INVALID_RUN_INPUT', 'Query parameters are not allowed');
 }
 
+// WMM-20261212-01: runs-history list item. Same public shape as dto() but
+// without the per-task array (a page of runs would otherwise fan out into
+// N+1 task reads; task counters in the history row are out of scope).
+// failure/retriedFrom use the same key-absent semantics as safeRunDto.
+function runSummaryDto(run) {
+  if (!run) return null;
+  const status = run.status;
+  if (!['queued', 'running', 'cancelling', 'completed', 'partial', 'failed', 'cancelled', 'timed_out'].includes(status)) return null;
+  return {
+    runId: run.id,
+    projectId: run.project_id,
+    profileId: run.profile_id,
+    maxParallel: typeof run.max_parallel === 'number' ? run.max_parallel : null,
+    status,
+    createdAt: run.created_at,
+    startedAt: run.started_at || null,
+    completedAt: run.completed_at || null,
+    ...(run.error_code ? { failure: { code: PUBLIC_RUN_FAILURES.has(run.error_code) ? run.error_code : 'EXECUTION_FAILED', message: 'Automation run failed' } } : {}),
+    ...(run.retried_from_run_id ? { retriedFrom: run.retried_from_run_id } : {}),
+  };
+}
+
 function safeLogPath(executor, runId) {
   const base = path.resolve(executor.dataDir, 'automation-v1', 'runs', runId);
   const logPath = path.join(base, 'run.log');
@@ -214,6 +236,27 @@ function createAutomationRuntimeRouter(deps = {}) {
       "SELECT COUNT(*) AS c FROM automation_runs_v1 WHERE status IN ('queued','running','cancelling','waiting_lease','starting_browser')"
     ).get();
     res.json({ active: row ? row.c : 0 });
+  }));
+  // WMM-20261212-01: bounded runs-history page. Path-encoded limit/offset
+  // keeps the gateway channel query-free (docs/API.md invariant). Both
+  // segments must be canonical unsigned integers (no leading zeros) within
+  // bounds before anything reaches the DB layer.
+  router.get('/runs/list/:limit/:offset', asyncHandler(async (req, res) => {
+    rejectQuery(req);
+    const { limit: limitRaw, offset: offsetRaw } = req.params;
+    const canonical = /^(?:0|[1-9]\d*)$/;
+    if (!/^\d{1,4}$/.test(limitRaw) || !/^\d{1,6}$/.test(offsetRaw)
+      || !canonical.test(limitRaw) || !canonical.test(offsetRaw)) {
+      throw stable(400, 'INVALID_RUN_INPUT', 'Invalid run list pagination');
+    }
+    const limit = Number(limitRaw);
+    const offset = Number(offsetRaw);
+    if (limit < 1 || limit > 100 || offset > 999999) {
+      throw stable(400, 'INVALID_RUN_INPUT', 'Invalid run list pagination');
+    }
+    const active = getExecutor();
+    const runs = active.queries.listRuns(limit, offset);
+    res.json({ runs: runs.map(runSummaryDto).filter(Boolean), total: active.queries.countRuns() });
   }));
   router.get('/runs/:id', asyncHandler(async (req, res) => {
     rejectQuery(req);

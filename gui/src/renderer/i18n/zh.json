@@ -374,7 +374,14 @@
     "runStarted": "开始时间：{value}",
     "runFinished": "结束时间：{value}",
     "runFailure": "失败：{code}",
-    "retryFailed": "重试失败项"
+    "retryFailed": "重试失败项",
+    "historyTitle": "历史",
+    "historyRunId": "运行",
+    "historyProject": "项目",
+    "historyStatus": "状态",
+    "historyCreated": "创建时间",
+    "historyFailure": "失败",
+    "historyEmpty": "暂无运行记录。"
   },
   "adminUsers": {
     "title": "用户",

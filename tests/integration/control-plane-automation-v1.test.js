@@ -137,6 +137,18 @@ async function createRunningUser(app, login, password) {
   return { userId: created.userId, cookie: loginCookies(res), csrf: res.body.csrfToken };
 }
 
+// WMM-20261212-01: сессия напрямую через sessions.js — тот же примитив, что
+// использует login-хендлер (паттерн gateAuth в schedule-suite ниже):
+// loginLimiter (20 логинов/15мин на IP, модульный синглтон) не расходуется,
+// auth-границы не ослабляются.
+async function directRunningSession(login) {
+  const created = users.createUser(database, { login, password: 'runs-history-pw-01' });
+  registry.ensureRow(database, created.userId);
+  registry.setState(database, created.userId, 'running');
+  const session = createSession(database, { userId: created.userId });
+  return { cookie: `webmm_session=${session.rawId}`, csrf: session.csrfToken };
+}
+
 describe('control-plane automation v1 (WMM-20260930-01)', () => {
   it('rejects strict-shape violations before any runtime contact', async () => {
     makeProject(PROJECT_ID);
@@ -192,6 +204,127 @@ describe('control-plane automation v1 (WMM-20260930-01)', () => {
     expect(seen[0].body.snapshot.manifestSha256).toMatch(/^[a-f0-9]{64}$/);
     expect(seen[0].body.snapshot.entrypointSha256).toMatch(/^[a-f0-9]{64}$/);
     expect(JSON.stringify(seen[0])).not.toContain('alice');
+  });
+
+  it('accepts the runtime create DTO with retriedFrom:null (WMM-20261212-01 fix B)', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    // Реальная форма dto() из src/api/automation-runtime.js: у обычного рана
+    // retriedFrom присутствует как null. До фикса CP-валидатор отклонял null
+    // и POST /api/v1/runs всегда отвечал 503 RUNTIME_UNAVAILABLE.
+    const runtimeCreateDto = {
+      ...runBody(), maxParallel: 2, tasks: [], failure: null, retriedFrom: null,
+    };
+    const app = buildApp({ automationRequest: async () => ({ status: 202, body: runtimeCreateDto }) });
+    const { cookie, csrf } = await directRunningSession('alice');
+    const res = await request(app).post('/api/v1/runs')
+      .set('Cookie', cookie).set('X-CSRF-Token', csrf)
+      .send({ projectId: PROJECT_ID, profileId: PROFILE_UUID });
+    expect(res.status).toBe(201);
+    expect(res.body.runId).toBe(RUN_UUID);
+    // Провенанс остаётся key-absent для не-retry рана.
+    expect(res.body.retriedFrom).toBeUndefined();
+    expect(res.body.failure).toBeUndefined();
+  });
+
+  it('normalizes object and string failure shapes to public codes (WMM-20261212-01 fix A)', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    // Одна сессия на весь тест: все app-инстансы делят БД файла.
+    const { cookie } = await directRunningSession('fixa');
+    const cases = [
+      // Форма runtime safeRunDto (объект) — раньше String() даёт
+      // "[object Object]" и всегда EXECUTION_FAILED.
+      [{ code: 'TIMED_OUT', message: 'Automation run failed' }, 'TIMED_OUT'],
+      [{ code: 'SOME_INTERNAL_CODE', message: 'x' }, 'EXECUTION_FAILED'],
+      // Легаси-строка (как в старом CP-тесте) — прежнее поведение.
+      ['PROCESS_FAILED', 'PROCESS_FAILED'],
+      ['ENOENT', 'EXECUTION_FAILED'],
+      // Невалидная форма → ключ failure отсутствует, не выдумываем сбой.
+      [{ code: 42 }, undefined],
+      [null, undefined],
+    ];
+    for (const [failure, expected] of cases) {
+      const app = buildApp({
+        automationRequest: async ({ op }) => {
+          if (op === 'getRun') return { status: 200, body: runBody({ status: 'failed', failure }) };
+          throw unavailable();
+        },
+      });
+      const res = await request(app).get(`/api/v1/runs/${RUN_UUID}`).set('Cookie', cookie);
+      expect(res.status, JSON.stringify(failure)).toBe(200);
+      if (expected === undefined) expect(res.body.failure, JSON.stringify(failure)).toBeUndefined();
+      else expect(res.body.failure, JSON.stringify(failure)).toEqual({ code: expected, message: 'Automation task failed' });
+    }
+  });
+
+  it('serves the runs history list with a server-side total and strict query (WMM-20261212-01)', async () => {
+    makeProject(PROJECT_ID);
+    enable(PROJECT_ID);
+    const seen = [];
+    const items = [
+      runBody({
+        runId: RUN_UUID, status: 'failed', completedAt: '2026-09-30T00:00:05.000Z',
+        failure: { code: 'TIMED_OUT', message: 'Automation run failed' },
+      }),
+      runBody({
+        runId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', status: 'queued',
+        createdAt: '2026-09-29T00:00:00.000Z', startedAt: null,
+        failure: null, retriedFrom: null,
+      }),
+    ];
+    const app = buildApp({
+      automationRequest: async (args) => {
+        seen.push(args);
+        if (args.op === 'listRuns') return { status: 200, body: { runs: items, total: 42 } };
+        throw unavailable();
+      },
+    });
+    const { cookie } = await directRunningSession('alice');
+
+    const noSession = await request(app).get('/api/v1/runs?limit=10');
+    expect(noSession.status).toBe(401);
+
+    const ok = await request(app).get('/api/v1/runs?limit=2&offset=0').set('Cookie', cookie);
+    expect(ok.status).toBe(200);
+    expect(ok.body.total).toBe(42);
+    expect(ok.body.runs).toHaveLength(2);
+    // Фикс A действует и в list: объектный failure → реальный код.
+    expect(ok.body.runs[0].failure).toEqual({ code: 'TIMED_OUT', message: 'Automation task failed' });
+    // Фикс B действует и в list: retriedFrom:null принят, ключа нет.
+    expect(ok.body.runs[1].retriedFrom).toBeUndefined();
+    for (const row of ok.body.runs) {
+      expect(Object.keys(row)).not.toContain('tasks');
+      expect(Object.keys(row)).not.toContain('manifestSnapshot');
+    }
+    expect(seen[seen.length - 1]).toMatchObject({ op: 'listRuns', limit: 2, offset: 0 });
+
+    const def = await request(app).get('/api/v1/runs').set('Cookie', cookie);
+    expect(def.status).toBe(200);
+    expect(seen[seen.length - 1]).toMatchObject({ op: 'listRuns', limit: 20, offset: 0 });
+
+    const badQueries = [
+      '?limit=0', '?limit=101', '?limit=abc', '?limit=1.5', '?limit=-1',
+      '?limit=01', '?limit=', '?offset=-1', '?offset=1000000', '?offset=abc',
+      '?x=1', '?limit=10&foo=1', '?limit=10&offset=0&x=1',
+    ];
+    for (const q of badQueries) {
+      const res = await request(app).get(`/api/v1/runs${q}`).set('Cookie', cookie);
+      expect(res.status, q).toBe(400);
+      expect(res.body.error.code, q).toBe('INVALID_RUN_INPUT');
+    }
+
+    // Малформенный upstream → 503, не 200 с дырой в контракте (сессия та же:
+    // БД файла общая, логин не тратим — лимит логинов на файл).
+    const broken = buildApp({
+      automationRequest: async ({ op }) => {
+        if (op === 'listRuns') return { status: 200, body: { runs: 'nope', total: 1 } };
+        throw unavailable();
+      },
+    });
+    const malformed = await request(broken).get('/api/v1/runs').set('Cookie', cookie);
+    expect(malformed.status).toBe(503);
+    expect(malformed.body.error.code).toBe('RUNTIME_UNAVAILABLE');
   });
 
   it('maps catalogue states to stable codes without spawning', async () => {

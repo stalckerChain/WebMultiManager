@@ -555,6 +555,64 @@ describe('automation v1 multi-profile (WMM-20260930-04)', () => {
     db.close();
   });
 
+  it('listRuns/countRuns: offset-page newest-first с id-тай-брейком, allowlist колонок, clamp (WMM-20261212-01)', () => {
+    const db = multiDb();
+    const queries = createAutomationV1Queries(db);
+    const sensitiveManifest = JSON.stringify({ token: 'bot-token-secret', defaults: { proxy: 'user:pass@host' } });
+    const now = new Date().toISOString();
+    // Старый ран — всегда последний; три новых делят created_at → стабильный
+    // порядок обеспечивает id DESC (страницы не «прыгают» между прогонами).
+    const oldId = crypto.randomUUID();
+    queries.create(
+      { id: oldId, projectId: 'demo-old', profileId: PROFILE_A, maxParallel: 2, manifestSnapshot: sensitiveManifest, now: '2026-01-01T00:00:00.000Z' },
+      [],
+    );
+    const sameTime = [];
+    for (let i = 0; i < 3; i += 1) {
+      const id = crypto.randomUUID();
+      sameTime.push(id);
+      queries.create(
+        { id, projectId: 'demo', profileId: PROFILE_A, maxParallel: 2, manifestSnapshot: sensitiveManifest, now },
+        [],
+      );
+    }
+    const newestFirst = sameTime.slice().sort().reverse();
+    const expected = [...newestFirst, oldId];
+
+    expect(queries.countRuns()).toBe(4);
+    expect(queries.listRuns(2, 0).map((r) => r.id)).toEqual(expected.slice(0, 2));
+    expect(queries.listRuns(2, 2).map((r) => r.id)).toEqual(expected.slice(2, 4));
+    expect(queries.listRuns(1, 3).map((r) => r.id)).toEqual([oldId]);
+    expect(queries.listRuns(1, 4)).toHaveLength(0);
+    expect(queries.listRuns(100, 0)).toHaveLength(4);
+
+    // Allowlist: manifest_snapshot и его содержимое не покидают слой БД.
+    for (const row of queries.listRuns(100, 0)) {
+      expect(row.manifest_snapshot).toBeUndefined();
+      expect(JSON.stringify(row)).not.toContain('bot-token-secret');
+      expect(JSON.stringify(row)).not.toContain('user:pass@host');
+      expect(Object.keys(row).sort()).toEqual(
+        ['completed_at', 'created_at', 'error_code', 'id', 'max_parallel', 'profile_id', 'project_id', 'retried_from_run_id', 'started_at', 'status'].sort(),
+      );
+    }
+
+    // error_code и провенанс доступны как колонки (их читает runSummaryDto).
+    queries.markRun(newestFirst[0], 'failed', 'TIMED_OUT');
+    queries.setRetriedFrom(newestFirst[0], oldId);
+    const failed = queries.listRuns(1, 0)[0];
+    expect(failed.id).toBe(newestFirst[0]);
+    expect(failed.error_code).toBe('TIMED_OUT');
+    expect(failed.retried_from_run_id).toBe(oldId);
+
+    // Clamp по образцу listRecentRuns: limit всегда ≥1 и ≤100, offset ≥0.
+    expect(queries.listRuns(-1, 0)).toHaveLength(1);
+    expect(queries.listRuns(0, 0)).toHaveLength(4); // 0 → default 20
+    expect(queries.listRuns(1000, 0)).toHaveLength(4);
+    expect(queries.listRuns('abc', 'xyz')).toHaveLength(4);
+    expect(queries.listRuns(20, -5).map((r) => r.id)).toEqual(expected);
+    db.close();
+  });
+
   it('aggregateRun yields completed when all tasks completed', () => {
     const db = multiDb();
     const queries = createAutomationV1Queries(db);

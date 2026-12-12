@@ -103,7 +103,8 @@ Spike доказал параллельную работу двух экземп
 - cancellation и timeout;
 - scheduler;
 - realtime statuses;
-- history и logs;
+- history и logs (реализовано: history — `GET /api/v1/runs` list,
+  WMM-20261212-01; logs — `GET /api/v1/runs/:runId/log`, WMM-20260930-01);
 - health/readiness;
 - backup SQLite и persistent configuration;
 - graceful shutdown;
@@ -922,7 +923,8 @@ user ID или container ID; принадлежность runtime определ
 - `/extensions` — install, list, assign, enable, delete;
 - `/profiles/:id/cookies` — import/export/clear;
 - `/projects` — registered trusted projects;
-- `/runs` — create, list, start, cancel, retry;
+- `/runs` — create, list, start, cancel, retry (list реализован:
+  WMM-20261212-01, `GET /api/v1/runs?limit=&offset=`);
 - `/runs/:id/tasks` — task state/log metadata;
 - `/schedules` — CRUD и occurrences;
 - `/logs` — ограниченный просмотр разрешённых logs;
@@ -1306,11 +1308,12 @@ Logs MAY исключаться либо иметь отдельную policy.
 - matrix/list выбора profiles;
 - create Run;
 - concurrency;
-- Runs list/details;
+- Runs list/details (реализовано, WMM-20261212-01);
 - Task status;
 - cancel/retry;
 - live logs с bounded chunks;
-- history и pagination.
+- history и pagination (реализовано: server-side страница
+  `GET /api/v1/runs?limit=&offset=` → `{runs, total}`, WMM-20261212-01).
 
 ### 25.8. Scheduler
 

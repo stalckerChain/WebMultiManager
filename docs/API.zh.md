@@ -8,6 +8,35 @@ Server API 尚未稳定/实现。目标前缀 `/api/v1` 取自 [TS.md](../TS.md)
 
 目标架构参见 [TS.md](../TS.md)。
 
+## 运行历史列表（WMM-20261212-01）
+
+`GET /api/v1/runs?limit=&offset=`（session，GET 无需 CSRF，不写 audit —
+与 detail 路由一样是只读）返回一个有界的歷史页：
+
+- query 严格限定为 `limit`/`offset`：canonical 无符号整数（无前导零），
+  `limit` 1..100（default 20），`offset` 0..999999（default 0）；任何多余
+  或非法键 → `400 INVALID_RUN_INPUT`；
+- 响应 `200 { "runs": [RunSummary], "total": <全部运行> }` — `total` 是
+  服务端全局计数器，不是本页长度；顺序为 `created_at DESC, id DESC`
+  （`id` 决胜键在 `created_at` 相同时保持分页稳定）；
+- `RunSummary` 与 safe DTO 字段相同，**不含** `tasks`：`{ runId,
+  projectId, profileId, maxParallel, status, createdAt, startedAt,
+  completedAt, failure?, retriedFrom? }`；`manifest_snapshot` 与 task 行
+  不会离开查询层；
+- upstream 走 gateway op `listRuns`，路径为 path-encoded 的
+  `/api/automation-runtime/runs/list/:limit/:offset`，因此「gateway 通道
+  无 query」的不变式得以保持；bounds 与 canonical 形式在 gateway 替换前
+  校验、并在 runtime 路由中再次校验，runtime 同样拒绝 query
+  （`400 INVALID_RUN_INPUT`）；
+- upstream 响应畸形 → `503 RUNTIME_UNAVAILABLE`（不留契约空洞）。
+
+`failure` 规范化（WMM-20261212-01，修复 A）：runtime 发送的既可能是裸
+字符串（legacy `dto()`），也可能是 `{ code, message }` 对象；两种形态都
+被折叠为 control-plane 封闭集合内的稳定码并带固定消息，未知码归入
+`EXECUTION_FAILED`，非法形态则直接省略 `failure` 键。runtime `dto()` 中
+的 `retriedFrom: null` 被接受（修复 B）：`POST /api/v1/runs` 与 retry
+返回 `201` 及合法 DTO，`retriedFrom` 键只出现在 retry 运行上。
+
 ## Run retry（WMM-20261015-01）
 
 `POST /api/v1/runs/:runId/retry`（session + CSRF，body 必须为空）重试终止

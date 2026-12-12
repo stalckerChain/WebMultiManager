@@ -13,6 +13,10 @@ export const useCatalogueStore = defineStore('catalogue', () => {
   const malformed = ref(false);
   const loading = ref(false);
   const runs = ref({});
+  // WMM-20261212-01: runs history (server-side page + total, no tasks).
+  const history = ref([]);
+  const historyTotal = ref(0);
+  const historyLoading = ref(false);
 
   async function fetchPublic() {
     loading.value = true;
@@ -86,6 +90,24 @@ export const useCatalogueStore = defineStore('catalogue', () => {
     return String(data || '');
   }
 
+  // WMM-20261212-01: one bounded history page. The server owns ordering and
+  // the total; rows carry no tasks (task counters in the row are out of
+  // scope). A failed refresh keeps the last snapshot instead of blanking
+  // the table (same policy as the active-run polling).
+  async function fetchRunsHistory({ limit = 20, offset = 0 } = {}) {
+    historyLoading.value = true;
+    try {
+      const { data } = await client.get('/api/v1/runs', { params: { limit, offset } });
+      history.value = Array.isArray(data && data.runs) ? data.runs : [];
+      historyTotal.value = data && Number.isInteger(data.total) ? data.total : 0;
+      return data;
+    } catch {
+      return null;
+    } finally {
+      historyLoading.value = false;
+    }
+  }
+
   return {
     projects,
     operatorRecords,
@@ -94,6 +116,9 @@ export const useCatalogueStore = defineStore('catalogue', () => {
     malformed,
     loading,
     runs,
+    history,
+    historyTotal,
+    historyLoading,
     fetchPublic,
     fetchOperator,
     saveEnabled,
@@ -102,5 +127,6 @@ export const useCatalogueStore = defineStore('catalogue', () => {
     cancelRun,
     retryRun,
     getRunLog,
+    fetchRunsHistory,
   };
 });

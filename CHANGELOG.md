@@ -6,6 +6,63 @@
 
 ## Unreleased
 
+### Added (WMM-20261212-01: runs history — list API runtime→gateway→CP + GUI History)
+
+- **Runtime list-роут** `GET /api/automation-runtime/runs/list/:limit/:offset`
+  (Bearer, `rejectQuery`): сегменты пути — canonical unsigned integer без
+  ведущих нулей в bounds (`limit` 1..100, `offset` 0..999999), иначе
+  `400 INVALID_RUN_INPUT`; ответ `{ runs, total }`, элемент —
+  `runSummaryDto` (поля `safeRunDto` без `tasks`, `failure` — объект,
+  `retriedFrom` только при non-null). Новые DB-запросы
+  `listRuns`/`countRuns` (`src/db/automation-v1.js`): allowlist колонок без
+  `manifest_snapshot`, `ORDER BY created_at DESC, id DESC`, clamp по
+  образцу `listRecentRuns`.
+- **Gateway** (`src/control-plane/runtime-gateway.js`): op `listRuns`,
+  параметры `limit`/`offset` в `requestRuntime` — `Number.isInteger` +
+  bounds до подстановки `String(n)` (по образцу `:runId`), «unexpected»
+  для op без `:limit`; allowlist path (`\d{1,4}/\d{1,6}`) + метод GET.
+  Пагинация кодируется в путь, поэтому канал остаётся **без query**
+  (инвариант `docs/API.md` сохранён); новых констант таймаутов/лимитов нет
+  (дефолты `requestAutomationRuntime` 45с/256КБ).
+- **CP** `GET /api/v1/runs?limit=&offset=` (`src/control-plane/routes.js`,
+  session, без CSRF, audit не пишется): строгая query-валидация — ровно 2
+  canonical-ключа в bounds, default 20/0, иначе `400 INVALID_RUN_INPUT`
+  (`parseRunListQuery`); ответ `{ runs, total }`, каждый элемент через
+  новый `safeRunSummaryDto` (общий с `safeRunDto` хелпер
+  `runScalarFields` — сериализаторы не расходятся), малформенный upstream →
+  `503 RUNTIME_UNAVAILABLE`.
+- **GUI History** на странице Projects: секция с a-table и **серверной**
+  пагинацией (первый прецедент: `total` из API, клиентского нарезания
+  нет), колонки run/project/status/created/failure-code; pageSize через
+  `createPageSizeStore('multimanager.projects.pageSize')` (default 20);
+  обновление при загрузке страницы, смене страницы/размера, после
+  terminal-перехода активного рана и по кнопке Refresh. Секция не трогает
+  блок активного рана и его polling. Store-экшен `fetchRunsHistory({limit,
+  offset})` в `stores/catalogue.js`; i18n-ключи `projects.history*` в
+  ru/en/zh.
+- **Тесты**: HTTP-кейсы list-роута (`tests/unit/scheduler-runtime-api.test.js`),
+  новый `tests/unit/control-plane-automation-gateway.test.js` (allowlist +
+  requestFn-seam), db-кейсы `listRuns`/`countRuns`
+  (`tests/unit/automation-v1.test.js`), list-кейсы и regression-фиксы в
+  `tests/integration/control-plane-automation-v1.test.js`, новый
+  `tests/unit/gui-catalogue-store.test.js` (params/total/снимок + i18n).
+
+### Fixed (WMM-20261212-01: failure-объект → реальный код; retriedFrom:null → 503 на POST /runs)
+
+- **Фикс A — `failure`**: CP-сериализатор (`safeRunDto`) делал
+  `String(body.failure)`, поэтому объект `{ code, message }` из runtime
+  превращался в `"[object Object]"` и всегда бакетился в
+  `EXECUTION_FAILED`. Теперь `normalizeRunFailure` принимает и строку, и
+  объект: код из закрытого CP-набора с фиксированным сообщением, неизвестный
+  код → `EXECUTION_FAILED`, невалидная форма → ключ `failure` отсутствует.
+  Работает и в detail, и в новом list.
+- **Фикс B — `retriedFrom: null`**: runtime `dto()` всегда включает
+  `retriedFrom: null` у обычного рана, а CP-валидатор отклонял null как
+  не-строку — `POST /api/v1/runs` (и retry) отвечали `503
+  RUNTIME_UNAVAILABLE` вместо `201`, ручной запуск рана был сломан (с
+  ввода `7d22b51`, док-smoke с тех пор не гонялся). null теперь принят;
+  ключ `retriedFrom` появляется только у retry-ранов (прежняя семантика).
+
 ### Added (WMM-20261207-03: Proxies check/timezone/import через CP + GUI)
 
 - **Runtime-адаптер `src/api/proxy-ops.js`** (`/api/internal/proxy-ops`,

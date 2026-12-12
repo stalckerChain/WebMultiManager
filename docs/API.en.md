@@ -12,6 +12,38 @@ and is not the supported server contract.
 
 See [TS.md](../TS.md) for target architecture.
 
+## Runs history list (WMM-20261212-01)
+
+`GET /api/v1/runs?limit=&offset=` (session, GET without CSRF, no audit —
+read-only, like the detail route) serves one bounded history page:
+
+- the query is strictly `limit`/`offset`: canonical unsigned integers (no
+  leading zeros), `limit` 1..100 (default 20), `offset` 0..999999
+  (default 0); any extra or invalid key → `400 INVALID_RUN_INPUT`;
+- response `200 { "runs": [RunSummary], "total": <all runs> }` — `total`
+  is the server-side global counter, not the page length; order is
+  `created_at DESC, id DESC` (the `id` tie-break keeps pages stable when
+  `created_at` collides);
+- `RunSummary` carries the same fields as the safe DTO **without** `tasks`:
+  `{ runId, projectId, profileId, maxParallel, status, createdAt,
+  startedAt, completedAt, failure?, retriedFrom? }`; `manifest_snapshot`
+  and per-task rows never leave the query layer;
+- the upstream call is the gateway op `listRuns` on the path-encoded route
+  `/api/automation-runtime/runs/list/:limit/:offset`, so the query-free
+  gateway channel invariant is preserved; bounds and canonical form are
+  validated in the gateway before substitution and again in the runtime
+  route, which also rejects query strings (`400 INVALID_RUN_INPUT`);
+- a malformed upstream body → `503 RUNTIME_UNAVAILABLE` (no contract hole).
+
+`failure` normalization (WMM-20261212-01, fix A): the runtime sends either
+a bare string (legacy `dto()`) or a `{ code, message }` object; both shapes
+are folded into a stable code from the closed control-plane set with the
+fixed message, an unknown code buckets to `EXECUTION_FAILED`, and an
+invalid shape simply drops the `failure` key. `retriedFrom: null` from the
+runtime `dto()` is accepted (fix B): `POST /api/v1/runs` and retry answer
+`201` with a valid DTO, and the `retriedFrom` key appears only on retry
+runs.
+
 ## Run retry (WMM-20261015-01)
 
 `POST /api/v1/runs/:runId/retry` (session + CSRF, empty body required)

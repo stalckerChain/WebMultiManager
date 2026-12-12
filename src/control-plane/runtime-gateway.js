@@ -151,6 +151,9 @@ const RUNTIME_AUTOMATION_OPS = Object.freeze({
   cancelRun: Object.freeze({ method: 'POST', path: '/api/automation-runtime/runs/:runId/cancel' }),
   retryRun: Object.freeze({ method: 'POST', path: '/api/automation-runtime/runs/:runId/retry' }),
   getRunLog: Object.freeze({ method: 'GET', path: '/api/automation-runtime/runs/:runId/log', text: true }),
+  // WMM-20261212-01: runs-history page; pagination is path-encoded so the
+  // gateway channel stays query-free (docs/API.md invariant).
+  listRuns: Object.freeze({ method: 'GET', path: '/api/automation-runtime/runs/list/:limit/:offset' }),
 });
 
 // WMM-20261007-01: scheduler v1 read/write proxy over the same private
@@ -222,6 +225,10 @@ function isAllowedRuntimePath(path) {
   if (/^\/api\/automation-runtime\/runs\/[0-9a-f-]{36}(?:\/cancel|\/log)?$/i.test(path)
     || path === '/api/automation-runtime/runs'
     || path === '/api/automation-runtime/runs/active') return true;
+  // WMM-20261212-01: runs-history page — bounded digit segments only; the
+  // caller substitutes validated integers, so no leading zeros or overflow
+  // can ever be built here.
+  if (/^\/api\/automation-runtime\/runs\/list\/\d{1,4}\/\d{1,6}$/.test(path)) return true;
   if (path === '/api/automation-runtime/schedules') return true;
   if (/^\/api\/automation-runtime\/schedules\/[0-9a-f-]{36}(\/occurrences|\/run-now)?$/i.test(path)) return true;
   if (/^\/api\/automation-runtime\/occurrences\/[0-9a-f-]{36}\/cancel$/i.test(path)) return true;
@@ -259,6 +266,7 @@ function isAllowedRuntimeMethod(method, path) {
   if (/^\/api\/automation-runtime\/runs\/[0-9a-f-]{36}\/log$/i.test(path)) return m === 'GET';
   if (path === '/api/automation-runtime/schedules') return m === 'GET' || m === 'POST';
   if (path === '/api/automation-runtime/runs/active') return m === 'GET';
+  if (/^\/api\/automation-runtime\/runs\/list\/\d{1,4}\/\d{1,6}$/.test(path)) return m === 'GET';
   if (/^\/api\/automation-runtime\/schedules\/[0-9a-f-]{36}$/i.test(path)) return m === 'GET' || m === 'PATCH' || m === 'DELETE';
   if (/^\/api\/automation-runtime\/schedules\/[0-9a-f-]{36}\/occurrences$/i.test(path)) return m === 'GET';
   if (/^\/api\/automation-runtime\/schedules\/[0-9a-f-]{36}\/run-now$/i.test(path)) return m === 'POST';
@@ -563,6 +571,8 @@ function requestRuntime({
   runId,
   scheduleId,
   occurrenceId,
+  limit,
+  offset,
   body,
   timeoutMs,
   responseLimit = RUNTIME_PROFILE_MAX_RESPONSE_BYTES,
@@ -620,6 +630,20 @@ function requestRuntime({
     }
     path = path.replace(':occurrenceId', encodeURIComponent(occurrenceId.toLowerCase()));
   } else if (occurrenceId !== undefined) return Promise.reject(gatewayUnavailable('unexpected occurrence id'));
+  // WMM-20261212-01: runs-history pagination. Only canonical integers inside
+  // bounds are stringified into the path; nothing else can shape the
+  // upstream URL (mirrors the :runId guard above).
+  if (path.includes(':limit')) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      return Promise.reject(gatewayUnavailable('invalid limit'));
+    }
+    if (!Number.isInteger(offset) || offset < 0 || offset > 999999) {
+      return Promise.reject(gatewayUnavailable('invalid offset'));
+    }
+    path = path.replace(':limit', String(limit)).replace(':offset', String(offset));
+  } else if (limit !== undefined || offset !== undefined) {
+    return Promise.reject(gatewayUnavailable('unexpected pagination'));
+  }
   if (!isAllowedRuntimePath(path) || !isAllowedRuntimeMethod(def.method, path)) {
     return Promise.reject(gatewayUnavailable('forbidden target'));
   }

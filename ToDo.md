@@ -240,6 +240,26 @@ CHANGELOG Unreleased записан).
     stderr-tail), `spawn_env` в смоке, чистка per-user сетей + дока IPAM.
     Evidence: suites PASS, lint 0, полный Linux Docker smoke **26/26**,
     ноль crashpad/SIGTRAP в `core.log`.
+18. ~~Runs history list API + GUI History + фиксы A/B (WMM-20261212-01)~~ ✅ —
+    path-encoded `GET /runs/list/:limit/:offset` в runtime (канал «без query»
+    сохранён), gateway-op `listRuns` c allowlist-путём и валидацией
+    limit/offset, CP `GET /api/v1/runs?limit=&offset=` (session, default 20/0,
+    строгий query → 400 `INVALID_RUN_INPUT`, ровно 2 ключа `{runs, total}`,
+    малформенный upstream → 503), DB `listRuns`/`countRuns` (allowlist-колонки,
+    `ORDER BY created_at DESC, id DESC`), GUI-секция History на Projects
+    (серверная пагинация, pageSize-store, i18n en/ru/zh). Фикс A:
+    `normalizeRunFailure` — строка/объект `{code}` → публичный код CP, иначе
+    `EXECUTION_FAILED`, невалидная форма → ключ отсутствует (общий для
+    detail/list). Фикс B: `retriedFrom:null` принят, ключ только при truthy.
+    Evidence: полный suite дважды **159 файлов 1874/0 FAIL**, lint
+    **0 errors/43 warnings** = baseline, оба scheduler-smoke **PASS**, GUI
+    build PASS, E2E на стенде (201 без `retriedFrom`, list-контракт
+    `total=13` без `tasks`/`manifest_snapshot`, негативы → 400, live fix A:
+    failed-ран → `failure.code=PROCESS_FAILED`), GUI-E2E **15/15** (CDP:
+    default 20 → pageSize 10 → стр.2 offset=10, Refresh, failure-код в
+    строке), regression-тесты A/B **красные** при точечном revert хелпера
+    (3 FAIL) и зелёные после восстановления; diff чист (нет
+    manifest_snapshot/CDP-утечек, package.json/миграции/schema не тронуты).
 
 ## Browser runtime
 

@@ -179,7 +179,10 @@ Upstream фиксирован на операцию: метод и runtime-пу�
 `Authorization` (derived Bearer), `Accept: application/json`,
 `Content-Type: application/json` и `Connection: close`. Тело — до 64 KiB
 (1 MiB для batch), ответ — до 256 KiB с JSON-валидацией. Query, redirect,
-upgrade, WebSocket и wildcard запрещены.
+upgrade, WebSocket и wildcard запрещены. Пагинация runs-history кодируется
+в сам путь (`GET /api/automation-runtime/runs/list/:limit/:offset`), поэтому
+и list-операция проходит этот же канал без query (сегменты — только
+canonical-целые в bounds, подставляются сервером из валидированных чисел).
 
 Сериализатор сохраняет всё нужное существующему UI (номер, имя, platform,
 timezone, tags, notes, идентификаторы email/username/адресов, `proxy_id`,
@@ -650,6 +653,39 @@ manifest, runtime повторно сверяет его со своим `/autom
 коды (`INVALID_RUN_INPUT` 400, `RUN_NOT_FOUND` 404, `PROFILE_BUSY` /
 `PROJECT_SOURCE_CHANGED` / `PROJECT_UNAVAILABLE` 409,
 `RUN_LOG_UNAVAILABLE` 503).
+
+`GET /api/v1/runs` — bounded-страница истории (session, GET без CSRF,
+audit не пишется — read-only, как detail):
+
+- query строго ровно `limit`/`offset`: canonical unsigned integer (без
+  ведущих нулей), `limit` 1..100 (default 20), `offset` 0..999999
+  (default 0); любой лишний/невалидный ключ → `400 INVALID_RUN_INPUT`;
+- ответ `200 { "runs": [RunSummary], "total": <все раны> }`; `total` —
+  серверный общий счётчик, не длина страницы; порядок `created_at DESC,
+  id DESC` (тай-брейк по `id` держит страницы стабильными при одинаковом
+  `created_at`);
+- `RunSummary` — те же поля, что safe DTO, **без** `tasks`:
+  `{ runId, projectId, profileId, maxParallel, status, createdAt,
+  startedAt, completedAt, failure?, retriedFrom? }`; `manifest_snapshot`
+  и per-task строки из БД не покидают слой запросов;
+- upstream идёт gateway-op'ом `listRuns` на path-encoded путь
+  `/api/automation-runtime/runs/list/:limit/:offset` (инвариант «канал без
+  query» сохранён); bounds и canonical-форма проверяются в gateway до
+  подстановки в путь и повторно в runtime-роуте; runtime-роут также
+  отклоняет query (`400 INVALID_RUN_INPUT`);
+- малформенный upstream (не `{runs: [], total: integer}`) →
+  `503 RUNTIME_UNAVAILABLE`, дыра в контракте не отдаётся.
+
+Нормализация `failure` (WMM-20261212-01, фикс A): значение приходит из
+runtime либо строкой (legacy `dto()`), либо объектом `{ code, message }`
+(сериализаторы detail/list). Обе формы сводятся к стабильному коду из
+закрытого CP-набора с фиксированным сообщением (`Automation task failed`);
+неизвестный код бакетится в `EXECUTION_FAILED`, а невалидная форма
+(например, `failure: { code: 42 }`) — ключ `failure` просто отсутствует,
+сбой не выдумывается. `retriedFrom: null` из runtime-`dto()` принят и не
+отклоняется (WMM-20261212-01, фикс B): `POST /api/v1/runs` и retry
+отвечают `201` с валидным DTO, а ключ `retriedFrom` появляется только у
+retry-ранов (non-null provenance).
 
 ### Run retry (WMM-20261015-01, implemented)
 

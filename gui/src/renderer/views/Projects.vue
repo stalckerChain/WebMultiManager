@@ -29,6 +29,30 @@
       <a-button class="ml-2" @click="loadLog">{{ t('automation.log') }}</a-button>
       <pre v-if="log" class="mt-3 whitespace-pre-wrap">{{ log }}</pre>
     </a-card>
+    <!-- WMM-20261212-01: runs history — server-side page + total. -->
+    <a-card class="mt-4" :title="t('projects.historyTitle')">
+      <template #extra>
+        <a-button size="small" :loading="store.historyLoading" @click="refreshHistory">{{ t('common.refresh') }}</a-button>
+      </template>
+      <a-table :columns="historyColumns" :data-source="store.history" :loading="store.historyLoading"
+        row-key="runId" size="small" :pagination="historyPagination"
+        :locale="{ emptyText: t('projects.historyEmpty') }" @change="handleHistoryTableChange">
+        <template #bodyCell="{ column, record }">
+          <template v-if="column.key === 'runId'">
+            <span class="font-mono text-xs">{{ record.runId }}</span>
+          </template>
+          <template v-if="column.key === 'projectId'">{{ record.projectId }}</template>
+          <template v-if="column.key === 'status'">
+            <a-tag :color="historyStatusColor(record.status)">{{ record.status }}</a-tag>
+          </template>
+          <template v-if="column.key === 'createdAt'">{{ record.createdAt || '—' }}</template>
+          <template v-if="column.key === 'failure'">
+            <span v-if="record.failure" class="text-red-600">{{ record.failure.code }}</span>
+            <span v-else>—</span>
+          </template>
+        </template>
+      </a-table>
+    </a-card>
   </div>
 </template>
 <script setup>
@@ -37,6 +61,7 @@ import { useTranslation } from 'i18next-vue';
 import { useCatalogueStore } from '../stores/catalogue.js';
 import { useAppStore } from '../stores/app.js';
 import { useProfilesStore } from '../stores/profiles.js';
+import { createPageSizeStore } from '../utils/page-size.js';
 
 const { t } = useTranslation();
 const store = useCatalogueStore();
@@ -56,6 +81,53 @@ const hasRetryable = computed(() => {
   if (!terminal.value || run.value.status === 'cancelled') return false;
   return (run.value.tasks || []).some((task) => ['failed', 'timed_out'].includes(task.status));
 });
+
+// WMM-20261212-01: history section — server-side pagination (the store page
+// + total come from the API, the table never slices locally). pageSize is
+// persisted per user like the other list views; default 20 per contract.
+const projectsPageSize = createPageSizeStore('multimanager.projects.pageSize', { fallback: 20 });
+const historyCurrent = ref(1);
+const historyPageSize = ref(projectsPageSize.get());
+const historyPagination = computed(() => ({
+  current: historyCurrent.value,
+  pageSize: historyPageSize.value,
+  total: store.historyTotal,
+  showSizeChanger: true,
+  pageSizeOptions: ['10', '20', '50', '100'],
+}));
+const historyColumns = computed(() => [
+  { title: t('projects.historyRunId'), key: 'runId', width: 300 },
+  { title: t('projects.historyProject'), key: 'projectId' },
+  { title: t('projects.historyStatus'), key: 'status', width: 130 },
+  { title: t('projects.historyCreated'), key: 'createdAt', width: 220 },
+  { title: t('projects.historyFailure'), key: 'failure', width: 170 },
+]);
+
+function historyStatusColor(status) {
+  return {
+    completed: 'green', partial: 'gold', running: 'blue', queued: 'default',
+    cancelling: 'blue', cancelled: 'default', failed: 'red', timed_out: 'orange',
+  }[status] || 'default';
+}
+
+// offset is bounded by the API contract (0..999999); clamp defensively so a
+// deep page can never turn into a 400 that blanks the table.
+function refreshHistory() {
+  const offset = Math.min((historyCurrent.value - 1) * historyPageSize.value, 999999);
+  return store.fetchRunsHistory({ limit: historyPageSize.value, offset });
+}
+
+function handleHistoryTableChange(p) {
+  if (p.pageSize !== historyPageSize.value) {
+    historyPageSize.value = p.pageSize;
+    projectsPageSize.set(p.pageSize);
+    historyCurrent.value = 1;
+  } else {
+    historyCurrent.value = p.current;
+  }
+  refreshHistory();
+}
+
 let pollTimer = null;
 
 function stopPolling() {
@@ -72,7 +144,9 @@ function startPolling() {
 }
 
 async function load() {
-  try { await Promise.all([store.fetchPublic(), profilesStore.fetchAll()]); } catch { /* empty state stays */ }
+  try {
+    await Promise.all([store.fetchPublic(), profilesStore.fetchAll(), refreshHistory()]);
+  } catch { /* empty state stays */ }
 }
 
 async function start(project) {
@@ -101,6 +175,8 @@ async function retryFailed() {
 async function loadLog() { if (run.value) log.value = await store.getRunLog(run.value.runId); }
 
 watch(() => appStore.initialized, (ready) => { if (ready) load(); }, { immediate: true });
-watch(terminal, (done) => { if (done) stopPolling(); });
+// The active run joins the history the moment it turns terminal — refresh
+// the current page so the new row appears without a manual reload.
+watch(terminal, (done) => { if (done) { stopPolling(); refreshHistory(); } });
 onUnmounted(stopPolling);
 </script>

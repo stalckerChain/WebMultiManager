@@ -359,3 +359,109 @@ describe('runtime scheduler v1 cron mode (WMM-20261011-02)', () => {
     expect(occ.body.status).toBe('pending');
   });
 });
+
+// WMM-20261212-01: runs history — path-encoded пагинация list-роута.
+// Инвариант «gateway без query»: limit/offset живут в пути, rejectQuery
+// отклоняет любые query-параметры.
+describe('runtime runs history list (WMM-20261212-01)', () => {
+  const RUN_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const RUN_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const RUN_C = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const RUN_D = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+
+  function seedHistory() {
+    // БД тестового воркера общая на весь файл (isolation helper), а не
+    // per-test: чистим таблицу ранов, чтобы сид не наложился на прошлый тест.
+    dbIndex.getDatabase().prepare('DELETE FROM automation_runs_v1').run();
+    const q = dbIndex.createAutomationV1Queries(dbIndex.getDatabase());
+    const mk = (id, now) => q.create({
+      id, projectId: FIXTURE_PROJECT, profileId: PID, maxParallel: 2,
+      manifestSnapshot: '{"sensitive":"manifest-defaults"}', now,
+    }, []);
+    mk(RUN_A, '2026-12-01T00:00:00.000Z');
+    q.markRun(RUN_A, 'completed');
+    mk(RUN_B, '2026-12-02T00:00:00.000Z');
+    q.markRun(RUN_B, 'failed', 'TIMED_OUT');
+    q.setRetriedFrom(RUN_B, RUN_A);
+    mk(RUN_C, '2026-12-03T00:00:00.000Z'); // остаётся queued
+    mk(RUN_D, '2026-12-04T00:00:00.000Z');
+    q.markRun(RUN_D, 'failed', 'WEIRD_INTERNAL_CODE');
+    return q;
+  }
+
+  it('list: newest first, server-side total, allowlist полей без tasks/manifest', async () => {
+    seedHistory();
+    const app = buildApp();
+
+    const page0 = await request(app).get('/api/automation-runtime/runs/list/2/0').expect(200);
+    expect(page0.body.total).toBe(4);
+    expect(page0.body.runs.map((r) => r.runId)).toEqual([RUN_D, RUN_C]);
+
+    const page1 = await request(app).get('/api/automation-runtime/runs/list/2/2').expect(200);
+    expect(page1.body.total).toBe(4);
+    expect(page1.body.runs.map((r) => r.runId)).toEqual([RUN_B, RUN_A]);
+
+    const last = await request(app).get('/api/automation-runtime/runs/list/100/3').expect(200);
+    expect(last.body.runs.map((r) => r.runId)).toEqual([RUN_A]);
+
+    for (const row of [...page0.body.runs, ...page1.body.runs]) {
+      expect(Object.keys(row).sort()).toEqual(
+        ['completedAt', 'createdAt', 'maxParallel', 'profileId', 'projectId', 'runId', 'startedAt', 'status'].concat(
+          row.failure ? ['failure'] : [],
+        ).concat(row.retriedFrom ? ['retriedFrom'] : []).sort(),
+      );
+      expect(JSON.stringify(row)).not.toContain('manifest-defaults');
+    }
+
+    // failure-объект runtime-формы: код из публичного набора / бакетинг.
+    expect(page0.body.runs[0].failure).toEqual({ code: 'EXECUTION_FAILED', message: 'Automation run failed' });
+    expect(page1.body.runs[0].failure).toEqual({ code: 'TIMED_OUT', message: 'Automation run failed' });
+    expect(page1.body.runs[0].retriedFrom).toBe(RUN_A);
+    // Успешный/queued ран без failure и провенанса.
+    expect(page0.body.runs[1].failure).toBeUndefined();
+    expect(page0.body.runs[1].retriedFrom).toBeUndefined();
+    expect(page1.body.runs[1].failure).toBeUndefined();
+    expect(page1.body.runs[1].retriedFrom).toBeUndefined();
+  });
+
+  it('list: limit/offset вне bounds, нулевые, с ведущими нулями и мусор -> 400', async () => {
+    seedHistory();
+    const app = buildApp();
+    const bad = [
+      '/api/automation-runtime/runs/list/0/0',
+      '/api/automation-runtime/runs/list/101/0',
+      '/api/automation-runtime/runs/list/01/0',
+      '/api/automation-runtime/runs/list/20/000001',
+      '/api/automation-runtime/runs/list/20/1000000',
+      '/api/automation-runtime/runs/list/abc/0',
+      '/api/automation-runtime/runs/list/20/-1',
+    ];
+    for (const p of bad) {
+      const res = await request(app).get(p);
+      expect(res.status, p).toBe(400);
+      expect(res.body.code, p).toBe('INVALID_RUN_INPUT');
+    }
+    // Неверная арность пути не матчится list-роутом вообще (404 до БД).
+    for (const p of [
+      '/api/automation-runtime/runs/list/20/0/extra',
+      '/api/automation-runtime/runs/list/20',
+    ]) {
+      const res = await request(app).get(p);
+      expect(res.status, p).toBe(404);
+      expect(JSON.stringify(res.body), p).not.toContain('INVALID_RUN_INPUT');
+    }
+    // Ничего не утекло и данные не тронуты: валидный запрос всё ещё работает.
+    const ok = await request(app).get('/api/automation-runtime/runs/list/10/0').expect(200);
+    expect(ok.body.total).toBe(4);
+  });
+
+  it('list: query-параметры запрещены (инвариант «без query»)', async () => {
+    seedHistory();
+    const app = buildApp();
+    for (const q of ['?limit=5', '?offset=5', '?x=1']) {
+      const res = await request(app).get(`/api/automation-runtime/runs/list/10/0${q}`);
+      expect(res.status, q).toBe(400);
+      expect(res.body.code, q).toBe('INVALID_RUN_INPUT');
+    }
+  });
+});
