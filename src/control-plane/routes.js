@@ -820,9 +820,13 @@ function createControlPlaneRouter(options = {}) {
   // revalidated here (strict schemas, unknown keys rejected) and bounded to
   // the profile CRUD limit. Every upstream response passes through the
   // dedicated safe proxy serializer; stable errors only.
-  function sendProxyError(res, err, { userId, correlation, action }) {
+  // format — необязательная метаданная для audit (WMM-20261214-01): при
+  // передаче каждая запись получает gateway {format} и никогда — тело,
+  // credentials или URL. Без format поведение прежнее.
+  function sendProxyError(res, err, { userId, correlation, action, format = null }) {
+    const gw = format ? { format } : undefined;
     if (err && err.code === 'INVALID_PROXY_INPUT') {
-      audit(action, { userId, correlation, result: 'invalid_input' });
+      audit(action, { userId, correlation, result: 'invalid_input', gateway: gw });
       return res.status(400).json({ error: { code: 'INVALID_PROXY_INPUT', message: 'Invalid proxy input' } });
     }
     if (err && err.code === 'RUNTIME_UPSTREAM') {
@@ -831,32 +835,32 @@ function createControlPlaneRouter(options = {}) {
         ? err.upstreamBody.code || (err.upstreamBody.error && err.upstreamBody.error.code)
         : null;
       if (st === 404 || upstreamCode === 'PROXY_NOT_FOUND') {
-        audit(action, { userId, correlation, result: 'not_found' });
+        audit(action, { userId, correlation, result: 'not_found', gateway: gw });
         return res.status(404).json({ error: { code: 'PROXY_NOT_FOUND', message: 'Proxy not found' } });
       }
       if (st === 409 && upstreamCode === 'PROXY_IN_USE') {
-        audit(action, { userId, correlation, result: 'in_use' });
+        audit(action, { userId, correlation, result: 'in_use', gateway: gw });
         return res.status(409).json({ error: { code: 'PROXY_IN_USE', message: 'Proxy is assigned to profiles' } });
       }
       if (st === 409) {
-        audit(action, { userId, correlation, result: 'duplicate' });
+        audit(action, { userId, correlation, result: 'duplicate', gateway: gw });
         return res.status(409).json({ error: { code: 'PROXY_DUPLICATE', message: 'Proxy already exists' } });
       }
       if (st === 400) {
-        audit(action, { userId, correlation, result: 'invalid_input' });
+        audit(action, { userId, correlation, result: 'invalid_input', gateway: gw });
         return res.status(400).json({ error: { code: 'INVALID_PROXY_INPUT', message: 'Invalid proxy input' } });
       }
       // WMM-20261207-03: upstream 502 — ошибка ротации/транспорта check.
       // Это не «runtime недоступен»: стенд отвечает 502 PROXY_CHECK_FAILED,
       // а не 503 (E2E-контракт TASK.md §8).
       if (st === 502 || upstreamCode === 'PROXY_ROTATION_FAILED' || upstreamCode === 'PROXY_CHECK_FAILED') {
-        audit(action, { userId, correlation, result: 'check_failed' });
+        audit(action, { userId, correlation, result: 'check_failed', gateway: gw });
         return res.status(502).json({ error: { code: 'PROXY_CHECK_FAILED', message: 'Proxy check failed' } });
       }
-      audit(action, { userId, correlation, result: 'unavailable' });
+      audit(action, { userId, correlation, result: 'unavailable', gateway: gw });
       return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
     }
-    audit(action, { userId, correlation, result: 'unavailable' });
+    audit(action, { userId, correlation, result: 'unavailable', gateway: gw });
     return res.status(503).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
   }
 
@@ -1024,6 +1028,50 @@ function createControlPlaneRouter(options = {}) {
       return sendProxyError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_import' });
     }
   });
+
+  // --- Proxy export slice (WMM-20261214-01) ---------------------------------
+  // Два литеральных GET поверх уже существующего listProxies: CP собирает
+  // text/JSON из owner DTO — ни одного нового gateway-op, runtime-роута или
+  // ошибки. Session, без CSRF (safe method), без query (rejectProxyQuery).
+  // Оба пути содержат два сегмента после /proxies, поэтому не матчатся
+  // GET /proxies/:proxyId. Attachment + no-store: файл скачивается, а
+  // секреты не кэшируются в браузере/прокси. Audit proxy_export — только
+  // {format, result}, без тела ответа, credentials и URL (FR6).
+  function proxyExportFilename(format) {
+    // Дата — только UTC, filename детерминирован (injection исключён).
+    const ext = format === 'text' ? 'txt' : 'json';
+    return `webmm-proxies-${new Date().toISOString().slice(0, 10)}.${ext}`;
+  }
+
+  async function sendProxyExport(req, res, format) {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    try {
+      rejectProxyQuery(req);
+    } catch (err) {
+      return sendProxyError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_export', format });
+    }
+    try {
+      const upstream = await profileRequest({ bearerToken: ctx.target.bearerToken, host: ctx.target.host, op: 'listProxies' });
+      const list = proxySerializers.serializeProxyList(upstream.body);
+      if (!list) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      const payload = format === 'text'
+        ? proxySerializers.serializeProxyExportText(list)
+        : proxySerializers.serializeProxyExportJson(list);
+      if (payload === null) throw Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('proxy_export', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok', gateway: { format } });
+      res.setHeader('Content-Type', format === 'text' ? 'text/plain; charset=utf-8' : 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${proxyExportFilename(format)}"`);
+      res.setHeader('Cache-Control', 'no-store');
+      // Пустой список: text → 200 с пустым телом, JSON → 200 [].
+      return format === 'text' ? res.send(payload) : res.json(payload);
+    } catch (err) {
+      return sendProxyError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_export', format });
+    }
+  }
+
+  router.get('/proxies/export/text', requireSession, (req, res) => sendProxyExport(req, res, 'text'));
+  router.get('/proxies/export/json', requireSession, (req, res) => sendProxyExport(req, res, 'json'));
 
   // --- Proxy distribution slice (WMM-20261013-02) ---------------------------
   // Пять литеральных операций поверх runtime /api/internal/distribute

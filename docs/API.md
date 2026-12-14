@@ -307,13 +307,14 @@ rejection. До production acceptance остаются обязательные 
 final-SHA Linux proof в `WMM-20260926-01`. Детали:
 `docs/STREAM_GATEWAY_RESULT.md`.
 
-### User proxy catalogue (WMM-20260926-02 rev3 + check/import WMM-20261207-03, accepted)
+### User proxy catalogue (WMM-20260926-02 rev3 + check/import WMM-20261207-03 + export WMM-20261214-01, accepted)
 
 Первый proxy vertical slice поверх той же модели (сессия + CSRF, только
 runtime session-пользователя, литеральный map gateway). Distribution добавлен
 WMM-20261013-02 (см. раздел «Proxy distribution»); check/timezone/import —
-WMM-20261207-03 (см. ниже). Экспорт и задание `proxy_rotation_url` по-прежнему
-отсутствуют — для них нужен отдельный SSRF/outbound threat model.
+WMM-20261207-03 (см. ниже); export text/JSON — WMM-20261214-01 (см. ниже).
+Задание `proxy_rotation_url` по-прежнему отсутствует — для него нужен
+отдельный SSRF/outbound threat model.
 
 Публичные операции (`userId` только из сессии; registry не `running` →
 `409 RUNTIME_NOT_READY` без upstream и без автостарта; query запрещён):
@@ -330,7 +331,11 @@ WMM-20261207-03 (см. ниже). Экспорт и задание `proxy_rotati
 - `POST /api/v1/proxies/:proxyId/check` → `200 {ok, ip, timezone, error}`
   (WMM-20261207-03, без тела; см. threat model ниже);
 - `POST /api/v1/proxies/import {text}` → `201 {count, duplicate_count}`
-  (WMM-20261207-03, текст до 100000 симв.).
+  (WMM-20261207-03, текст до 100000 симв.);
+- `GET /api/v1/proxies/export/text` → `200 text/plain` attachment
+  (WMM-20261214-01, без CSRF — safe method, см. раздел ниже);
+- `GET /api/v1/proxies/export/json` → `200 application/json` attachment
+  (WMM-20261214-01, те же условия входа).
 
 Owner read DTO — `{ id, type, host, port, username, password, has_auth,
 is_active, created_at, updated_at }`: аутентифицированный владелец видит и
@@ -364,10 +369,49 @@ wildcard. Назначение `proxy_id` — существующие profile c
 хранит стартовый snapshot, UI показывает restart-required уведомление.
 
 Явно НЕ exposed: задание/вызов `proxy_rotation_url` (поле отклоняется
-zod-схемой `ProxyWrite`; check уважает уже заполненное поле), экспорт
-прокси, sharing, quota/billing, bulk-операции по выделенным строкам
+zod-схемой `ProxyWrite`; check уважает уже заполненное поле), sharing,
+quota/billing, bulk-операции по выделенным строкам
 (массовая проверка — distribute preview), отдельный `GET /:proxyId/timezone`
 (таймзона возвращается в ответе check).
+
+#### Proxy export (WMM-20261214-01, implemented)
+
+Два литерального GET поверх уже существующего `listProxies`: CP собирает
+тело сам — новых gateway-op, runtime-роутов и ошибок нет. Вход: session, без
+CSRF (safe method), query → `400 INVALID_PROXY_INPUT`; registry не `running`
+→ `409 RUNTIME_NOT_READY` до upstream; malformed upstream → `503
+RUNTIME_UNAVAILABLE`. Оба пути содержат два сегмента после `/proxies` и не
+пересекаются с `GET /proxies/:proxyId`.
+
+- `GET /api/v1/proxies/export/text` → `200 text/plain; charset=utf-8`;
+  тело — по одной строке `type://username:password@host:port` (без пары —
+  `type://host:port`) в порядке `listProxies`, `\n`-разделители, trailing
+  newline; пустой список → 200 с пустым телом;
+- `GET /api/v1/proxies/export/json` → `200 application/json; charset=utf-8`;
+  тело — массив элементов ровно с шестью ключами `{type, host, port,
+  username, password, is_active}` (`username`/`password` — string|null,
+  `is_active` — boolean); пустой список → `[]`;
+- оба: `Content-Disposition: attachment; filename="webmm-proxies-YYYY-MM-DD.txt|.json"`
+  (только UTC-дата, filename детерминирован) и `Cache-Control: no-store`.
+
+Security contract: это тот же owner-scoped read DTO, что владелец получает в
+`GET /api/v1/proxies` — новых субъектов доступа нет. `proxy_rotation_url`,
+`last_ip`, `location`, id и timestamps не включаются в оба формата;
+credentials в теле ответа — осознанное owner-исключение (TS.md §11.2), но
+не попадают в логи, audit, ошибки, URL и evidence: audit `proxy_export`
+пишет только `{format, result}`. Сетевых вызовов при экспорте нет (outbound
+policy не затрагивается). Форматтеры — чистые функции
+`serializeProxyExportText`/`serializeProxyExportJson` в
+`src/control-plane/proxy-serializers.js`, malformed → `null`.
+
+Известное ограничение text-формата (фиксируется, не чинится): regex
+`parseProxy` не пропускает `:` в username и `@` в password и не
+percent-decode'ит, а форма `host:port` несовместима с IPv6-хостами, поэтому
+round-trip export→import работает для стандартных credentials и
+DNS/IPv4-хостов; для прочих случаев точная копия — JSON-формат. GUI:
+dropdown **Export** (Text/JSON) в toolbar страницы Proxies скачивает файл
+через store-экшен `exportProxies` (GET blob → anchor), ошибка скачивания —
+`message.error`.
 
 #### Check/import threat model (SSRF/outbound, WMM-20261207-03)
 
@@ -798,8 +842,7 @@ Control-plane (`/api/v1`, session-пользователь, CSRF на POST; пя
 in-memory: рестарт runtime теряет операцию → poll 404 → GUI закрывает
 модалку (документированное reconcile-поведение). Одиночный check, timezone
 и импорт текстом реализованы отдельным срезом WMM-20261207-03 (раздел
-«User proxy catalogue»); rotation URL, экспорт и «check selected» — вне
-скоупа. GUI: кнопка «Распределить» (used/all), модалка
+«User proxy catalogue»); rotation URL и «check selected» — вне скоупа. GUI: кнопка «Распределить» (used/all), модалка
 прогресса (poll 1.5с, счётчики, стоп, truncated-нотис, resume через
 `/active` при mount), confirm apply.
 

@@ -556,8 +556,11 @@ check с external IP/timezone/location и bulk-import текстом —
 WMM-20261207-03 через CP-slice (`POST /api/v1/proxies/:proxyId/check`,
 `POST /api/v1/proxies/import`) поверх internal-адаптера
 `/api/internal/proxy-ops` с явной SSRF/outbound threat model (docs/API.md).
-Rotation URL (задание/вызов), export прокси и «check selected» — будущие
-задачи с отдельной outbound policy.
+Export текстом/JSON реализован WMM-20261214-01 через CP-slice
+`GET /api/v1/proxies/export/{text,json}` поверх существующего `listProxies`
+(без новых gateway-op и без сетевых вызовов при экспорте). Rotation URL
+(задание/вызов) и «check selected» — будущие задачи с отдельной outbound
+policy.
 
 ### 11.2. Безопасность
 

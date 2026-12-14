@@ -178,10 +178,13 @@ CHANGELOG Unreleased записан).
     SSRF/outbound threat model. ~~Check/timezone/import закрыты
     WMM-20261207-03~~ ✅ — CP `POST /api/v1/proxies/:proxyId/check` +
     `POST /api/v1/proxies/import` поверх internal-адаптера
-    `/api/internal/proxy-ops` с зафиксированной outbound-моделью; остаются
-    export прокси и задание `proxy_rotation_url` (отдельные задачи:
-    формат выгрузки credentials и пользовательский rotation URL —
-    отдельные security-вопросы).
+    `/api/internal/proxy-ops` с зафиксированной outbound-моделью.
+    ~~Export прокси закрыт WMM-20261214-01~~ ✅ — CP
+    `GET /api/v1/proxies/export/{text,json}` (session, без query, attachment,
+    `no-store`, audit только format/result) поверх существующего
+    `listProxies` + GUI-dropdown Export на странице Proxies; остаются задание
+    `proxy_rotation_url` и «check selected» (отдельные задачи:
+    пользовательский rotation URL — отдельный security-вопрос).
 12. ~~Dev Docker workflow для UI/API (WMM-20260926-03)~~ ✅ — стабильный
     runtime image, read-only source bind mount + Node watch для control plane,
     host Vite same-origin proxy и обязательный clean production build/smoke

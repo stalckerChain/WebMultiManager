@@ -5,6 +5,15 @@
         <h1 class="text-xl font-bold">{{ t('proxies.title') }}</h1>
         <div class="flex items-center gap-2">
           <a-button @click="handleRefresh" :loading="proxiesStore.loading">{{ t('common.refresh') }}</a-button>
+          <a-dropdown>
+            <a-button>{{ t('proxies.export') }}</a-button>
+            <template #overlay>
+              <a-menu @click="onExportMenu">
+                <a-menu-item key="text">{{ t('proxies.exportText') }}</a-menu-item>
+                <a-menu-item key="json">{{ t('proxies.exportJson') }}</a-menu-item>
+              </a-menu>
+            </template>
+          </a-dropdown>
           <a-button v-if="canDistribute" @click="importModalOpen = true">{{ t('proxies.bulkImport') }}</a-button>
           <a-button v-if="canDistribute" type="primary" @click="showAddModal">{{ t('proxies.add') }}</a-button>
           <a-dropdown v-if="canDistribute">
@@ -246,6 +255,17 @@ function onProxiesImported(data) {
     }));
   }
   proxiesStore.fetchAll();
+}
+
+// WMM-20261214-01: экспорт text/json. Успех — молча скачанный файл
+// (браузер сам показывает загрузку); ошибка — message.error по
+// существующему паттерну. Ни тело, ни credentials в тосты не попадают.
+async function onExportMenu({ key }) {
+  try {
+    await proxiesStore.exportProxies(key === 'json' ? 'json' : 'text');
+  } catch {
+    message.error(t('proxies.exportError'));
+  }
 }
 
 async function confirmSingleDelete() {

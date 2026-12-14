@@ -83,11 +83,65 @@ function serializeProxyImportResult(body) {
   return { count, duplicate_count: duplicateCount };
 }
 
+// WMM-20261214-01: export-форматтеры. Принимают результат
+// serializeProxyList (owner DTO) и возвращают готовое тело ответа; любой
+// malformed-вход → null (роут маппит в RUNTIME_UNAVAILABLE). В формат не
+// идут id/timestamps/has_auth, rotation URL, last_ip и location — только
+// поля формата. Credentials в text/JSON — осознанное owner-исключение
+// (TS.md §11.2): в логи, audit, ошибки и URL они не попадают.
+function isExportRow(item) {
+  return !!item && typeof item === 'object' && !Array.isArray(item)
+    && typeof item.type === 'string' && item.type.length > 0
+    && typeof item.host === 'string' && item.host.length > 0
+    && Number.isInteger(item.port)
+    && (item.username === null || typeof item.username === 'string')
+    && (item.password === null || typeof item.password === 'string')
+    && typeof item.is_active === 'boolean';
+}
+
+// text: по одной строке `type://user:pass@host:port`, без пары —
+// `type://host:port`; `\n`-разделители, trailing newline; пустой список →
+// пустая строка (роут отдаёт пустое тело 200).
+function serializeProxyExportText(list) {
+  if (!Array.isArray(list)) return null;
+  const lines = [];
+  for (const item of list) {
+    if (!isExportRow(item)) return null;
+    const auth = item.username !== null || item.password !== null
+      ? `${item.username ?? ''}:${item.password ?? ''}@`
+      : '';
+    lines.push(`${item.type}://${auth}${item.host}:${item.port}`);
+  }
+  return lines.length > 0 ? `${lines.join('\n')}\n` : '';
+}
+
+// JSON: массив элементов ровно с шестью ключами в фиксированном порядке
+// {type, host, port, username, password, is_active}; порядок listProxies;
+// пустой список → []. Тело роут отправляет через res.json.
+function serializeProxyExportJson(list) {
+  if (!Array.isArray(list)) return null;
+  const out = [];
+  for (const item of list) {
+    if (!isExportRow(item)) return null;
+    out.push({
+      type: item.type,
+      host: item.host,
+      port: item.port,
+      username: item.username,
+      password: item.password,
+      is_active: item.is_active,
+    });
+  }
+  return out;
+}
+
 module.exports = {
   serializeProxyRecord,
   serializeProxyList,
   serializeProxyCheckResult,
   serializeProxyImportResult,
+  serializeProxyExportText,
+  serializeProxyExportJson,
   intOrNull,
   textOrNull,
 };

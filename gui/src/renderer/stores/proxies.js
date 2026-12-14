@@ -4,9 +4,9 @@ import client from '../api/client.js';
 
 // WMM-20260926-02: server-compatible proxy catalogue over the versioned
 // control-plane API only. No legacy /api/proxies, Electron, Node, storage
-// or local filesystem access. Distribution (WMM-20261013-02) and check/
-// import (WMM-20261207-03) go through their own versioned v1 endpoints;
-// rotation URL setting and export are not part of this slice.
+// or local filesystem access. Distribution (WMM-20261013-02), check/import
+// (WMM-20261207-03) and export (WMM-20261214-01) go through their own
+// versioned v1 endpoints; rotation URL setting stays out of scope.
 export const useProxiesStore = defineStore('proxies', () => {
   const proxies = ref([]);
   const loading = ref(false);
@@ -89,6 +89,35 @@ export const useProxiesStore = defineStore('proxies', () => {
     return data;
   }
 
+  // WMM-20261214-01: экспорт списка. Сервер отдаёт attachment с именем
+  // webmm-proxies-YYYY-MM-DD.* (браузер скачивает файл); здесь — GET blob →
+  // anchor click по паттерну stores/backups.js download. Тело сразу уходит
+  // в Blob: credentials не попадают в storage, URL или логи. Имя файла
+  // берётся из Content-Disposition, fallback — та же UTC-дата на клиенте.
+  async function exportProxies(format) {
+    if (format !== 'text' && format !== 'json') throw new Error('Unsupported export format');
+    const response = await client.get(`/api/v1/proxies/export/${format}`, { responseType: 'blob' });
+    const disposition = response.headers ? response.headers['content-disposition'] : null;
+    const match = typeof disposition === 'string' ? /filename="([^"]+)"/.exec(disposition) : null;
+    const ext = format === 'text' ? 'txt' : 'json';
+    const filename = match
+      ? match[1]
+      : `webmm-proxies-${new Date().toISOString().slice(0, 10)}.${ext}`;
+    const blobUrl = URL.createObjectURL(response.data);
+    try {
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } finally {
+      // Revoke on the next tick so the click has been processed.
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 0);
+    }
+    return response.data;
+  }
+
   return {
     proxies,
     loading,
@@ -99,6 +128,7 @@ export const useProxiesStore = defineStore('proxies', () => {
     remove,
     check,
     importProxies,
+    exportProxies,
     startPreview,
     getActivePreview,
     getPreview,

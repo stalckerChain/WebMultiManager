@@ -6,6 +6,44 @@
 
 ## Unreleased
 
+### Added (WMM-20261214-01: proxy export text/JSON через CP + GUI Export)
+
+- **CP** `GET /api/v1/proxies/export/text` и `GET /api/v1/proxies/export/json`
+  (`src/control-plane/routes.js`, session, без CSRF — safe method, без
+  query → `400 INVALID_PROXY_INPUT`): оба собраны поверх существующего
+  `listProxies` — ни одного нового gateway-op, runtime-роута или кода
+  ошибки; registry не `running` → `409 RUNTIME_NOT_READY` до upstream,
+  malformed upstream → `503 RUNTIME_UNAVAILABLE`. Ответы: `text/plain` и
+  `application/json` c `Content-Disposition: attachment;
+  filename="webmm-proxies-YYYY-MM-DD.txt|.json"` (UTC-дата) и
+  `Cache-Control: no-store`; text — строки `type://user:pass@host:port` /
+  `type://host:port` c trailing newline (пустой список → пустое тело),
+  JSON — массив ровно с шестью ключами `{type, host, port, username,
+  password, is_active}` (пустой список → `[]`). Audit `proxy_export` —
+  только `{format, result}` (в том числе на ошибках: `sendProxyError`
+  получил необязательный `format`), без тела, credentials и URL;
+  `proxy_rotation_url`/`last_ip`/`location`/id/timestamps не включаются.
+- **Форматтеры** `serializeProxyExportText`/`serializeProxyExportJson` в
+  `src/control-plane/proxy-serializers.js` — чистые функции, malformed →
+  `null` (роут маппит в `RUNTIME_UNAVAILABLE`), как у остальных
+  serializer'ов.
+- **GUI**: dropdown **Export** (Text/JSON) в toolbar страницы Proxies +
+  store-экшен `exportProxies(format)` (`gui/src/renderer/stores/proxies.js`:
+  GET blob → anchor по паттерну `stores/backups.js` download, имя файла из
+  `Content-Disposition` c fallback на UTC-дату, guard `text|json`) + i18n
+  `proxies.export*` en/ru/zh; ошибка скачивания — `message.error`.
+- **Тесты**: `tests/unit/control-plane-proxy-serializers.test.js` (6 unit),
+  экспорт-блок в `tests/integration/control-plane-proxy-api.test.js`
+  (заголовки/тело обоих форматов, пустой список, allowlist 6 ключей, негатив
+  query/401, 409/503, audit без credentials), GUI-store
+  `tests/unit/gui-proxy-store.test.js` (5).
+- **Доки**: `docs/API.md` (+en/zh) — раздел Proxy export, снято утверждение
+  «экспорт отсутствует»; `TS.md` §11.1; `ToDo.md` п.11 (rotation URL и
+  «check selected» остаются).
+- Ограничение (документировано, не чинится): text round-trip через
+  `parseProxy` работает для стандартных credentials и DNS/IPv4-хостов;
+  для прочих случаев — точная копия через JSON.
+
 ### Added (WMM-20261212-01: runs history — list API runtime→gateway→CP + GUI History)
 
 - **Runtime list-роут** `GET /api/automation-runtime/runs/list/:limit/:offset`

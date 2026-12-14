@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import express from 'express';
 import request from 'supertest';
 import fs from 'fs';
@@ -9,6 +9,7 @@ const cpDb = require('../../src/control-plane/db.js');
 const users = require('../../src/control-plane/users.js');
 const registry = require('../../src/control-plane/registry.js');
 const { createControlPlaneRouter } = require('../../src/control-plane/routes.js');
+const { createSession } = require('../../src/control-plane/sessions.js');
 
 const MASTER_KEY = 'proxy-test-master-key-0123456789abcdef';
 
@@ -422,5 +423,184 @@ describe('control-plane proxy check/import', () => {
     expect((await request(app).post('/api/v1/proxies/1/check').set(H)).status).toBe(409);
     expect((await request(app).post('/api/v1/proxies/import').set(H).send({ text: 'h:8080' })).status).toBe(409);
     expect(called).toBe(0);
+  });
+});
+
+// WMM-20261214-01: export text/JSON через CP поверх существующего
+// listProxies — ни одного нового gateway-op/runtime-роута. Паттерны —
+// CRUD-блок выше: session до runtime-контакта, запрет query, allowlist-
+// тело, attachment + no-store, audit только {format, result} без
+// credentials и тела ответа.
+describe('control-plane proxy export', () => {
+  // loginLimiter (web-auth.js:96) — 20 логинов/15мин на IP, модульный
+  // синглтон: файл выше уже израсходовал почти весь бюджет. Сессия
+  // создаётся тем же примитивом, что и login-хендлер (задокументированный
+  // паттерн control-plane-automation-v1.test.js): requireSession всё ещё
+  // проверяет её как в production, auth-граница не ослабляется.
+  function exportSession(login = 'alice') {
+    const created = users.createUser(database, { login, password: `${login}-secure-pw-01` });
+    registry.ensureRow(database, created.userId);
+    registry.setState(database, created.userId, 'running');
+    const session = createSession(database, { userId: created.userId });
+    return { cookie: `webmm_session=${session.rawId}`, csrf: session.csrfToken };
+  }
+
+  it('denies unauthenticated and query-carrying export before runtime contact', async () => {
+    let called = 0;
+    const app = buildApp({ runtimeRequest: async () => { called += 1; return { status: 200, body: [] }; } });
+    expect((await request(app).get('/api/v1/proxies/export/text')).status).toBe(401);
+    expect((await request(app).get('/api/v1/proxies/export/json')).status).toBe(401);
+    const alice = exportSession();
+    for (const exportPath of ['/api/v1/proxies/export/text', '/api/v1/proxies/export/json']) {
+      const res = await request(app).get(`${exportPath}?x=1`).set('Cookie', alice.cookie);
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe('INVALID_PROXY_INPUT');
+    }
+    // Оба негатива отсекаются до profileRequest.
+    expect(called).toBe(0);
+  });
+
+  it('text export returns attachment text/plain without rotation/last_ip', async () => {
+    const seen = [];
+    const app = buildApp({
+      runtimeRequest: async (call) => {
+        seen.push(call);
+        if (call.op === 'listProxies') {
+          return {
+            status: 200,
+            body: [
+              proxyDto({ id: 1, username: 'u1', password: 'p1', has_auth: true }),
+              proxyDto({ id: 2, type: 'socks5', host: 'plain.example', port: 1080 }),
+            ],
+          };
+        }
+        throw unavailable();
+      },
+    });
+    const alice = exportSession();
+    const res = await request(app).get('/api/v1/proxies/export/text').set('Cookie', alice.cookie);
+    expect(res.status).toBe(200);
+    expect(res.headers['content-type']).toBe('text/plain; charset=utf-8');
+    expect(res.headers['content-disposition']).toMatch(/^attachment; filename="webmm-proxies-\d{4}-\d{2}-\d{2}\.txt"$/);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(res.text).toBe('http://u1:p1@p.example:8080\nsocks5://plain.example:1080\n');
+    expect(res.text).not.toContain('rotation');
+    expect(res.text).not.toContain('last_ip');
+    // Ровно один upstream-вызов — уже существующий listProxies.
+    expect(seen).toHaveLength(1);
+    expect(seen[0].op).toBe('listProxies');
+  });
+
+  it('json export returns exactly six keys per record and strips extras', async () => {
+    const app = buildApp({
+      runtimeRequest: async (call) => {
+        if (call.op === 'listProxies') {
+          return {
+            status: 200,
+            body: [proxyDto({
+              id: 7, username: 'audit-u', password: 'audit-p', has_auth: true,
+              last_ip: '9.9.9.9', location: 'DE(Germany)',
+              proxy_rotation_url: 'http://leak.example/r',
+            })],
+          };
+        }
+        throw unavailable();
+      },
+    });
+    const alice = exportSession();
+    const res = await request(app).get('/api/v1/proxies/export/json').set('Cookie', alice.cookie);
+    expect(res.status).toBe(200);
+    expect(res.headers['content-type']).toBe('application/json; charset=utf-8');
+    expect(res.headers['content-disposition']).toMatch(/^attachment; filename="webmm-proxies-\d{4}-\d{2}-\d{2}\.json"$/);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(Array.isArray(res.body)).toBe(true);
+    expect(res.body).toHaveLength(1);
+    expect(Object.keys(res.body[0])).toEqual(['type', 'host', 'port', 'username', 'password', 'is_active']);
+    const raw = JSON.stringify(res.body);
+    expect(raw).not.toContain('9.9.9.9');
+    expect(raw).not.toContain('leak.example');
+    expect(raw).not.toContain('rotation');
+    expect(raw).not.toContain('location');
+    expect(raw).not.toContain('"id"');
+  });
+
+  it('empty catalogue exports as 200 with empty body / []', async () => {
+    const app = buildApp({
+      runtimeRequest: async (call) => {
+        if (call.op === 'listProxies') return { status: 200, body: [] };
+        throw unavailable();
+      },
+    });
+    const alice = exportSession();
+    const text = await request(app).get('/api/v1/proxies/export/text').set('Cookie', alice.cookie);
+    expect(text.status).toBe(200);
+    expect(text.text).toBe('');
+    expect(text.headers['content-disposition']).toMatch(/\.txt"$/);
+    const json = await request(app).get('/api/v1/proxies/export/json').set('Cookie', alice.cookie);
+    expect(json.status).toBe(200);
+    expect(json.body).toEqual([]);
+    expect(json.headers['content-disposition']).toMatch(/\.json"$/);
+  });
+
+  it('malformed upstream and non-running registry map to stable codes', async () => {
+    let called = 0;
+    const app = buildApp({
+      runtimeRequest: async (call) => {
+        called += 1;
+        if (call.op === 'listProxies') return { status: 200, body: { items: [] } };
+        throw unavailable();
+      },
+    });
+    const alice = exportSession();
+    for (const exportPath of ['/api/v1/proxies/export/text', '/api/v1/proxies/export/json']) {
+      const bad = await request(app).get(exportPath).set('Cookie', alice.cookie);
+      expect(bad.status).toBe(503);
+      expect(bad.body.error.code).toBe('RUNTIME_UNAVAILABLE');
+    }
+    // Незапущенный runtime — 409 до любого runtime-контакта (сессия снова
+    // напрямую: лимит логинов не расходуется).
+    const bob = users.createUser(database, { login: 'bob', password: 'bob-secure-pw-02' });
+    const bobSession = createSession(database, { userId: bob.userId });
+    const before = called;
+    const notReady = await request(app).get('/api/v1/proxies/export/text').set('Cookie', `webmm_session=${bobSession.rawId}`);
+    expect(notReady.status).toBe(409);
+    expect(notReady.body.error.code).toBe('RUNTIME_NOT_READY');
+    expect(called).toBe(before);
+  });
+
+  it('audit records proxy_export with format only — no credentials or body', async () => {
+    const { logger } = require('../../src/logger');
+    const app = buildApp({
+      runtimeRequest: async (call) => {
+        if (call.op === 'listProxies') {
+          return { status: 200, body: [proxyDto({ username: 'audit-u', password: 'audit-p', has_auth: true })] };
+        }
+        throw unavailable();
+      },
+    });
+    const alice = exportSession();
+    const original = logger.info;
+    const records = [];
+    logger.info = function spy(obj, ...rest) {
+      if (obj && obj.audit === 'proxy_export') records.push(obj);
+      return original.call(this, obj, ...rest);
+    };
+    try {
+      const ok = await request(app).get('/api/v1/proxies/export/text').set('Cookie', alice.cookie);
+      expect(ok.status).toBe(200);
+      const denied = await request(app).get('/api/v1/proxies/export/json?x=1').set('Cookie', alice.cookie);
+      expect(denied.status).toBe(400);
+    } finally {
+      logger.info = original;
+    }
+    expect(records).toHaveLength(2);
+    expect(records[0].result).toBe('ok');
+    expect(records[0].gateway).toEqual({ format: 'text' });
+    expect(records[1].result).toBe('invalid_input');
+    expect(records[1].gateway).toEqual({ format: 'json' });
+    const raw = JSON.stringify(records);
+    expect(raw).not.toContain('audit-u');
+    expect(raw).not.toContain('audit-p');
+    expect(raw).not.toContain('p.example');
   });
 });

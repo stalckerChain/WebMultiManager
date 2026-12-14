@@ -12,6 +12,35 @@ and is not the supported server contract.
 
 See [TS.md](../TS.md) for target architecture.
 
+## Proxy export (WMM-20261214-01, implemented)
+
+`GET /api/v1/proxies/export/text` and `GET /api/v1/proxies/export/json`
+(session, GET without CSRF, query → `400 INVALID_PROXY_INPUT`) serve the
+caller's own proxy list as a download. Both routes are assembled by the
+control plane on top of the existing `listProxies` upstream — no new
+gateway op, runtime route or error code: a non-running registry stops them
+before upstream contact with `409 RUNTIME_NOT_READY`, a malformed upstream
+maps to `503 RUNTIME_UNAVAILABLE`.
+
+- `text` → `200 text/plain; charset=utf-8`: one line per proxy,
+  `type://user:pass@host:port` (or `type://host:port` without auth),
+  `\n`-separated with a trailing newline; empty list → 200 with an empty
+  body;
+- `json` → `200 application/json; charset=utf-8`: an array of records with
+  exactly six keys `{type, host, port, username, password, is_active}`;
+  empty list → `[]`;
+- both: `Content-Disposition: attachment; filename="webmm-proxies-YYYY-MM-DD.txt|.json"`
+  (UTC date only) and `Cache-Control: no-store`.
+
+Security: this is the same owner-scoped read DTO as
+`GET /api/v1/proxies`; `proxy_rotation_url`, `last_ip`, `location`, ids and
+timestamps are never included; credentials stay out of logs, audit, errors
+and URLs (audit `proxy_export` carries only `{format, result}`); no outbound
+network calls happen during export. The text format round-trips through
+`POST /api/v1/proxies/import` for standard credentials and DNS/IPv4 hosts —
+JSON is the exact copy. GUI: an **Export** dropdown (Text/JSON) on the
+Proxies page downloads the file via the `exportProxies` store action.
+
 ## Runs history list (WMM-20261212-01)
 
 `GET /api/v1/runs?limit=&offset=` (session, GET without CSRF, no audit —

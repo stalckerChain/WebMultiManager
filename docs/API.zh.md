@@ -8,6 +8,31 @@ Server API 尚未稳定/实现。目标前缀 `/api/v1` 取自 [TS.md](../TS.md)
 
 目标架构参见 [TS.md](../TS.md)。
 
+## 代理导出（WMM-20261214-01，已实现）
+
+`GET /api/v1/proxies/export/text` 和 `GET /api/v1/proxies/export/json`
+（session，GET 无需 CSRF，带 query → `400 INVALID_PROXY_INPUT`）把调用者
+自己的代理列表作为文件下载。两个路由由 control plane 基于已有的
+`listProxies` 组装 — 没有新增 gateway op、runtime 路由或错误码：registry
+非 `running` → 在接触 upstream 之前返回 `409 RUNTIME_NOT_READY`，
+malformed upstream → `503 RUNTIME_UNAVAILABLE`。
+
+- `text` → `200 text/plain; charset=utf-8`：每条代理一行
+  `type://user:pass@host:port`（无凭据 — `type://host:port`），`\n` 分隔并
+  以换行结尾；空列表 → 200 空响应体；
+- `json` → `200 application/json; charset=utf-8`：数组元素恰好包含六个键
+  `{type, host, port, username, password, is_active}`；空列表 → `[]`；
+- 两者均带：`Content-Disposition: attachment; filename="webmm-proxies-YYYY-MM-DD.txt|.json"`
+  （仅 UTC 日期）和 `Cache-Control: no-store`。
+
+安全：与 `GET /api/v1/proxies` 相同的 owner-scoped read DTO；从不包含
+`proxy_rotation_url`、`last_ip`、`location`、id 和时间戳；credentials 不
+进入日志、audit、错误和 URL（audit `proxy_export` 只有 `{format, result}`）；
+导出期间没有任何出站网络调用。标准凭据与 DNS/IPv4 主机的 text 格式可经
+`POST /api/v1/proxies/import` 往返导入 — JSON 是精确副本。GUI：Proxies
+页面上的 **Export** 下拉（Text/JSON）通过 `exportProxies` store action
+下载文件。
+
 ## 运行历史列表（WMM-20261212-01）
 
 `GET /api/v1/runs?limit=&offset=`（session，GET 无需 CSRF，不写 audit —
