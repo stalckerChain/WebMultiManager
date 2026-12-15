@@ -562,8 +562,9 @@ Export текстом/JSON реализован WMM-20261214-01 через CP-sl
 выделенных строк («check selected») реализован WMM-20261215-01 через
 CP-slice `POST /api/v1/proxies/check-selected` фан-аутом на существующий
 `checkProxy` (server-controlled пул 5 + дедлайн 120с, bound ≤1000 ids,
-ответ allowlist + `truncated`). Rotation URL (задание/вызов) — будущая
-задача с отдельной outbound policy.
+ответ allowlist + `truncated`). Rotation URL (задание/вызов) — **отложен**
+(ToDo.md, «Отложенные архитектурные решения»; неактуально для ближайшего
+горизонта).
 
 ### 11.2. Безопасность
 

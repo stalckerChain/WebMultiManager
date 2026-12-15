@@ -186,8 +186,9 @@ CHANGELOG Unreleased записан).
     ~~«check selected» закрыт WMM-20261215-01~~ ✅ — CP
     `POST /api/v1/proxies/check-selected {proxy_ids≤1000}` фан-аутом на
     существующий `checkProxy` (пул 5, дедлайн 120с, allowlist-ответ +
-    `truncated`) + GUI row-selection/кнопка Check Selected; остаётся
-    задание `proxy_rotation_url` (отдельный security-вопрос).
+    `truncated`) + GUI row-selection/кнопка Check Selected. Задание
+    `proxy_rotation_url` **отложено** — перенесено в «Отложенные
+    архитектурные решения» (неактуально для ближайшего горизонта).
 12. ~~Dev Docker workflow для UI/API (WMM-20260926-03)~~ ✅ — стабильный
     runtime image, read-only source bind mount + Node watch для control plane,
     host Vite same-origin proxy и обязательный clean production build/smoke
@@ -346,3 +347,8 @@ CHANGELOG Unreleased записан).
 - Untrusted automation sandbox
 - Autoscaling
 - Legacy import
+- **Rotation URL: задание/вызов `proxy_rotation_url`** (отдельный
+  outbound/SSRF threat model, см. TS.md §11.1, §25.5) — отложено
+  2026-12-16 как неактуальное: механизм rotate в runtime уже работает
+  (автовызов в check/start), закрыто только «задание» поля через CP/GUI.
+  Не возвращать в ближайшие кандидаты без прямого запроса владельца.
