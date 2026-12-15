@@ -33,6 +33,32 @@ malformed upstream → `503 RUNTIME_UNAVAILABLE`。
 页面上的 **Export** 下拉（Text/JSON）通过 `exportProxies` store action
 下载文件。
 
+## 批量检查选中项（WMM-20261215-01，已实现）
+
+`POST /api/v1/proxies/check-selected {proxy_ids}`（session + CSRF，无
+query，严格 zod 请求体：1..1000 个正规范整数，未知键和空数组 → `400`，
+字节上限 64 KiB；重复 id 去重并保留首次出现顺序）在**已有**的
+`checkProxy` gateway op 之上做扇出 — 没有新增 gateway op、runtime 路由、
+错误码或迁移。所有否定分支（session → CSRF → query → 请求体校验 →
+`profileContext` 的 `409 RUNTIME_NOT_READY`）都发生在接触 runtime 之前。
+
+- `200` 恰好包含六个键 `{results, selected_count, checked_count,
+  ok_count, failed_count, truncated}`；每个结果恰好包含五个键
+  `{id, ok, ip, timezone, error}`，顺序与输入一致；
+- control plane 以 5 个并发探针的池执行，**响应截止 120 秒**（gateway
+  单次超时 45 秒）：未完成的部分返回 `truncated: true` 且不进入
+  `results`；
+- 逐 id 映射：`404 PROXY_NOT_FOUND`（过期行）和 `502`（轮换/传输）变为
+  `ok:false` 元素而不使批次失败；其他状态、超时、连接失败或 malformed
+  响应一律 fail-closed 返回 `503 RUNTIME_UNAVAILABLE`。
+
+安全：探针只发往会话所有者自己的 runtime（他人 id → 逐 id
+`PROXY_NOT_FOUND`，owner-scoped，与单个 check 相同的出站威胁模型）；
+响应为 allowlist，不含 credentials、`proxy_rotation_url`、`last_ip`、
+主机或端口；audit `proxy_check_selected` 只记录计数器。GUI：Proxies
+页面的行复选框 + **Check Selected** 按钮；成功时显示计数结果提示，
+`truncated` 时额外警告（保留选中以便重跑剩余部分），随后 `fetchAll`。
+
 ## 运行历史列表（WMM-20261212-01）
 
 `GET /api/v1/runs?limit=&offset=`（session，GET 无需 CSRF，不写 audit —

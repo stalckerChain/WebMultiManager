@@ -89,6 +89,16 @@ export const useProxiesStore = defineStore('proxies', () => {
     return data;
   }
 
+  // WMM-20261215-01: массовый check выделенных строк. Один запрос к CP:
+  // серверный пул параллелизма + дедлайн 120с → таймаут 180с покрывает
+  // дедлайн и in-flight вызовы по 45с. Ответ — allowlist {results,
+  // selected_count, checked_count, ok_count, failed_count, truncated};
+  // таблица обновляется вызывающим через fetchAll (персист уже в runtime).
+  async function checkSelected(ids) {
+    const { data } = await client.post('/api/v1/proxies/check-selected', { proxy_ids: ids }, { timeout: 180000 });
+    return data;
+  }
+
   // WMM-20261214-01: экспорт списка. Сервер отдаёт attachment с именем
   // webmm-proxies-YYYY-MM-DD.* (браузер скачивает файл); здесь — GET blob →
   // anchor click по паттерну stores/backups.js download. Тело сразу уходит
@@ -127,6 +137,7 @@ export const useProxiesStore = defineStore('proxies', () => {
     update,
     remove,
     check,
+    checkSelected,
     importProxies,
     exportProxies,
     startPreview,

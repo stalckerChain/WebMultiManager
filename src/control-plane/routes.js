@@ -109,6 +109,17 @@ const MAX_TASKS_PER_RUN = 10;
 const DEFAULT_MAX_PARALLEL = 2;
 const MAX_PARALLEL_LIMIT = 10;
 
+// WMM-20261215-01: «Check selected» — CP fan-out на существующий checkProxy.
+// Пул параллелизма и дедлайн ответа фиксированы на стороне CP (runtime-настройка
+// proxy_check_parallel сюда не читается — CP не ходит в БД runtime). Дедлайн
+// ограничивает длину синхронного ответа: недопроверенные ids возвращаются
+// флагом truncated, а не ошибкой (FR2/FR3). Byte-limit — под bound ≤1000 ids.
+// Parallel и budget инжектируются опцией роутера (паттерн options.runtimeRequest):
+// тесты доказывают пул и truncated без реальных 120с.
+const CHECK_SELECTED_PARALLEL = 5;
+const CHECK_SELECTED_BUDGET_MS = 120000;
+const CHECK_SELECTED_MAX_BODY_BYTES = 64 * 1024;
+
 function getLogger() {
   try { return require('../logger').logger; } catch { return console; }
 }
@@ -144,6 +155,14 @@ function createControlPlaneRouter(options = {}) {
   const runtimeAuthKey = options.runtimeAuthKey !== undefined
     ? options.runtimeAuthKey
     : (process.env.WEBMM_RUNTIME_AUTH_KEY || null);
+  // WMM-20261215-01: injectable bulk-check pool size and response deadline
+  // (tests prove parallelism and truncated without real 120s waits).
+  const checkSelectedParallel = options.checkSelectedParallel !== undefined
+    ? options.checkSelectedParallel
+    : CHECK_SELECTED_PARALLEL;
+  const checkSelectedBudgetMs = options.checkSelectedBudgetMs !== undefined
+    ? options.checkSelectedBudgetMs
+    : CHECK_SELECTED_BUDGET_MS;
   // DEV ONLY: without a Docker daemon the user runtime runs as a host process
   // and the gateway dials it over loopback instead of `runtime-<suffix>:3000`.
   // Enabled exclusively by WEBMM_DEV_RUNTIME_URL; production never sets it, so
@@ -1072,6 +1091,104 @@ function createControlPlaneRouter(options = {}) {
 
   router.get('/proxies/export/text', requireSession, (req, res) => sendProxyExport(req, res, 'text'));
   router.get('/proxies/export/json', requireSession, (req, res) => sendProxyExport(req, res, 'json'));
+
+  // --- Proxy bulk check slice (WMM-20261215-01) -----------------------------
+  // «Check selected»: массовый check выделенных строк. Один CP-роут
+  // фан-аутит на уже существующий gateway-op checkProxy (пул
+  // CHECK_SELECTED_PARALLEL + дедлайн CHECK_SELECTED_BUDGET_MS) — ни одного
+  // нового gateway-op, runtime-роута или ошибки. Негативы (session/CSRF/
+  // query/валидация) идут до profileContext и до любого runtime-контакта;
+  // дубликаты ids дедуплицируются (порядок первого вхождения). Ответ —
+  // allowlist {id, ok, ip, timezone, error} + счётчики + truncated; per-id
+  // 404 (устаревшая строка) и 502 (rotation/check transport) не валят батч,
+  // инфраструктурный сбой/timeout/malformed — fail-closed 503 (FR4). Audit —
+  // только счётчики, без ids, credentials, ip/timezone (FR6).
+  router.post('/proxies/check-selected', requireSession, requireCsrf, async (req, res) => {
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    let ids;
+    try {
+      rejectProxyQuery(req);
+      if (profileValidation.bodyByteSize(req.body) > CHECK_SELECTED_MAX_BODY_BYTES) {
+        throw proxyValidation.invalidProxyInput('Body too large');
+      }
+      const data = proxyValidation.parseOrThrow(proxyValidation.proxyCheckSelectedSchema, req.body);
+      ids = [...new Set(data.proxy_ids)]; // дедуп, порядок первого вхождения
+    } catch (err) {
+      return sendProxyError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_check_selected' });
+    }
+    try {
+      const deadline = Date.now() + checkSelectedBudgetMs;
+      const results = new Array(ids.length);
+      let cursor = 0;
+      let infraError = null;
+      const worker = async () => {
+        while (!infraError) {
+          const index = cursor;
+          cursor += 1;
+          if (index >= ids.length) return;
+          if (Date.now() >= deadline) return; // дедлайн: хвост не диспатчим
+          const id = ids[index];
+          let upstream;
+          try {
+            upstream = await profileRequest({
+              bearerToken: ctx.target.bearerToken,
+              host: ctx.target.host,
+              op: 'checkProxy',
+              proxyId: id,
+              timeoutMs: RUNTIME_PROXY_CHECK_TIMEOUT_MS,
+            });
+          } catch (err) {
+            const status = err && err.code === 'RUNTIME_UPSTREAM' ? err.upstreamStatus : null;
+            if (status === 404 || status === 502) {
+              const code = status === 404
+                ? 'PROXY_NOT_FOUND'
+                : ((err.upstreamBody && err.upstreamBody.code) || 'PROXY_CHECK_FAILED');
+              results[index] = { id, ok: false, ip: null, timezone: null, error: code };
+              continue;
+            }
+            infraError = err; // fail-closed: 503 на инфраструктурный сбой
+            return;
+          }
+          const item = proxySerializers.serializeProxyCheckSelectedResult(id, upstream.body);
+          if (!item) {
+            infraError = Object.assign(new Error('malformed upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+            return;
+          }
+          results[index] = item;
+        }
+      };
+      const workers = [];
+      for (let i = 0; i < checkSelectedParallel; i += 1) workers.push(worker());
+      await Promise.all(workers);
+      if (infraError) throw infraError;
+      const list = results.filter((item) => item !== undefined);
+      const okCount = list.filter((item) => item.ok).length;
+      const payload = {
+        results: list,
+        selected_count: ids.length,
+        checked_count: list.length,
+        ok_count: okCount,
+        failed_count: list.length - okCount,
+        truncated: list.length < ids.length,
+      };
+      audit('proxy_check_selected', {
+        userId: ctx.userId,
+        correlation: ctx.correlation,
+        result: 'ok',
+        gateway: {
+          selected: payload.selected_count,
+          checked: payload.checked_count,
+          ok: payload.ok_count,
+          failed: payload.failed_count,
+          truncated: payload.truncated,
+        },
+      });
+      return res.json(payload);
+    } catch (err) {
+      return sendProxyError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'proxy_check_selected' });
+    }
+  });
 
   // --- Proxy distribution slice (WMM-20261013-02) ---------------------------
   // Пять литеральных операций поверх runtime /api/internal/distribute

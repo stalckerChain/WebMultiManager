@@ -15,6 +15,9 @@
             </template>
           </a-dropdown>
           <a-button v-if="canDistribute" @click="importModalOpen = true">{{ t('proxies.bulkImport') }}</a-button>
+          <span class="text-xs text-slate-400">{{ t('proxies.selectedCount', { count: selectedRowKeys.length }) }}</span>
+          <a-button :disabled="selectedRowKeys.length === 0" :loading="checkSelectedLoading"
+            @click="handleCheckSelected">{{ t('proxies.checkSelected') }}</a-button>
           <a-button v-if="canDistribute" type="primary" @click="showAddModal">{{ t('proxies.add') }}</a-button>
           <a-dropdown v-if="canDistribute">
             <a-button type="primary">{{ t('proxies.distribute') }}</a-button>
@@ -33,7 +36,7 @@
     <div ref="tableContainer" class="flex-1 min-h-0 flex flex-col">
       <a-table :columns="columns" :data-source="proxiesStore.proxies" :loading="proxiesStore.loading"
         row-key="id" size="small" :scroll="{ x: 'max-content', y: scrollY }"
-        :pagination="pagination" @change="handleTableChange">
+        :pagination="pagination" :row-selection="rowSelection" @change="handleTableChange">
         <template #bodyCell="{ column, record, index }">
           <template v-if="column.key === 'number'">
             {{ (current - 1) * pageSize + index + 1 }}
@@ -118,6 +121,17 @@ const singleDeleteLoading = ref(false);
 // массового импорта.
 const checkingId = ref(null);
 const importModalOpen = ref(false);
+
+// WMM-20261215-01: выделение строк (паттерн Profiles.vue:351) и массовая
+// проверка выделенных. Выделение переживает страницы (client-side
+// pagination, row-key=id) и не очищается после проверки — позволяет
+// повторить хвост при truncated.
+const selectedRowKeys = ref([]);
+const checkSelectedLoading = ref(false);
+const rowSelection = {
+  selectedRowKeys,
+  onChange: (keys) => { selectedRowKeys.value = keys; },
+};
 
 const tableContainer = ref(null);
 const { scrollY } = useTableScroll(tableContainer);
@@ -255,6 +269,36 @@ function onProxiesImported(data) {
     }));
   }
   proxiesStore.fetchAll();
+}
+
+// WMM-20261215-01: массовая проверка выделенных. Успех — итоговый тост
+// со счётчиками; truncated — дополнительное предупреждение «повторите»
+// (выделение сохраняется); ошибка — общий тост. Таблица обновляется через
+// fetchAll: is_active/last_ip уже персистнуты runtime'ом. Никаких
+// credentials/ip в тосты не попадают — только счётчики.
+async function handleCheckSelected() {
+  if (checkSelectedLoading.value || selectedRowKeys.value.length === 0) return;
+  checkSelectedLoading.value = true;
+  try {
+    const result = await proxiesStore.checkSelected([...selectedRowKeys.value]);
+    message.success(t('proxies.checkSelectedResult', {
+      checked: result.checked_count,
+      selected: result.selected_count,
+      ok: result.ok_count,
+      failed: result.failed_count,
+    }));
+    if (result.truncated) {
+      message.warning(t('proxies.checkSelectedTruncated', {
+        checked: result.checked_count,
+        selected: result.selected_count,
+      }));
+    }
+    await proxiesStore.fetchAll();
+  } catch {
+    message.error(t('proxies.checkSelectedError'));
+  } finally {
+    checkSelectedLoading.value = false;
+  }
 }
 
 // WMM-20261214-01: экспорт text/json. Успех — молча скачанный файл

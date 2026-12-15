@@ -95,6 +95,14 @@ const proxyImportSchema = z.object({
   text: z.string().min(1).max(100000),
 }).strict();
 
+// WMM-20261215-01: bulk check выделенных строк. Ровно один ключ
+// {proxy_ids}: 1..1000 положительных canonical int (1..2147483647).
+// Дедуп — в роуте (порядок первого вхождения); unknown keys и пустой
+// массив отклоняются (.strict(), min(1)). Валидация без сетевого I/O.
+const proxyCheckSelectedSchema = z.object({
+  proxy_ids: z.array(z.number().int().positive().max(PROXY_ID_MAX)).min(1).max(1000),
+}).strict();
+
 function parseProxyIdOrThrow(value) {
   if (!isCanonicalProxyId(value)) throw invalidProxyInput('Invalid proxy id');
   return Number(String(value));
@@ -112,6 +120,7 @@ module.exports = {
   proxyWriteSchema,
   proxyUpdateSchema,
   proxyImportSchema,
+  proxyCheckSelectedSchema,
   invalidProxyInput,
   parseProxyIdOrThrow,
   parseOrThrow,

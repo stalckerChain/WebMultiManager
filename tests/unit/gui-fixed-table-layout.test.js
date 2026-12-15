@@ -91,10 +91,11 @@ describe('gui fixed table layout contract', () => {
     expect(profiles).toMatch(/row-selection/);
     expect(profiles).toMatch(/:row-selection="rowSelection"/);
     const proxies = read(proxiesPath);
-    expect(proxies).not.toMatch(/row-selection/);
-    expect(proxies).not.toMatch(/selectedRowKeys/);
-    // Никаких массовых действий по выделенным строкам (checkSelected и пр.).
-    expect(proxies).not.toMatch(/selectedRowKeys|handleCheckSelected|checkSelected/);
+    // WMM-20261215-01: выделение строк и bulk check selected добавлены
+    // (паттерн Profiles: row-selection + selectedRowKeys + handleCheckSelected).
+    expect(proxies).toMatch(/:row-selection="rowSelection"/);
+    expect(proxies).toMatch(/selectedRowKeys/);
+    expect(proxies).toMatch(/handleCheckSelected/);
     // WMM-20261207-03: per-row check + bulk import modal присутствуют.
     expect(proxies).toMatch(/handleCheck/);
     expect(proxies).toMatch(/ProxyBulkImportModal/);

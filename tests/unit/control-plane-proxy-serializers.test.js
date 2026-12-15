@@ -3,6 +3,7 @@ import { describe, it, expect } from 'vitest';
 const {
   serializeProxyExportText,
   serializeProxyExportJson,
+  serializeProxyCheckSelectedResult,
 } = require('../../src/control-plane/proxy-serializers.js');
 
 // Owner DTO ровно в том виде, в каком его отдаёт serializeProxyList
@@ -89,5 +90,57 @@ describe('proxy export serializers (WMM-20261214-01)', () => {
     expect(serializeProxyExportJson('nope')).toBeNull();
     expect(serializeProxyExportJson([dto({ host: 42 })])).toBeNull();
     expect(serializeProxyExportJson([dto(), 'row'])).toBeNull();
+  });
+});
+
+// WMM-20261215-01: per-id элемент bulk-проверки. Обёртка над
+// serializeProxyCheckResult: ровно пять ключей, тот же allowlist и те же
+// лимиты (ip ≤200, timezone ≤64, error ≤500); malformed → null (роут
+// маппит в RUNTIME_UNAVAILABLE, fail-closed).
+describe('proxy check-selected serializer (WMM-20261215-01)', () => {
+  it('wraps a valid check body into exactly five allowlisted keys', () => {
+    const item = serializeProxyCheckSelectedResult(7, {
+      ok: true, ip: '203.0.113.7', timezone: 'Europe/Berlin', error: null,
+      last_ip: '9.9.9.9', extra: 'strip-me',
+    });
+    expect(item).toEqual({
+      id: 7, ok: true, ip: '203.0.113.7', timezone: 'Europe/Berlin', error: null,
+    });
+    expect(Object.keys(item)).toEqual(['id', 'ok', 'ip', 'timezone', 'error']);
+  });
+
+  it('normalizes absent/null optional fields to null', () => {
+    expect(serializeProxyCheckSelectedResult(1, { ok: false, error: 'PROXY_CHECK_FAILED' }))
+      .toEqual({ id: 1, ok: false, ip: null, timezone: null, error: 'PROXY_CHECK_FAILED' });
+    expect(serializeProxyCheckSelectedResult(2, { ok: true }))
+      .toEqual({ id: 2, ok: true, ip: null, timezone: null, error: null });
+    expect(serializeProxyCheckSelectedResult(3, { ok: false, ip: null, timezone: null, error: null }))
+      .toEqual({ id: 3, ok: false, ip: null, timezone: null, error: null });
+  });
+
+  it('rejects malformed bodies instead of relaying them', () => {
+    expect(serializeProxyCheckSelectedResult(1, null)).toBeNull();
+    expect(serializeProxyCheckSelectedResult(1, 'nope')).toBeNull();
+    expect(serializeProxyCheckSelectedResult(1, [])).toBeNull();
+    expect(serializeProxyCheckSelectedResult(1, {})).toBeNull();
+    expect(serializeProxyCheckSelectedResult(1, { ok: 'yes' })).toBeNull();
+    expect(serializeProxyCheckSelectedResult(1, { ok: true, ip: 'x'.repeat(201) })).toBeNull();
+    expect(serializeProxyCheckSelectedResult(1, { ok: true, timezone: 'x'.repeat(65) })).toBeNull();
+    expect(serializeProxyCheckSelectedResult(1, { ok: true, error: 'x'.repeat(501) })).toBeNull();
+    expect(serializeProxyCheckSelectedResult(1, { ok: true, ip: '' })).toBeNull();
+    expect(serializeProxyCheckSelectedResult(1, { ok: true, timezone: 42 })).toBeNull();
+    expect(serializeProxyCheckSelectedResult(1, { ok: true, error: {} })).toBeNull();
+  });
+
+  it('rejects non-canonical ids', () => {
+    const body = { ok: true, ip: '203.0.113.7', timezone: 'UTC', error: null };
+    for (const id of [0, -1, 1.5, '1', null, undefined, NaN]) {
+      expect(serializeProxyCheckSelectedResult(id, body)).toBeNull();
+    }
+  });
+
+  it('keeps boundary lengths accepted', () => {
+    expect(serializeProxyCheckSelectedResult(1, { ok: true, ip: 'x'.repeat(200), timezone: 'y'.repeat(64), error: 'z'.repeat(500) }))
+      .toEqual({ id: 1, ok: true, ip: 'x'.repeat(200), timezone: 'y'.repeat(64), error: 'z'.repeat(500) });
   });
 });

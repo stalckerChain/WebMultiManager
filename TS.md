@@ -558,9 +558,12 @@ WMM-20261207-03 через CP-slice (`POST /api/v1/proxies/:proxyId/check`,
 `/api/internal/proxy-ops` с явной SSRF/outbound threat model (docs/API.md).
 Export текстом/JSON реализован WMM-20261214-01 через CP-slice
 `GET /api/v1/proxies/export/{text,json}` поверх существующего `listProxies`
-(без новых gateway-op и без сетевых вызовов при экспорте). Rotation URL
-(задание/вызов) и «check selected» — будущие задачи с отдельной outbound
-policy.
+(без новых gateway-op и без сетевых вызовов при экспорте). Массовый check
+выделенных строк («check selected») реализован WMM-20261215-01 через
+CP-slice `POST /api/v1/proxies/check-selected` фан-аутом на существующий
+`checkProxy` (server-controlled пул 5 + дедлайн 120с, bound ≤1000 ids,
+ответ allowlist + `truncated`). Rotation URL (задание/вызов) — будущая
+задача с отдельной outbound policy.
 
 ### 11.2. Безопасность
 

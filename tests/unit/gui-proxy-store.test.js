@@ -120,3 +120,48 @@ describe('proxies store export (WMM-20261214-01)', () => {
     expect(client.delete).not.toHaveBeenCalled();
   });
 });
+
+// WMM-20261215-01: массовый check выделенных строк. Контракт store — один
+// POST /api/v1/proxies/check-selected {proxy_ids} с таймаутом 180с
+// (серверный дедлайн 120с + in-flight вызовы по 45с); ответ возвращается
+// вызывающему, таблица обновляется им же через fetchAll.
+describe('proxies store checkSelected (WMM-20261215-01)', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    vi.clearAllMocks();
+  });
+
+  it('posts selected ids to the bulk route with the 180s timeout', async () => {
+    const payload = {
+      results: [{ id: 3, ok: false, ip: null, timezone: null, error: 'PROXY_NOT_FOUND' }],
+      selected_count: 2, checked_count: 1, ok_count: 0, failed_count: 1, truncated: true,
+    };
+    client.post.mockResolvedValue({ data: payload });
+    const store = useProxiesStore();
+    const result = await store.checkSelected([3, 1]);
+    expect(result).toBe(payload);
+    expect(client.post).toHaveBeenCalledTimes(1);
+    expect(client.post).toHaveBeenCalledWith(
+      '/api/v1/proxies/check-selected',
+      { proxy_ids: [3, 1] },
+      { timeout: 180000 },
+    );
+    // Никаких других вербов/роутов этим экшеном не трогается.
+    expect(client.get).not.toHaveBeenCalled();
+    expect(client.put).not.toHaveBeenCalled();
+    expect(client.delete).not.toHaveBeenCalled();
+  });
+
+  it('propagates failures to the caller without touching other verbs', async () => {
+    const err = new Error('boom');
+    err.code = 'RUNTIME_UNAVAILABLE';
+    client.post.mockRejectedValue(err);
+    const store = useProxiesStore();
+    await expect(store.checkSelected([1])).rejects.toBe(err);
+    expect(client.post).toHaveBeenCalledTimes(1);
+    expect(client.post).toHaveBeenCalledWith('/api/v1/proxies/check-selected', { proxy_ids: [1] }, { timeout: 180000 });
+    expect(client.get).not.toHaveBeenCalled();
+    expect(client.put).not.toHaveBeenCalled();
+    expect(client.delete).not.toHaveBeenCalled();
+  });
+});

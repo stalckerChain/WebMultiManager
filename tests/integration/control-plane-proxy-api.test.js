@@ -28,13 +28,14 @@ function unavailable() {
   return Object.assign(new Error('timeout'), { code: 'RUNTIME_UNAVAILABLE' });
 }
 
-function buildApp({ runtimeRequest } = {}) {
+function buildApp({ runtimeRequest, ...routerOptions } = {}) {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
   app.use('/api/v1', createControlPlaneRouter({
     provisionerCall: async () => ({ runtimeId: 'rt-x', state: 'running' }),
     runtimeAuthKey: MASTER_KEY,
     runtimeRequest: runtimeRequest || (async () => { throw unavailable(); }),
+    ...routerOptions,
   }));
   return app;
 }
@@ -431,20 +432,21 @@ describe('control-plane proxy check/import', () => {
 // CRUD-блок выше: session до runtime-контакта, запрет query, allowlist-
 // тело, attachment + no-store, audit только {format, result} без
 // credentials и тела ответа.
-describe('control-plane proxy export', () => {
-  // loginLimiter (web-auth.js:96) — 20 логинов/15мин на IP, модульный
-  // синглтон: файл выше уже израсходовал почти весь бюджет. Сессия
-  // создаётся тем же примитивом, что и login-хендлер (задокументированный
-  // паттерн control-plane-automation-v1.test.js): requireSession всё ещё
-  // проверяет её как в production, auth-граница не ослабляется.
-  function exportSession(login = 'alice') {
-    const created = users.createUser(database, { login, password: `${login}-secure-pw-01` });
-    registry.ensureRow(database, created.userId);
-    registry.setState(database, created.userId, 'running');
-    const session = createSession(database, { userId: created.userId });
-    return { cookie: `webmm_session=${session.rawId}`, csrf: session.csrfToken };
-  }
+// loginLimiter (web-auth.js:96) — 20 логинов/15мин на IP, модульный
+// синглтон: файл выше израсходовал почти весь бюджет. Сессия создаётся
+// тем же примитивом, что и login-хендлер (задокументированный паттерн
+// control-plane-automation-v1.test.js): requireSession всё ещё проверяет
+// её как в production, auth-граница не ослабляется. Общий хелпер для
+// export- и check-selected-блоков (WMM-20261215-01).
+function exportSession(login = 'alice') {
+  const created = users.createUser(database, { login, password: `${login}-secure-pw-01` });
+  registry.ensureRow(database, created.userId);
+  registry.setState(database, created.userId, 'running');
+  const session = createSession(database, { userId: created.userId });
+  return { cookie: `webmm_session=${session.rawId}`, csrf: session.csrfToken };
+}
 
+describe('control-plane proxy export', () => {
   it('denies unauthenticated and query-carrying export before runtime contact', async () => {
     let called = 0;
     const app = buildApp({ runtimeRequest: async () => { called += 1; return { status: 200, body: [] }; } });
@@ -602,5 +604,237 @@ describe('control-plane proxy export', () => {
     expect(raw).not.toContain('audit-u');
     expect(raw).not.toContain('audit-p');
     expect(raw).not.toContain('p.example');
+  });
+});
+
+// WMM-20261215-01: «Check selected» — CP fan-out на существующий gateway-op
+// checkProxy (никаких новых op/runtime-роутов). Паттерны check/import/export
+// блоков: негативы до profileContext и до любого runtime-контакта, allowlist-
+// ответ, per-id ошибки не валят батч, инфраструктурный сбой — fail-closed 503,
+// audit только со счётчиками.
+describe('control-plane proxy check-selected', () => {
+  const CHECK_PATH = '/api/v1/proxies/check-selected';
+
+  function checkBody(overrides = {}) {
+    return { ok: true, ip: '203.0.113.7', timezone: 'Europe/Berlin', ...overrides };
+  }
+
+  it('denies unauthenticated/CSRF-less/query/invalid bodies before runtime contact', async () => {
+    let called = 0;
+    const app = buildApp({ runtimeRequest: async () => { called += 1; return { status: 200, body: checkBody() }; } });
+    expect((await request(app).post(CHECK_PATH).send({ proxy_ids: [1] })).status).toBe(401);
+    const alice = exportSession();
+    const noCsrf = await request(app).post(CHECK_PATH).set('Cookie', alice.cookie).send({ proxy_ids: [1] });
+    expect(noCsrf.status).toBe(403);
+    const H = { Cookie: alice.cookie, 'x-csrf-token': alice.csrf };
+    const query = await request(app).post(`${CHECK_PATH}?x=1`).set(H).send({ proxy_ids: [1] });
+    expect(query.status).toBe(400);
+    expect(query.body.error.code).toBe('INVALID_PROXY_INPUT');
+    for (const body of [
+      {},
+      { proxy_ids: [] },
+      { proxy_ids: Array.from({ length: 1001 }, (_, i) => i + 1) },
+      { proxy_ids: [0] },
+      { proxy_ids: [-1] },
+      { proxy_ids: [1.5] },
+      { proxy_ids: ['1'] },
+      { proxy_ids: [2147483648] },
+      { proxy_ids: [1], extra: true },
+      { proxy_ids: [1], pad: 'x'.repeat(70000) },
+    ]) {
+      const res = await request(app).post(CHECK_PATH).set(H).send(body);
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe('INVALID_PROXY_INPUT');
+    }
+    // Все негативы отсекаются до profileRequest (FR1: до runtime-контакта).
+    expect(called).toBe(0);
+  });
+
+  it('fans out to checkProxy and returns exact allowlist payload in input order', async () => {
+    const seen = [];
+    const app = buildApp({
+      runtimeRequest: async (call) => {
+        seen.push(call);
+        if (call.op === 'checkProxy') {
+          return {
+            status: 200,
+            body: checkBody({ extra: 'strip-me', last_ip: '9.9.9.9', proxy_rotation_url: 'http://leak.example/r' }),
+          };
+        }
+        throw unavailable();
+      },
+    });
+    const alice = exportSession();
+    const res = await request(app).post(CHECK_PATH).set({ Cookie: alice.cookie, 'x-csrf-token': alice.csrf })
+      .send({ proxy_ids: [3, 1, 2] });
+    expect(res.status).toBe(200);
+    expect(Object.keys(res.body)).toEqual(['results', 'selected_count', 'checked_count', 'ok_count', 'failed_count', 'truncated']);
+    expect(res.body).toEqual({
+      results: [3, 1, 2].map((id) => ({ id, ok: true, ip: '203.0.113.7', timezone: 'Europe/Berlin', error: null })),
+      selected_count: 3,
+      checked_count: 3,
+      ok_count: 3,
+      failed_count: 0,
+      truncated: false,
+    });
+    // Уже существующий checkProxy, по одному вызову на id, с тем же таймаутом.
+    expect(seen).toHaveLength(3);
+    expect(seen.map((c) => c.proxyId).sort((a, b) => a - b)).toEqual([1, 2, 3]);
+    for (const call of seen) {
+      expect(call.op).toBe('checkProxy');
+      expect(call.timeoutMs).toBe(45000);
+      expect(call.host).toMatch(/^runtime-/);
+    }
+    // Allowlist: никаких last_ip/rotation/extra из upstream.
+    const raw = JSON.stringify(res.body);
+    expect(raw).not.toContain('strip-me');
+    expect(raw).not.toContain('9.9.9.9');
+    expect(raw).not.toContain('leak.example');
+  });
+
+  it('deduplicates ids preserving first-occurrence order', async () => {
+    const seen = [];
+    const app = buildApp({
+      runtimeRequest: async (call) => {
+        seen.push(call.proxyId);
+        return { status: 200, body: checkBody() };
+      },
+    });
+    const alice = exportSession();
+    const res = await request(app).post(CHECK_PATH).set({ Cookie: alice.cookie, 'x-csrf-token': alice.csrf })
+      .send({ proxy_ids: [2, 2, 1, 2, 1] });
+    expect(res.status).toBe(200);
+    expect(res.body.selected_count).toBe(2);
+    expect(res.body.results.map((r) => r.id)).toEqual([2, 1]);
+    expect(seen.sort((a, b) => a - b)).toEqual([1, 2]);
+  });
+
+  it('maps per-id 404/502 into results without failing the batch', async () => {
+    const app = buildApp({
+      runtimeRequest: async (call) => {
+        if (call.proxyId === 4) throw upstreamError(404, { code: 'PROXY_NOT_FOUND' });
+        if (call.proxyId === 5) throw upstreamError(502, { code: 'PROXY_ROTATION_FAILED' });
+        return { status: 200, body: checkBody() };
+      },
+    });
+    const alice = exportSession();
+    const res = await request(app).post(CHECK_PATH).set({ Cookie: alice.cookie, 'x-csrf-token': alice.csrf })
+      .send({ proxy_ids: [4, 5, 6] });
+    expect(res.status).toBe(200);
+    expect(res.body.results).toEqual([
+      { id: 4, ok: false, ip: null, timezone: null, error: 'PROXY_NOT_FOUND' },
+      { id: 5, ok: false, ip: null, timezone: null, error: 'PROXY_ROTATION_FAILED' },
+      { id: 6, ok: true, ip: '203.0.113.7', timezone: 'Europe/Berlin', error: null },
+    ]);
+    expect(res.body.checked_count).toBe(3);
+    expect(res.body.ok_count).toBe(1);
+    expect(res.body.failed_count).toBe(2);
+    expect(res.body.truncated).toBe(false);
+  });
+
+  it('malformed body and transport failures fail closed with 503', async () => {
+    const app = buildApp({
+      runtimeRequest: async (call) => {
+        if (call.proxyId === 1) return { status: 200, body: { ok: 'yes' } }; // malformed
+        throw unavailable();
+      },
+    });
+    const alice = exportSession();
+    const H = { Cookie: alice.cookie, 'x-csrf-token': alice.csrf };
+    const malformed = await request(app).post(CHECK_PATH).set(H).send({ proxy_ids: [1] });
+    expect(malformed.status).toBe(503);
+    expect(malformed.body.error.code).toBe('RUNTIME_UNAVAILABLE');
+    const transport = await request(app).post(CHECK_PATH).set(H).send({ proxy_ids: [2] });
+    expect(transport.status).toBe(503);
+    expect(transport.body.error.code).toBe('RUNTIME_UNAVAILABLE');
+  });
+
+  it('non-running registry returns RUNTIME_NOT_READY without runtime contact', async () => {
+    let called = 0;
+    const app = buildApp({ runtimeRequest: async () => { called += 1; return { status: 200, body: checkBody() }; } });
+    const carol = users.createUser(database, { login: 'carol', password: 'carol-secure-pw-01' });
+    const session = createSession(database, { userId: carol.userId });
+    const res = await request(app).post(CHECK_PATH)
+      .set({ Cookie: `webmm_session=${session.rawId}`, 'x-csrf-token': session.csrfToken })
+      .send({ proxy_ids: [1] });
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('RUNTIME_NOT_READY');
+    expect(called).toBe(0);
+  });
+
+  it('runs at most checkSelectedParallel probes concurrently', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const app = buildApp({
+      checkSelectedParallel: 2,
+      runtimeRequest: async () => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        inFlight -= 1;
+        return { status: 200, body: checkBody() };
+      },
+    });
+    const alice = exportSession();
+    const res = await request(app).post(CHECK_PATH).set({ Cookie: alice.cookie, 'x-csrf-token': alice.csrf })
+      .send({ proxy_ids: [1, 2, 3, 4, 5, 6] });
+    expect(res.status).toBe(200);
+    expect(res.body.checked_count).toBe(6);
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(2);
+  });
+
+  it('deadline exhaustion returns truncated tail without dispatching the rest', async () => {
+    let called = 0;
+    const app = buildApp({
+      checkSelectedBudgetMs: 0,
+      runtimeRequest: async () => { called += 1; return { status: 200, body: checkBody() }; },
+    });
+    const alice = exportSession();
+    const res = await request(app).post(CHECK_PATH).set({ Cookie: alice.cookie, 'x-csrf-token': alice.csrf })
+      .send({ proxy_ids: [1, 2, 3] });
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      results: [],
+      selected_count: 3,
+      checked_count: 0,
+      ok_count: 0,
+      failed_count: 0,
+      truncated: true,
+    });
+    expect(called).toBe(0);
+  });
+
+  it('audit records proxy_check_selected with counters only — no ids or probes', async () => {
+    const { logger } = require('../../src/logger');
+    const app = buildApp({
+      runtimeRequest: async () => ({ status: 200, body: checkBody({ ip: '198.51.100.9' }) }),
+    });
+    const alice = exportSession();
+    const H = { Cookie: alice.cookie, 'x-csrf-token': alice.csrf };
+    const original = logger.info;
+    const records = [];
+    logger.info = function spy(obj, ...rest) {
+      if (obj && obj.audit === 'proxy_check_selected') records.push(obj);
+      return original.call(this, obj, ...rest);
+    };
+    try {
+      const ok = await request(app).post(CHECK_PATH).set(H).send({ proxy_ids: [7, 8] });
+      expect(ok.status).toBe(200);
+      const denied = await request(app).post(CHECK_PATH).set(H).send({ proxy_ids: [] });
+      expect(denied.status).toBe(400);
+    } finally {
+      logger.info = original;
+    }
+    expect(records).toHaveLength(2);
+    expect(records[0].result).toBe('ok');
+    expect(records[0].gateway).toEqual({ selected: 2, checked: 2, ok: 2, failed: 0, truncated: false });
+    expect(Object.keys(records[0].gateway)).not.toContain('ids');
+    expect(records[1].result).toBe('invalid_input');
+    const raw = JSON.stringify(records);
+    // Только счётчики: никаких ip/timezone/идентификаторов строк.
+    expect(raw).not.toContain('198.51.100.9');
+    expect(raw).not.toContain('Europe/Berlin');
+    expect(raw).not.toContain('proxy_ids');
   });
 });

@@ -6,6 +6,40 @@
 
 ## Unreleased
 
+### Added (WMM-20261215-01: «Check selected» — массовый check выделенных строк через CP fan-out)
+
+- **CP** `POST /api/v1/proxies/check-selected {proxy_ids}` (`src/control-plane/routes.js`,
+  session + CSRF, без query, строгая zod-схема 1..1000 canonical int,
+  byte-limit 64 КиБ, дедуп ids с сохранением порядка): фан-аут на уже
+  существующий gateway-op `checkProxy` — ни одного нового gateway-op,
+  runtime-роута, кода ошибки или миграции. Серверный пул параллелизма 5 +
+  **дедлайн 120с** (оба инжектируемы опцией роутера для тестов): что не
+  успело — `truncated: true`, недопроверенные ids не входят в `results`.
+  Ответ 200 — ровно `{results, selected_count, checked_count, ok_count,
+  failed_count, truncated}`, элемент — ровно `{id, ok, ip, timezone, error}`
+  в порядке входа; per-id 404/502 → `ok:false` без обрыва батча, infra
+  сбой/timeout/malformed → fail-closed `503 RUNTIME_UNAVAILABLE`. Audit
+  `proxy_check_selected` — только счётчики (без ids/ip/timezone/тела).
+- **Сериализатор** `serializeProxyCheckSelectedResult(id, body)` в
+  `src/control-plane/proxy-serializers.js` — обёртка над
+  `serializeProxyCheckResult`, malformed → `null`.
+- **GUI**: row-selection (чекбоксы, паттерн Profiles) + счётчик выделенных
+  + кнопка **Check Selected** в toolbar страницы Proxies (disabled при
+  пустом выделении, loading), store-экшен `checkSelected(ids)` с таймаутом
+  180с; итоговый тост со счётчиками, отдельный warning при `truncated`
+  (выделение сохраняется — хвост можно повторить), затем `fetchAll`;
+  i18n en/ru/zh (`checkSelectedResult/checkSelectedTruncated/
+  checkSelectedError/selectedCount`; кнопка переиспользует существующий
+  `checkSelected`).
+- **Тесты**: CP-интеграция (негативы до runtime-контакта, happy-path,
+  дедуп, per-id 404/502, malformed/infra → 503, 409 без контакта, пул ≤2
+  инжекцией, `budgetMs=0` → truncated, audit со счётчиками), сериализатор
+  (11), GUI-store `checkSelected` (2); обновлены два legacy-теста,
+  утверждавших отсутствие bulk-check.
+- **Доки**: `docs/API.md` (+en/zh) — раздел Bulk check selected, сняты
+  утверждения «bulk-проверки нет» и «check selected вне скоупа»; `TS.md`
+  §11.1 (остаётся только rotation URL); `ToDo.md` п.11.
+
 ### Added (WMM-20261214-01: proxy export text/JSON через CP + GUI Export)
 
 - **CP** `GET /api/v1/proxies/export/text` и `GET /api/v1/proxies/export/json`

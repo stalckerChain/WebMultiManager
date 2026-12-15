@@ -182,9 +182,12 @@ CHANGELOG Unreleased записан).
     ~~Export прокси закрыт WMM-20261214-01~~ ✅ — CP
     `GET /api/v1/proxies/export/{text,json}` (session, без query, attachment,
     `no-store`, audit только format/result) поверх существующего
-    `listProxies` + GUI-dropdown Export на странице Proxies; остаются задание
-    `proxy_rotation_url` и «check selected» (отдельные задачи:
-    пользовательский rotation URL — отдельный security-вопрос).
+    `listProxies` + GUI-dropdown Export на странице Proxies;
+    ~~«check selected» закрыт WMM-20261215-01~~ ✅ — CP
+    `POST /api/v1/proxies/check-selected {proxy_ids≤1000}` фан-аутом на
+    существующий `checkProxy` (пул 5, дедлайн 120с, allowlist-ответ +
+    `truncated`) + GUI row-selection/кнопка Check Selected; остаётся
+    задание `proxy_rotation_url` (отдельный security-вопрос).
 12. ~~Dev Docker workflow для UI/API (WMM-20260926-03)~~ ✅ — стабильный
     runtime image, read-only source bind mount + Node watch для control plane,
     host Vite same-origin proxy и обязательный clean production build/smoke

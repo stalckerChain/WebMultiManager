@@ -307,12 +307,13 @@ rejection. До production acceptance остаются обязательные 
 final-SHA Linux proof в `WMM-20260926-01`. Детали:
 `docs/STREAM_GATEWAY_RESULT.md`.
 
-### User proxy catalogue (WMM-20260926-02 rev3 + check/import WMM-20261207-03 + export WMM-20261214-01, accepted)
+### User proxy catalogue (WMM-20260926-02 rev3 + check/import WMM-20261207-03 + export WMM-20261214-01 + bulk check WMM-20261215-01, accepted)
 
 Первый proxy vertical slice поверх той же модели (сессия + CSRF, только
 runtime session-пользователя, литеральный map gateway). Distribution добавлен
 WMM-20261013-02 (см. раздел «Proxy distribution»); check/timezone/import —
-WMM-20261207-03 (см. ниже); export text/JSON — WMM-20261214-01 (см. ниже).
+WMM-20261207-03 (см. ниже); export text/JSON — WMM-20261214-01 (см. ниже);
+массовый check выделенных строк — WMM-20261215-01 (см. ниже).
 Задание `proxy_rotation_url` по-прежнему отсутствует — для него нужен
 отдельный SSRF/outbound threat model.
 
@@ -335,7 +336,10 @@ WMM-20261207-03 (см. ниже); export text/JSON — WMM-20261214-01 (см. н
 - `GET /api/v1/proxies/export/text` → `200 text/plain` attachment
   (WMM-20261214-01, без CSRF — safe method, см. раздел ниже);
 - `GET /api/v1/proxies/export/json` → `200 application/json` attachment
-  (WMM-20261214-01, те же условия входа).
+  (WMM-20261214-01, те же условия входа);
+- `POST /api/v1/proxies/check-selected {proxy_ids}` → `200 {results,
+  selected_count, checked_count, ok_count, failed_count, truncated}`
+  (WMM-20261215-01, 1..1000 ids, session + CSRF, см. раздел ниже).
 
 Owner read DTO — `{ id, type, host, port, username, password, has_auth,
 is_active, created_at, updated_at }`: аутентифицированный владелец видит и
@@ -370,8 +374,9 @@ wildcard. Назначение `proxy_id` — существующие profile c
 
 Явно НЕ exposed: задание/вызов `proxy_rotation_url` (поле отклоняется
 zod-схемой `ProxyWrite`; check уважает уже заполненное поле), sharing,
-quota/billing, bulk-операции по выделенным строкам
-(массовая проверка — distribute preview), отдельный `GET /:proxyId/timezone`
+quota/billing, bulk-операции по выделенным строкам кроме массовой проверки
+(массовая проверка выделенных — WMM-20261215-01, раздел ниже; distribute
+preview — по режимам `used|all`, не по ids), отдельный `GET /:proxyId/timezone`
 (таймзона возвращается в ответе check).
 
 #### Proxy export (WMM-20261214-01, implemented)
@@ -412,6 +417,55 @@ DNS/IPv4-хостов; для прочих случаев точная копи�
 dropdown **Export** (Text/JSON) в toolbar страницы Proxies скачивает файл
 через store-экшен `exportProxies` (GET blob → anchor), ошибка скачивания —
 `message.error`.
+
+#### Bulk check selected (WMM-20261215-01, implemented)
+
+Один CP-роут фан-аутит на уже существующий gateway-op `checkProxy` —
+новых gateway-op, runtime-роутов, ошибок и миграций нет. Вход: session +
+CSRF, без query (`400 INVALID_PROXY_INPUT`), строгая zod-схема
+`{proxy_ids}` — 1..1000 положительных canonical integer
+(`1..2147483647`), unknown keys и пустой массив → 400, byte-limit 64 КиБ;
+дубликаты дедуплицируются с сохранением порядка первого вхождения.
+Порядок: session → CSRF → query → валидация → `profileContext`
+(`409 RUNTIME_NOT_READY` до upstream) → фан-аут; все негативы не порождают
+runtime-контактов.
+
+- `POST /api/v1/proxies/check-selected` → `200` с ровно шестью ключами
+  `{results, selected_count, checked_count, ok_count, failed_count,
+  truncated}`; `results` — элементы ровно с пятью ключами `{id, ok, ip,
+  timezone, error}` (`ip` ≤200, `timezone` ≤64, `error` ≤500 симв.) в
+  порядке дедуплицированного входа; `selected_count` — размер входа после
+  дедупа, `checked_count` — `results.length`, `truncated` — boolean;
+- параллелизм — пул из 5 вызовов на стороне CP (константа, инжектируемая
+  опцией роутера; runtime-настройка `proxy_check_parallel` не читается),
+  per-op таймаут gateway 45с; **дедлайн ответа 120с**: что не успело —
+  `truncated: true`, недопроверенные ids не включаются в `results`
+  (худший суммарный ответ ≤ 120с + 45с in-flight);
+- per-id маппинг: `200` + валидный body → элемент; `404 PROXY_NOT_FOUND`
+  (устаревшая строка выборки) и `502` (rotation/check transport, код из
+  upstream) → элемент `ok:false`, батч не валяется; любой другой статус /
+  `RUNTIME_UNAVAILABLE` (timeout, connect, malformed body) → **503
+  fail-closed** на весь запрос (уже персистнутые проверки остаются в
+  runtime, повторный клик безопасен — check идемпотентен по эффекту).
+
+Security contract: fan-аут идёт только в runtime сессионного пользователя
+(чужие ids → per-id `PROXY_NOT_FOUND` из его же БД, owner-scoped, как у
+одиночного check); outbound-пробы — та же модель threat model ниже
+(сохранённый `host:port`, фиксированные цели, rotation только при уже
+заданном поле), количество и скорость ограничены пулом 5 + дедлайном 120с
++ bound ≤1000. Ответ — allowlist `{id, ok, ip, timezone, error}`: никаких
+credentials, `proxy_rotation_url`, `last_ip`, хостов/портов. Audit
+`proxy_check_selected` — только счётчики `{selected, checked, ok, failed,
+truncated}` + `result`, без ids/ip/timezone/тела; ошибки входа —
+`result:'invalid_input'`. Сериализатор — чистая функция
+`serializeProxyCheckSelectedResult` (malformed → `null` → 503).
+
+GUI: колонка чекбоксов (row-selection, паттерн Profiles) + счётчик
+выделенных + кнопка **Check Selected** в toolbar (disabled при пустом
+выделении, loading во время запроса, store-экшен `checkSelected` с
+таймаутом 180с); успех — итоговый тост со счётчиками, `truncated` —
+дополнительное предупреждение «повторите», затем `fetchAll`; выделение
+после проверки сохраняется (позволяет проверить хвост повторным кликом).
 
 #### Check/import threat model (SSRF/outbound, WMM-20261207-03)
 
@@ -842,7 +896,8 @@ Control-plane (`/api/v1`, session-пользователь, CSRF на POST; пя
 in-memory: рестарт runtime теряет операцию → poll 404 → GUI закрывает
 модалку (документированное reconcile-поведение). Одиночный check, timezone
 и импорт текстом реализованы отдельным срезом WMM-20261207-03 (раздел
-«User proxy catalogue»); rotation URL и «check selected» — вне скоупа. GUI: кнопка «Распределить» (used/all), модалка
+«User proxy catalogue»); массовый check выделенных строк — WMM-20261215-01
+(там же); rotation URL — вне скоупа. GUI: кнопка «Распределить» (used/all), модалка
 прогресса (poll 1.5с, счётчики, стоп, truncated-нотис, resume через
 `/active` при mount), confirm apply.
 

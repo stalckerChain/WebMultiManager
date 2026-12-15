@@ -71,15 +71,15 @@ describe('proxies store (v1 only)', () => {
     expect(store.proxies[0].id).toBe(2);
   });
 
-  it('exposes check/import actions of the v1 slice, no legacy bulk-check', async () => {
+  it('exposes check/import actions of the v1 slice, no legacy names', async () => {
     const store = useProxiesStore();
     // WMM-20261207-03: единичный check и import — часть среза.
     expect(store.check).toBeTypeOf('function');
     expect(store.importProxies).toBeTypeOf('function');
-    // Массовая проверка выбранных строк не реализуется (bulk-чек покрыт
-    // distribute preview); legacy-имена из desktop не возвращаются.
+    // WMM-20261215-01: bulk check выделенных идёт через свой v1-роут
+    // (checkSelected), legacy-имена из desktop по-прежнему не возвращаются.
+    expect(store.checkSelected).toBeTypeOf('function');
     expect(store.importBulk).toBeUndefined();
-    expect(store.checkSelected).toBeUndefined();
     expect(store.previewDistribution).toBeUndefined();
     // WMM-20261013-02: фоновая операция вместо синхронного preview.
     expect(store.startPreview).toBeTypeOf('function');

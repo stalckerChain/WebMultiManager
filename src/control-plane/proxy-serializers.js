@@ -135,6 +135,17 @@ function serializeProxyExportJson(list) {
   return out;
 }
 
+// WMM-20261215-01: per-id элемент bulk-проверки. Обёртка над
+// serializeProxyCheckResult: ровно пять ключей {id, ok, ip, timezone,
+// error}, тот же allowlist (никаких credentials/last_ip/rotation/хостов).
+// Любое отклонение → null (роут маппит в RUNTIME_UNAVAILABLE).
+function serializeProxyCheckSelectedResult(id, body) {
+  if (!Number.isInteger(id) || id <= 0) return null;
+  const item = serializeProxyCheckResult(body);
+  if (!item) return null;
+  return { id, ok: item.ok, ip: item.ip, timezone: item.timezone, error: item.error };
+}
+
 module.exports = {
   serializeProxyRecord,
   serializeProxyList,
@@ -142,6 +153,7 @@ module.exports = {
   serializeProxyImportResult,
   serializeProxyExportText,
   serializeProxyExportJson,
+  serializeProxyCheckSelectedResult,
   intOrNull,
   textOrNull,
 };

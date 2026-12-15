@@ -41,6 +41,36 @@ network calls happen during export. The text format round-trips through
 JSON is the exact copy. GUI: an **Export** dropdown (Text/JSON) on the
 Proxies page downloads the file via the `exportProxies` store action.
 
+## Bulk check selected (WMM-20261215-01, implemented)
+
+`POST /api/v1/proxies/check-selected {proxy_ids}` (session + CSRF, no
+query, strict zod body: 1..1000 positive canonical integers, unknown keys
+and an empty array → `400`, 64 KiB byte limit; duplicates are deduplicated
+keeping first-occurrence order) fans out over the **existing** `checkProxy`
+gateway op — no new gateway op, runtime route, error code or migration.
+Negatives (session → CSRF → query → body validation → `profileContext`
+`409 RUNTIME_NOT_READY`) all happen before any runtime contact.
+
+- `200` with exactly six keys `{results, selected_count, checked_count,
+  ok_count, failed_count, truncated}`; each result has exactly five keys
+  `{id, ok, ip, timezone, error}` in input order;
+- the control plane runs a pool of 5 concurrent probes with a **120s
+  response deadline** (per-op gateway timeout 45s): what did not fit
+  returns `truncated: true` and is left out of `results`;
+- per-id mapping: `404 PROXY_NOT_FOUND` (stale row) and `502` (rotation /
+  transport) become `ok:false` elements without failing the batch; any
+  other status, timeout, connect failure or malformed body fails closed
+  with `503 RUNTIME_UNAVAILABLE`.
+
+Security: probes go only to the session owner's own runtime (foreign ids →
+per-id `PROXY_NOT_FOUND`, owner-scoped, same outbound threat model as the
+single check); the response is an allowlist with no credentials,
+`proxy_rotation_url`, `last_ip`, hosts or ports; audit
+`proxy_check_selected` carries counters only. GUI: row checkboxes plus a
+**Check Selected** button on the Proxies page; success toast with
+counters, an extra warning when `truncated` (selection is kept so the tail
+can be re-run), then `fetchAll`.
+
 ## Runs history list (WMM-20261212-01)
 
 `GET /api/v1/runs?limit=&offset=` (session, GET without CSRF, no audit —
