@@ -25,6 +25,7 @@ const BROWSER_LIFECYCLE_TABLES_SQL = `
       state TEXT NOT NULL CHECK(state IN ('starting','running','stopping','stopped','failed','orphaned')),
       started_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
+      running_at TEXT,
       stopped_at TEXT,
       runtime_type TEXT NOT NULL DEFAULT 'LocalXvfbRuntime',
       failure_code TEXT,
@@ -554,6 +555,13 @@ function migrateTables(db) {
   if (db.pragma('table_info(browser_instances)').length === 0
     || db.pragma('table_info(profile_leases)').length === 0) {
     db.exec(BROWSER_LIFECYCLE_TABLES_SQL);
+  }
+  // WMM-20261216-01: additive running_at column (browser start duration,
+  // TS §23.3). Existing rows stay NULL — they simply don't contribute to
+  // the duration aggregate. Idempotent pragma guard, no rebuild.
+  const browserInstanceCols = db.pragma('table_info(browser_instances)').map((row) => row.name);
+  if (browserInstanceCols.length > 0 && !browserInstanceCols.includes('running_at')) {
+    db.exec('ALTER TABLE browser_instances ADD COLUMN running_at TEXT');
   }
 
   if (db.pragma('table_info(automation_runs_v1)').length === 0

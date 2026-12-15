@@ -204,6 +204,26 @@ describe('scheduler-v1-integration heartbeat cadence (WMM-20261009-03 §4.3)', (
     expect(hb.body.state).toBe('idle');
   });
 
+  it('штампует scheduler_last_tick_at в конце успешного тика (WMM-20261216-01)', async () => {
+    const { impl } = fakeFetchImpl();
+    globalThis.fetch = impl;
+    const { createSystemConfigQueries } = require('../../src/db');
+    const kv = createSystemConfigQueries(db);
+    const scheduler = makeScheduler(deriveRuntimeToken(USER_ID, MASTER_KEY));
+
+    await scheduler.tick();
+    const first = kv.get('scheduler_last_tick_at');
+    expect(first).toBeTruthy();
+    expect(Number.isFinite(Date.parse(first))).toBe(true);
+
+    // Второй тик перезаписывает метку вперёд (не откатывает время назад) —
+    // вход для tick_age_ms в metrics-queries.
+    await new Promise((r) => setTimeout(r, 5));
+    await scheduler.tick();
+    const second = kv.get('scheduler_last_tick_at');
+    expect(Date.parse(second)).toBeGreaterThanOrEqual(Date.parse(first));
+  });
+
   it('beats waiting when due-pending occurrences are seen (no grant)', async () => {
     const { impl, calls } = fakeFetchImpl();
     globalThis.fetch = impl;

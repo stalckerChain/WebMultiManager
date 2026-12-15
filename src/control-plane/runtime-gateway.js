@@ -300,6 +300,127 @@ const RUNTIME_DISTRIBUTE_OPS = Object.freeze({
   distributeApply: Object.freeze({ method: 'POST', path: '/api/internal/distribute/apply' }),
 });
 
+// WMM-20261216-01: system-stats slice — ONE literal read-only operation
+// onto the runtime-internal stats adapter (src/api/system-stats.js). No
+// params, no body, no query; response bounded to 16 KiB (same cap as
+// /health). The snapshot itself is numbers-only; the serializer on the CP
+// side re-validates the shape before it leaves the control plane.
+const RUNTIME_SYSTEM_STATS_PATH = '/api/internal/system/stats';
+const RUNTIME_SYSTEM_TIMEOUT_MS = 5000;
+const RUNTIME_SYSTEM_MAX_RESPONSE_BYTES = 16 * 1024;
+
+const RUNTIME_SYSTEM_OPS = Object.freeze({
+  systemStats: Object.freeze({ method: 'GET', path: RUNTIME_SYSTEM_STATS_PATH }),
+});
+
+function isAllowedSystemPath(p) {
+  return p === RUNTIME_SYSTEM_STATS_PATH;
+}
+
+function isAllowedSystemMethod(method, p) {
+  return p === RUNTIME_SYSTEM_STATS_PATH && String(method || '').toUpperCase() === 'GET';
+}
+
+/**
+ * Typed runtime request for the system-stats slice. Single literal op;
+ * fixed headers only (Authorization/Accept/Connection). Resolves
+ * { status, body } with the parsed snapshot; rejects RUNTIME_UNAVAILABLE
+ * on DNS/connect/timeout/malformed/oversized and RUNTIME_UPSTREAM on
+ * non-2xx. Body shape is NOT interpreted here — the CP serializer owns it.
+ */
+function requestSystemStats({
+  bearerToken,
+  host,
+  timeoutMs = RUNTIME_SYSTEM_TIMEOUT_MS,
+  requestFn,
+} = {}) {
+  if (!bearerToken || typeof bearerToken !== 'string') {
+    return Promise.reject(gatewayUnavailable('missing credential'));
+  }
+  try {
+    assertValidRuntimeAlias(host);
+  } catch {
+    return Promise.reject(gatewayUnavailable('invalid target'));
+  }
+  const def = RUNTIME_SYSTEM_OPS.systemStats;
+  if (!isAllowedSystemPath(def.path) || !isAllowedSystemMethod(def.method, def.path)) {
+    return Promise.reject(gatewayUnavailable('forbidden target'));
+  }
+  if (typeof requestFn === 'function') {
+    return requestFn({ bearerToken, host, op: 'systemStats', method: def.method, path: def.path }).then(
+      (res) => {
+        const normalized = normalizeUpstreamResult(res, RUNTIME_SYSTEM_MAX_RESPONSE_BYTES);
+        // Массив вместо объекта-снимка — мусор: не ретранслируем наружу.
+        if (normalized.body && Array.isArray(normalized.body)) {
+          throw gatewayUnavailable('malformed upstream');
+        }
+        return normalized;
+      },
+      () => { throw gatewayUnavailable('upstream failed'); },
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host,
+        port: RUNTIME_GATEWAY_PORT,
+        path: def.path,
+        method: def.method,
+        headers: { Authorization: `Bearer ${bearerToken}`, Accept: 'application/json', Connection: 'close' },
+        timeout: timeoutMs,
+        // No socket reuse: re-resolve the per-user alias per call (same
+        // rationale as fetchRuntimeHealth).
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        let oversized = false;
+        res.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > RUNTIME_SYSTEM_MAX_RESPONSE_BYTES) {
+            oversized = true;
+            try { req.destroy(); } catch { /* ignore */ }
+            try { res.destroy(); } catch { /* ignore */ }
+          } else {
+            chunks.push(chunk);
+          }
+        });
+        res.on('end', () => {
+          if (oversized) {
+            reject(gatewayUnavailable('oversized upstream'));
+            return;
+          }
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            reject(gatewayUnavailable(`upstream status ${res.statusCode}`));
+            return;
+          }
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try {
+            json = text.length === 0 ? null : JSON.parse(text);
+          } catch {
+            reject(gatewayUnavailable('malformed upstream'));
+            return;
+          }
+          if (json && typeof json === 'object' && !Array.isArray(json)) {
+            resolve({ status: res.statusCode, body: json });
+          } else {
+            reject(gatewayUnavailable('malformed upstream'));
+          }
+        });
+      },
+    );
+    req.on('timeout', () => {
+      try { req.destroy(); } catch { /* ignore */ }
+      reject(gatewayUnavailable('upstream timeout'));
+    });
+    req.on('error', () => reject(gatewayUnavailable('upstream connection failed')));
+    req.setTimeout(timeoutMs);
+    req.end();
+  });
+}
+
 const DISTRIBUTE_OP_TIMEOUT_MS = 5000;
 const DISTRIBUTE_OP_START_TIMEOUT_MS = 15000;
 const DISTRIBUTE_OP_APPLY_TIMEOUT_MS = 15000;
@@ -1453,6 +1574,13 @@ module.exports = {
   isAllowedDistributePath,
   isAllowedDistributeMethod,
   requestDistributeRuntime,
+  RUNTIME_SYSTEM_OPS,
+  RUNTIME_SYSTEM_STATS_PATH,
+  RUNTIME_SYSTEM_TIMEOUT_MS,
+  RUNTIME_SYSTEM_MAX_RESPONSE_BYTES,
+  isAllowedSystemPath,
+  isAllowedSystemMethod,
+  requestSystemStats,
   RUNTIME_BACKUP_TIMEOUT_MS,
   RUNTIME_BACKUP_DOWNLOAD_TIMEOUT_MS,
   BACKUP_DOWNLOAD_MAX_BYTES,

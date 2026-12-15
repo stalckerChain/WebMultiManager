@@ -89,6 +89,8 @@ const {
   RUNTIME_PROXY_IMPORT_TIMEOUT_MS,
   RUNTIME_PROXY_IMPORT_MAX_BODY_BYTES,
   requestBackupRuntime,
+  requestSystemStats,
+  RUNTIME_SYSTEM_TIMEOUT_MS,
 } = require('./runtime-gateway');
 const profileSerializers = require('./profile-serializers');
 const profileValidation = require('./profile-validation');
@@ -100,6 +102,11 @@ const browserSerializers = require('./browser-serializers');
 const streamTickets = require('./stream-tickets');
 const cataloguePolicy = require('./catalogue-policy');
 const backupValidation = require('./backup-serializers');
+// WMM-20261216-01: system status (TS §23.3) — serializers + shared
+// process/disk collectors + CP KV helpers.
+const systemSerializers = require('./system-serializers');
+const { collectProcessSnapshot, collectDiskSnapshots } = require('../core/system-metrics');
+const { getCpConfigInt } = require('./db');
 const { buildSnapshot } = require('../automation-snapshot');
 
 // WMM-20260930-04: server-owned caps for multi-profile runs. Must match the
@@ -184,6 +191,11 @@ function createControlPlaneRouter(options = {}) {
   // Injectable typed runtime transport for the backup export slice.
   const backupRequest = options.backupRequest || withLoopback(requestBackupRuntime);
   const automationRequest = options.automationRequest || withLoopback(requestAutomationRuntime);
+  // WMM-20261216-01: typed runtime transport for the system-stats slice.
+  const systemStatsRequest = options.systemStatsRequest || withLoopback(requestSystemStats);
+  const systemStatsTimeoutMs = options.systemStatsTimeoutMs !== undefined
+    ? options.systemStatsTimeoutMs
+    : RUNTIME_SYSTEM_TIMEOUT_MS;
   const streamRegistry = options.streamRegistry || null;
 
   // --- Auth ---------------------------------------------------------------
@@ -2654,6 +2666,111 @@ function createControlPlaneRouter(options = {}) {
     } catch {
       return res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to read dispatch status' } });
     }
+  });
+
+  // WMM-20261216-01: system status / metrics snapshot (TS §23.3 Metrics MVP).
+  // Admin-only GET, no query, no CSRF, no profileContext: the runtime part
+  // goes through the typed systemStats gateway op, not the user-context
+  // channel. Unlike CRUD routes this answers 200 with runtime:null +
+  // runtime_error when the runtime is down — diagnostics must work precisely
+  // when everything is broken (AC3). Audit carries counters only, never the
+  // snapshot body.
+  router.get('/system/status', requireSession, async (req, res) => {
+    if (req.cpUser.role !== 'admin') {
+      return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Administrator access required' } });
+    }
+    if (req.query && Object.keys(req.query).length > 0) {
+      return res.status(400).json({ error: { code: 'INVALID_STATUS_INPUT', message: 'Query parameters are not accepted' } });
+    }
+    const userId = req.cpUser.user_id;
+    const correlation = correlationId();
+    let database;
+    try { database = db(); } catch {
+      return res.status(503).json({ error: { code: 'CONTROL_PLANE_UNAVAILABLE', message: 'Control plane is not initialized' } });
+    }
+
+    // --- CP-local snapshot (never fails the request; blocks degrade to null/0)
+    let controlPlane;
+    try {
+      const runtimes = { absent: 0, starting: 0, running: 0, stopping: 0, failed: 0 };
+      for (const row of database.prepare('SELECT state, COUNT(*) AS c FROM cp_runtime_registry GROUP BY state').all()) {
+        if (Object.prototype.hasOwnProperty.call(runtimes, row.state)) runtimes[row.state] = Number(row.c) || 0;
+      }
+      const arbiter = require('./scheduler-arbiter');
+      const cfg = arbiter.getDispatchConfig(database);
+      // D4: heartbeat age = now - the FRESHEST runner beat across all
+      // runners (any live runner means the scheduler is alive); null when
+      // no runner has ever beaten.
+      let heartbeatAgeMs = null;
+      const latestBeat = database.prepare('SELECT MAX(updated_at) AS latest FROM cp_runner_heartbeat').get();
+      if (latestBeat && latestBeat.latest) {
+        const parsed = Date.parse(latestBeat.latest);
+        if (Number.isFinite(parsed)) heartbeatAgeMs = Math.max(0, Date.now() - parsed);
+      }
+      controlPlane = {
+        runtimes,
+        runtime_crash_count: getCpConfigInt(database, 'runtime_crash_count', 0),
+        dispatch: {
+          slots_used: arbiter.countActiveGlobalGrants(database),
+          slots_max: Number(cfg.maxConcurrentRuntimes) || 0,
+          paused: !cfg.loadGateOpen,
+          heartbeat_age_ms: heartbeatAgeMs,
+        },
+        streams: {
+          active: streamRegistry && typeof streamRegistry.activeCount === 'function'
+            ? streamRegistry.activeCount()
+            : 0,
+        },
+        process: collectProcessSnapshot(),
+        disk: (() => {
+          const { getControlPlaneDbPathResolved } = require('./db');
+          const resolved = getControlPlaneDbPathResolved();
+          if (!resolved) return { cp_total_bytes: null, cp_free_bytes: null };
+          const snap = collectDiskSnapshots({ cp: require('path').dirname(resolved) }).cp;
+          return { cp_total_bytes: snap ? snap.total_bytes : null, cp_free_bytes: snap ? snap.free_bytes : null };
+        })(),
+      };
+    } catch {
+      controlPlane = null;
+    }
+
+    // --- Runtime snapshot via the typed gateway op (best-effort, 200 on failure)
+    const entry = getEntry(database, userId);
+    const runtimeStatus = entry ? publicState(entry) : 'absent';
+    let runtime = null;
+    let runtimeError = 'RUNTIME_UNAVAILABLE';
+    if (entry && entry.state === 'running') {
+      try {
+        const { deriveRuntimeApiToken } = require('../runtime-auth');
+        const { runtimeAliasForUser } = require('./user-ids');
+        const upstream = await systemStatsRequest({
+          bearerToken: deriveRuntimeApiToken(userId, runtimeAuthKey),
+          host: runtimeAliasForUser(userId),
+          timeoutMs: systemStatsTimeoutMs,
+        });
+        runtime = systemSerializers.serializeRuntimeSystemStats(upstream && upstream.body);
+        if (runtime) runtimeError = null;
+      } catch {
+        runtime = null;
+        runtimeError = 'RUNTIME_UNAVAILABLE';
+      }
+    }
+
+    const payload = systemSerializers.serializeSystemStatus({
+      version: (() => {
+        try {
+          // Same read pattern as src/backup/index.js; cached by require.
+          return require('../../package.json').version || null;
+        } catch { return null; }
+      })(),
+      collectedAt: new Date().toISOString(),
+      controlPlane,
+      runtime,
+      runtimeStatus,
+      runtimeError,
+    });
+    audit('system_status_read', { userId, correlation, result: 'ok' });
+    return res.json(payload);
   });
 
   router.put('/operator/dispatch', requireSession, requireCsrf, (req, res) => {

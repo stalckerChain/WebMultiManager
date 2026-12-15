@@ -267,6 +267,19 @@ CHANGELOG Unreleased записан).
     строке), regression-тесты A/B **красные** при точечном revert хелпера
     (3 FAIL) и зелёные после восстановления; diff чист (нет
     manifest_snapshot/CDP-утечек, package.json/миграции/schema не тронуты).
+19. ~~Metrics MVP: system status (WMM-20261216-01)~~ ✅ — два read-only
+    эндпоинта: runtime `GET /api/internal/system/stats` (FR1-снимок,
+    per-block try/catch, mount `/api/internal/system`) + CP
+    `GET /api/v1/system/status` (admin-only, allowlist-сериализатор,
+    gateway-op `systemStats` timeout 5с/16 КиБ, runtime упал → **200**
+    `runtime:null` + `degraded:true`); миграция `browser_instances.running_at`
+    (start-duration), KV `runtime_crash_count` (вход в `failed`),
+    KV `scheduler_last_tick_at` (конец `tick()`); GUI-секция System в
+    Settings (admin, Refresh, i18n ×3). `/health*` не тронуты, container-CPU
+    out-of-scope. Evidence: suite трижды **166/1951 0 FAIL**, lint **0/43**
+    = baseline, build PASS, smoke ×2, E2E на стенде (curl + sqlite-сверка,
+    негативы 401/403, AC3 → 200 `runtime:null`), GUI-E2E CDP **16/16**;
+    доки `docs/API.md`(+en/zh) и TS.md §23.3/§25.9 обновлены.
 
 ## Browser runtime
 

@@ -55,6 +55,17 @@ function setState(database, userId, state, { errorCode = null, bumpGeneration = 
   if (!PUBLIC_STATES.has(state)) throw new Error(`Invalid runtime state: ${state}`);
   ensureRow(database, userId);
   const now = new Date().toISOString();
+  // WMM-20261216-01: persistent crash counter (TS §23.3). Counted on the
+  // TRANSITION into 'failed' from any other state — a repeated setState
+  // ('failed' -> 'failed', e.g. reconcile re-recording) does not double-count.
+  // The KV survives CP restarts (unlike generation, which is idempotency).
+  const before = getEntry(database, userId);
+  if (state === 'failed' && before && before.state !== 'failed') {
+    try {
+      const { incrementCpConfig } = require('./db');
+      incrementCpConfig(database, 'runtime_crash_count', 1);
+    } catch { /* counter is best-effort, never fails the transition */ }
+  }
   if (bumpGeneration) {
     database.prepare(
       'UPDATE cp_runtime_registry SET state = ?, last_error_code = ?, generation = generation + 1, updated_at = ? WHERE user_id = ?'

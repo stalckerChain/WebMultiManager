@@ -1215,6 +1215,21 @@ Redaction проверяется тестами.
 
 Конкретный metrics backend MAY быть отложен; обязательны health state и структурированные measurements, пригодные для диагностики.
 
+Статус (WMM-20261216-01, реализовано): два read-only эндпоинта — runtime
+`GET /api/internal/system/stats` (FR1-снимок, per-block try/catch) и CP
+`GET /api/v1/system/status` (admin, allowlist-сериализатор, агрегация CP +
+runtime через gateway-op `systemStats`). Покрыты 9 из 10 пунктов выше:
+scheduler lag — `heartbeat_age_ms` (CP) + `tick_age_ms`/`pending_occurrence_lag_ms`
+(runtime KV `scheduler_last_tick_at` + non-terminal occurrences); browser
+start duration — additive-колонка `browser_instances.running_at`; runtime
+crash count — персистентный KV `runtime_crash_count` (инкремент при входе в
+`failed`); stream connections — `activeCount()` CP + `streams.bridge_active`
+runtime. **Container-level CPU — явно out-of-scope** (нет stats API в
+provisioner'е; `process` — уровень процесса). Прюнинг terminal-строк
+`browser_instances` → счётчики/duration описывают текущий срез, не
+накопленную историю (зафиксировано в docs/API.md). `/health*`-контракты не
+изменялись. Подробности и DTO — docs/API.md, раздел «System status».
+
 ### 23.4. Log retention
 
 Retention configurable. Удаление logs:
@@ -1340,6 +1355,13 @@ Logs MAY исключаться либо иметь отдельную policy.
 - settings, разрешённые к изменению через UI.
 
 Встроенный произвольный terminal в web UI не входит в MVP.
+
+Статус (WMM-20261216-01, реализовано): Settings → секция **System status**
+(admin-only, без авто-поллинга, кнопка Refresh) показывает version,
+runtime status, crash count, dispatch slots/heartbeat, CP-процесс/диск и
+блок runtime-метрик; `degraded` → warning. Источник —
+`GET /api/v1/system/status` (см. TS §23.3); store `system-status.js`,
+i18n en/ru/zh.
 
 ## 26. Configuration
 

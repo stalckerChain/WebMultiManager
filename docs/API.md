@@ -467,6 +467,70 @@ GUI: колонка чекбоксов (row-selection, паттерн Profiles) 
 дополнительное предупреждение «повторите», затем `fetchAll`; выделение
 после проверки сохраняется (позволяет проверить хвост повторным кликом).
 
+#### System status (WMM-20261216-01, implemented)
+
+Диагностический снимок метрик (TS §23.3 Metrics MVP): два read-only
+эндпоинта, `/health` не меняется (§21.1 — health раскрывает минимум).
+
+**Runtime `GET /api/internal/system/stats`** — Bearer (глобальный
+`authMiddleware`, тот же internal-класс, что `proxy-ops`), без query/тела,
+mount `/api/internal/system` в `core/app.js`. Ответ — ровно эти ключи,
+значения числа либо `null`, состояния — enum schema:
+
+```
+{ collected_at,
+  browser_instances: {starting,running,stopping,stopped,failed,orphaned},
+  leases: {manual:{acquiring,active,releasing,failed}, automation:{...}},
+  tasks: {queued,waiting_lease,starting_browser,running,completed,cancelling,cancelled,failed,timed_out},
+  runs: {queued,running,completed,partial,cancelling,failed,cancelled,timed_out},
+  scheduler: {last_tick_at|null, tick_age_ms|null, pending_occurrence_lag_ms|null, active_schedules},
+  durations: {browser_start_avg_ms|null, browser_start_max_ms|null, browser_start_samples,
+              task_avg_ms|null, task_max_ms|null, task_samples},
+  process: {load_avg_1m, free_mem_bytes, total_mem_bytes, rss_bytes, cpu_user_ms, cpu_system_ms},
+  disk: {data_total_bytes, data_free_bytes, logs_total_bytes, logs_free_bytes},
+  streams: {bridge_active} }
+```
+
+Каждый блок собирается независимо (свой try/catch): сбой одного источника
+→ блок `null`, не 500. `disk` — `fs.statfs` (недоступен → `null`, не
+ошибка); `process` — уровень процесса, container-level CPU вне scope.
+
+**CP `GET /api/v1/system/status`** — `requireSession`, только admin
+(иначе `403 FORBIDDEN`), без query (`400 INVALID_STATUS_INPUT`) и без
+CSRF (GET); audit `system_status_read` несёт только userId/correlation/
+result. Ответ (allowlist-сериализатор `system-serializers.js`, чистая
+функция: только числа/enum/ISO — никаких путей, env, строк ошибок):
+
+```
+{ collected_at, version, degraded: bool,
+  control_plane: { runtimes:{absent,starting,running,stopping,failed},
+                   runtime_crash_count, dispatch:{slots_used,slots_max,paused,heartbeat_age_ms|null},
+                   streams:{active}, process:{...}, disk:{cp_total_bytes,cp_free_bytes} },
+  runtime: <FR1-снимок> | null,
+  runtime_status: absent|starting|running|stopping|failed,
+  runtime_error: 'RUNTIME_UNAVAILABLE'|null }
+```
+
+- `degraded = runtime === null || runtimes.failed > 0 || slots_max === 0`.
+- Runtime-часть идёт через типизированный gateway-op `systemStats`
+  (`GET /api/internal/system/stats`, Bearer, timeout 5000 мс, лимит
+  ответа 16 КиБ); апстрим недоступен/малформен → **200** с
+  `runtime: null` + `runtime_error` (не 409/5xx — метрики нужны именно
+  когда всё упало, AC3), в отличие от CRUD-роутов.
+- `runtime_crash_count` — персистентный KV `cp_system_config`,
+  инкрементируется в `registry.setState` при переходе **в** `failed` из
+  другого состояния (повторный `failed→failed` не двойной счёт).
+- `heartbeat_age_ms` — now − самый свежий `cp_runner_heartbeat.updated_at`;
+  `tick_age_ms`/`pending_occurrence_lag_ms` — из runtime KV
+  `scheduler_last_tick_at` (штампуется в конце успешного `tick()`) и
+  non-terminal occurrences соответственно.
+- Семантика среза: terminal-строки `browser_instances` прюнятся
+  (20/профиль), поэтому `failed`-счётчики и `durations.*` описывают
+  текущий срез/недавние строки, а не накопленную историю.
+- GUI: Settings → секция **System status** (admin, без авто-поллинга,
+  кнопка Refresh, `degraded` → warning), store `system-status.js`,
+  i18n en/ru/zh.
+
 #### Check/import threat model (SSRF/outbound, WMM-20261207-03)
 
 Требование TS.md §11.1: standalone check/import допустим только с явной

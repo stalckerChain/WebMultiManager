@@ -296,6 +296,16 @@ function createRuntimeScheduler(opts) {
           sq.updateStatus(occ.id, 'failed', { errorCode: 'dispatch_failure', errorMessage: err.message });
         }
       }
+
+      // WMM-20261216-01: scheduler lag measurement (TS §23.3) — stamp the
+      // last successful tick into the runtime KV. Best-effort: a failed stamp
+      // never fails the tick (lag then reports null until the next success).
+      try {
+        const { createSystemConfigQueries } = require('../db');
+        createSystemConfigQueries(db).set('scheduler_last_tick_at', new Date().toISOString());
+      } catch (err) {
+        logger.warn({ err: err.message, component: 'scheduler-v1' }, 'Failed to stamp scheduler_last_tick_at');
+      }
     } catch (err) {
       logger.error({ err: err.message, component: 'scheduler-v1' }, 'Scheduler v1 tick failed');
       // WMM-20261014-01: emit scheduler.tick_failed alongside the existing

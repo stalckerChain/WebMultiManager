@@ -26,6 +26,8 @@ const distributeRouter = require('../api/distribute').router;
 // proxy check/import surface used by the control plane gateway. The legacy
 // /api/proxies router stays unmounted (check/import/timezone there are 404).
 const proxyOpsRouter = require('../api/proxy-ops');
+// WMM-20261216-01: runtime metrics snapshot adapter (GET /api/internal/system/stats).
+const systemStatsRouter = require('../api/system-stats').router;
 const { createAutomationRuntimeRouter } = require('../api/automation-runtime');
 const { setupWebSocket } = require('./websocket');
 
@@ -109,6 +111,9 @@ app.use('/api/internal/backups', backupsRouter);
 app.use('/api/settings', settingsRouter);
 app.use('/api/internal/distribute', distributeRouter);
 app.use('/api/internal/proxy-ops', proxyOpsRouter);
+// WMM-20261216-01: runtime-side metrics snapshot (TS §23.3) — one literal
+// read-only op consumed by the CP system-status route via the gateway.
+app.use('/api/internal/system', systemStatsRouter);
 
 // WMM-20261010-04 slice 2: the legacy automation surface (account-setup,
 // projects, matrix, runs, internal/runs, schedules routers + the 410 stub +

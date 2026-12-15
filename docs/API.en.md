@@ -12,6 +12,71 @@ and is not the supported server contract.
 
 See [TS.md](../TS.md) for target architecture.
 
+## System status (WMM-20261216-01, implemented)
+
+Diagnostics metrics snapshot (TS §23.3 Metrics MVP): two read-only
+endpoints; `/health` is untouched (§21.1 — health discloses the minimum).
+
+**Runtime `GET /api/internal/system/stats`** — Bearer (global
+`authMiddleware`, same internal class as `proxy-ops`), no query/body,
+mounted at `/api/internal/system` in `core/app.js`. Response — exactly
+these keys; values are numbers or `null`, states are schema enums:
+
+```
+{ collected_at,
+  browser_instances: {starting,running,stopping,stopped,failed,orphaned},
+  leases: {manual:{acquiring,active,releasing,failed}, automation:{...}},
+  tasks: {queued,waiting_lease,starting_browser,running,completed,cancelling,cancelled,failed,timed_out},
+  runs: {queued,running,completed,partial,cancelling,failed,cancelled,timed_out},
+  scheduler: {last_tick_at|null, tick_age_ms|null, pending_occurrence_lag_ms|null, active_schedules},
+  durations: {browser_start_avg_ms|null, browser_start_max_ms|null, browser_start_samples,
+              task_avg_ms|null, task_max_ms|null, task_samples},
+  process: {load_avg_1m, free_mem_bytes, total_mem_bytes, rss_bytes, cpu_user_ms, cpu_system_ms},
+  disk: {data_total_bytes, data_free_bytes, logs_total_bytes, logs_free_bytes},
+  streams: {bridge_active} }
+```
+
+Every block is collected independently (own try/catch): one broken source
+yields `null` for that block, never 500. `disk` uses `fs.statfs`
+(unavailable → `null`, not an error); `process` is process-level,
+container-level CPU is out of scope.
+
+**CP `GET /api/v1/system/status`** — `requireSession`, admin only
+(otherwise `403 FORBIDDEN`), no query (`400 INVALID_STATUS_INPUT`), no
+CSRF (GET); audit `system_status_read` carries only userId/correlation/
+result. Response (allowlist serializer `system-serializers.js`, a pure
+function: numbers/enums/ISO only — no paths, env or error strings):
+
+```
+{ collected_at, version, degraded: bool,
+  control_plane: { runtimes:{absent,starting,running,stopping,failed},
+                   runtime_crash_count, dispatch:{slots_used,slots_max,paused,heartbeat_age_ms|null},
+                   streams:{active}, process:{...}, disk:{cp_total_bytes,cp_free_bytes} },
+  runtime: <FR1 snapshot> | null,
+  runtime_status: absent|starting|running|stopping|failed,
+  runtime_error: 'RUNTIME_UNAVAILABLE'|null }
+```
+
+- `degraded = runtime === null || runtimes.failed > 0 || slots_max === 0`.
+- The runtime part goes through the typed gateway op `systemStats`
+  (`GET /api/internal/system/stats`, Bearer, 5000 ms timeout, 16 KiB
+  response cap); upstream down/malformed → **200** with `runtime: null` +
+  `runtime_error` (never 409/5xx — metrics matter most when everything is
+  broken, AC3), unlike CRUD routes.
+- `runtime_crash_count` is the persistent `cp_system_config` KV,
+  incremented in `registry.setState` on the transition **into** `failed`
+  from another state (a repeated `failed→failed` does not double-count).
+- `heartbeat_age_ms` = now − the freshest `cp_runner_heartbeat.updated_at`;
+  `tick_age_ms`/`pending_occurrence_lag_ms` come from the runtime KV
+  `scheduler_last_tick_at` (stamped at the end of a successful `tick()`)
+  and non-terminal occurrences respectively.
+- Snapshot semantics: terminal `browser_instances` rows are pruned
+  (20/profile), so `failed` counters and `durations.*` describe the
+  current snapshot / recent rows, not cumulative history.
+- GUI: Settings → **System status** section (admin, no auto-polling,
+  Refresh button, `degraded` → warning), store `system-status.js`,
+  i18n en/ru/zh.
+
 ## Proxy export (WMM-20261214-01, implemented)
 
 `GET /api/v1/proxies/export/text` and `GET /api/v1/proxies/export/json`

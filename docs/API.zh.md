@@ -8,6 +8,69 @@ Server API 尚未稳定/实现。目标前缀 `/api/v1` 取自 [TS.md](../TS.md)
 
 目标架构参见 [TS.md](../TS.md)。
 
+## 系统状态（WMM-20261216-01，已实现）
+
+诊断指标快照（TS §23.3 Metrics MVP）：两个只读端点；`/health` 不变
+（§21.1 — health 只披露最小信息）。
+
+**Runtime `GET /api/internal/system/stats`** — Bearer（全局
+`authMiddleware`，与 `proxy-ops` 同类 internal 接口），无 query/请求体，
+在 `core/app.js` 中挂载 `/api/internal/system`。响应恰好包含这些键；
+值为数字或 `null`，状态为 schema 枚举：
+
+```
+{ collected_at,
+  browser_instances: {starting,running,stopping,stopped,failed,orphaned},
+  leases: {manual:{acquiring,active,releasing,failed}, automation:{...}},
+  tasks: {queued,waiting_lease,starting_browser,running,completed,cancelling,cancelled,failed,timed_out},
+  runs: {queued,running,completed,partial,cancelling,failed,cancelled,timed_out},
+  scheduler: {last_tick_at|null, tick_age_ms|null, pending_occurrence_lag_ms|null, active_schedules},
+  durations: {browser_start_avg_ms|null, browser_start_max_ms|null, browser_start_samples,
+              task_avg_ms|null, task_max_ms|null, task_samples},
+  process: {load_avg_1m, free_mem_bytes, total_mem_bytes, rss_bytes, cpu_user_ms, cpu_system_ms},
+  disk: {data_total_bytes, data_free_bytes, logs_total_bytes, logs_free_bytes},
+  streams: {bridge_active} }
+```
+
+每个块独立采集（各自的 try/catch）：某个来源失败 → 该块为 `null`，
+绝不返回 500。`disk` 使用 `fs.statfs`（不可用 → `null`，非错误）；
+`process` 为进程级指标，容器级 CPU 不在范围内。
+
+**CP `GET /api/v1/system/status`** — `requireSession`，仅 admin
+（否则 `403 FORBIDDEN`），无 query（`400 INVALID_STATUS_INPUT`）、无
+CSRF（GET）；audit `system_status_read` 仅含 userId/correlation/result。
+响应（allowlist 序列化器 `system-serializers.js`，纯函数：仅数字/
+枚举/ISO — 无路径、env 或错误字符串）：
+
+```
+{ collected_at, version, degraded: bool,
+  control_plane: { runtimes:{absent,starting,running,stopping,failed},
+                   runtime_crash_count, dispatch:{slots_used,slots_max,paused,heartbeat_age_ms|null},
+                   streams:{active}, process:{...}, disk:{cp_total_bytes,cp_free_bytes} },
+  runtime: <FR1 快照> | null,
+  runtime_status: absent|starting|running|stopping|failed,
+  runtime_error: 'RUNTIME_UNAVAILABLE'|null }
+```
+
+- `degraded = runtime === null || runtimes.failed > 0 || slots_max === 0`。
+- runtime 部分通过类型化 gateway-op `systemStats`
+  （`GET /api/internal/system/stats`，Bearer，超时 5000 毫秒，响应上限
+  16 KiB）；上游宕机/格式错误 → **200** 且 `runtime: null` +
+  `runtime_error`（绝非 409/5xx — 越是全面故障越需要指标，AC3），
+  与 CRUD 路由不同。
+- `runtime_crash_count` 是持久化的 `cp_system_config` KV，在
+  `registry.setState` 中于**进入** `failed`（来自其他状态）时递增
+  （重复的 `failed→failed` 不会重复计数）。
+- `heartbeat_age_ms` = now − 最新的 `cp_runner_heartbeat.updated_at`；
+  `tick_age_ms`/`pending_occurrence_lag_ms` 分别来自 runtime KV
+  `scheduler_last_tick_at`（在成功 `tick()` 结束时写入）与非终态
+  occurrence。
+- 快照语义：terminal 的 `browser_instances` 行会被清理（每档案 20 条），
+  因此 `failed` 计数与 `durations.*` 描述的是当前快照/近期行，而非
+  累积历史。
+- GUI：Settings → **System status** 区块（admin，无自动轮询，Refresh
+  按钮，`degraded` → 警告），store `system-status.js`，i18n en/ru/zh。
+
 ## 代理导出（WMM-20261214-01，已实现）
 
 `GET /api/v1/proxies/export/text` 和 `GET /api/v1/proxies/export/json`

@@ -179,6 +179,33 @@ function getControlPlaneDbPathResolved() {
   return dbPath;
 }
 
+// WMM-20261216-01: cp_system_config KV helpers (metrics MVP). The crash
+// counter is a monotonic integer stored as TEXT (SQLite has no unsigned
+// counters); reads coerce and fall back to 0 on garbage.
+function getCpConfig(database, key) {
+  const row = database.prepare('SELECT value FROM cp_system_config WHERE key = ?').get(key);
+  return row ? row.value : null;
+}
+
+function setCpConfig(database, key, value) {
+  database.prepare(
+    "INSERT INTO cp_system_config (key, value, updated_at) VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')) " +
+    'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+  ).run(key, String(value));
+}
+
+function incrementCpConfig(database, key, by = 1) {
+  const current = Number.parseInt(getCpConfig(database, key), 10);
+  const next = (Number.isFinite(current) ? current : 0) + by;
+  setCpConfig(database, key, String(next));
+  return next;
+}
+
+function getCpConfigInt(database, key, fallback = 0) {
+  const value = Number.parseInt(getCpConfig(database, key), 10);
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
 function closeControlPlaneDb() {
   if (db) {
     try { db.close(); } catch { /* ignore */ }
@@ -195,4 +222,8 @@ module.exports = {
   getControlPlaneDbPathResolved,
   createControlPlaneTables,
   migrateControlPlaneTables,
+  getCpConfig,
+  setCpConfig,
+  incrementCpConfig,
+  getCpConfigInt,
 };

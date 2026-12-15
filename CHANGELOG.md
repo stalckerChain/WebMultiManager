@@ -6,6 +6,58 @@
 
 ## Unreleased
 
+### Added (WMM-20261216-01: «Metrics MVP» — диагностический снимок системы)
+
+- **Runtime** `GET /api/internal/system/stats` (`src/api/system-stats.js`,
+  mount `/api/internal/system` в `core/app.js`, Bearer глобального
+  `authMiddleware`, без query/тела): FR1-снимок — COUNT GROUP BY по
+  `browser_instances`/`profile_leases`/`automation_run_tasks_v1`/
+  `automation_runs_v1` (`src/db/metrics-queries.js`), scheduler
+  (`last_tick_at`/`tick_age_ms` из KV `scheduler_last_tick_at`,
+  `pending_occurrence_lag_ms` по non-terminal occurrences,
+  `active_schedules`), duration-агрегаты `avg/max/samples`
+  (`browser_start` по `running_at−started_at`, `task` по
+  `completed_at−started_at`), `process` (loadavg/free/total/rss/cpu),
+  `disk` (`fs.statfs`, недоступен → `null`), `streams.bridge_active`
+  (`activeStreamBridgeCount()` в `api/stream-bridge.js`). Каждый блок со
+  своим try/catch: сбой источника → блок `null`, не 500. Значения —
+  числа/enum/ISO без путей, env и строк ошибок (§21.1/§23.2).
+- **CP** `GET /api/v1/system/status` (`src/control-plane/routes.js`,
+  `requireSession`, только admin → 403, без query → 400, без CSRF, audit
+  `system_status_read` только userId/correlation/result): агрегация
+  CP-локального (registry GROUP BY, dispatch slots/heartbeat, CP streams,
+  CP-диск, KV `runtime_crash_count`) + runtime-снимок через новый
+  типизированный gateway-op `systemStats` (`runtime-gateway.js`:
+  литеральный `GET /api/internal/system/stats`, timeout 5с, лимит 16 КиБ,
+  без wildcard; массив/мусор → `RUNTIME_UNAVAILABLE`). Апстрим упал →
+  **200** с `runtime: null` + `runtime_error` + `degraded: true` (AC3, не
+  409/5xx). `degraded = runtime === null || runtimes.failed > 0 ||
+  slots_max === 0`. Allowlist-сериализатор
+  `src/control-plane/system-serializers.js` (чистая функция, malformed →
+  null, лишние ключи вырезаются).
+- **Миграции**: additive-колонка `browser_instances.running_at`
+  (pragma-guard ALTER в `migrateTables` + guard в `ensureTables`;
+  пишется в `markRunning` — start-duration), KV-счётчик
+  `runtime_crash_count` в CP `cp_system_config` (инкремент в
+  `registry.setState` при входе в `failed` из другого состояния —
+  переживает рестарт CP), KV `scheduler_last_tick_at` (штамп в конце
+  успешного `tick()`).
+- **GUI**: Settings → секция **System status** (admin-only, без
+  авто-поллинга, Refresh, `degraded` → warning; CP-блок + runtime-блок),
+  store `system-status.js`, i18n en/ru/zh; `npm run build` PASS.
+- **Тесты**: интеграция CP-роута (9: 401/403/400, absent/running/upstream-
+  fail/малформ, allowlist DTO без утечки строк, streamRegistry, crash-счётчик),
+  сериализатор (11), gateway-оп-пин (9), metrics-queries (11, in-memory
+  SQLite), GUI-store (5), штамп KV `scheduler_last_tick_at` в wiring-тесте
+  тика; полный suite трижды **166 файлов 1951/0 FAIL** (последний прогон
+  после всех правок), lint **0 errors/43 warnings** = baseline.
+- **Доки**: `docs/API.md` (+en/zh) — раздел «System status»; `TS.md`
+  §23.3/§25.9 — статус-правки (9/10 пунктов закрыты, container-CPU
+  out-of-scope, прюнинг terminal-строк → «текущий срез»).
+  Out of scope: Prometheus/Grafana/алертинг, container-level CPU/Docker
+  stats, персистентные duration-агрегаты, WS-рассылка метрик,
+  изменения `/health*`-контрактов.
+
 ### Added (WMM-20261215-01: «Check selected» — массовый check выделенных строк через CP fan-out)
 
 - **CP** `POST /api/v1/proxies/check-selected {proxy_ids}` (`src/control-plane/routes.js`,

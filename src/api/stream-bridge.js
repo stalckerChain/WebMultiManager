@@ -294,6 +294,19 @@ function closeAllStreamBridges() {
   }
 }
 
+/**
+ * WMM-20261216-01: total open stream-bridge sockets across every attached
+ * bridge (TS §23.3 stream connections). Best effort — a handle that throws
+ * during read contributes nothing rather than failing the snapshot.
+ */
+function activeStreamBridgeCount() {
+  let total = 0;
+  for (const handle of Array.from(attachedBridges)) {
+    try { total += handle.activeCount() || 0; } catch { /* ignore */ }
+  }
+  return total;
+}
+
 function attachStreamBridge(server, deps = {}) {
   const logger = getLogger(deps);
   const WebSocketClient = deps.WebSocketClient || WebSocket;
@@ -471,4 +484,5 @@ module.exports = {
   createBufferedPipe,
   attachStreamBridge,
   closeAllStreamBridges,
+  activeStreamBridgeCount,
 };

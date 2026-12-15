@@ -29,6 +29,12 @@ function nowIso() {
 function ensureTables(db) {
   const { BROWSER_LIFECYCLE_TABLES_SQL } = require('./schema');
   db.exec(BROWSER_LIFECYCLE_TABLES_SQL);
+  // WMM-20261216-01: additive running_at guard for DBs created before the
+  // slice (ensureTables may run ahead of a migrateTables pass in tests).
+  const cols = db.pragma('table_info(browser_instances)').map((row) => row.name);
+  if (!cols.includes('running_at')) {
+    db.exec('ALTER TABLE browser_instances ADD COLUMN running_at TEXT');
+  }
 }
 
 function busyError(profileId) {
@@ -67,6 +73,13 @@ function createBrowserLifecycleQueries(db) {
   `);
   const updateInstanceStmt = db.prepare(`
     UPDATE browser_instances SET state = ?, updated_at = ?, stopped_at = ?, failure_code = ?, failure_message = ?
+    WHERE browser_instance_id = ?
+  `);
+  // WMM-20261216-01: markRunning additionally stamps running_at (the durable
+  // "became running" moment used by the start-duration aggregate, TS §23.3).
+  // Other transitions never touch running_at.
+  const markRunningStmt = db.prepare(`
+    UPDATE browser_instances SET state = 'running', updated_at = ?, running_at = ?, stopped_at = NULL, failure_code = NULL, failure_message = NULL
     WHERE browser_instance_id = ?
   `);
   const getLeaseStmt = db.prepare('SELECT * FROM profile_leases WHERE profile_id = ?');
@@ -152,7 +165,7 @@ function createBrowserLifecycleQueries(db) {
     const ts = at || nowIso();
     const row = getInstance(browserInstanceId);
     if (!row) return null;
-    updateInstanceStmt.run('running', ts, null, null, null, browserInstanceId);
+    markRunningStmt.run(ts, ts, browserInstanceId);
     try {
       const lease = getLeaseStmt.get(row.profile_id);
       if (lease && lease.browser_instance_id === browserInstanceId) {
