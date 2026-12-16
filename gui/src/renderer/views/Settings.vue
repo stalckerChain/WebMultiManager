@@ -239,6 +239,59 @@
         {{ t('settings.system.loadError') }}
       </p>
     </a-card>
+
+    <!-- WMM-20261216-02: Log retention (TS §23.4). Session-owner доступ
+         (карточка видна всем ролям — эндпоинт не admin-only): дни/MiB,
+         Save, Clean now, last_cleanup. Без авто-поллинга: снимок по
+         действию пользователя; 409 CLEANUP_IN_PROGRESS → предупреждение. -->
+    <a-card :title="t('settings.retention.title')" class="mb-4 max-w-lg">
+      <template #extra>
+        <a-button size="small" :loading="retentionStore.loading" @click="refreshRetention">
+          {{ t('settings.retention.refresh') }}
+        </a-button>
+      </template>
+      <a-spin :spinning="retentionStore.loading && !retentionStore.policy">
+        <a-form layout="vertical" class="mb-3">
+          <a-form-item :label="t('settings.retention.days')">
+            <a-input-number
+              v-model:value="retentionDays"
+              :min="1"
+              :max="3650"
+              style="width: 100%"
+            />
+          </a-form-item>
+          <a-form-item :label="t('settings.retention.maxBytes')">
+            <a-input-number
+              v-model:value="retentionMaxMiB"
+              :min="10"
+              :max="1048576"
+              style="width: 100%"
+            />
+          </a-form-item>
+          <div class="flex gap-2">
+            <a-button
+              type="primary"
+              size="small"
+              :loading="retentionStore.saving"
+              @click="saveRetention"
+            >
+              {{ t('settings.retention.save') }}
+            </a-button>
+            <a-button size="small" :loading="retentionStore.running" @click="cleanNow">
+              {{ t('settings.retention.cleanNow') }}
+            </a-button>
+          </div>
+        </a-form>
+        <a-descriptions :column="1" bordered size="small">
+          <a-descriptions-item :label="t('settings.retention.lastCleanup')">
+            <span class="font-mono">{{ lastCleanupLabel }}</span>
+          </a-descriptions-item>
+        </a-descriptions>
+      </a-spin>
+      <p v-if="retentionStore.error" class="text-xs text-red-400 mt-2">
+        {{ t('settings.retention.loadError') }}
+      </p>
+    </a-card>
   </div>
 </template>
 
@@ -249,11 +302,13 @@ import { useTranslation } from 'i18next-vue';
 import { useAppStore } from '../stores/app.js';
 import { useBackupsStore } from '../stores/backups.js';
 import { useSystemStatusStore } from '../stores/system-status.js';
+import { useLogRetentionStore } from '../stores/log-retention.js';
 
 const { t } = useTranslation();
 const appStore = useAppStore();
 const backupsStore = useBackupsStore();
 const systemStore = useSystemStatusStore();
+const retentionStore = useLogRetentionStore();
 
 // WMM-20261216-01: admin-only System section (endpoint answers 403 for
 // regular users — don't even render the card for them).
@@ -375,6 +430,11 @@ onMounted(async () => {
   if (isAdmin.value) {
     systemStore.fetchStatus().catch(() => {});
   }
+  // WMM-20261216-02: initial retention snapshot (session-owner; best-effort —
+  // 401/409 must not break the Settings view).
+  retentionStore.fetch()
+    .then(syncRetentionFields)
+    .catch(() => {});
 });
 
 // --- WMM-20261216-01: system status formatting -----------------------------
@@ -401,6 +461,63 @@ function refreshSystem() {
     message.error(t('settings.system.loadError'));
   });
 }
+
+// --- WMM-20261216-02: log retention ---------------------------------------
+// Дни/MiB — локальные ref'ы, синхронизируются со снимком policy; MiB —
+// единица ввода (byte-значение уходит на PUT, диапазон 10 MiB..1 TiB).
+const retentionDays = ref(30);
+const retentionMaxMiB = ref(1024);
+
+function syncRetentionFields() {
+  const p = retentionStore.policy;
+  if (!p) return;
+  retentionDays.value = p.log_retention_days;
+  retentionMaxMiB.value = Math.round(p.log_retention_max_bytes / (1024 * 1024));
+}
+
+function refreshRetention() {
+  retentionStore.fetch()
+    .then(syncRetentionFields)
+    .catch(() => {
+      message.error(t('settings.retention.loadError'));
+    });
+}
+
+async function saveRetention() {
+  try {
+    await retentionStore.save({
+      log_retention_days: retentionDays.value,
+      log_retention_max_bytes: retentionMaxMiB.value * 1024 * 1024,
+    });
+    syncRetentionFields();
+    message.success(t('settings.retention.saved'));
+  } catch (err) {
+    message.error(err?.response?.data?.error?.message || err?.message || t('settings.retention.saveError'));
+  }
+}
+
+async function cleanNow() {
+  try {
+    const result = await retentionStore.clean();
+    message.success(t('settings.retention.cleaned', {
+      removed: result.removed,
+      freed: formatSize(result.freed_bytes),
+    }));
+  } catch (err) {
+    if (err?.response?.status === 409) {
+      message.warning(t('settings.retention.inProgress'));
+      return;
+    }
+    message.error(err?.response?.data?.error?.message || err?.message || t('settings.retention.cleanError'));
+  }
+}
+
+const lastCleanupLabel = computed(() => {
+  const p = retentionStore.policy;
+  const lc = p && p.last_cleanup;
+  if (!lc) return '—';
+  return `${formatDate(lc.at)} · ${lc.removed} · ${formatSize(lc.freed_bytes)}`;
+});
 
 function fmtInt(value) {
   return typeof value === 'number' && Number.isFinite(value) ? String(value) : '—';

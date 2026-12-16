@@ -12,6 +12,78 @@ and is not the supported server contract.
 
 See [TS.md](../TS.md) for target architecture.
 
+## Log retention (WMM-20261216-02, implemented)
+
+Configurable log cleanup (TS §23.4): the policy is mutable application
+config in KV (`system_config`: `log_retention_days`,
+`log_retention_max_bytes`, stamp `log_cleanup_last`), **not env** — the
+setting survives restarts (TS §26.1). Defaults equal the former
+constants: 30 days / 1 073 741 824 bytes (1 GiB) — behaviour does not
+change until the first PUT.
+
+**Runtime `GET /api/settings/retention`** — Bearer (global
+`authMiddleware`), no query/body:
+
+```
+{ log_retention_days: 30,          // 1..3650, integer
+  log_retention_max_bytes: 1073741824,  // 10 MiB..1 TiB, integer
+  last_cleanup: null | { at: ISO8601, removed: int, freed_bytes: int } }
+```
+
+**Runtime `PUT /api/settings/retention`** — partial body (present keys
+are validated and stored, the rest untouched); out of range /
+non-integer / empty body → **400 `INVALID_RETENTION`** with the bound
+in the message. Response — the same DTO as GET.
+
+**Runtime `POST /api/settings/retention/run`** — manual run, body must
+be empty (`{}`), otherwise 400; response
+`{removed, freed_bytes, skipped_active, last_cleanup}`. A concurrent
+run (single-flight) → **409 `CLEANUP_IN_PROGRESS`**. Cleanup also runs
+on boot and on a 24 h loop (interval is a constant, not a setting).
+
+The engine (`cleanupLogs`, `src/logger/index.js`) upholds the §23.4
+invariants: candidates are directories under `logs/runs/` (the removal
+unit is a directory — same semantics as the former `cleanupRunLogs`)
+and `profile_*.log`; `core.log*` and `profiles/` are never candidates;
+active exceptions are read from the DB (non-terminal runs
+`queued|running|cancelling|waiting_lease|starting_browser`, profiles
+`starting|running`) and are never removed by the age pass nor the size
+cap (`skipped_active`); removal only inside realpath(log root),
+symlink → skip (an outside victim survives the pass); `freed_bytes` is
+the sum of stat sizes **before** rm (recursive sum for a directory);
+age cutoff by days, then the size cap removes the oldest entries until
+the total fits `log_retention_max_bytes`. Responses carry no file
+paths.
+
+**CP `GET /api/v1/settings/retention`** — `requireSession` (anonymous
+→ 401), no query → 400 `INVALID_RETENTION`, no CSRF (GET); upstream is
+gateway-op `getLogRetention` (GET, 5000 ms timeout, 16 KiB cap);
+down/malformed/out-of-range → **502 `RUNTIME_UNAVAILABLE`** (not 503:
+the runtime is alive, the snapshot just could not be read); audit
+`log_retention_read`.
+
+**CP `PUT /api/v1/settings/retention`** — `requireSession` + CSRF
+(otherwise 403); validation happens **before** the upstream call
+(invalid → 400 `INVALID_RETENTION`, no request sent); gateway-op
+`updateLogRetention` (PUT, 5000 ms); upstream errors are relayed: 400
+→ 400 `INVALID_RETENTION`, 409 → 409 `CLEANUP_IN_PROGRESS`,
+down/timeout → 502 `RUNTIME_UNAVAILABLE`; audit `log_retention_update`.
+
+**CP `POST /api/v1/settings/retention/run`** — `requireSession` + CSRF,
+non-empty body → 400 `INVALID_RETENTION`; gateway-op `runLogCleanup`
+(POST, 30000 ms timeout, body only `{}`); upstream 409 → 409
+`CLEANUP_IN_PROGRESS`, down → 502 `RUNTIME_UNAVAILABLE`; response
+`{removed, freed_bytes, skipped_active, last_cleanup}`; audit
+`log_retention_run`. All three op-paths are a literal allowlist
+(`isAllowedRetentionPath/Method`) and are not merged into the generic
+`requestRuntime` map.
+
+CP access is session-owner, **not** admin-only: the GUI card is visible
+to every role. GUI: Settings → **Log retention** card (input-number
+days 1..3650 and MiB 10..1048576, Save, Clean now, last_cleanup row,
+409 → warning), store `log-retention.js`, i18n en/ru/zh; no
+auto-polling.
+
 ## System status (WMM-20261216-01, implemented)
 
 Diagnostics metrics snapshot (TS §23.3 Metrics MVP): two read-only

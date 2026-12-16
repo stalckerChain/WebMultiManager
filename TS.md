@@ -1240,6 +1240,18 @@ Retention configurable. Удаление logs:
 - не следует symlinks наружу;
 - не удаляет persistent profiles.
 
+Статус (WMM-20261216-02, реализовано): configurable retention — KV
+`log_retention_days` (1..3650) / `log_retention_max_bytes` (10 МиБ..1 ТиБ),
+дефолты = старые константы (30 дней / 1 073 741 824 байт), настройка
+переживает рестарт (не env); периодическая очистка — boot + луп 24 ч +
+ручной `POST /api/v1/settings/retention/run` (single-flight → 409
+`CLEANUP_IN_PROGRESS`); инварианты выше покрыты тестами
+(`tests/unit/log-retention.test.js` — пять инвариантов: активные
+исключения из БД, containment + symlink, `freed_bytes` = сумме stat до
+rm, `core.log*`/`profiles/` нетронуты, возрастной отсеч + size-cap +
+KV-стамп). Кандидаты — каталоги в `logs/runs/` + `profile_*.log`.
+Подробности и DTO — docs/API.md, раздел «Log retention».
+
 ## 24. Backup и восстановление
 
 ### 24.1. Что резервируется

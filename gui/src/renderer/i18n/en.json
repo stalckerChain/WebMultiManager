@@ -339,6 +339,21 @@
       "diskLogs": "Disk (logs)",
       "runtimeUnavailable": "Runtime metrics unavailable — start the runtime to see them",
       "loadError": "Failed to load system status"
+    },
+    "retention": {
+      "title": "Log retention",
+      "refresh": "Refresh",
+      "days": "Keep logs for (days)",
+      "maxBytes": "Max total log size (MiB)",
+      "save": "Save",
+      "cleanNow": "Clean now",
+      "lastCleanup": "Last cleanup",
+      "saved": "Log retention settings saved",
+      "cleaned": "Cleanup finished: {{removed}} files removed, {{freed}} freed",
+      "inProgress": "Cleanup is already running",
+      "loadError": "Failed to load log retention settings",
+      "saveError": "Failed to save log retention settings",
+      "cleanError": "Log cleanup failed"
     }
   },
   "automation": {

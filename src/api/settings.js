@@ -241,4 +241,121 @@ router.put('/cloakbrowser-version', (req, res) => {
   res.json({ status: 'success', version: current });
 });
 
+// --- Log retention (WMM-20261216-02, TS §23.4) ---
+// Mutable application config в KV (не env): GET/PUT параметров + ручной
+// запуск очистки. Доступ session-owner (runtime-сторона авторизована
+// Bearer-токеном шлюза); валидация диапазонов → 400, параллельный запуск
+// → 409 CLEANUP_IN_PROGRESS.
+
+// WMM-20261216-02 (TS §23.4): retention — mutable application config в KV
+// (не env). Обращение через logMod (не деструктуризация) — тестовый seam:
+// tests/unit/settings-retention.test.js патчит isLogCleanupInProgress для
+// кейса 409. Дефолты равны старым константам, поведение не меняется до
+// первого PUT.
+const logMod = require('../logger');
+const {
+  LOG_RETENTION_DAYS_KEY,
+  LOG_RETENTION_MAX_BYTES_KEY,
+  LOG_CLEANUP_LAST_KEY,
+  LOG_RETENTION_DAYS_MIN,
+  LOG_RETENTION_DAYS_MAX,
+  LOG_RETENTION_MAX_BYTES_MIN,
+  LOG_RETENTION_MAX_BYTES_MAX,
+  readLogRetention,
+} = logMod;
+
+function retentionDto(configQueries) {
+  const { days, maxBytes } = readLogRetention(configQueries);
+  const raw = configQueries.get(LOG_CLEANUP_LAST_KEY);
+  let lastCleanup = null;
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object'
+        && typeof parsed.at === 'string'
+        && Number.isFinite(Number(parsed.removed))
+        && Number.isFinite(Number(parsed.freed_bytes))) {
+        lastCleanup = { at: parsed.at, removed: Number(parsed.removed), freed_bytes: Number(parsed.freed_bytes) };
+      }
+    } catch { /* битый стамп → null */ }
+  }
+  // Имена полей — контракт TS §23.4 (FR2/§6): log_*.
+  return {
+    log_retention_days: days,
+    log_retention_max_bytes: maxBytes,
+    last_cleanup: lastCleanup,
+  };
+}
+
+router.get('/retention', (req, res) => {
+  try {
+    const configQueries = createSystemConfigQueries(getDatabase());
+    res.json(retentionDto(configQueries));
+  } catch (err) {
+    logger.error({ err: err.message }, 'Log retention read failed');
+    res.status(500).json({ error: 'Failed to read log retention settings' });
+  }
+});
+
+router.put('/retention', (req, res) => {
+  const body = req.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return res.status(400).json({ error: 'INVALID_RETENTION: body must be an object' });
+  }
+  const { log_retention_days, log_retention_max_bytes } = body;
+  if (log_retention_days === undefined && log_retention_max_bytes === undefined) {
+    return res.status(400).json({ error: 'INVALID_RETENTION: provide log_retention_days and/or log_retention_max_bytes' });
+  }
+
+  if (log_retention_days !== undefined) {
+    const n = Number(log_retention_days);
+    if (!Number.isInteger(n) || n < LOG_RETENTION_DAYS_MIN || n > LOG_RETENTION_DAYS_MAX) {
+      return res.status(400).json({
+        error: `INVALID_RETENTION: log_retention_days must be an integer between ${LOG_RETENTION_DAYS_MIN} and ${LOG_RETENTION_DAYS_MAX}`,
+      });
+    }
+  }
+  if (log_retention_max_bytes !== undefined) {
+    const n = Number(log_retention_max_bytes);
+    if (!Number.isInteger(n) || n < LOG_RETENTION_MAX_BYTES_MIN || n > LOG_RETENTION_MAX_BYTES_MAX) {
+      return res.status(400).json({
+        error: `INVALID_RETENTION: log_retention_max_bytes must be an integer between ${LOG_RETENTION_MAX_BYTES_MIN} and ${LOG_RETENTION_MAX_BYTES_MAX}`,
+      });
+    }
+  }
+
+  try {
+    const configQueries = createSystemConfigQueries(getDatabase());
+    if (log_retention_days !== undefined) configQueries.set(LOG_RETENTION_DAYS_KEY, String(Number(log_retention_days)));
+    if (log_retention_max_bytes !== undefined) configQueries.set(LOG_RETENTION_MAX_BYTES_KEY, String(Number(log_retention_max_bytes)));
+    const dto = retentionDto(configQueries);
+    logger.info({ log_retention_days: dto.log_retention_days, log_retention_max_bytes: dto.log_retention_max_bytes }, 'Log retention settings updated');
+    res.json(dto);
+  } catch (err) {
+    logger.error({ err: err.message }, 'Log retention write failed');
+    res.status(500).json({ error: 'Failed to save log retention settings' });
+  }
+});
+
+router.post('/retention/run', (req, res) => {
+  if (req.body !== undefined && req.body !== null && typeof req.body === 'object' && Object.keys(req.body).length > 0) {
+    return res.status(400).json({ error: 'Body must be empty' });
+  }
+  if (logMod.isLogCleanupInProgress()) {
+    return res.status(409).json({ error: 'CLEANUP_IN_PROGRESS', message: 'Log cleanup is already running' });
+  }
+  try {
+    const db = getDatabase();
+    const configQueries = createSystemConfigQueries(db);
+    const result = logMod.runLogCleanup({ db, configQueries, logger });
+    res.json({ ...result, last_cleanup: retentionDto(configQueries).last_cleanup });
+  } catch (err) {
+    if (err && err.code === 'CLEANUP_IN_PROGRESS') {
+      return res.status(409).json({ error: 'CLEANUP_IN_PROGRESS', message: 'Log cleanup is already running' });
+    }
+    logger.error({ err: err.message }, 'Manual log cleanup failed');
+    res.status(500).json({ error: 'Log cleanup failed' });
+  }
+});
+
 module.exports = router;

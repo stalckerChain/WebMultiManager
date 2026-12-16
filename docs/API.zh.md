@@ -8,6 +8,72 @@ Server API 尚未稳定/实现。目标前缀 `/api/v1` 取自 [TS.md](../TS.md)
 
 目标架构参见 [TS.md](../TS.md)。
 
+## 日志保留（WMM-20261216-02，已实现）
+
+可配置的日志清理（TS §23.4）：策略是 KV 中的可变应用配置
+（`system_config`：`log_retention_days`、`log_retention_max_bytes`、
+时间戳 `log_cleanup_last`），**不是 env** — 设置在重启后保留
+（TS §26.1）。默认值等于旧常量：30 天 / 1 073 741 824 字节（1 GiB）
+— 首次 PUT 之前行为不变。
+
+**Runtime `GET /api/settings/retention`** — Bearer（全局
+`authMiddleware`），无 query/请求体：
+
+```
+{ log_retention_days: 30,          // 1..3650，整数
+  log_retention_max_bytes: 1073741824,  // 10 MiB..1 TiB，整数
+  last_cleanup: null | { at: ISO8601, removed: int, freed_bytes: int } }
+```
+
+**Runtime `PUT /api/settings/retention`** — 部分 body（提交的键被
+校验并保存，其余不动）；超出范围 / 非整数 / 空 body →
+**400 `INVALID_RETENTION`**（message 中含边界）。响应与 GET 相同的
+DTO。
+
+**Runtime `POST /api/settings/retention/run`** — 手动执行，body 必须
+为空（`{}`），否则 400；响应
+`{removed, freed_bytes, skipped_active, last_cleanup}`。并发执行
+（single-flight）→ **409 `CLEANUP_IN_PROGRESS`**。清理同样在 boot
+与 24 小时循环上运行（间隔为常量，非配置）。
+
+引擎（`cleanupLogs`，`src/logger/index.js`）满足 §23.4 不变量：
+候选者是 `logs/runs/` 下的目录（删除单位是目录 — 与原
+`cleanupRunLogs` 语义相同）和 `profile_*.log`；`core.log*` 与
+`profiles/` 永远不是候选者；活跃例外从数据库读取（non-terminal 运行
+`queued|running|cancelling|waiting_lease|starting_browser`，档案
+`starting|running`），既不被年龄扫描也不被容量上限删除
+（`skipped_active`）；只删除 realpath(log root) 之内的路径，
+symlink → 跳过（外部的受害文件在清理后完好）；`freed_bytes` 是 rm
+**之前**的 stat 大小之和（目录为递归求和）；先按天数截断，再由
+容量上限从最旧开始删除直到总量 ≤ `log_retention_max_bytes`。响应
+不包含文件路径。
+
+**CP `GET /api/v1/settings/retention`** — `requireSession`（匿名 →
+401），无 query → 400 `INVALID_RETENTION`，无 CSRF（GET）；上游为
+gateway-op `getLogRetention`（GET，超时 5000 毫秒，上限 16 KiB）；
+宕机/格式错误/超范围 → **502 `RUNTIME_UNAVAILABLE`**（非 503：
+runtime 存活，只是快照读不出来）；audit `log_retention_read`。
+
+**CP `PUT /api/v1/settings/retention`** — `requireSession` + CSRF
+（否则 403）；校验发生在调用上游**之前**（无效 → 400
+`INVALID_RETENTION`，请求不发出）；gateway-op `updateLogRetention`
+（PUT，5000 毫秒）；上游错误被转发：400 → 400 `INVALID_RETENTION`、
+409 → 409 `CLEANUP_IN_PROGRESS`、宕机/超时 → 502
+`RUNTIME_UNAVAILABLE`；audit `log_retention_update`。
+
+**CP `POST /api/v1/settings/retention/run`** — `requireSession` + CSRF，
+非空 body → 400 `INVALID_RETENTION`；gateway-op `runLogCleanup`
+（POST，超时 30000 毫秒，body 仅 `{}`）；上游 409 → 409
+`CLEANUP_IN_PROGRESS`，宕机 → 502 `RUNTIME_UNAVAILABLE`；响应
+`{removed, freed_bytes, skipped_active, last_cleanup}`；audit
+`log_retention_run`。三个 op-path 均为字面 allowlist
+（`isAllowedRetentionPath/Method`），不并入通用 `requestRuntime` 映射。
+
+CP 访问为 session-owner，**非** admin-only：GUI 卡片对所有角色可见。
+GUI：Settings → **Log retention** 卡片（input-number 天数 1..3650 与
+MiB 10..1048576、Save、Clean now、last_cleanup 行、409 → 警告），
+store `log-retention.js`，i18n en/ru/zh；无自动轮询。
+
 ## 系统状态（WMM-20261216-01，已实现）
 
 诊断指标快照（TS §23.3 Metrics MVP）：两个只读端点；`/health` 不变

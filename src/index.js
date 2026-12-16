@@ -18,6 +18,7 @@ let server = null;
 let runtimeSchedulerV1 = null;
 let telegramNotifier = null;
 let backupLoop = null;
+let logCleanupLoop = null;
 
 /**
  * Async bootstrap: init DB → reset stale projection → eager composition wiring
@@ -35,6 +36,7 @@ let backupLoop = null;
   runtimeSchedulerV1 = result.runtimeSchedulerV1 || null;
   telegramNotifier = result.telegramNotifier || null;
   backupLoop = result.backupLoop || null;
+  logCleanupLoop = result.logCleanupLoop || null;
 })().catch(err => {
   logger.error({ err: err.message }, 'Bootstrap failed');
   process.exit(1);
@@ -50,6 +52,7 @@ const { shutdown } = createShutdownHandler({
   getRuntimeSchedulerV1: () => runtimeSchedulerV1,
   getTelegramNotifier: () => telegramNotifier,
   getBackupLoop: () => backupLoop,
+  getLogCleanupLoop: () => logCleanupLoop,
 });
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));

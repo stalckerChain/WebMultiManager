@@ -6,6 +6,56 @@
 
 ## Unreleased
 
+### Added (WMM-20261216-02: «Log retention» — конфигурируемая очистка логов, TS §23.4)
+
+- **Runtime** `cleanupLogs` (`src/logger/index.js`): единица удаления —
+  каталог в `logs/runs/` (семантика прежнего `cleanupRunLogs`, удалён)
+  и `profile_*.log`; два прохода — возрастной отсеч по
+  `log_retention_days`, затем size-cap самых старых, пока сумма ≤
+  `log_retention_max_bytes`; активные исключения из БД (non-terminal
+  раны `queued|running|cancelling|waiting_lease|starting_browser`,
+  профили `starting|running`) не удаляются ни одним проходом
+  (`skipped_active`); `core.log*` и `profiles/` — не кандидаты;
+  realpath-containment внутри log root + symlink → skip (жертва
+  снаружи переживает прогон); `freed_bytes` — сумма stat-размеров
+  **до** rm (каталог — рекурсивная `dirSizeBytes`); KV-стамп
+  `log_cleanup_last {at, removed, freed_bytes}`; `logger.info` при
+  removed > 0. Триггеры: boot, луп 24 ч (константа, `getConf()` на
+  каждом тике, unref + stop в shutdown), ручной запуск; single-flight
+  `runLogCleanup` → 409 `CLEANUP_IN_PROGRESS`.
+- **Runtime API** `src/api/settings.js`: `GET/PUT /api/settings/retention`
+  (DTO `log_retention_days`/`log_retention_max_bytes`/`last_cleanup`,
+  границы 1..3650 и 10 МиБ..1 ТиБ, частичный PUT, иначе 400
+  `INVALID_RETENTION`) и `POST /api/settings/retention/run` (пустое
+  тело, `{removed, freed_bytes, skipped_active, last_cleanup}`).
+  Политика — mutable application config в KV (`system_config`), не env:
+  переживает рестарт, дефолты = старые константы (30 д / 1 GiB).
+- **CP** `GET|PUT /api/v1/settings/retention` +
+  `POST /api/v1/settings/retention/run` (`src/control-plane/routes.js`,
+  session-owner, не admin-only; CSRF на мутациях; валидация до апстрима;
+  upstream-down → **502 `RUNTIME_UNAVAILABLE`**, апстрим-ошибки 400/409
+  транслируются; audit `log_retention_read`/`log_retention_update`/
+  `log_retention_run` без путей). Gateway-slice
+  `runtime-gateway.js`: ops `getLogRetention`/`updateLogRetention`/
+  `runLogCleanup` (GET/PUT `/api/settings/retention`, POST `…/run`;
+  таймауты 5с/30с, лимит 16 КиБ, литеральный allowlist
+  `isAllowedRetentionPath/Method`, тело только у PUT/пустое у POST,
+  массив-апстрим → malformed).
+- **GUI**: store `log-retention.js` (`fetch/save/clean`, 409 ≠ ошибка
+  стора) + карточка **Log retention** в Settings (дни/MiB input-number,
+  Save, Clean now, строка last_cleanup, тосты saved/cleaned, 409 →
+  warning), i18n en/ru/zh, видна всем ролям.
+- **Тесты**: `tests/unit/log-retention.test.js` (5 инвариантов §23.4 +
+  отсутствие каталогов/per-entry try/catch + луп), 
+  `settings-retention.test.js`, `control-plane-retention-gateway.test.js`,
+  `log-retention-store.test.js`,
+  `tests/integration/control-plane-settings-retention.test.js`
+  (200-shape/401/403/400/502/audit); `logger.test.js` переведён на
+  `cleanupLogs`. Итог: 171 файл / 2007 тестов / 0 FAIL (baseline
+  166/1951), lint 0 ошибок / 43 предупреждения (baseline).
+- **Наблюдение (не acceptance)**: `<dataDir>/automation-v1/runs/**`
+  не чистится — кандидат на отдельную retention-задачу (см. ToDo.md).
+
 ### Added (WMM-20261216-01: «Metrics MVP» — диагностический снимок системы)
 
 - **Runtime** `GET /api/internal/system/stats` (`src/api/system-stats.js`,

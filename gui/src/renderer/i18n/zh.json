@@ -339,6 +339,21 @@
       "diskLogs": "磁盘（日志）",
       "runtimeUnavailable": "运行时指标不可用 — 请启动运行时",
       "loadError": "加载系统状态失败"
+    },
+    "retention": {
+      "title": "日志保留",
+      "refresh": "刷新",
+      "days": "日志保留天数",
+      "maxBytes": "日志总大小上限（MiB）",
+      "save": "保存",
+      "cleanNow": "立即清理",
+      "lastCleanup": "上次清理",
+      "saved": "日志保留设置已保存",
+      "cleaned": "清理完成：删除 {{removed}} 个文件，释放 {{freed}}",
+      "inProgress": "清理正在进行中",
+      "loadError": "加载日志保留设置失败",
+      "saveError": "保存日志保留设置失败",
+      "cleanError": "日志清理失败"
     }
   },
   "automation": {

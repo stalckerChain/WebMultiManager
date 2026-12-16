@@ -81,7 +81,7 @@ describe('appendRunStage', () => {
   });
 });
 
-describe('cleanupRunLogs', () => {
+describe('cleanupLogs (WMM-20261216-02, перенос cleanupRunLogs)', () => {
   function makeRunDir(name, ageDays) {
     const dir = path.join(logMod.getRunLogsDir(), name);
     fs.mkdirSync(dir, { recursive: true });
@@ -91,25 +91,28 @@ describe('cleanupRunLogs', () => {
     return dir;
   }
 
-  it('удаляет run-каталоги старше 30 дней', () => {
-    logMod.cleanupRunLogs({ activeRunId: null });
+  it('удаляет run-каталоги старше 30 дней (дефолтный days)', () => {
+    logMod.cleanupLogs({ activeRunId: null, days: 30, maxBytes: 1024 * 1024 * 1024 });
     makeRunDir('old-run', 40);
     fs.mkdirSync(path.join(appDir, 'logs', 'runs', 'recent-keep'), { recursive: true });
 
-    const result = logMod.cleanupRunLogs({ activeRunId: 'active-run' });
+    const result = logMod.cleanupLogs({ activeRunId: 'active-run', days: 30, maxBytes: 1024 * 1024 * 1024 });
     expect(result.removed).toBeGreaterThanOrEqual(1);
     expect(fs.existsSync(path.join(logMod.getRunLogsDir(), 'old-run'))).toBe(false);
   });
 
   it('не удаляет активный лог текущего run', () => {
     const activeDir = makeRunDir('active-run', 60);
-    const result = logMod.cleanupRunLogs({ activeRunId: 'active-run' });
+    const result = logMod.cleanupLogs({ activeRunId: 'active-run', days: 30, maxBytes: 1024 * 1024 * 1024 });
     expect(result.removed).toBe(0);
+    expect(result.skipped_active).toBeGreaterThanOrEqual(1);
     expect(fs.existsSync(activeDir)).toBe(true);
+    fs.rmSync(activeDir, { recursive: true, force: true });
   });
 
-  it('возвращает { removed: 0 } когда каталога нет', () => {
-    fs.rmSync(logMod.getRunLogsDir(), { recursive: true, force: true });
-    expect(logMod.cleanupRunLogs({ activeRunId: null })).toEqual({ removed: 0, freedBytes: 0 });
+  it('возвращает нули когда log root отсутствует', () => {
+    fs.rmSync(path.join(appDir, 'logs'), { recursive: true, force: true });
+    expect(logMod.cleanupLogs({ activeRunId: null, days: 30, maxBytes: 1024 * 1024 * 1024 }))
+      .toEqual({ removed: 0, freed_bytes: 0, skipped_active: 0 });
   });
 });

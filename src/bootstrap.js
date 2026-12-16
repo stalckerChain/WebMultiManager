@@ -57,6 +57,10 @@ async function runBootstrap(deps = {}) {
   // в shutdown). null до старта / при сбое.
   let backupLoop = null;
 
+  // WMM-20261216-02: handle лупа log-retention-очистки (24ч, тот же
+  // жизненный цикл, что и backup loop).
+  let logCleanupLoop = null;
+
   // WMM-20261014-07: staged-restore применяется ДО initDatabase, когда
   // writer'а ещё нет (маркер + staged в volume). Fail-safe живого старта:
   // любая неудачная ветка съедает маркер и boot продолжается на живой БД.
@@ -144,14 +148,31 @@ async function runBootstrap(deps = {}) {
   }
 
   if (!deps.skipLogCleanup) {
+    // WMM-20261216-02 (TS §23.4): boot-триггер очистки ВСЕГО log root
+    // (runs/* + profile_*.log) через guarded single-flight runner — тот же
+    // движок, что луп и ручной POST. active-исключения берутся из БД.
     try {
-      const cleanupRunLogs = deps.cleanupRunLogs || require('./logger').cleanupRunLogs;
-      const result = cleanupRunLogs({ activeRunId: null });
+      const runLogCleanup = deps.runLogCleanup || require('./logger').runLogCleanup;
+      const configQueries = require('./db/queries').createSystemConfigQueries(db);
+      const result = runLogCleanup({ db, configQueries, logger });
       if (result.removed > 0) {
-        logger.info(`Очищены устаревшие run-логи: ${result.removed} каталогов, освобождено ${result.freedBytes} байт`);
+        logger.info(`Очищены устаревшие логи: ${result.removed} файлов, освобождено ${result.freed_bytes} байт`);
       }
     } catch (err) {
-      logger.warn(`Очистка run-логов при старте не удалась: ${err.message}`);
+      logger.warn(`Очистка логов при старте не удалась: ${err.message}`);
+    }
+    // WMM-20261216-02: периодическая очистка внутри контейнера (24ч —
+    // константа; getConf читает KV на КАЖДОМ тике — свежий PUT применяется
+    // без рестарта). Best-effort.
+    try {
+      const configQueries = require('./db/queries').createSystemConfigQueries(db);
+      const { readLogRetention } = require('./logger');
+      const getConf = () => readLogRetention(configQueries);
+      logCleanupLoop = deps.startLogCleanupLoop
+        ? deps.startLogCleanupLoop({ db, configQueries, getConf, logger })
+        : require('./logger').startLogCleanupLoop({ db, configQueries, getConf, logger });
+    } catch (err) {
+      logger.warn({ err: err.message }, 'Log cleanup loop не запущен (некритично)');
     }
   }
 
@@ -314,7 +335,7 @@ async function runBootstrap(deps = {}) {
     });
   }
 
-  return { server, composition, runtime, runtimeSchedulerV1, telegramNotifier, backupLoop };
+  return { server, composition, runtime, runtimeSchedulerV1, telegramNotifier, backupLoop, logCleanupLoop };
 }
 
 /**
@@ -335,6 +356,9 @@ function createShutdownHandler(deps = {}) {
   // WMM-20261014-05: stop периодического бэкап-loop'а (unref-таймер и так
   // не держит процесс, но явный stop исключает тик посреди shutdown).
   const getBackupLoop = deps.getBackupLoop || (() => null);
+  // WMM-20261216-02: stop лупа log-retention-очистки — никакой тик очистки
+  // посреди DB/runtime teardown.
+  const getLogCleanupLoop = deps.getLogCleanupLoop || (() => null);
   const getRuntimeFn = deps.getRuntime
     || (() => require('./runtime').getBrowserRuntime());
   const getComposition = deps.getComposition || null;
@@ -374,6 +398,13 @@ function createShutdownHandler(deps = {}) {
       // snapshot may start while DB/runtime teardown is in progress.
       try {
         const loop = getBackupLoop();
+        if (loop && typeof loop.stop === 'function') loop.stop();
+      } catch { /* ignore */ }
+
+      // WMM-20261216-02: stop the log cleanup loop alongside — no cleanup
+      // tick may touch the log root while teardown is in progress.
+      try {
+        const loop = getLogCleanupLoop();
         if (loop && typeof loop.stop === 'function') loop.stop();
       } catch { /* ignore */ }
 

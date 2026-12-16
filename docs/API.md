@@ -531,6 +531,77 @@ result. Ответ (allowlist-сериализатор `system-serializers.js`, 
   кнопка Refresh, `degraded` → warning), store `system-status.js`,
   i18n en/ru/zh.
 
+#### Log retention (WMM-20261216-02, implemented)
+
+Конфигурируемая очистка логов (TS §23.4): policy — mutable application
+config в KV (`system_config`: `log_retention_days`,
+`log_retention_max_bytes`, стамп `log_cleanup_last`), **не env** —
+настройка переживает рестарт (TS §26.1). Дефолты равны прежним
+константам: 30 дней / 1 073 741 824 байт (1 GiB) — до первого PUT
+поведение не меняется.
+
+**Runtime `GET /api/settings/retention`** — Bearer (глобальный
+`authMiddleware`), без query/тела:
+
+```
+{ log_retention_days: 30,          // 1..3650, integer
+  log_retention_max_bytes: 1073741824,  // 10 MiB..1 TiB, integer
+  last_cleanup: null | { at: ISO8601, removed: int, freed_bytes: int } }
+```
+
+**Runtime `PUT /api/settings/retention`** — частичный body (присланные
+ключи валидируются и сохраняются, остальные не трогаются); вне
+диапазона / не-integer / пустой body → **400 `INVALID_RETENTION`** с
+границей в message. Ответ — тот же DTO, что GET.
+
+**Runtime `POST /api/settings/retention/run`** — ручной запуск, body
+должен быть пустым (`{}`), иначе 400; ответ
+`{removed, freed_bytes, skipped_active, last_cleanup}`. Параллельный
+запуск (single-flight) → **409 `CLEANUP_IN_PROGRESS`**. Очистка
+запускается также на boot и лупом каждые 24 ч (интервал — константа,
+не конфиг).
+
+Движок (`cleanupLogs`, `src/logger/index.js`) соблюдает инварианты
+§23.4: кандидаты — каталоги в `logs/runs/` (единица удаления —
+каталог, семантика прежнего `cleanupRunLogs`) и `profile_*.log`;
+`core.log*` и `profiles/` не кандидаты; активные исключения читаются
+из БД (non-terminal раны `queued|running|cancelling|waiting_lease|
+starting_browser`, профили `starting|running`) и не удаляются ни
+возрастным проходом, ни size-cap (`skipped_active`); удаление только
+внутри realpath(log root), symlink → skip (жертва снаружи
+переживает прогон); `freed_bytes` — сумма stat-размеров **до** rm
+(для каталога — рекурсивная сумма); возрастной отсеч по дням, затем
+size-cap самых старых, пока сумма ≤ `log_retention_max_bytes`.
+Ответы не содержат файловых путей.
+
+**CP `GET /api/v1/settings/retention`** — `requireSession` (аноним →
+401), без query → 400 `INVALID_RETENTION`, без CSRF (GET); апстрим —
+gateway-op `getLogRetention` (GET, timeout 5000 мс, лимит 16 КиБ);
+недоступен/малформен/вне диапазона → **502 `RUNTIME_UNAVAILABLE`**
+(не 503: runtime жив, но срез не прочитан); audit `log_retention_read`.
+
+**CP `PUT /api/v1/settings/retention`** — `requireSession` + CSRF
+(иначе 403); валидация **до** апстрима (невалидный → 400
+`INVALID_RETENTION`, вызов не уходит); gateway-op `updateLogRetention`
+(PUT, 5000 мс); ошибки апстрима транслируются: 400 → 400
+`INVALID_RETENTION`, 409 → 409 `CLEANUP_IN_PROGRESS`, сбой/таймаут →
+502 `RUNTIME_UNAVAILABLE`; audit `log_retention_update`.
+
+**CP `POST /api/v1/settings/retention/run`** — `requireSession` + CSRF,
+непустое тело → 400 `INVALID_RETENTION`; gateway-op `runLogCleanup`
+(POST, timeout 30000 мс, тело только `{}`); апстрим 409 → 409
+`CLEANUP_IN_PROGRESS`, недоступен → 502 `RUNTIME_UNAVAILABLE`; ответ
+`{removed, freed_bytes, skipped_active, last_cleanup}`; audit
+`log_retention_run`. Все три op-path — литеральный allowlist
+(`isAllowedRetentionPath/Method`), в общий `requestRuntime`-мап не
+пробрасываются.
+
+Доступ CP — session-owner, **не** admin-only: GUI-карточка видна всем
+ролям. GUI: Settings → секция **Log retention** (input-number дней
+1..3650 и MiB 10..1048576, Save, Clean now, строка last_cleanup,
+409 → warning), store `log-retention.js`, i18n en/ru/zh; без
+авто-поллинга.
+
 #### Check/import threat model (SSRF/outbound, WMM-20261207-03)
 
 Требование TS.md §11.1: standalone check/import допустим только с явной

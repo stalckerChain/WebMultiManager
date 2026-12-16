@@ -280,6 +280,25 @@ CHANGELOG Unreleased записан).
     = baseline, build PASS, smoke ×2, E2E на стенде (curl + sqlite-сверка,
     негативы 401/403, AC3 → 200 `runtime:null`), GUI-E2E CDP **16/16**;
     доки `docs/API.md`(+en/zh) и TS.md §23.3/§25.9 обновлены.
+20. ~~Log retention (WMM-20261216-02, TS §23.4)~~ ✅ — движок
+    `cleanupLogs` (каталоги в `runs/` + `profile_*.log`, возрастной
+    отсеч + size-cap oldest-first, активные исключения из БД →
+    `skipped_active`, realpath-containment + symlink-skip,
+    `freed_bytes` = сумме stat до rm, KV-стамп `log_cleanup_last`),
+    триггеры boot + луп 24ч + ручной run (single-flight → 409);
+    runtime `GET/PUT /api/settings/retention` + `POST …/run` (400
+    `INVALID_RETENTION`, политика в KV — переживает рестарт, дефолты =
+    старые константы); CP session-owner + CSRF, upstream-down → **502
+    `RUNTIME_UNAVAILABLE`**, audit `log_retention_*`; gateway-срез
+    `getLogRetention`/`updateLogRetention`/`runLogCleanup` (литеральный
+    allowlist, 5с/30с, 16 КиБ); GUI-store + карточка Log retention в
+    Settings (все роли, i18n ×3). `cleanupRunLogs` удалён. Evidence:
+    suite дважды **171/2007 0 FAIL**, lint **0/43** = baseline, build
+    PASS, smoke ×2, E2E на стенде (fixtures 60д → POST run removed 2 /
+    freed 34, KV-сверка, boot-очистка после рестарта, victim/core/log
+    целы, негативы 401/403/400), GUI-E2E CDP **19/19**; доки
+    `docs/API.md`(+en/zh), TS.md §23.4, CHANGELOG обновлены. Наблюдение:
+    `automation-v1/runs/**` не чистится — кандидат отдельного среза.
 
 ## Browser runtime
 
@@ -325,6 +344,13 @@ CHANGELOG Unreleased записан).
 - Security review
 
 ## Наблюдения (не acceptance, кандидаты отдельных срезов)
+
+- **`<dataDir>/automation-v1/runs/**` вне log retention** (WMM-20261216-02)
+  — очистка `cleanupLogs` покрывает только `logs/` (каталоги в
+  `logs/runs/`, `profile_*.log`, не трогая `core.log*`/`profiles/`);
+  артефакты ранов в `automation-v1/runs/` (manifest/шаги/вывод) растут
+  без возрастного отсеча. Кандидат отдельного среза с той же
+  политикой-в-KV и актив-исключениями, **не** acceptance текущей задачи.
 
 - **Migration-order quirk scheduler-v1** — ~~исправлено в WMM-20261011-01~~
   (ensure-хелпер `ensureSchedulerV1Tables` в `migrateTables`, один проход =

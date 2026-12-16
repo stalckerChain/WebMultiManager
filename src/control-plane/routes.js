@@ -91,6 +91,9 @@ const {
   requestBackupRuntime,
   requestSystemStats,
   RUNTIME_SYSTEM_TIMEOUT_MS,
+  // WMM-20261216-02: log-retention slice (TS §23.4).
+  requestRetentionRuntime,
+  RUNTIME_RETENTION_RUN_TIMEOUT_MS,
 } = require('./runtime-gateway');
 const profileSerializers = require('./profile-serializers');
 const profileValidation = require('./profile-validation');
@@ -196,6 +199,8 @@ function createControlPlaneRouter(options = {}) {
   const systemStatsTimeoutMs = options.systemStatsTimeoutMs !== undefined
     ? options.systemStatsTimeoutMs
     : RUNTIME_SYSTEM_TIMEOUT_MS;
+  // WMM-20261216-02: typed runtime transport for the log-retention slice.
+  const retentionRequest = options.retentionRequest || withLoopback(requestRetentionRuntime);
   const streamRegistry = options.streamRegistry || null;
 
   // --- Auth ---------------------------------------------------------------
@@ -2771,6 +2776,164 @@ function createControlPlaneRouter(options = {}) {
     });
     audit('system_status_read', { userId, correlation, result: 'ok' });
     return res.json(payload);
+  });
+
+  // --- Log retention (WMM-20261216-02, TS §23.4) ---------------------------
+  // Session-owner доступ (не admin): очистка оперирует log root'ом владельца
+  // сессии. Read — GET без CSRF (safe-method, cookie-export precedent);
+  // мутации — requireCsrf. Диапазоны валидируются и здесь (не доложим мусор
+  // в runtime), и на runtime-роуте. Параллельный run → 409
+  // CLEANUP_IN_PROGRESS. Audit несёт только числа/результат, никогда —
+  // содержимое логов.
+  const {
+    LOG_RETENTION_DAYS_MIN: RETENTION_DAYS_MIN,
+    LOG_RETENTION_DAYS_MAX: RETENTION_DAYS_MAX,
+    LOG_RETENTION_MAX_BYTES_MIN: RETENTION_MAX_BYTES_MIN,
+    LOG_RETENTION_MAX_BYTES_MAX: RETENTION_MAX_BYTES_MAX,
+  } = require('../logger');
+
+  // Runtime-сериализация: shape пере-валидируется на CP перед уходом наружу
+  // (паттерн safeRunDto — upstream-тело никогда не ретранслируется вслепую).
+  function safeLastCleanup(lc) {
+    if (!lc || typeof lc !== 'object' || Array.isArray(lc)
+      || typeof lc.at !== 'string'
+      || !Number.isFinite(Number(lc.removed)) || !Number.isFinite(Number(lc.freed_bytes))) {
+      return null;
+    }
+    return { at: lc.at, removed: Number(lc.removed), freed_bytes: Number(lc.freed_bytes) };
+  }
+
+  function safeLogRetentionPolicy(body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+    const days = Number(body.log_retention_days);
+    const maxBytes = Number(body.log_retention_max_bytes);
+    if (!Number.isInteger(days) || days < RETENTION_DAYS_MIN || days > RETENTION_DAYS_MAX) return null;
+    if (!Number.isInteger(maxBytes) || maxBytes < RETENTION_MAX_BYTES_MIN || maxBytes > RETENTION_MAX_BYTES_MAX) return null;
+    return {
+      log_retention_days: days,
+      log_retention_max_bytes: maxBytes,
+      last_cleanup: safeLastCleanup(body.last_cleanup),
+    };
+  }
+
+  // Маппинг по контракту §6: 400 INVALID_RETENTION (диапазон/тип),
+  // 409 CLEANUP_IN_PROGRESS (параллельный запуск), upstream-failure →
+  // 502 RUNTIME_UNAVAILABLE. Ответы не содержат путей.
+  function sendRetentionError(res, err, { userId, correlation, action }) {
+    if (err && err.code === 'RUNTIME_UPSTREAM') {
+      const st = err.upstreamStatus;
+      const upstreamCode = err.upstreamBody && typeof err.upstreamBody === 'object'
+        ? err.upstreamBody.error || null
+        : null;
+      if (st === 409 || upstreamCode === 'CLEANUP_IN_PROGRESS') {
+        audit(action, { userId, correlation, result: 'in_progress' });
+        return res.status(409).json({ error: { code: 'CLEANUP_IN_PROGRESS', message: 'Log cleanup is already running' } });
+      }
+      if (st === 400 || (typeof upstreamCode === 'string' && upstreamCode.startsWith('INVALID_RETENTION'))) {
+        audit(action, { userId, correlation, result: 'invalid_input' });
+        return res.status(400).json({ error: { code: 'INVALID_RETENTION', message: 'Invalid retention settings' } });
+      }
+    }
+    audit(action, { userId, correlation, result: 'unavailable' });
+    return res.status(502).json({ error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime service is unavailable' } });
+  }
+
+  router.get('/settings/retention', requireSession, async (req, res) => {
+    if (req.query && Object.keys(req.query).length > 0) {
+      return res.status(400).json({ error: { code: 'INVALID_RETENTION', message: 'Query parameters are not accepted' } });
+    }
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    try {
+      const upstream = await retentionRequest({ ...ctx.target, op: 'getLogRetention' });
+      const policy = safeLogRetentionPolicy(upstream && upstream.body);
+      if (!policy) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('log_retention_read', { userId: ctx.userId, correlation: ctx.correlation, result: 'ok' });
+      return res.json(policy);
+    } catch (err) {
+      return sendRetentionError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'log_retention_read' });
+    }
+  });
+
+  router.put('/settings/retention', requireSession, requireCsrf, async (req, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return res.status(400).json({ error: { code: 'INVALID_RETENTION', message: 'Body must be an object' } });
+    }
+    const { log_retention_days, log_retention_max_bytes } = body;
+    if (log_retention_days === undefined && log_retention_max_bytes === undefined) {
+      return res.status(400).json({ error: { code: 'INVALID_RETENTION', message: 'Provide log_retention_days and/or log_retention_max_bytes' } });
+    }
+    if (log_retention_days !== undefined
+      && (!Number.isInteger(log_retention_days) || log_retention_days < RETENTION_DAYS_MIN || log_retention_days > RETENTION_DAYS_MAX)) {
+      return res.status(400).json({
+        error: { code: 'INVALID_RETENTION', message: `log_retention_days must be an integer between ${RETENTION_DAYS_MIN} and ${RETENTION_DAYS_MAX}` },
+      });
+    }
+    if (log_retention_max_bytes !== undefined
+      && (!Number.isInteger(log_retention_max_bytes) || log_retention_max_bytes < RETENTION_MAX_BYTES_MIN || log_retention_max_bytes > RETENTION_MAX_BYTES_MAX)) {
+      return res.status(400).json({
+        error: { code: 'INVALID_RETENTION', message: `log_retention_max_bytes must be an integer between ${RETENTION_MAX_BYTES_MIN} and ${RETENTION_MAX_BYTES_MAX}` },
+      });
+    }
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    const payload = {};
+    if (log_retention_days !== undefined) payload.log_retention_days = log_retention_days;
+    if (log_retention_max_bytes !== undefined) payload.log_retention_max_bytes = log_retention_max_bytes;
+    try {
+      const upstream = await retentionRequest({ ...ctx.target, op: 'updateLogRetention', body: payload });
+      const policy = safeLogRetentionPolicy(upstream && upstream.body);
+      if (!policy) throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      audit('log_retention_update', {
+        userId: ctx.userId,
+        correlation: ctx.correlation,
+        result: 'ok',
+        log_retention_days: policy.log_retention_days,
+        log_retention_max_bytes: policy.log_retention_max_bytes,
+      });
+      return res.json(policy);
+    } catch (err) {
+      return sendRetentionError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'log_retention_update' });
+    }
+  });
+
+  router.post('/settings/retention/run', requireSession, requireCsrf, async (req, res) => {
+    if (req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0) {
+      return res.status(400).json({ error: { code: 'INVALID_RETENTION', message: 'Body must be empty' } });
+    }
+    const ctx = profileContext(req, res);
+    if (!ctx) return;
+    try {
+      const upstream = await retentionRequest({
+        ...ctx.target,
+        op: 'runLogCleanup',
+        body: {},
+        timeoutMs: RUNTIME_RETENTION_RUN_TIMEOUT_MS,
+      });
+      const result = upstream && upstream.body;
+      if (!result || typeof result !== 'object' || Array.isArray(result)
+        || !Number.isInteger(Number(result.removed)) || !Number.isInteger(Number(result.freed_bytes))
+        || !Number.isInteger(Number(result.skipped_active))) {
+        throw Object.assign(new Error('bad upstream'), { code: 'RUNTIME_UNAVAILABLE' });
+      }
+      audit('log_retention_run', {
+        userId: ctx.userId,
+        correlation: ctx.correlation,
+        result: 'ok',
+        removed: Number(result.removed),
+        freed_bytes: Number(result.freed_bytes),
+        skipped_active: Number(result.skipped_active),
+      });
+      return res.json({
+        removed: Number(result.removed),
+        freed_bytes: Number(result.freed_bytes),
+        skipped_active: Number(result.skipped_active),
+        last_cleanup: safeLastCleanup(result.last_cleanup),
+      });
+    } catch (err) {
+      return sendRetentionError(res, err, { userId: ctx.userId, correlation: ctx.correlation, action: 'log_retention_run' });
+    }
   });
 
   router.put('/operator/dispatch', requireSession, requireCsrf, (req, res) => {

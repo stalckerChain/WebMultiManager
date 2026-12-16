@@ -421,6 +421,173 @@ function requestSystemStats({
   });
 }
 
+// WMM-20261216-02: log-retention slice (TS §23.4) — три литеральные
+// операции на runtime-internal settings-роуты (src/api/settings.js). Ни
+// wildcard, ни параметров извне: путь/метод фиксированы в op-таблице,
+// тело — только у PUT (оба retention-параметра), POST пустой. Таймаут
+// 5s на чтение/запись и 30s на ручной запуск очистки (может удалить
+// гигабайты). Никаких браузерных cookies/CSRF/Host — только фиксированные
+// заголовки.
+const RUNTIME_RETENTION_PATH = '/api/settings/retention';
+const RUNTIME_RETENTION_RUN_PATH = '/api/settings/retention/run';
+const RUNTIME_RETENTION_TIMEOUT_MS = 5000;
+const RUNTIME_RETENTION_RUN_TIMEOUT_MS = 30000;
+const RUNTIME_RETENTION_MAX_RESPONSE_BYTES = 16 * 1024;
+
+const RUNTIME_RETENTION_OPS = Object.freeze({
+  getLogRetention: Object.freeze({ method: 'GET', path: RUNTIME_RETENTION_PATH, timeoutMs: RUNTIME_RETENTION_TIMEOUT_MS }),
+  updateLogRetention: Object.freeze({ method: 'PUT', path: RUNTIME_RETENTION_PATH, timeoutMs: RUNTIME_RETENTION_TIMEOUT_MS }),
+  runLogCleanup: Object.freeze({ method: 'POST', path: RUNTIME_RETENTION_RUN_PATH, timeoutMs: RUNTIME_RETENTION_RUN_TIMEOUT_MS }),
+});
+
+function isAllowedRetentionPath(p) {
+  return p === RUNTIME_RETENTION_PATH || p === RUNTIME_RETENTION_RUN_PATH;
+}
+
+function isAllowedRetentionMethod(method, p) {
+  const up = String(method || '').toUpperCase();
+  if (p === RUNTIME_RETENTION_PATH) return up === 'GET' || up === 'PUT';
+  if (p === RUNTIME_RETENTION_RUN_PATH) return up === 'POST';
+  return false;
+}
+
+/**
+ * Typed runtime request for the log-retention slice. Resolves
+ * { status, body }; rejects RUNTIME_UNAVAILABLE on DNS/connect/timeout/
+ * malformed/oversized and RUNTIME_UPSTREAM (status + parsed body — так CP
+ * видит 409 CLEANUP_IN_PROGRESS) на non-2xx. Body shape НЕ интерпретируется
+ * здесь — валидация и сериализация на runtime-роуте и CP-роуте.
+ */
+function requestRetentionRuntime({
+  bearerToken,
+  host,
+  op,
+  body,
+  timeoutMs,
+  responseLimit = RUNTIME_RETENTION_MAX_RESPONSE_BYTES,
+  requestFn,
+} = {}) {
+  const def = RUNTIME_RETENTION_OPS[op];
+  if (!def) {
+    return Promise.reject(gatewayUnavailable('unknown op'));
+  }
+  if (!bearerToken || typeof bearerToken !== 'string') {
+    return Promise.reject(gatewayUnavailable('missing credential'));
+  }
+  try {
+    assertValidRuntimeAlias(host);
+  } catch {
+    return Promise.reject(gatewayUnavailable('invalid target'));
+  }
+  if (!isAllowedRetentionPath(def.path) || !isAllowedRetentionMethod(def.method, def.path)) {
+    return Promise.reject(gatewayUnavailable('forbidden target'));
+  }
+  const hasBody = body !== undefined && body !== null;
+  // Правило тела (FR8): GET — без тела; PUT — объект-параметры; POST run —
+  // только пустое тело {}.
+  const emptyObject = hasBody && typeof body === 'object' && !Array.isArray(body) && Object.keys(body).length === 0;
+  let bodyAllowed = false;
+  if (def.method === 'GET') bodyAllowed = !hasBody;
+  else if (def.method === 'PUT') bodyAllowed = hasBody && typeof body === 'object' && !Array.isArray(body);
+  else if (def.method === 'POST') bodyAllowed = !hasBody || emptyObject;
+  if (!bodyAllowed) {
+    return Promise.reject(gatewayUnavailable('body not allowed'));
+  }
+  const payload = hasBody && def.method === 'PUT' ? Buffer.from(JSON.stringify(body), 'utf8') : null;
+  const effectiveTimeout = timeoutMs || def.timeoutMs;
+
+  if (typeof requestFn === 'function') {
+    return requestFn({ bearerToken, host, op, method: def.method, path: def.path, body: hasBody ? body : undefined }).then(
+      (res) => {
+        const normalized = normalizeUpstreamResult(res, responseLimit);
+        // Массив вместо объекта-DTO — мусор: не ретранслируем наружу.
+        if (normalized.body && Array.isArray(normalized.body)) {
+          throw gatewayUnavailable('malformed upstream');
+        }
+        return normalized;
+      },
+      () => { throw gatewayUnavailable('upstream failed'); },
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const headers = {
+      Authorization: `Bearer ${bearerToken}`,
+      Accept: 'application/json',
+      Connection: 'close',
+    };
+    if (payload !== null) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = payload.length;
+    }
+    const req = http.request(
+      {
+        host,
+        port: RUNTIME_GATEWAY_PORT,
+        path: def.path,
+        method: def.method,
+        headers,
+        timeout: effectiveTimeout,
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        let oversized = false;
+        res.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > responseLimit) {
+            oversized = true;
+            try { req.destroy(); } catch { /* ignore */ }
+            try { res.destroy(); } catch { /* ignore */ }
+          } else {
+            chunks.push(chunk);
+          }
+        });
+        res.on('end', () => {
+          if (oversized) {
+            reject(gatewayUnavailable('oversized upstream'));
+            return;
+          }
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          let parsed = true;
+          try {
+            json = text.length === 0 ? null : JSON.parse(text);
+          } catch {
+            parsed = false;
+          }
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            if (!parsed) {
+              reject(gatewayUnavailable('malformed upstream'));
+              return;
+            }
+            reject(gatewayUpstreamError(res.statusCode, json));
+            return;
+          }
+          if (!parsed) {
+            reject(gatewayUnavailable('malformed upstream'));
+            return;
+          }
+          // Массив вместо объекта-DTO — мусор: не ретранслируем наружу.
+          if (json !== null && (typeof json !== 'object' || Array.isArray(json))) {
+            reject(gatewayUnavailable('malformed upstream'));
+            return;
+          }
+          resolve({ status: res.statusCode, body: json });
+        });
+      },
+    );
+    req.on('timeout', () => {
+      try { req.destroy(); } catch { /* ignore */ }
+      reject(gatewayUnavailable('upstream timeout'));
+    });
+    req.on('error', () => reject(gatewayUnavailable('upstream connection failed')));
+    req.setTimeout(effectiveTimeout);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
 const DISTRIBUTE_OP_TIMEOUT_MS = 5000;
 const DISTRIBUTE_OP_START_TIMEOUT_MS = 15000;
 const DISTRIBUTE_OP_APPLY_TIMEOUT_MS = 15000;
@@ -1581,6 +1748,15 @@ module.exports = {
   isAllowedSystemPath,
   isAllowedSystemMethod,
   requestSystemStats,
+  RUNTIME_RETENTION_OPS,
+  RUNTIME_RETENTION_PATH,
+  RUNTIME_RETENTION_RUN_PATH,
+  RUNTIME_RETENTION_TIMEOUT_MS,
+  RUNTIME_RETENTION_RUN_TIMEOUT_MS,
+  RUNTIME_RETENTION_MAX_RESPONSE_BYTES,
+  isAllowedRetentionPath,
+  isAllowedRetentionMethod,
+  requestRetentionRuntime,
   RUNTIME_BACKUP_TIMEOUT_MS,
   RUNTIME_BACKUP_DOWNLOAD_TIMEOUT_MS,
   BACKUP_DOWNLOAD_MAX_BYTES,
